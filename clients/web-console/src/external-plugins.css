@@ -51,9 +51,12 @@
 }
 
 .ep-notice__body {
+  overflow-wrap: anywhere;
   flex: 1;
   min-width: 0;
 }
+
+.ep-notice > button { flex: none; }
 
 .ep-notice__body strong {
   display: block;
@@ -109,6 +112,7 @@
 
 .ep-register__plus {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   width: 20px;
@@ -126,8 +130,19 @@
   font-size: 12.5px;
 }
 
+@media (max-width: 440px) {
+  .ep-register__toggle {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr);
+    row-gap: 4px;
+  }
+  .ep-register__hint { grid-column: 2; margin: 0; }
+  .ep-register__hint:empty { display: none; }
+}
+
 .ep-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   padding: 4px 16px 16px;
   border-top: 1px solid var(--line);
@@ -225,6 +240,7 @@
 }
 
 .ep-grant__body {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 2px;

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * 表情包管理页的「偷图待审池」：双 Tab、角标、就地编辑、单张与批量审核。
+ * 表情包管理页的「偷图待审池」：分区、角标、就地编辑、单张与批量审核。
  *
  * 夹具字段取自 `StickerCandidate.to_dict()`（`ling/domains/media/stickers.py`），
  * 请求 / 响应形状取自 `ling/api/routes/stickers.py`：
@@ -19,6 +19,7 @@ import type { StickerCandidate, StickerCandidateBatchResult } from './types';
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, '', '/');
   vi.unstubAllGlobals();
 });
 
@@ -108,25 +109,25 @@ function pendingOnly(items: StickerCandidate[]) {
 }
 
 async function openPool(): Promise<HTMLElement> {
-  fireEvent.click(await screen.findByTestId('sticker-tab-review'));
+  fireEvent.click(await screen.findByRole('button', { name: /^待审池/ }));
   return screen.getByTestId('sticker-candidate-pool');
 }
 
 const posts = (calls: Call[]) => calls.filter((call) => call.method === 'POST');
 
-describe('双 Tab 与待审角标', () => {
+describe('表情包分区与待审角标', () => {
   it('默认停在已收录图库；角标在图库页就数出待审数量', async () => {
     installFetch({ candidates: pendingOnly([C1, C2]) });
     render(<StickerExpressionPanel />);
-    const library = screen.getByTestId('sticker-tab-library');
-    expect(library.getAttribute('aria-selected')).toBe('true');
+    const library = screen.getByRole('button', { name: /^表情图库/ });
+    expect(library.getAttribute('aria-pressed')).toBe('true');
     expect((await screen.findByTestId('sticker-pending-badge')).textContent).toBe('2');
-    expect(screen.getByTestId('sticker-candidate-pool').closest('[role="tabpanel"]')?.hasAttribute('hidden')).toBe(true);
+    expect(screen.getByTestId('sticker-candidate-pool').closest('[role="region"]')?.hasAttribute('hidden')).toBe(true);
 
-    fireEvent.click(screen.getByTestId('sticker-tab-review'));
-    expect(screen.getByTestId('sticker-tab-review').getAttribute('aria-selected')).toBe('true');
-    expect(screen.getByTestId('sticker-candidate-pool').closest('[role="tabpanel"]')?.hasAttribute('hidden')).toBe(false);
-    expect(screen.getByTestId('sticker-auto-tag').closest('[role="tabpanel"]')?.hasAttribute('hidden')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: /^待审池/ }));
+    expect(screen.getByRole('button', { name: /^待审池/ }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('sticker-candidate-pool').closest('[role="region"]')?.hasAttribute('hidden')).toBe(false);
+    expect(screen.getByTestId('sticker-auto-tag').closest('[role="region"]')?.hasAttribute('hidden')).toBe(true);
   });
 
   it('没有待审时不画角标（0 不是需要处理的数字）', async () => {
@@ -182,6 +183,23 @@ describe('待审卡片', () => {
 });
 
 describe('单张审核', () => {
+  it('切换筛选时保留隐藏候选的修改提示，收录后清除', async () => {
+    installFetch({ candidates: pendingOnly([C1]) });
+    const onDirtyChange = vi.fn();
+    render(<StickerExpressionPanel onDirtyChange={onDirtyChange} />);
+    await openPool();
+    fireEvent.click(await screen.findByTestId('candidate-edit-c1'));
+    fireEvent.change(screen.getByLabelText('梗文案'), { target: { value: '明天见' } });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByTestId('candidate-filter-pending_tag'));
+    await screen.findByText('没有正在识别的候选。');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByTestId('candidate-filter-pending_review'));
+    await screen.findByTestId('candidate-edited-c1');
+    fireEvent.click(screen.getByTestId('candidate-approve-c1'));
+    await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
+  });
+
   it('就地编辑后收录：覆盖随 approve 提交，卡片移走，图库后台刷新', async () => {
     const calls = installFetch({ candidates: pendingOnly([C1, C2]) });
     render(<StickerExpressionPanel />);
@@ -248,6 +266,29 @@ describe('单张审核', () => {
 });
 
 describe('多选与批量', () => {
+  it('全选本页区分部分选中、全选和取消，切换分区不丢选择', async () => {
+    installFetch({ candidates: pendingOnly([C1, C2, C3]) });
+    render(<StickerExpressionPanel />);
+    await openPool();
+    const all = await screen.findByTestId('candidate-select-all') as HTMLInputElement;
+    const check = within(screen.getByTestId('candidate-card-c1')).getByRole('checkbox');
+    expect(all.indeterminate).toBe(false);
+    fireEvent.click(check);
+    expect(all.checked).toBe(false);
+    expect(all.indeterminate).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: /^表情图库/ }));
+    await openPool();
+    expect(all.indeterminate).toBe(true);
+    fireEvent.click(all);
+    expect(all.checked).toBe(true);
+    expect(all.indeterminate).toBe(false);
+    expect(screen.getByText('已选 3 张')).toBeTruthy();
+    fireEvent.click(all);
+    expect(all.checked).toBe(false);
+    expect(all.indeterminate).toBe(false);
+    expect(screen.queryByTestId('candidate-batch-bar')).toBeNull();
+  });
+
   it('批量收录：改过标签的逐条 approve，其余一次 batch', async () => {
     const calls = installFetch({ candidates: pendingOnly([C1, C2, C3]) });
     render(<StickerExpressionPanel />);

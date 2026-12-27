@@ -259,15 +259,15 @@ async function switchTo(page: Page, sessionId: string, title: string): Promise<v
 }
 
 describe('OneBot 私聊的「允许晚点回」', () => {
-  it('默认关闭，勾选后开启，刷新后仍是开启，取消后关闭', async (ctx) => {
+  it('默认关闭，空格键开启，刷新后仍是开启，点击后关闭', async (ctx) => {
     if (startupError) { console.warn(startupError); ctx.skip(); return; }
     const { page, server } = await openChat('owner', [onebotPrivate], 'known');
     await openSettings(page);
 
-    const toggle = page.getByRole('checkbox', { name: '允许晚点回' });
+    const toggle = page.getByRole('switch', { name: '允许晚点回' });
     await toggle.waitFor();
     expect(await toggle.isChecked()).toBe(false);
-    await toggle.click();
+    await toggle.press('Space');
     await expect.poll(() => server.state.get('p1')).toBe(true);
     await expect.poll(() => toggle.isEnabled()).toBe(true);
     expect(await toggle.isChecked()).toBe(true);
@@ -276,7 +276,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('[data-testid="message-scroll"]').waitFor();
     await openSettings(page);
-    const reopened = page.getByRole('checkbox', { name: '允许晚点回' });
+    const reopened = page.getByRole('switch', { name: '允许晚点回' });
     await reopened.waitFor();
     expect(await reopened.isChecked()).toBe(true);
 
@@ -293,14 +293,14 @@ describe('OneBot 私聊的「允许晚点回」', () => {
     if (startupError) { console.warn(startupError); ctx.skip(); return; }
     const { page, server } = await openChat('owner', [onebotPrivate, onebotPrivate2], 'known');
     await openSettings(page);
-    await page.getByRole('checkbox', { name: '允许晚点回' }).click();
+    await page.getByRole('switch', { name: '允许晚点回' }).click();
     await expect.poll(() => server.state.get('p1')).toBe(true);
 
     // 切到第二个私聊：它仍是关闭的，不能被第一个会话的值带过去。
     await page.getByRole('button', { name: /私聊 100200302/ }).first().click();
     await switchTo(page, 'p2', '私聊 100200302');
     await openSettings(page);
-    const second = page.getByRole('checkbox', { name: '允许晚点回' });
+    const second = page.getByRole('switch', { name: '允许晚点回' });
     await second.waitFor();
     expect(await second.isChecked()).toBe(false);
 
@@ -311,7 +311,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
     await page.getByRole('button', { name: /私聊 100200301/ }).first().click();
     await switchTo(page, 'p1', '私聊 100200301');
     await openSettings(page);
-    const first = page.getByRole('checkbox', { name: '允许晚点回' });
+    const first = page.getByRole('switch', { name: '允许晚点回' });
     await first.waitFor();
     expect(await first.isChecked()).toBe(true);
   }, 30000);
@@ -336,7 +336,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
         await switchTo(page, step.id, step.title);
         await openSettings(page);
       }
-      const toggle = page.getByRole('checkbox', { name: '允许晚点回' });
+      const toggle = page.getByRole('switch', { name: '允许晚点回' });
       await toggle.waitFor();
       expect(await toggle.isChecked()).toBe(step.expected);
       // 关掉面板，下一步重新打开——重复点开也要重新读。
@@ -356,7 +356,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
     // 实例段不以 `onebot-` 开头。判定若按前缀猜渠道，这里开关根本不渲染。
     const { page, server } = await openChat('owner', [onebotCustomNamespace], 'known');
     await openSettings(page);
-    const toggle = page.getByRole('checkbox', { name: '允许晚点回' });
+    const toggle = page.getByRole('switch', { name: '允许晚点回' });
     await toggle.waitFor();
     expect(await toggle.isChecked()).toBe(false);
 
@@ -367,7 +367,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('[data-testid="message-scroll"]').waitFor();
     await openSettings(page);
-    const reopened = page.getByRole('checkbox', { name: '允许晚点回' });
+    const reopened = page.getByRole('switch', { name: '允许晚点回' });
     await reopened.waitFor();
     expect(await reopened.isChecked()).toBe(true);
     expect(server.writes).toEqual([{ sessionId: 'c1', enabled: true }]);
@@ -379,13 +379,13 @@ describe('OneBot 私聊的「允许晚点回」', () => {
       'owner', [onebotPrivate, onebotCustomNamespace], 'known',
     );
     await openSettings(page);
-    await page.getByRole('checkbox', { name: '允许晚点回' }).click();
+    await page.getByRole('switch', { name: '允许晚点回' }).click();
     await expect.poll(() => server.state.get('p1')).toBe(true);
 
     await page.getByRole('button', { name: /私聊 100200303/ }).first().click();
     await switchTo(page, 'c1', '私聊 100200303');
     await openSettings(page);
-    const custom = page.getByRole('checkbox', { name: '允许晚点回' });
+    const custom = page.getByRole('switch', { name: '允许晚点回' });
     await custom.waitFor();
     expect(await custom.isChecked()).toBe(false);
     expect(server.state.get('p1')).toBe(true);
@@ -404,7 +404,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
     server.delayNextGet.set('p1', new Promise<void>((resolve) => { releaseP1 = resolve; }));
 
     await openSettings(page);
-    await page.getByRole('checkbox', { name: '允许晚点回' }).waitFor();
+    await page.getByRole('switch', { name: '允许晚点回' }).waitFor();
 
     await page.getByRole('button', { name: /私聊 100200302/ }).first().click();
     await switchTo(page, 'p2', '私聊 100200302');
@@ -412,7 +412,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
     expect(await settingsRegion(page).count()).toBe(0);
 
     await openSettings(page);
-    const second = page.getByRole('checkbox', { name: '允许晚点回' });
+    const second = page.getByRole('switch', { name: '允许晚点回' });
     await second.waitFor();
     expect(await second.isChecked()).toBe(false);
 
@@ -429,9 +429,32 @@ describe('OneBot 私聊的「允许晚点回」', () => {
       await openSettings(page);
       const region = settingsRegion(page);
       await region.getByLabel('人格').waitFor();
-      expect(await region.getByRole('checkbox', { name: '允许晚点回' }).count()).toBe(0);
+      expect(await region.getByRole('switch', { name: '允许晚点回' }).count()).toBe(0);
     }
   }, 40000);
+
+  it('读取故障可见，不支持该功能的会话不显示可编辑的假状态', async ctx => {
+    if (startupError) { console.warn(startupError); ctx.skip(); return; }
+    const { page, server } = await openChat('owner', [onebotPrivate], 'known');
+    page.setDefaultTimeout(5000);
+    for (const status of [500, 422]) {
+      await page.route('**/v1/sessions/p1/onebot-deferred', route => route.fulfill(json({
+        error: { code: status === 422 ? 'invalid_request' : 'internal', message: '测试读取失败' },
+      }, status)));
+      const read = page.waitForResponse(response => response.url().endsWith('/p1/onebot-deferred'));
+      await openSettings(page);
+      expect((await read).status()).toBe(status);
+      const region = settingsRegion(page);
+      await region.getByLabel('人格').waitFor();
+      const failure = region.getByText(/没能读取「允许晚点回」/);
+      if (status === 500) await failure.waitFor();
+      else expect(await failure.count()).toBe(0);
+      expect(await region.getByRole('switch', { name: '允许晚点回' }).count()).toBe(0);
+      await page.getByRole('button', { name: '关闭' }).click();
+      await expect.poll(() => settingsRegion(page).count()).toBe(0);
+    }
+    expect(server.writes).toEqual([]);
+  }, 30000);
 
   it('非所有者没有会话设置入口', async (ctx) => {
     if (startupError) { console.warn(startupError); ctx.skip(); return; }
@@ -448,7 +471,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
       }),
     });
     await openSettings(page);
-    const toggle = page.getByRole('checkbox', { name: '允许晚点回' });
+    const toggle = page.getByRole('switch', { name: '允许晚点回' });
     await toggle.waitFor();
     await toggle.click();
     // 409 的文案要说清「下一步去哪」——面板里就有实例确认入口。
@@ -470,7 +493,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
       }),
     });
     await openSettings(page);
-    const toggle = page.getByRole('checkbox', { name: '允许晚点回' });
+    const toggle = page.getByRole('switch', { name: '允许晚点回' });
     await toggle.waitFor();
     await toggle.click();
     await expect.poll(() => settingsRegion(page).getByText('保存失败，请稍后重试').count()).toBe(1);
@@ -483,7 +506,7 @@ describe('OneBot 私聊的「允许晚点回」', () => {
     const { page } = await openChat('owner', [onebotPrivate], 'known');
     for (let round = 0; round < 3; round += 1) {
       await openSettings(page);
-      const toggle = page.getByRole('checkbox', { name: '允许晚点回' });
+      const toggle = page.getByRole('switch', { name: '允许晚点回' });
       await toggle.waitFor();
       expect(await toggle.isChecked()).toBe(false);
       await page.getByRole('button', { name: '关闭' }).click();

@@ -288,7 +288,7 @@ describe('Windows 桌面任务（真实浏览器）', () => {
       ],
     });
     const posts = () => requests.filter((r) => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/desktop/tasks');
-    await page.fill('[data-testid="desktop-note"]', '第一次会失败的一段 😀');
+    await page.getByRole('textbox', { name: '写一段测试文本' }).fill('第一次会失败的一段 😀');
     await page.click('[data-testid="desktop-submit-button"]');
     await page.locator('[data-testid="desktop-submit-retry"]').waitFor({ timeout: 15000 });
     const first = posts()[0]!.postDataJSON() as { request_id: string; text: string };

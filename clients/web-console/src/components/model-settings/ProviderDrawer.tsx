@@ -3,10 +3,10 @@ import { api } from '../../api';
 import { explainError } from '../../errors';
 import type { ProbeResult, ProfileDraftInput, ProfileResolution, ProviderDraftInput, ProviderView, SecretStatus } from '../../types';
 import { PlusIcon, RefreshIcon } from '../Icons';
+import { BinaryChoice } from '../EditorControls';
 import { probeAdvice, probeOutcome } from './ProviderProbes';
 import {
   LimitField,
-  MsSwitch,
   PROVIDER_KIND_OPTIONS,
   baseUrlPlaceholder,
   configuredFallback,
@@ -83,13 +83,13 @@ export function ProviderFields({
   provider,
   kindOptions,
   editing = false,
-  showSwitch = editing,
+  showEnabledChoice = editing,
   onPatch,
 }: {
   provider: ProviderDraftInput;
   kindOptions: KindOption[];
   editing?: boolean;
-  showSwitch?: boolean;
+  showEnabledChoice?: boolean;
   onPatch: (patch: Partial<ProviderDraftInput>) => void;
 }) {
   const accountId = provider.extra?.account_id;
@@ -127,11 +127,9 @@ export function ProviderFields({
             onChange={(event) => onPatch({ base_url: event.target.value || null })}
           />
         </label>
-        {showSwitch ? (
-          <div className="ms-drawer__switch">
-            <span>启用</span>
-            <MsSwitch checked={provider.enabled} label={`${provider.provider_id} 启用`} onChange={(enabled) => onPatch({ enabled })} />
-          </div>
+        {showEnabledChoice ? (
+          <BinaryChoice label={'供应商 ' + provider.provider_id} options={['停用', '启用']}
+            value={provider.enabled} onChange={(enabled) => onPatch({ enabled })} />
         ) : null}
       </div>
       {provider.kind === 'cloudflare_embedding' ? (
@@ -371,9 +369,10 @@ function EditProviderForm({
                       >
                         {modelProbeLabel(tested === null, blocker)}
                       </button>
-                      <MsSwitch
-                        checked={model.enabled}
-                        label={`${modelId} 启用`}
+                      <BinaryChoice
+                        label={'模型 ' + modelId}
+                        options={['停用', '启用']}
+                        value={model.enabled}
                         onChange={(enabled) => patch({ models: models.map((item) => item.model_id === modelId ? { ...item, enabled } : item) })}
                       />
                       <button

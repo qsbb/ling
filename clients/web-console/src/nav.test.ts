@@ -13,6 +13,7 @@
 import { readFileSync } from 'node:fs';
 import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { prerender } from 'react-dom/static';
 import { describe, expect, it } from 'vitest';
 import { AppShell } from './App';
 import {
@@ -230,12 +231,13 @@ describe('日常和系统各自的导航顺序与权限', () => {
     }
   });
 
-  it('所有者使用扩展中的插件，管理员可点独立页，两者都定位到系统', () => {
+  it('所有者使用扩展中的插件，管理员可点独立页，两者都定位到系统', async () => {
     for (const role of ['owner', 'admin']) {
-      const shell = renderToStaticMarkup(h(AppShell, {
+      const { prelude } = await prerender(h(AppShell, {
         route: { name: 'plugins' }, user: { ...USER, role }, testMode: false,
         onLogout: NOOP, onTestMode: NOOP, onUserChange: NOOP,
       }));
+      const shell = await new Response(prelude).text();
       expect(shell).toContain('data-testid="external-plugins-page"');
       expect(activeTestId(shell)).toBe(role === 'owner' ? 'nav-tools' : 'nav-plugins');
     }

@@ -8,7 +8,7 @@ import { legacyRedirectTarget, parseRoute, routePath, useLocationHref, type Rout
 import type { UserInfo } from '../types';
 import { isToolsTab } from '../tabs';
 import { useFocusTrap } from '../shell';
-import { applyTheme, getStoredTheme, type ThemeMode } from '../theme';
+import { AppearancePicker } from './AppearancePicker';
 import {
   NavIcon as NavListIcon,
   SearchIcon,
@@ -31,7 +31,6 @@ import {
   SendIcon,
   AttachIcon,
   CheckIcon,
-  ThemeIcon,
 } from './Icons';
 
 type Area = 'daily' | 'system';
@@ -357,43 +356,6 @@ export function VersionBadge({ version, onGo }: VersionBadgeProps): ReactElement
   );
 }
 
-const THEME_CYCLE: readonly ThemeMode[] = ['light', 'dark', 'system'];
-
-const THEME_LABELS: Record<ThemeMode, string> = {
-  light: '浅色',
-  dark: '夜间',
-  system: '跟随系统',
-};
-
-function ThemeToggleButton({ expanded }: { expanded: boolean }): ReactElement {
-  const [mode, setMode] = useState<ThemeMode>(() => getStoredTheme());
-  const label = THEME_LABELS[mode];
-
-  function handleCycle(): void {
-    const idx = THEME_CYCLE.indexOf(mode);
-    const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length] ?? 'light';
-    applyTheme(next);
-    setMode(next);
-  }
-
-  return (
-    <button
-      type="button"
-      data-testid="theme-toggle"
-      data-theme-mode={mode}
-      className="btn sidenav__theme-btn"
-      aria-label={`切换主题，当前：${label}`}
-      title={expanded ? `当前主题：${label}（点击切换）` : `主题：${label}（点击切换）`}
-      onClick={handleCycle}
-    >
-      <span className="sidenav__theme-icon" aria-hidden="true">
-        <ThemeIcon mode={mode} />
-      </span>
-      <span className="sidenav__theme-label">{label}</span>
-    </button>
-  );
-}
-
 export interface SidenavProps {
   active: NavSectionId | null;
   onArea?: ReturnType<typeof useAreaNavigation>;
@@ -429,9 +391,7 @@ export function Sidenav({ active, expanded, version, owner = false, admin, liveT
       </button>
       <NavigationMenu key={active} active={active} onArea={onArea} owner={owner} admin={admin}
         expanded={expanded} version={version} liveTone={liveTone} onGo={onGo} />
-      <div className="sidenav__theme">
-        <ThemeToggleButton expanded={expanded} />
-      </div>
+      <AppearancePicker />
     </aside>
   );
 }
@@ -492,9 +452,7 @@ export function NavDrawerPanel({
       <NavigationMenu key={active} active={active} onArea={onArea} owner={owner} admin={admin}
         expanded version={version} liveTone={liveTone} onGo={onGo} />
 
-      <div className="sidenav__theme">
-        <ThemeToggleButton expanded />
-      </div>
+      <AppearancePicker />
 
       {/*
         账号区放在 `aria-label="主导航"` 这个 landmark **之外**：

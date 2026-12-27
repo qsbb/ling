@@ -79,21 +79,20 @@
   color: var(--ink);
 }
 
-.backup-page__schedule-toggle input {
-  accent-color: var(--accent);
-  width: 16px;
-  height: 16px;
+.backup-page__schedule-toggle {
+  flex-direction: row-reverse;
+  font-weight: 500;
+  min-height: var(--control-height);
 }
 
-.backup-page__schedule select {
-  padding: 6px 10px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-sm);
-  background: var(--paper-raised);
-  color: var(--ink);
-}
+.backup-page__schedule select { width: 126px; }
+.backup-page__schedule-hour { margin-inline-start: auto; }
 
-:root[data-theme='dark'] .backup-page__schedule select {
-  background: var(--paper-sunken);
-  border-color: var(--line-strong);
+@media (max-width: 520px) {
+  .backup-page__body { gap: 14px; }
+  .backup-page .card { padding: 18px 16px; }
+  .backup-page__schedule-toggle,
+  .backup-page__schedule-hour { width: 100%; justify-content: space-between; }
+  .backup-page__actions > .button { flex: auto; }
+  .backup-page__archive .backup-page__actions { gap: 6px; }
 }

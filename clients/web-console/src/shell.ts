@@ -52,6 +52,8 @@ export function useOverlay(): OverlayController {
     if (active === null) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      // 抽屉中的原生弹出层先处理自己的 Escape，第二次才关闭抽屉。
+      if ('showPopover' in HTMLElement.prototype && document.querySelector(':popover-open')) return;
       event.stopPropagation();
       close();
     };
@@ -159,15 +161,24 @@ export function writeNavExpanded(storage: WritableStorage | null, expanded: bool
   }
 }
 
+function navigationStorage(): Storage | null {
+  // 禁用站点存储时，读取属性本身就可能抛错，早于 getItem。
+  try {
+    return typeof window === 'undefined' ? null : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 export function useNavExpanded(): { expanded: boolean; toggle: () => void } {
   const [expanded, setExpanded] = useState<boolean>(() =>
-    readNavExpanded(typeof window !== 'undefined' ? window.localStorage : null),
+    readNavExpanded(navigationStorage()),
   );
 
   const toggle = useCallback(() => {
     setExpanded((current) => {
       const next = !current;
-      writeNavExpanded(typeof window !== 'undefined' ? window.localStorage : null, next);
+      writeNavExpanded(navigationStorage(), next);
       return next;
     });
   }, []);

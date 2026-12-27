@@ -466,6 +466,28 @@ describe('Web 语音输入交互', () => {
     expect(await recorderStops(page)).toBe(1);
   }, TIMEOUT);
 
+  it('切页后即使目标脚本还没有返回，也立即释放录音设备', async (context) => {
+    if (skipWithoutBrowser(context)) return;
+    const { page } = await openChat({ recording: 'normal' });
+    let resume!: () => void;
+    const pending = new Promise<void>((resolve) => { resume = resolve; });
+    await page.route('**/components/SettingsHub.tsx*', async route => {
+      await pending;
+      await route.continue();
+    });
+    try {
+      await page.getByRole('button', { name: '录音', exact: true }).click();
+      await page.getByRole('button', { name: '停止录音', exact: true }).waitFor();
+      await leaveChat(page);
+      await page.getByText('正在打开页面…', { exact: true }).waitFor({ timeout: 3000 });
+      expect(await recorderStops(page)).toBe(1);
+    } finally {
+      resume();
+    }
+    await page.getByText('正在打开页面…', { exact: true }).waitFor({ state: 'detached' });
+    expect(await recorderStops(page)).toBe(1);
+  }, TIMEOUT);
+
   it('录音器构造失败仍释放麦克风', async (context) => {
     if (skipWithoutBrowser(context)) return;
     const { page } = await openChat({ recording: 'constructor-failure' });

@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { LiveIcon } from '../Icons';
 import { personaProfilesApi } from '../../api';
 import { explainError } from '../../errors';
 import type { FeedSelection } from '../../personaProfiles';
@@ -44,9 +43,9 @@ export function PersonaFeed() {
   }
 
   return (
-    <details className="tool-disclosure">
-      <summary><LiveIcon /><span>按当前人设选视频</span></summary>
-      <p className="page__hint">手动提交候选视频需启用 B 站观看能力，和上面的搜索授权分别管理。</p>
+    <section className="editor-panel tool-feed">
+      <h2>按当前人设选视频</h2>
+      <p className="page__hint">读取字幕需要启用 B 站观看能力，搜索权限单独管理。</p>
       <label className="field">
         <span className="field__label">B 站 BV 号或视频链接，每行一条，最多八条</span>
         <textarea className="field__input" value={source} rows={4} onChange={(event) => setSource(event.target.value)} />
@@ -78,6 +77,6 @@ export function PersonaFeed() {
           <blockquote className="persona-profile__preview">{result.receipt.excerpt}</blockquote>
         </>}
       </div>}
-    </details>
+    </section>
   );
 }

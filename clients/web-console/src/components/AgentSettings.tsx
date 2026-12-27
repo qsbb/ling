@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { explainError } from '../errors';
-import { work, type Probe, type Runners } from '../work';
+import { work, type Options, type Probe, type Runners } from '../work';
+import { ChoiceRow } from './EditorControls';
 import '../work.css';
 
 const toolLabels = { http: 'HTTP 插件', mcp: 'MCP 工具', desktop: '记事本写入', computer: '固定编辑区写入与电脑委托', video: '视频读取' };
@@ -32,114 +33,185 @@ function observed(probe: Probe) {
     probe.checked_at && new Date(probe.checked_at).toLocaleString()].filter(Boolean).join(' · ');
 }
 
-function Settings() {
+function sameTools(a: string[] = [], b: string[] = []) {
+  return a.length === b.length && a.every(item => b.includes(item));
+}
+
+function changed(initial: Options, draft: Options) {
+  return initial.enabled !== draft.enabled || initial.internal !== draft.internal || initial.budget !== draft.budget ||
+    !sameTools(initial.runners, draft.runners) || !sameTools(initial.background_tools, draft.background_tools);
+}
+
+export function AgentSettings({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
   const [data, setData] = useState<Runners>();
+  const [draft, setDraft] = useState<Options>();
   const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const load = () => work.runners().then(setData).catch(e => setMessage(explainError(e).reason));
-  useEffect(() => { void load(); }, []);
+  const request = useRef(0);
+  const dirty = !!(data && draft && changed(data.options, draft));
+  useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
+
+  const load = useCallback(async () => {
+    const current = ++request.current;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const next = await work.runners();
+      if (current !== request.current) return;
+      setData(next);
+      setDraft(undefined);
+    } catch (e) {
+      if (current === request.current) setError(explainError(e).reason);
+    } finally {
+      if (current === request.current) setBusy(false);
+    }
+  }, []);
   useEffect(() => {
-    if (!Object.values(data?.probes ?? {}).some(pending)) return;
+    void load();
+    return () => { request.current++; };
+  }, [load]);
+
+  // 只同步探测回执，不能用轮询结果替换未保存的选项。
+  useEffect(() => {
+    if (busy || !Object.values(data?.probes ?? {}).some(pending)) return;
     let active = true;
     const timer = setTimeout(async () => {
       try {
-        const update = await work.runners();
+        const next = await work.runners();
         if (!active) return;
-        if (data?.revision !== update.revision) {
-          setData(draft => draft && { ...draft, probes: {} });
-          setMessage('设置已更新，请重新读取');
+        if (data?.revision === next.revision) {
+          setData(next);
           return;
         }
-        setData(draft => draft && { ...update, options: draft.options });
+        setError('设置已更新，请重新读取。');
       } catch (e) {
-        if (active) {
-          setData(draft => draft && { ...draft, probes: {} });
-          setMessage(explainError(e).reason);
-        }
+        if (active) setError(explainError(e).reason);
       }
+      if (active) setData(prev => prev && { ...prev, probes: {} });
     }, 1200);
     return () => { active = false; clearTimeout(timer); };
-  }, [data?.probes, data?.revision]);
-  const probe = async (name: string) => {
-    if (!data) return;
+  }, [busy, data?.probes, data?.revision]);
+
+  if (!data) return (
+    <div className="editor-panel">
+      {error ? <>
+        <p role="alert">{error}</p>
+        <button type="button" className="button" onClick={() => void load()}>重试</button>
+      </> : <p role="status">正在读取设置…</p>}
+    </div>
+  );
+  const options = draft ?? data.options;
+  const enabledTools = options.background_tools ?? [];
+  const valid = Number.isInteger(options.budget) && options.budget >= 1 && options.budget <= 512;
+  const update = (values: Partial<Options>) => {
     setMessage('');
+    setDraft({ ...options, ...values });
+  };
+  const reset = () => {
+    setMessage('');
+    setError('');
+    setDraft(undefined);
+  };
+  const probe = async (name: string) => {
+    setMessage('');
+    setError('');
     setBusy(true);
     try {
       const info = await work.probe(name, data.revision);
-      setData(draft => draft && { ...draft, probes: { ...draft.probes, [name]: info } });
-    } catch (e) { setMessage(explainError(e).reason); }
+      setData(prev => prev && { ...prev, probes: { ...prev.probes, [name]: info } });
+    } catch (e) { setError(explainError(e).reason); }
     finally { setBusy(false); }
-  };
-  if (!data) return <p>{message || '正在读取设置…'}</p>;
-  const { options, bindings } = data;
-  const enabledTools = options.background_tools ?? [];
-  const update = (values: Partial<typeof options>) => {
-    setMessage('');
-    setData({ ...data, options: { ...options, ...values } });
   };
   const save = async () => {
     setBusy(true);
+    setMessage('');
+    setError('');
     try {
       const result = await work.save(options, data.revision);
-      setData({ ...data, probes: {}, ...result }); setMessage('设置已保存');
-    } catch (e) { setMessage(explainError(e).reason); }
+      setData({ ...data, probes: {}, ...result });
+      setDraft(undefined);
+      setMessage('设置已保存');
+    } catch (e) { setError(explainError(e).reason); }
     finally { setBusy(false); }
   };
-  return <fieldset className="work-fields" disabled={busy}>
-    <label><input type="checkbox" checked={options.enabled} onChange={e => update({ enabled: e.target.checked })} />启用持续事项</label>
-    <label>每份新事项的调用额度<input type="number" min="1" max="512" value={options.budget || ''}
-      onChange={e => update({ budget: Number(e.target.value) })} /></label>
-    <details open={enabledTools.length > 0 || undefined}>
-      <summary>允许申请调用外部工具</summary>
-      <div className="work-actions">
-        {(['http', 'mcp', 'desktop', 'computer', 'video'] as const).map(kind => <label key={kind}>
-          <input type="checkbox" checked={enabledTools.includes(kind)} onChange={e => update({
-            background_tools: e.target.checked ? [...enabledTools, kind] : enabledTools.filter(k => k !== kind),
-          })} />{toolLabels[kind]}
-        </label>)}
-      </div>
-      <small>插件、MCP 和视频仅限本人私聊。电脑范围需在桌面页授权。每次委托在原事项中确认稿件或操作目标。</small>
-    </details>
-    <label><input type="checkbox" checked={options.internal} onChange={e => update({ internal: e.target.checked })} />允许内部助手</label>
-    {runners.map(name => {
-      const spec = bindings[name];
-      const selected = options.runners.includes(name);
-      const check = data.probes?.[name];
-      const needsProbe = !check && data.binding_issues?.[name] === 'probe_required';
-      const blocked = needsProbe || (check?.via === 'worker' && !check.available);
-      return <div key={name} className="work-branch">
-        <label><input type="checkbox" checked={selected} disabled={!spec && !selected}
-          onChange={e => update({ runners: e.target.checked ? [...options.runners, name] : options.runners.filter(n => n !== name) })} />
-          {titles[name]}{!spec && (data.binding_issues?.[name] === 'invalid' ? ' · 配置无效' : ' · 未绑定')}</label>
-        {spec && <>
-          <p>{spec.provider} / {spec.model} · {spec.protocol} · 网络 {spec.network}</p>
-          <details><summary>运行限制</summary>
-            <small>{spec.engine} {spec.image}</small>
-            <p>每次使用独立目录。可接收 /work/result.txt 和最终文字。探测时断网，不带凭据或任务资料，无法确认模型额度。</p>
-          </details>
-          <div className="work-actions">
-            <button className="button button--small" disabled={pending(check)} onClick={() => void probe(name)}>探测连接</button>
-            {(check || needsProbe) && <small role="status">
-              {blocked && '新委派已暂停 · '}{check ? observed(check) : '配置已变化，请重新探测'}
-            </small>}
-          </div>
-        </>}
-      </div>;
-    })}
-    <small>助手共用事项额度。每次外送都需在「持续事项」中核对并授权。更改设置会使旧的委派授权失效。探测会暂停该助手的新委派，未执行的申请需重新授权。</small>
-    <div className="work-actions">
-      <button className="button button--small" onClick={() => void save()}
-        disabled={!Number.isInteger(options.budget) || options.budget < 1 || options.budget > 512}>保存设置</button>
-      <button className="button button--small" onClick={() => void load()}>重新读取</button>
-      {message && <span role="status">{message}</span>}
-    </div>
-  </fieldset>;
-}
 
-export function AgentSettings() {
-  const [open, setOpen] = useState(false);
-  return <details className="work-settings" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>持续事项与助手</summary>
-    {open && <Settings />}
-  </details>;
+  return (
+    <div className="work-settings">
+      <fieldset className="editor-panel" aria-label="持续事项与助手" disabled={busy}>
+        <h2>持续事项与助手</h2>
+        <ChoiceRow label="持续事项" options={['停用', '启用']} value={options.enabled}
+          onChange={enabled => update({ enabled })} />
+        <label className="work-budget">
+          每份新事项的调用额度
+          <input type="number" inputMode="numeric" min="1" max="512" value={options.budget || ''}
+            aria-invalid={!valid} aria-describedby="work-budget-help"
+            onChange={event => update({ budget: Number(event.target.value) })} />
+          <small id="work-budget-help" role={valid ? undefined : 'alert'}>
+            {valid ? '助手共用这份额度。' : '请输入 1 到 512 之间的整数。'}
+          </small>
+        </label>
+        <ChoiceRow label="内部助手" options={['不允许', '允许']} value={options.internal}
+          onChange={internal => update({ internal })} />
+        <section className="work-tools">
+          <h3>允许申请调用外部工具</h3>
+          <p>插件、MCP 和视频仅限本人私聊。电脑权限在桌面页设置。每次委托都需在原事项中确认稿件或操作目标。</p>
+          <div>
+            {(['http', 'mcp', 'desktop', 'computer', 'video'] as const).map(kind => (
+              <label key={kind}>
+                <input type="checkbox" checked={enabledTools.includes(kind)} onChange={event => update({
+                  background_tools: event.target.checked ? [...enabledTools, kind] : enabledTools.filter(k => k !== kind),
+                })} />
+                {toolLabels[kind]}
+              </label>
+            ))}
+          </div>
+        </section>
+        <section className="work-runners">
+          <h3>外部助手</h3>
+          <p>每次外送前需在持续事项中授权。更改设置会使旧的委派授权失效。</p>
+          {runners.some(name => data.bindings[name]) && (
+            <p>探测连接会立即暂停该助手的新委派，未执行的申请需重新授权。</p>
+          )}
+          {runners.map(name => {
+            const spec = data.bindings[name];
+            const selected = options.runners.includes(name);
+            const check = data.probes?.[name];
+            const needsProbe = !check && data.binding_issues?.[name] === 'probe_required';
+            const blocked = needsProbe || (check?.via === 'worker' && !check.available);
+            return (
+              <div key={name} className="work-runner">
+                <label>
+                  <input type="checkbox" checked={selected} disabled={!spec && !selected}
+                    onChange={event => update({
+                      runners: event.target.checked ? [...options.runners, name] : options.runners.filter(n => n !== name),
+                    })} />
+                  {titles[name]}{!spec && (data.binding_issues?.[name] === 'invalid' ? ' · 配置无效' : ' · 未绑定')}
+                </label>
+                {spec && <>
+                  <button type="button" className="button button--small" disabled={pending(check)}
+                    onClick={() => void probe(name)}>探测连接</button>
+                  <small>{spec.provider} / {spec.model} · {spec.protocol} · 网络 {spec.network}</small>
+                  {(check || needsProbe) && <small role="status" data-blocked={blocked}>
+                    {blocked && '新委派已暂停 · '}{check ? observed(check) : '配置已变化，请重新探测'}
+                  </small>}
+                  <details><summary>运行限制</summary>
+                    <small>{spec.engine} {spec.image}</small>
+                    <p>每次使用独立目录。可接收 /work/result.txt 和最终文字。探测时断网，不带凭据或任务资料，无法确认模型额度。</p>
+                  </details>
+                </>}
+              </div>
+            );
+          })}
+        </section>
+      </fieldset>
+      <div className="work-settings__actions">
+        {error ? <small role="alert">{error}</small> : <small role="status">{message || (dirty && '有未保存修改')}</small>}
+        {dirty ? <button type="button" className="button" disabled={busy} onClick={reset}>放弃修改</button>
+          : <button type="button" className="button" disabled={busy} onClick={() => void load()}>重新读取</button>}
+        <button type="button" className="button button--primary" disabled={busy || !valid} onClick={() => void save()}>保存设置</button>
+      </div>
+    </div>
+  );
 }

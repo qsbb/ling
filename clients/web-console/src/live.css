@@ -42,13 +42,14 @@
   color: var(--ink-soft);
 }
 
+.live-page .live-setup h2 { margin-bottom: 14px; }
 .live-plan {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.9rem 1rem;
 }
 
-.live-plan > label,
+.live-plan > label:not([hidden]),
 .live-room-select,
 .live-cue label {
   display: grid;
@@ -63,16 +64,16 @@
 }
 
 .live-room-select { max-width: 22rem; }
-.live-role { grid-column: 1 / -1; border: 0; margin: 0; padding: 0; }
-.live-role legend { margin-bottom: 0.35rem; font-size: 0.9rem; }
-.live-role label,
-.live-plan > .live-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
+.live-plan > .choice-row { grid-column: 1 / -1; padding-block: 2px; }
+.live-setup .live-facts { color: var(--ink-soft); }
+.live-setup .live-facts dd { color: var(--ink); }
+.live-setup .live-actions { gap: 8px; justify-content: flex-end; }
+.live-setup .live-actions .button { min-height: var(--control-height); }
+.live-plan__actions.live-actions { padding-top: 14px; border-top: 1px solid var(--line-hairline); }
+@container editor (max-width: 510px) {
+  .live-plan { grid-template-columns: minmax(0, 1fr); }
+  .live-plan .live-actions .button { flex: 1 1 auto; }
 }
-.live-role label { margin-inline-end: 1rem; min-height: 2.25rem; }
-.live-plan > .live-check { align-self: center; }
 .live-plan__actions { grid-column: 1 / -1; margin: 0; }
 
 .live-state {
@@ -181,13 +182,24 @@
     background: var(--paper);
   }
   .live-page .button,
-  .live-dialog .button,
-  .live-header > button { min-height: 44px; }
-  .live-header__stop { min-width: 44px; justify-content: center; }
+  .live-dialog .button { min-height: 44px; }
 }
 
-@media (max-width: 375px) {
-  .live-header__stop > span { display: none; }
+@media (max-width: 900px) {
+  .live-header > button { min-height: 44px; }
+  .live-header__stop { flex: none; min-width: 44px; justify-content: center; }
+}
+
+/* 聊天页同时有导航、会话、搜索。直播时为状态与停止操作留出完整一行。 */
+@media (max-width: 560px) {
+  .app-header:has(.live-header) {
+    height: auto;
+    flex-wrap: wrap;
+    padding-block: 4px 8px;
+    row-gap: 4px;
+  }
+  .live-header { flex-basis: 100%; }
+  .live-header__status { flex: 1; min-width: 0; }
 }
 
 :root[data-theme="dark"] .live-state,
@@ -201,7 +213,7 @@
 }
 
 :root[data-theme="dark"] .live-page :is(input:not([type="checkbox"], [type="radio"]), select) {
-  background: var(--paper-sunken);
+  background-color: var(--paper-sunken);
   color: var(--ink);
   border-color: var(--line-strong);
 }

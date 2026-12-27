@@ -28,7 +28,8 @@ describe('正式系统目录和搜索', () => {
   it('按原有功能找到唯一编辑入口，成员不能搜索所有者页面', () => {
     for (const [term, target] of Object.entries({
       '群消息恢复':'/extensions', '谁能使用 Ling':'/extensions?tab=access', '合并转发':'/extensions?tab=message-tools',
-      '表情包自动采集':'/settings/dialogue?tab=expressions',
+      '表情包自动采集':'/settings/dialogue?tab=expressions&section=collect',
+      '表情包待审池':'/settings/dialogue?tab=expressions&section=review',
     })) {
       expect(searchPages(true, false, term)[0]?.path).toBe(target);
       expect(searchPages(false, false, term)).toEqual([]);
@@ -38,7 +39,13 @@ describe('正式系统目录和搜索', () => {
   it('通用设置按作用范围搜索，并遵守角色权限', () => {
     for (const [term, path] of Object.entries({
       '对话与主动性': '/settings/dialogue', '音色': '/settings/dialogue?tab=voice',
-      '群聊发言': '/settings/dialogue?tab=groups', '表情包': '/settings/dialogue?tab=expressions',
+      '群聊发言': '/settings/dialogue?tab=groups&section=defaults',
+      '群背景': '/settings/dialogue?tab=groups&section=interaction',
+      '跨群使用': '/settings/dialogue?tab=groups&section=terms',
+      '接收账号': '/settings/dialogue?tab=groups&section=accounts',
+      '免打扰时段': '/settings/dialogue?section=contact',
+      '直入处理': '/settings/dialogue?section=debug',
+      '表情包': '/settings/dialogue?tab=expressions',
       'B站': '/extensions?tab=capabilities', 'QQ 授权': '/extensions?tab=qq', MCP: '/extensions?tab=mcp',
     })) {
       expect(searchPages(true, false, term)[0]?.path).toBe(path);

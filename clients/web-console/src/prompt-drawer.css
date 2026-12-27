@@ -339,6 +339,7 @@
  * 仍然保留可点的内边距（垂直 2px），避免 11.5px 的字只有一条细线可点。
  */
 .message__prompt {
+  min-height: 28px;
   display: inline-flex;
   align-items: center;
   align-self: flex-start;

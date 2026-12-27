@@ -564,8 +564,7 @@ describe('模型设置 · 职责分工', () => {
       await drawer.getByRole('button', { name: '新增供应商', exact: true }).click();
       expect(await drawer.getByLabel('日限额（tokens）').inputValue()).toBe('');
       expect(await drawer.getByLabel('单次输出上限（tokens）').inputValue()).toBe('');
-      const enabled = drawer.getByRole('switch', { name: 'orchard 启用' });
-      if (await enabled.getAttribute('aria-checked') === 'false') await enabled.click();
+      await drawer.getByRole('radiogroup', { name: '供应商 orchard' }).getByRole('radio', { name: '启用' }).check();
       await drawer.getByLabel('手动输入模型 ID').fill('swift');
       await drawer.getByRole('button', { name: '添加模型', exact: true }).click();
       const review = async () => {
@@ -1202,6 +1201,104 @@ it('系统概览在窄屏和桌面展示性能表，查看趋势后返回原筛�
   await region.getByRole('table', { name: '回复阶段耗时' }).waitFor();
 }, TIMEOUT);
 
+describe('侧栏外观', () => {
+  it('保留原来的夜间设置，配色独立切换、刷新后恢复，跟随系统只影响明暗', async ctx => {
+    if (skip(ctx)) return;
+    const page = await openSettings('/settings', { width: 1360, height: 860 }, '.settings-card');
+    await page.evaluate(() => localStorage.setItem('ling.theme', 'dark'));
+    await page.reload();
+    const root = page.locator('html');
+    const toggle = page.getByTestId('theme-toggle');
+    await toggle.click();
+    const panel = page.getByRole('dialog', { name: '外观' });
+    expect(await root.getAttribute('data-theme')).toBe('dark');
+    expect(await panel.getByRole('radio', { name: '夜间' }).isChecked()).toBe(true);
+
+    const colors = new Set<string>();
+    for (const mode of ['夜间', '浅色']) {
+      await panel.getByRole('radio', { name: mode }).check();
+      for (const palette of ['雾蓝', '暖纸', '青竹', '藤紫']) {
+        await panel.getByRole('radio', { name: palette }).check();
+        expect(await root.getAttribute('data-theme')).toBe(mode === '夜间' ? 'dark' : 'light');
+        const [paper, bar] = await page.evaluate(() => [
+          getComputedStyle(document.documentElement).getPropertyValue('--paper').trim(),
+          document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content,
+        ]);
+        expect(paper).toBeTruthy();
+        expect(bar).toBe(paper);
+        const textContrast = await root.evaluate(element => {
+          const style = getComputedStyle(element);
+          const context = document.createElement('canvas').getContext('2d')!;
+          function luminance(token: string) {
+            const color = style.getPropertyValue(token).trim();
+            if (!CSS.supports('color', color)) throw new Error(token + ' 缺少有效颜色');
+            context.fillStyle = color;
+            context.fillRect(0, 0, 1, 1);
+            const [r, g, b] = Array.from(context.getImageData(0, 0, 1, 1).data, value => {
+              const c = value / 255;
+              return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+            });
+            return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+          }
+          function contrast(fg: string, bg: string) {
+            const a = luminance(fg);
+            const b = luminance(bg);
+            return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+          }
+          return {
+            基础文字: contrast('--ink', '--paper'),
+            辅助文字: contrast('--ink-faint', '--paper-sunken'),
+            消息时间: contrast('--ink-faint', '--user-bubble'),
+            选中项: contrast('--accent', '--accent-soft'),
+            主按钮: contrast('--accent-ink', '--accent'),
+          };
+        });
+        for (const [usage, ratio] of Object.entries(textContrast)) {
+          expect(ratio, [mode, palette, usage].join(' · ')).toBeGreaterThanOrEqual(4.5);
+        }
+        colors.add(paper!);
+      }
+    }
+    expect(colors.size).toBe(8);
+    await page.emulateMedia({ colorScheme: 'dark' });
+    expect(await root.getAttribute('data-theme')).toBe('light');
+    await panel.getByRole('radio', { name: '跟随系统' }).check();
+    expect(await root.getAttribute('data-theme')).toBe('dark');
+    await page.reload();
+    await toggle.waitFor();
+    expect(await toggle.innerText()).toContain('藤紫');
+    expect(await toggle.innerText()).toContain('跟随系统');
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    expect(await root.getAttribute('data-palette')).toBe('iris');
+  }, TIMEOUT);
+
+  it('手机上的配色支持键盘选择，先关外观，再关导航；无法存储时当前页仍可切换', async ctx => {
+    if (skip(ctx)) return;
+    const page = await openSettings('/settings', { width: 320, height: 720 }, '.settings-card');
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'localStorage', {
+        get() { throw new DOMException('不可用', 'SecurityError'); },
+      });
+    });
+    await page.reload();
+    await page.getByTestId('nav-open').click();
+    const drawer = page.getByTestId('nav-drawer');
+    await drawer.getByTestId('theme-toggle').click();
+    const panel = drawer.getByRole('dialog', { name: '外观' });
+    await panel.getByRole('radio', { name: '雾蓝' }).press('ArrowRight');
+    expect(await page.locator('html').getAttribute('data-palette')).toBe('paper');
+    await panel.getByRole('radio', { name: '夜间' }).check();
+    expect(await page.locator('html').getAttribute('data-theme')).toBe('dark');
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'hidden' });
+    expect(await drawer.isVisible()).toBe(true);
+    await page.keyboard.press('Escape');
+    await drawer.waitFor({ state: 'hidden' });
+  }, TIMEOUT);
+});
+
 describe('日常与系统导航', () => {
   for (const width of [1440, 375]) {
     it(`${width}：按旧名搜索、键盘直达和权限内排查`, async (ctx) => {
@@ -1525,7 +1622,7 @@ describe('模型设置 · 首选与回退', () => {
       const drawer = page.getByRole('dialog');
       expect(await drawer.getByText(`${parentLabel}回退`).isVisible()).toBe(true);
       expect(await drawer.getByText(`${childLabel}回退`).count()).toBe(0);
-      await drawer.getByRole('switch', { name: 'second 启用' }).click();
+      await drawer.getByRole('radiogroup', { name: '供应商 second' }).getByRole('radio', { name: '停用' }).check();
       await drawer.getByRole('button', { name: '核对改动', exact: true }).click();
       await upstream.waitFor({ timeout: 5000 });
       expect(await upstream.textContent()).toContain('回退 · second / swift（供应商不可用）');
@@ -1941,7 +2038,9 @@ describe('模型分工与场景选择', () => {
     const { drawer } = await openConnection();
     for (const id of ['swift', 'composer']) {
       expect(await drawer.getByLabel('移除模型 ' + id).isDisabled()).toBe(true);
-      expect(await drawer.getByLabel(id + ' 启用').isEnabled()).toBe(true);
+      const group = drawer.getByRole('radiogroup', { name: '模型 ' + id, exact: true });
+      expect(await group.getByRole('radio', { name: '启用' }).isEnabled()).toBe(true);
+      expect(await group.getByRole('radio', { name: '停用' }).isEnabled()).toBe(true);
     }
     await drawer.getByLabel('移除模型 archive').click();
     expect(await drawer.locator('.ms-drawer-model').count()).toBe(2);
@@ -2173,6 +2272,36 @@ describe('供应商管理', () => {
     ]);
   }, TIMEOUT);
 
+  it('供应商面板和当前配色同步，窄屏能完整操作且切换外观保留草稿', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openDistribution(1360, true);
+    const ui = page.locator('.ms-routing');
+    await ui.getByText('供应商管理').click();
+    await ui.locator('.pm-overview-row[data-provider="studio"] .pm-name').first().click();
+    const model = ui.getByRole('radiogroup', { name: '模型 swift' });
+    await model.getByRole('radio', { name: '停用' }).check();
+    await page.getByTestId('theme-toggle').click();
+    const panel = page.getByRole('dialog', { name: '外观' });
+    await panel.getByRole('radio', { name: '夜间' }).check();
+    await panel.getByRole('radio', { name: '藤紫' }).check();
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 320, height: 820 });
+    await model.waitFor();
+    expect(await model.getByRole('radio', { name: '停用' }).isChecked()).toBe(true);
+    const report = await ui.evaluate((element) => {
+      const styles = getComputedStyle(element);
+      return {
+        ink: styles.color,
+        clipped: [...element.querySelectorAll('.pm-model-row,.pm-header,.binary-choice')]
+          .some(node => node.scrollWidth > node.clientWidth + 1),
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+    expect(report.ink).toBe(await page.locator('body').evaluate(node => getComputedStyle(node).color));
+    expect(report.clipped).toBe(false);
+    expect(report.overflow).toBeLessThanOrEqual(1);
+  }, TIMEOUT);
+
   it('两个型号同时开启，参数只影响当前连接，清空一项时仍保留另一项', async ctx => {
     if (skip(ctx)) return;
     const { page, config } = await openDistribution(1360);
@@ -2187,19 +2316,22 @@ describe('供应商管理', () => {
     });
     await ui.getByText('供应商管理').click();
     await ui.locator('.pm-overview-row[data-provider="studio"] .pm-name').first().click();
-    const on = ui.getByRole('switch', { name: '启用模型 swift' });
-    const sibling = ui.getByRole('switch', { name: '启用模型 composer' });
-    await on.click();
-    expect(await on.evaluate(el => el === document.activeElement)).toBe(true);
-    expect(await on.getAttribute('aria-checked')).toBe('false');
-    expect(await sibling.getAttribute('aria-checked')).toBe('true');
-    await ui.getByRole('switch', { name: '启用供应商 studio' }).click();
-    await ui.getByRole('switch', { name: '启用供应商 studio' }).click();
-    expect(await on.getAttribute('aria-checked')).toBe('false');
-    await on.click();
+    const swift = ui.getByRole('radiogroup', { name: '模型 swift' });
+    const sibling = ui.getByRole('radiogroup', { name: '模型 composer' }).getByRole('radio', { name: '启用' });
+    const provider = ui.getByRole('radiogroup', { name: '供应商 studio' });
+    const off = swift.getByRole('radio', { name: '停用' });
+    await off.check();
+    expect(await off.evaluate(el => el === document.activeElement)).toBe(true);
+    expect(await off.isChecked()).toBe(true);
+    expect(await sibling.isChecked()).toBe(true);
+    await provider.getByRole('radio', { name: '停用' }).check();
+    await provider.getByRole('radio', { name: '启用' }).check();
+    expect(await off.isChecked()).toBe(true);
+    await off.press('ArrowRight');
     await ui.getByLabel('设置模型 swift').click();
-    expect(await on.getAttribute('aria-checked')).toBe('true');
-    expect(await sibling.getAttribute('aria-checked')).toBe('true');
+    expect(await swift.getByRole('radio', { name: '启用' }).isChecked()).toBe(true);
+    expect(await sibling.isChecked()).toBe(true);
+    expect(writes).toHaveLength(0);
     const preview = ui.getByText('预览改动');
     await ui.getByLabel('上下文窗口').fill('65536');
     for (const value of ['-1', '0', '3.4', '65536']) {
@@ -2300,6 +2432,7 @@ describe('供应商管理', () => {
     await ui.getByLabel('设置模型 swift').click();
     expect(await ui.getByLabel('上下文窗口').isEditable()).toBe(false);
     expect(await ui.getByRole('switch').count()).toBe(0);
+    expect(await ui.getByRole('radiogroup', { name: /^(供应商|模型) / }).count()).toBe(0);
     expect(await ui.innerText()).not.toMatch(/全部探测|预览改动|移出清单|获取模型|新增供应商/);
     await ui.getByText('连接设置').click();
     expect(await ui.getByLabel('API Base URL').isDisabled()).toBe(true);

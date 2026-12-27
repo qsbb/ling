@@ -137,6 +137,12 @@
   color: var(--warn);
 }
 
+.dash .dash-card__action,
+.dash .dash-card__retry,
+.day-appointment {
+  min-height: 28px;
+}
+
 .dash .dash-card__action {
   border-radius: 6px;
   transition: color 120ms ease, background-color 120ms ease;

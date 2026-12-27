@@ -75,17 +75,6 @@
   max-width: 100%;
 }
 
-/*
- * PolicyForm 自带 `.page` 外壳（左右内边距按 980px 居中算）。嵌在记忆页里
- * 时那一层会再缩进一次、还会带一个内层滚动条，所以在这里抹掉外壳的布局，
- * 只保留它的标题/表单/错误提示。
- */
-.mem-settings > .page {
-  padding: 0;
-  overflow: visible;
-  flex: none;
-}
-
 .mem-section {
   min-width: 0;
   max-width: 100%;
@@ -1335,6 +1324,7 @@
 }
 
 .sleep-original__open {
+  min-height: 28px;
   border: 0;
   background: transparent;
   padding: 0;

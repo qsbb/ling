@@ -92,6 +92,7 @@ interface FakeDialogue {
 function configBody(dialogue: FakeDialogue) {
   const defaults = {
     group_turn_budget: 3,
+    group_attention_deferred: false,
     proactive_daily_limit: 2,
     quiet_start_minute: 0,
     quiet_end_minute: 0,
@@ -296,7 +297,109 @@ async function checkedKind(page: Page): Promise<string | null> {
 /* ------------------------------------------------------------ 用例 */
 
 describe('对话工具设置', () => {
-  it('手机切换开关可见修改计数，放弃后回到原值且不发布', async (ctx) => {
+  it('窄屏群互动把待保存选项、即时开关和两个关系入口分开，切换分区不丢修改', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openDialogue();
+    const writes: unknown[] = [];
+    const group = {
+      group_id: '100200300', accounts: [{ session_id: 's_group_a', instance_id: 'first' }],
+      jargon_learning_enabled: false, allow_cross_group_export: true, activity_level: 0.5,
+      repeat_willingness: 0.2, poke_preference: 'auto', updated_at: null,
+    };
+    await page.route('**/v1/group-culture/**', async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      if (path.endsWith('/groups')) return route.fulfill(json([group]));
+      if (path.endsWith('/advice') && req.method() === 'GET') {
+        return route.fulfill(json({ text: '', revision: null, instance_id: 'first' }));
+      }
+      if (path.endsWith('/jargon')) return route.fulfill(json([]));
+      if (req.method() === 'PATCH' && path.endsWith('/100200300/settings')) {
+        writes.push(req.postDataJSON());
+        return route.fulfill(json(Object.assign(group, req.postDataJSON())));
+      }
+      return route.fulfill(json({}, 404));
+    });
+    await page.setViewportSize({ width: 320, height: 820 });
+    await page.getByTestId('nav-open').click();
+    await page.getByTestId('nav-drawer').getByTestId('theme-toggle').click();
+    await page.getByRole('radio', { name: '夜间' }).check();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await page.getByTestId('dialogue-tab-groups').click();
+    const editor = page.getByTestId('group-personality-card');
+    const background = editor.getByRole('textbox', { name: /本群背景/ });
+    await background.fill('画友群');
+    const choice = editor.getByRole('radiogroup', { name: '跟读群消息' });
+    await choice.getByRole('radio', { name: '不允许' }).check();
+    expect(writes).toEqual([]);
+    const links = editor.getByRole('link');
+    expect(await links.evaluateAll(elements => elements.map(el => el.getAttribute('href')))).toEqual([
+      '/relationships?tab=groups&group=s_group_a',
+      '/relationships?tab=views&group=s_group_a',
+    ]);
+    const first = (await links.nth(0).boundingBox())!;
+    const second = (await links.nth(1).boundingBox())!;
+    expect(second.y).toBeGreaterThanOrEqual(first.y + first.height);
+    const select = page.getByRole('combobox', { name: '当前群' });
+    expect(await select.evaluate(el => {
+      const style = getComputedStyle(el);
+      return style.appearance !== 'none' || style.backgroundImage !== 'none';
+    })).toBe(true);
+
+    const nav = page.getByRole('group', { name: '群聊分区' });
+    await nav.getByRole('button', { name: /^群黑话与梗/ }).click();
+    const learn = page.getByRole('switch', { name: '自动学习黑话' });
+    await learn.press('Space');
+    await expect.poll(() => writes).toEqual([{ jargon_learning_enabled: true }]);
+    expect(await learn.isChecked()).toBe(true);
+    await nav.getByRole('button', { name: /群互动.*有未保存修改/ }).click();
+    expect(await background.inputValue()).toBe('画友群');
+    expect(await choice.getByRole('radio', { name: '不允许' }).isChecked()).toBe(true);
+    await page.getByTestId('group-personality-save').click();
+    await expect.poll(() => writes).toEqual([{ jargon_learning_enabled: true }, { repeat_willingness: 0 }]);
+    expect(await background.inputValue()).toBe('画友群');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  }, TIMEOUT);
+
+  it('页签方向键和首尾键只移焦，回车切换，离开后从选中页签返回', async ctx => {
+    if (skip(ctx)) return;
+    const { page, drafts } = await openDialogue();
+    const voice = page.getByTestId('dialogue-tab-voice');
+    const replies = page.getByTestId('dialogue-tab-replies');
+    const last = page.getByTestId('dialogue-tab-expressions');
+    const focused = () => page.locator('[role="tab"]:focus').getAttribute('data-testid', { timeout: 2000 });
+    const url = page.url();
+    const history = () => page.evaluate(() => window.history.length);
+    const initial = await history();
+    await voice.focus();
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe('dialogue-tab-replies');
+    await page.keyboard.press('ArrowLeft');
+    expect(await focused()).toBe('dialogue-tab-expressions');
+    await page.keyboard.press('ArrowRight');
+    expect(await focused()).toBe('dialogue-tab-replies');
+    await page.keyboard.press('End');
+    expect(await focused()).toBe('dialogue-tab-expressions');
+    expect(await last.getAttribute('aria-selected')).toBe('false');
+    expect(await voice.getAttribute('aria-selected')).toBe('true');
+    expect(page.url()).toBe(url);
+    expect(await history()).toBe(initial);
+    await page.keyboard.press('Tab');
+    expect(await page.locator('[role="tab"]:focus').count()).toBe(0);
+    await page.keyboard.press('Shift+Tab');
+    expect(await focused()).toBe('dialogue-tab-voice');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Enter');
+    await page.getByRole('tabpanel', { name: '回复规则' }).waitFor();
+    expect(await replies.getAttribute('aria-selected')).toBe('true');
+    expect(await history()).toBe(initial + 1);
+    await replies.press('Space');
+    expect(await history()).toBe(initial + 1);
+    expect(drafts).toHaveLength(0);
+  }, TIMEOUT);
+
+  it('手机切换规则分区可见修改计数，放弃后回到原值且不发布', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue();
     await page.setViewportSize({ width: 375, height: 812 });
@@ -305,7 +408,9 @@ describe('对话工具设置', () => {
     const preference = replies.getByLabel('私聊偏好');
     await preference.fill('晚上再聊');
     await page.getByText('1 项修改尚未发布').waitFor();
-    await page.getByLabel(/允许主动联系我/).check();
+    await page.getByRole('button', { name: /^主动联系/ }).click();
+    const allow = page.getByRole('radio', { name: '允许发送' });
+    await allow.check();
     await page.getByText('2 项修改尚未发布').waitFor();
     const saveButton = page.getByRole('button', { name: '保存并发布' });
     const box = await saveButton.boundingBox();
@@ -316,10 +421,58 @@ describe('对话工具设置', () => {
     expect(await form.locator('.memory-form__actions').evaluate(el =>
       el.getBoundingClientRect().bottom >= window.innerHeight - 1)).toBe(true);
     await page.getByRole('button', { name: '放弃修改' }).click();
+    expect(await allow.isChecked()).toBe(false);
+    await page.getByRole('button', { name: /^私聊回复/ }).click();
     await expect.poll(() => preference.inputValue()).toBe('');
     expect(await page.getByText(/项修改尚未发布/).count()).toBe(0);
-    expect(await page.getByLabel(/允许主动联系我/).isChecked()).toBe(false);
+    expect(await saveButton.isDisabled()).toBe(true);
     expect(drafts).toEqual([]);
+  }, TIMEOUT);
+
+  it('分区内键盘编辑与跨午夜预览，未填完或服务端校验失败时保留草稿', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page, drafts, queueDraftIssues } = await openDialogue();
+    await page.getByTestId('dialogue-tab-replies').click();
+    const contact = page.getByRole('button', { name: /^主动联系/ });
+    await contact.click();
+    await page.getByRole('radio', { name: '仅留草稿' }).press('ArrowRight');
+    expect(await page.getByRole('radio', { name: '允许发送' }).isChecked()).toBe(true);
+    const number = page.getByLabel('每日上限', { exact: true });
+    await number.fill('0');
+    await page.getByText(/仍不会主动联系/).waitFor();
+    await number.fill('1.5');
+    const saveButton = page.getByRole('button', { name: '保存并发布' });
+    expect(await saveButton.isDisabled()).toBe(true);
+    await number.fill('4');
+    const start = page.getByLabel('免打扰开始');
+    await start.fill('');
+    await page.getByRole('button', { name: /^私聊回复/ }).click();
+    expect(await saveButton.isDisabled()).toBe(true);
+    expect(await contact.getAttribute('data-error')).toBe('true');
+    await page.getByTestId('dialogue-tab-voice').click();
+    await page.getByTestId('dialogue-tab-replies').click();
+    await contact.click();
+    expect(await number.inputValue()).toBe('4');
+    expect(await start.inputValue()).toBe('');
+    await start.fill('23:15');
+    await page.getByLabel('免打扰结束').fill('07:00');
+    await page.getByText('次日结束').waitFor();
+    await page.getByText('7 小时 45 分钟').waitFor();
+    await page.getByRole('button', { name: /^调试模式/ }).click();
+    expect(drafts).toEqual([]);
+    queueDraftIssues([{ field: 'dialogue.proactive_daily_limit', message: '请调整上限' }]);
+    await save(page);
+    await page.getByText('草稿未通过校验').waitFor();
+    expect(await contact.getAttribute('data-error')).toBe('true');
+    await contact.click();
+    expect(await number.inputValue()).toBe('4');
+    expect(await number.getAttribute('aria-invalid')).toBe('true');
+    await number.fill('3');
+    await save(page);
+    await page.getByText(/已发布。新策略/).waitFor();
+    expect(drafts[1]?.body.dialogue).toMatchObject({
+      proactive_delivery_enabled: 1, proactive_daily_limit: 3, quiet_start_minute: 1395, quiet_end_minute: 420,
+    });
   }, TIMEOUT);
 
   it('旧书签进入日常的对话设置，切换分区独立发布，返回时保留正确页签', async (ctx) => {
@@ -337,12 +490,13 @@ describe('对话工具设置', () => {
     expect(replies).not.toHaveProperty('group_reply_delivery_enabled');
     expect(replies).not.toHaveProperty('voice');
     await page.getByTestId('dialogue-tab-groups').click();
+    await page.getByRole('button', { name: /^默认规则/ }).click();
     const disclosure = page.locator('.policy-more');
     await disclosure.locator('summary').waitFor();
     expect(await disclosure.evaluate(node => node.hasAttribute('open'))).toBe(false);
     await disclosure.locator('summary').click();
     expect(await page.getByText(/群里被点名必须回/).count()).toBe(0);
-    const timing = page.getByRole('checkbox', { name: /稍后一起看/ });
+    const timing = page.getByRole('radio', { name: '稍后一起看' });
     await timing.check();
     const minutes = disclosure.getByRole('spinbutton', { name: '分钟内' });
     await minutes.fill('');
@@ -351,7 +505,7 @@ describe('对话工具设置', () => {
     await disclosure.getByRole('spinbutton', { name: '轮' }).fill('4');
     await disclosure.locator('summary').click();
     expect(await disclosure.locator('summary').textContent()).toContain('17 分钟内 4 轮');
-    await page.getByRole('checkbox', { name: /允许发送群聊回复/ }).check();
+    await page.getByRole('radio', { name: '允许发送' }).check();
     await save(page);
     await expect.poll(() => drafts.length).toBe(2);
     expect(drafts[1]?.body.dialogue).toEqual({
@@ -389,7 +543,7 @@ describe('对话工具设置', () => {
     await page.getByTestId('nav-system').click();
     await page.getByTestId('nav-tools').click();
     await page.getByRole('button', { name: '使用限制 1' }).waitFor();
-    expect(await page.getByText('按当前人设选视频').isVisible()).toBe(true);
+    expect(await page.getByRole('button', { name: /^视频筛选，/ }).isVisible()).toBe(true);
     expect(requests).toBe(0);
     await page.getByText('工具状态与自定义插件', { exact: true }).click();
     await page.getByText('/plugin catalog 输入', { exact: true }).waitFor();
@@ -398,7 +552,7 @@ describe('对话工具设置', () => {
     expect(await page.getByText('快速对话：已带工具收到响应（不等于已执行）', { exact: true }).isVisible()).toBe(true);
     expect(await page.getByText('深入对话：有协议编码，尚无工具请求证据', { exact: true }).isVisible()).toBe(true);
     expect(await page.getByText('旧插件：已停用', { exact: true }).isVisible()).toBe(true);
-    await page.getByRole('button', { name: /使用限制/ }).click();
+    await page.getByRole('button', { name: '使用限制 1', exact: true }).click();
     await page.getByText('解除限制', { exact: true }).click();
     await page.getByText('没有额外限制。').waitFor();
     await page.getByText(/网页浏览、B 站/).waitFor();
@@ -453,6 +607,34 @@ describe('语音设置：自然语言偏好', () => {
       else expect(value).toBe('');
     }, TIMEOUT);
   }
+
+  it('窄屏调整音色后跨页签保留草稿，放弃修改清除未发布的素材', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page, drafts } = await openDialogue({}, [{ kind: 'ok' }]);
+    await page.setViewportSize({ width: 320, height: 740 });
+    const tab = page.getByTestId('dialogue-tab-voice');
+    const form = page.locator('#domain-panel-voice');
+    for (const kind of ['minimax_tts', 'fishaudio_tts', 'mimo_tts'] as const) {
+      await pickKind(page, kind);
+      expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    }
+    await page.getByLabel('选择音频').setInputFiles({
+      name: 'voice.wav', mimeType: 'audio/wav', buffer: Buffer.from('RIFF0000'),
+    });
+    await page.getByTestId('voice-upload-result').waitFor();
+    await page.getByLabel('语音偏好').fill('喜欢听她念诗');
+    await page.getByTestId('dialogue-tab-replies').click();
+    expect(await tab.getAttribute('data-pending')).toBe('true');
+    await tab.click();
+    expect(await page.getByLabel('语音偏好').inputValue()).toBe('喜欢听她念诗');
+    expect(await checkedKind(page)).toBe('mimo_tts');
+    await page.getByRole('button', { name: '放弃修改' }).click();
+    await page.getByTestId('voice-not-configured').waitFor();
+    expect(await page.getByLabel('语音偏好').inputValue()).toBe('');
+    await pickKind(page, 'mimo_tts');
+    expect(await page.getByTestId('voice-upload-result').count()).toBe(0);
+    expect(drafts).toEqual([]);
+  }, TIMEOUT);
 
   it('只提交音色与手写偏好，清空可恢复默认', async (ctx) => {
     if (skip(ctx)) return;
@@ -629,9 +811,10 @@ describe('语音设置：MiMo 参考音频上传', () => {
     expect(await page.getByTestId('voice-reference-missing').count()).toBe(1);
 
     // 重试：按钮还在、可点，再选一次就成功。
-    const retry = page.getByTestId('voice-upload-retry');
+    const retry = page.getByLabel('重新选择音频');
     await expect.poll(() => retry.isEnabled()).toBe(true);
-    await page.getByTestId('voice-upload-input').setInputFiles({
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), retry.press('Enter')]);
+    await chooser.setFiles({
       name: 'good.wav',
       mimeType: 'audio/wav',
       buffer: Buffer.from('RIFFgood'),

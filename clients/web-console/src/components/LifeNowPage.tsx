@@ -20,8 +20,8 @@ import { scheduleOutcomeLabel, simulatedName } from '../life/timelineModel';
 import { useTimelineRead } from '../life/useTimelineClock';
 import { LifeCalendarDisclosure } from './LifeCalendar';
 import { activityKind, LifeDay } from './LifeDay';
-import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
-import { PageTabPanel, PageTabs, type PageTabSpec } from './PageTabs';
+import { AlertIcon, RefreshIcon } from './Icons';
+import { PageTabPanel, PageTabs, SectionHeader, type PageTabSpec } from './PageTabs';
 import { ProactiveDraft, reconsiderTime } from './ProactiveDraft';
 import {
   classifyProactiveOutcome,
@@ -338,6 +338,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
 }) {
   const href = useLocationHref();
   const tab = worldTabFromHref(href);
+  const [rhythmDirty, setRhythmDirty] = useState(false);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(null);
   const [readStarted, setReadStarted] = useState<number>();
@@ -535,12 +536,10 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
 
   return (
     <section className="page life-page">
-      <button type="button" className="back-link" onClick={onBack}>
-        <ArrowLeftIcon /> 返回对话
-      </button>
-
-      <h1 className="page__title">世界</h1>
-      <PageTabs label="世界分区" tabs={WORLD_TABS} current={tab} onSelect={openTab} />
+      <SectionHeader title="世界" onBack={onBack}>
+        <PageTabs label="世界分区" current={tab} onSelect={openTab}
+          tabs={WORLD_TABS.map(item => ({ ...item, pending: item.key === 'rhythm' && rhythmDirty }))} />
+      </SectionHeader>
 
       <PageTabPanel tab="now" current={tab}>
         {error ? (
@@ -644,8 +643,8 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
         <WorldExtrasPanel practiceOwner={practiceOwner} />
       </PageTabPanel>
 
-      <PageTabPanel tab="rhythm" current={tab}>
-        <LifePage embedded onBack={() => openTab('now')} backLabel="返回世界" />
+      <PageTabPanel tab="rhythm" current={tab} keepMounted={rhythmDirty}>
+        <LifePage embedded onDirtyChange={setRhythmDirty} onBack={() => openTab('now')} backLabel="返回世界" />
       </PageTabPanel>
     </section>
   );

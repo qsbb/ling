@@ -294,6 +294,10 @@ async function open(
       await route.fulfill(json({ servers: [] }));
       return;
     }
+    if (pathname === '/v1/sessions') {
+      await route.fulfill(json({ sessions: [] }));
+      return;
+    }
     /*
      * 总览：这是一个**必须给对形状**的端点。`DashboardBody` 会解构
      * `data.sections.today_outline`——回 `{}` 就等于让整棵树在渲染时崩掉
@@ -349,6 +353,59 @@ async function url(page: Page, pattern: RegExp, timeout = 15_000): Promise<void>
 const sidenavLive = (page: Page) => page.locator('[data-testid="sidenav"] [data-testid="nav-live"]');
 
 describe('直播入口与工作台（真浏览器）', () => {
+  it('窄屏聊天时直播状态与停止都可点，取消确认后不请求停止', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await open('/chat', { current: {
+      ...EMPTY_CURRENT, navigation_visible: true,
+      session: { id: 'local-preview', role: 'host', mode: 'preview', state: 'preview',
+        stage_ready: true, obs_active: false, platform_live: false },
+    } });
+    const writes: string[] = [];
+    page.on('request', request => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname.startsWith('/v1/live/')) {
+        writes.push(request.url());
+      }
+    });
+    const bar = page.getByTestId('live-header-status');
+    const stop = page.getByTestId('live-header-stop');
+    for (const width of [320, 375, 600, 900]) {
+      await page.setViewportSize({ width, height: 720 });
+      await visible(page.getByTestId('nav-open'));
+      await visible(page.getByRole('button', { name: '打开会话列表' }));
+      await visible(bar.getByRole('button', { name: /预览中/ }));
+      expect(await bar.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      for (const button of await bar.getByRole('button').all()) {
+        const rect = (await button.boundingBox())!;
+        expect(rect.width).toBeGreaterThanOrEqual(44);
+        expect(rect.height).toBeGreaterThanOrEqual(44);
+        expect(rect.x + rect.width).toBeLessThanOrEqual(width);
+      }
+      await stop.click();
+      await visible(page.getByTestId('live-confirm-stop'));
+      await page.keyboard.press('Escape');
+      await gone(page.getByTestId('live-confirm-stop'));
+    }
+    expect(writes).toEqual([]);
+    await bar.getByRole('button', { name: /预览中/ }).click();
+    await url(page, /^\/live$/);
+  }, TIMEOUT);
+
+  it('页面脚本加载失败时保留导航，刷新后回到原来的地址', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page } = await open('/dashboard');
+    const modulePath = '**/components/LivePage.tsx*';
+    await page.route(modulePath, (route) => route.abort());
+    await sidenavLive(page).click();
+    await visible(page.getByRole('heading', { name: '页面加载失败' }));
+    await visible(sidenavLive(page));
+    await url(page, /^\/live$/);
+
+    await page.unroute(modulePath);
+    await page.getByRole('button', { name: '刷新页面' }).click();
+    await visible(page.getByTestId('live-page'));
+    await url(page, /^\/live$/);
+  }, TIMEOUT);
+
   it('新实例未配置时左栏仍有直播，进入后能看清第一次配置的三步', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await open('/dashboard');
@@ -461,17 +518,77 @@ describe('直播入口与工作台（真浏览器）', () => {
     expect(puts[1]?.body.stage_token).toBe('new-stage-token-123456');
     expect(await input('stage_token').inputValue()).toBe('');
     await input('clear_stage_token').check();
+    expect(await input('stage_token').isDisabled()).toBe(true);
+    await input('clear_stage_token').uncheck();
+    expect(await input('stage_token').isEnabled()).toBe(true);
+    await input('clear_stage_token').check();
     await save.click();
     await visible(dialog.locator('[role="status"]'));
     expect(puts[2]?.body.stage_token).toBe('');
     expect(await input('clear_stage_token').count()).toBe(0);
     expect(await input('stage_token').inputValue()).toBe('');
 
+    const obs = dialog.getByRole('radiogroup', { name: /启停 OBS/ });
+    await obs.getByRole('radio', { name: '允许', exact: true }).check();
+    expect(puts).toHaveLength(3);
     await save.click();
     await visible(dialog.locator('[role="status"]'));
     expect(puts[3]?.body).not.toHaveProperty('stage_token');
+    expect(puts[3]?.body).toMatchObject({ enabled: true, obs_control: true });
     await dialog.getByRole('button', { name: '关闭', exact: true }).click();
     expect(await page.locator('.live-room-select select').inputValue()).toBe('room1');
+  }, TIMEOUT);
+
+  it('直播计划切换身份时保留草稿，只提交当前身份的授权', async ctx => {
+    if (skip(ctx)) return;
+    const connector = {
+      id: 'test', display_name: '读书会', room_id: '200', enabled: true, obs_control: true,
+      stage_token_set: true, stage_observation: null, last_received_at: null,
+      live_plan: { role: 'host', public_topic: '', max_minutes: 30, host_name: '',
+        companion_auto_reply: false, autonomous_window: null },
+    };
+    const { page } = await open('/live', { connectors: [connector] });
+    await page.setViewportSize({ width: 320, height: 760 });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    const plans: Record<string, unknown>[] = [];
+    await page.route('**/v1/live/plans/test', route => {
+      plans.push(route.request().postDataJSON());
+      return route.fulfill(json(connector));
+    });
+    const plan = page.getByTestId('live-plan');
+    const role = plan.getByRole('radiogroup', { name: '本场角色' });
+    const host = role.getByRole('radio', { name: '主播' });
+    const guest = role.getByRole('radio', { name: '陪伴助手' });
+    const choice = plan.getByRole('combobox', { name: '开播决定' });
+    await choice.selectOption('automatic');
+    expect(await choice.evaluate(el => {
+      const style = getComputedStyle(el);
+      return style.appearance !== 'none' || style.backgroundImage !== 'none';
+    })).toBe(true);
+    await plan.getByLabel('授权开始').fill('2031-07-20T09:30');
+    await guest.check();
+    const name = plan.getByLabel('主播称呼');
+    await name.fill('知夏');
+    await plan.getByRole('radio', { name: '允许', exact: true }).check();
+    await host.check();
+    expect(await plan.getByLabel('授权开始').inputValue()).toBe('2031-07-20T09:30');
+    expect(await plan.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await guest.check();
+    expect(await name.inputValue()).toBe('知夏');
+    expect(plans).toHaveLength(0);
+    await plan.getByRole('button', { name: '保存计划' }).click();
+    await expect.poll(() => plans.length).toBe(1);
+    expect(plans[0]).toMatchObject({
+      role: 'companion', host_name: '知夏', companion_auto_reply: true, autonomous_window: null,
+    });
+    await page.getByText('计划已保存', { exact: true }).waitFor();
+    await host.check();
+    await choice.selectOption('manual');
+    await plan.getByRole('button', { name: '保存计划' }).click();
+    await expect.poll(() => plans.length).toBe(2);
+    expect(plans[1]).toMatchObject({
+      role: 'host', host_name: '', companion_auto_reply: false, autonomous_window: null,
+    });
   }, TIMEOUT);
 
   it('状态接口失效时入口不消失，也不白屏', async (ctx) => {

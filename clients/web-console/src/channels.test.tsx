@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ConnectorsPage } from './components/ConnectorsPage';
 import { makeField, makeResponse, onebotFields } from './connectors.fixtures.test-helpers';
@@ -129,7 +129,8 @@ it('恢复 QQ 官方账号群聊时不修改全量群消息订阅', async () => 
   const env = mount('access', false, false, 'qqbot');
   const chooser = await screen.findByLabelText('选择连接');
   fireEvent.change(chooser, {target: {value: 'qqbot::default'}});
-  const subscription = await screen.findByTestId('connector-input-LING_QQBOT_ACCEPT_FULL_GROUP') as HTMLInputElement;
+  const choices = await screen.findByTestId('connector-input-LING_QQBOT_ACCEPT_FULL_GROUP');
+  const subscription = within(choices).getByRole('radio', { name: '开启' }) as HTMLInputElement;
   expect(subscription.checked).toBe(false);
   fireEvent.click(screen.getByText('恢复群聊支持'));
   expect(subscription.checked).toBe(false);
@@ -180,6 +181,24 @@ it.each([
     const modes = [...(screen.getByTestId(input('STICKER_COLLECT_MODE')) as HTMLSelectElement).options];
     expect(modes.map(o=>o.value).filter(Boolean).length).toBeGreaterThanOrEqual(3);
   }
+});
+
+it('消息工具的选择先预览依赖，支持撤销，保存只带当前账号修改的字段', async () => {
+  const { records } = mount('tools');
+  const choices = await screen.findByRole('radiogroup', { name: '合并转发解析' });
+  const disabled = within(choices).getByRole('radio', { name: '关闭' });
+  fireEvent.click(disabled);
+  const count = screen.getByTestId(input('FORWARD_MAX_NODES'));
+  const note = document.getElementById(count.getAttribute('aria-describedby')!);
+  expect(note?.textContent).toContain('暂不生效');
+  expect((count as HTMLInputElement).disabled).toBe(false);
+  fireEvent.click(screen.getByText('撤销修改'));
+  expect(within(choices).getByRole('radio', { name: '开启', checked: true })).toBeTruthy();
+  expect(records).toHaveLength(0);
+  fireEvent.click(disabled);
+  fireEvent.click(screen.getByText('保存设置'));
+  await waitFor(() => expect(records).toHaveLength(1));
+  expect(records[0]).toEqual({url: base+'/onebot?instance_id=default', payload: { set: { LING_ONEBOT_FORWARD_PARSE_ENABLED: false }, clear: [] }});
 });
 
 it('非默认账号保存失败仍保留输入，明确带上实例且只提交单项', async () => {
@@ -285,7 +304,8 @@ it('保留四个预设并列出通用接入器，新增连接默认停用且无�
     expect(screen.getByRole('button',{name})).toBeTruthy();
   }
   fireEvent.click(screen.getByRole('button',{name:'通用接入器'}));
-  expect((screen.getByLabelText('启用连接') as HTMLInputElement).checked).toBe(false);
+  const connection = screen.getByRole('radiogroup', { name: '连接状态' });
+  expect(within(connection).getByRole('radio', { name: '停用', checked: true })).toBeTruthy();
   expect((screen.getByLabelText('令牌（可选）') as HTMLInputElement).value).toBe('');
   expect((screen.getByLabelText(/来源 IP/) as HTMLInputElement).value).toBe('');
   fireEvent.change(screen.getByLabelText('连接方式'),{target:{value:'forward_ws'}});

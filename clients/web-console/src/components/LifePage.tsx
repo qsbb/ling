@@ -1,63 +1,57 @@
-import { PolicyForm, type PolicyField } from './PolicyForm';
+import { PolicyForm } from './PolicyForm';
+import { numericPolicy } from './NumericPolicy';
 
 interface LifePageProps {
   onBack: () => void;
   backLabel?: string;
   embedded?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-const FIELDS: PolicyField[] = [
+const rhythm = numericPolicy([
   {
-    key: 'scene_ttl_minutes',
-    label: '场景有效期（分钟）',
-    hint: '「此刻在做什么」能挂多久。过了就回到未知，不再自述。',
-    step: 1,
-    min: 1,
-    max: 1440,
+    title: '当前场景与安排',
+    fields: [
+      {
+        key: 'scene_ttl_minutes', label: '场景有效期（分钟）', min: 1, max: 1440, step: 1,
+        hint: '超过这段时间后，当前场景会变为未知。',
+      },
+      {
+        key: 'max_live_plans', label: '同时最多几件小事', min: 1, max: 20, step: 1,
+        hint: '限制同时进行的计划数量。',
+      },
+    ],
   },
   {
-    key: 'energy_decay_per_hour',
-    label: '精力每小时消耗',
-    hint: '0-100 量表。调大 = 更容易累。',
-    step: 'any',
-    min: 0,
-    max: 100,
+    title: '精力与社交',
+    fields: [
+      {
+        key: 'energy_decay_per_hour', label: '精力每小时消耗', min: 0, max: 100, step: 'any',
+        hint: '数值越大，精力消耗越快。',
+      },
+      {
+        key: 'social_load_per_turn', label: '每轮对话的社交负担', min: 0, max: 100, step: 'any',
+        hint: '每轮对话增加的负担，数值越大越容易感到疲惫。',
+      },
+      {
+        key: 'social_load_decay_per_hour', label: '社交负担每小时恢复', min: 0, max: 100, step: 'any',
+        hint: '数值越大，社交负担减轻得越快。',
+      },
+    ],
   },
-  {
-    key: 'social_load_per_turn',
-    label: '每轮对话的社交负担',
-    hint: '聊得越多越需要独处。调大 = 更容易"聊累了"。',
-    step: 'any',
-    min: 0,
-    max: 100,
-  },
-  {
-    key: 'social_load_decay_per_hour',
-    label: '社交负担每小时恢复',
-    hint: '独处多久能缓过来。调小 = 恢复更慢。',
-    step: 'any',
-    min: 0,
-    max: 100,
-  },
-  {
-    key: 'max_live_plans',
-    label: '同时最多几件小事',
-    hint: '排太多会让"在忙"变成常态。',
-    step: 1,
-    min: 1,
-    max: 20,
-  },
-];
+]);
 
-export function LifePage({ onBack, backLabel, embedded = false }: LifePageProps) {
+export function LifePage({ onBack, backLabel, embedded = false, onDirtyChange }: LifePageProps) {
   return (
     <PolicyForm
       title="生活与活动"
-      hint="改的是「它自己在干嘛」。保存后会先存成草稿再发布，改错了可以回滚。作息不在这里——它按角色单独存。"
-      fields={FIELDS}
+      hint="每天的作息由各角色单独设置。"
+      editor={rhythm}
       section="life"
       onBack={onBack}
       embedded={embedded}
+      publishedMessage="生活节奏已发布。"
+      {...(onDirtyChange && { onDirtyChange })}
       {...(backLabel ? { backLabel } : {})}
     />
   );

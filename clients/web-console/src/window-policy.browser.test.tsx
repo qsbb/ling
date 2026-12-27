@@ -292,7 +292,7 @@ describe('Web 会话对话设置', () => {
       return route.fulfill(json({ state: 'active', generation }));
     });
     await page.getByRole('button', { name: '会话设置' }).click();
-    const control = page.getByRole('checkbox', { name: '本群在白名单中' });
+    const control = page.getByRole('switch', { name: '本群在白名单中' });
     await expect.poll(() => control.isEnabled()).toBe(true);
     expect(await control.isChecked()).toBe(false);
     await control.click();

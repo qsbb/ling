@@ -1,7 +1,8 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useId, useMemo } from 'react';
 import { summarizeSubject } from '../../relationshipSummary';
 import type { SubjectRow, UserInfo } from '../../types';
 import { NotesEditor } from './RelationshipSettings';
+import { useTabFocus } from '../PageTabs';
 import { PencilIcon } from '../Icons';
 import { PersonProfile } from '../PersonProfile';
 import { SubjectDetail } from '../SubjectDetail';
@@ -55,6 +56,8 @@ export function SubjectDossier({
 
   const effectiveTab: DossierTab =
     unavailable ? 'accounts' : dossierTab;
+  const panel = useId();
+  const tabFocus = useTabFocus(effectiveTab);
   const tabs = canViewProfile
     ? [
         ...(viewer?.role === 'owner' ? [{ id: 'notes' as const, label: '关系设定' }] : []),
@@ -184,6 +187,9 @@ export function SubjectDossier({
                 key={id}
                 type="button"
                 role="tab"
+                {...tabFocus(id)}
+                id={panel + '-' + id}
+                aria-controls={panel}
                 aria-selected={active}
                 className={active ? 'mem-tab mem-tab--active' : 'mem-tab'}
                 onClick={() => onDossierTabChange(id)}
@@ -196,7 +202,7 @@ export function SubjectDossier({
         </div>
       </div>
 
-      <div className="id-dossier__body">
+      <div className="id-dossier__body" id={panel} role="tabpanel" aria-labelledby={panel + '-' + effectiveTab}>
         {effectiveTab === 'notes' ? (
           <NotesEditor kind="person" key={subject.subject_id} id={subject.subject_id} name={summary.displayName} />
         ) : effectiveTab === 'profile' && viewer && canViewProfile ? (

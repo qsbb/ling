@@ -1,3 +1,8 @@
+.tool-disclosure + .tool-activity { margin-top: 12px; }
+.tool-feed { display: grid; gap: 14px; overflow-wrap: anywhere; }
+.tool-feed .page__hint { margin: 0; }
+.tool-feed .field__input { max-width: 100%; }
+.tool-feed .panel__actions { flex-wrap: wrap; }
 .tool-activity {
   --wash: color-mix(in srgb, var(--accent) 11%, var(--paper-elevated));
   min-width: 0;

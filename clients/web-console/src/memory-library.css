@@ -2,9 +2,9 @@
 .page.mem { --mem-detail-width: clamp(320px, 28vw, 362px); }
 .page.mem .mem__head { justify-content: space-between; align-items: center; }
 .page.mem .mem__head .page__title { font-size: 25px; letter-spacing: .02em; }
-.page.mem .mem-tabs { gap: 24px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.page.mem .mem-tabs { background: transparent; gap: 24px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
 .page.mem .mem-tab { padding-inline: 0; flex-shrink: 0; font-size: 14px; }
-.page.mem .mem-tab--active { background: transparent; color: var(--accent); font-weight: 600; }
+.page.mem .mem-tab--active { background: transparent; color: var(--accent); font-weight: 600; box-shadow: none; border-color: transparent transparent var(--accent); }
 .page.mem .mem-subswitch { padding: 4px; border: 0; background: var(--paper-sunken); }
 .page.mem .mem-subswitch__item { display: inline-flex; gap: 6px; align-items: center; justify-content: center; min-height: 32px; padding-inline: 14px; font-size: 13px; }
 

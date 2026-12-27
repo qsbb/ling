@@ -337,17 +337,18 @@ it('私聊节律只保存相关字段并发布，两个开关按依赖联动', a
   const { page, cadenceDrafts, cadencePublishes } = await openConnectors(
     { width: 1280, height: 900 }, [], { compact: true },
   );
-  const merge = page.getByTestId('connector-onebot-cadence-merge');
-  const available = page.getByTestId('connector-onebot-cadence-available');
-  await expect.poll(() => available.getAttribute('aria-checked')).toBe('false');
+  const merge = page.getByRole('switch', { name: 'QQ 私聊连发合并' });
+  const available = page.getByRole('switch', { name: 'QQ 私聊有空才回' });
+  await expect.poll(() => available.isChecked()).toBe(false);
 
   await available.click();
-  await expect.poll(() => available.getAttribute('aria-checked')).toBe('true');
-  expect(await merge.getAttribute('aria-checked')).toBe('true');
+  await expect.poll(() => available.isChecked()).toBe(true);
+  expect(await merge.isChecked()).toBe(true);
 
-  await merge.click();
-  await expect.poll(() => merge.getAttribute('aria-checked')).toBe('false');
-  expect(await available.getAttribute('aria-checked')).toBe('false');
+  await merge.focus();
+  await page.keyboard.press('Space');
+  await expect.poll(() => merge.isChecked()).toBe(false);
+  expect(await available.isChecked()).toBe(false);
   expect(cadenceDrafts).toEqual([
     { dialogue: { inbound_merge_enabled: true, reply_when_available: true } },
     { dialogue: { inbound_merge_enabled: false, reply_when_available: false } },
@@ -643,6 +644,17 @@ describe('接入器：窄屏表单可用', () => {
   it('375：不横向溢出，输入框与保存按钮都 ≥44px', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await openConnectors({ width: 375, height: 720 });
+    await page.getByTestId('nav-open').click();
+    await page.getByTestId('nav-drawer').getByTestId('theme-toggle').click();
+    await page.getByRole('radio', { name: '夜间' }).check();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    const selects = page.locator('select.connector-input:visible');
+    expect(await selects.count()).toBeGreaterThan(0);
+    expect(await selects.evaluateAll(fields => fields.every(field => {
+      const style = getComputedStyle(field);
+      return style.appearance !== 'none' || style.backgroundImage !== 'none';
+    }))).toBe(true);
     await showField(page, 'LING_ONEBOT_API_BASE');
     await showField(page, 'LING_ONEBOT_WS_TOKEN');
 
@@ -664,8 +676,7 @@ describe('接入器：窄屏表单可用', () => {
         save: box(save),
         clear: box(clear),
         overflow: [...document.querySelectorAll<HTMLElement>('body *')]
-          .filter((el) => !el.closest('.connectors-platforms') &&
-            el.getBoundingClientRect().right > document.documentElement.clientWidth + 1)
+          .filter((el) => el.getBoundingClientRect().right > document.documentElement.clientWidth + 1)
           .slice(0, 5)
           .map((el) => `${el.tagName.toLowerCase()}.${el.className}`),
       };

@@ -107,6 +107,12 @@ function installFetch(routes: Routes): Call[] {
       // 待审池常驻在隐藏的 Tab 里，挂载时会读一次候选；这组测试不关心它。
       return jsonResponse({ items: [] });
     }
+    if (url === '/v1/stickers' && method === 'POST') {
+      return jsonResponse({ ...UNTAGGED, ...(body as Partial<StickerRecord>) });
+    }
+    if (url === '/v1/stickers/stk_untagged' && method === 'DELETE') {
+      return jsonResponse({ deleted: true, sticker_id: 'stk_untagged' });
+    }
     if (url === '/v1/stickers/auto-tag') {
       return routes.onAutoTag
         ? routes.onAutoTag()
@@ -124,6 +130,39 @@ function installFetch(routes: Routes): Call[] {
   vi.stubGlobal('fetch', fetchMock);
   return calls;
 }
+
+describe('表情图库', () => {
+  it('上传采用当前名称和标签，成功后清空本次输入和待保存提示', async () => {
+    const calls = installFetch({});
+    const onDirtyChange = vi.fn();
+    render(<StickerExpressionPanel onDirtyChange={onDirtyChange} />);
+    await screen.findByText(/还没有上传表情包/);
+    fireEvent.change(screen.getByLabelText('表情名称'), { target: { value: '飞吻' } });
+    fireEvent.change(screen.getByLabelText('情绪标签'), { target: { value: 'shy' } });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    const photo = new File(['png'], 'sample.png', { type: 'image/png' });
+    fireEvent.change(screen.getByLabelText('上传表情图'), { target: { files: [photo] } });
+    await screen.findByText('飞吻');
+    expect(calls.find(c => c.method === 'POST')?.body).toMatchObject({ label: '飞吻', emotion: 'shy' });
+    expect((screen.getByLabelText('表情名称') as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('情绪标签') as HTMLSelectElement).value).toBe('');
+    await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
+  });
+
+  it('删除可取消，明确确认后只移除对应图片', async () => {
+    const calls = installFetch({ items: () => [MANUAL, UNTAGGED] });
+    render(<StickerExpressionPanel />);
+    const card = within(await screen.findByTestId('sticker-card-stk_untagged'));
+    fireEvent.click(card.getByRole('button', { name: '删除' }));
+    fireEvent.click(card.getByRole('button', { name: '取消' }));
+    expect(calls.some(c => c.method === 'DELETE')).toBe(false);
+    fireEvent.click(card.getByRole('button', { name: '删除' }));
+    fireEvent.click(card.getByRole('button', { name: '确认删除「新上传」' }));
+    await waitFor(() => expect(screen.queryByTestId('sticker-card-stk_untagged')).toBeNull());
+    expect(screen.getByTestId('sticker-card-stk_manual')).toBeTruthy();
+    expect(calls.filter(c => c.method === 'DELETE').map(c => c.url)).toEqual(['/v1/stickers/stk_untagged']);
+  });
+});
 
 describe('手动标注', () => {
   it('未分类的记录显示"未分类"，改标签走 PATCH 并采纳响应里的 item', async () => {

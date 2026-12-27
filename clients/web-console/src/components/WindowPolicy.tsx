@@ -1,4 +1,5 @@
-import { GroupAdvice } from './GroupAdvice';
+import { SwitchRow } from './EditorControls';
+import { GroupAdvice, GroupLinks } from './GroupAdvice';
 import { GroupLimitInput, describeLimit, validLimit } from './GroupLimitInput';
 import { dialogueTabHref } from '../tabs';
 import type { GroupLimit } from '../types';
@@ -414,14 +415,13 @@ function WindowAllowlist({ target }: { target: AccessTarget }) {
 
   return (
     <div className="window-policy__access">
-      <label>
-        <input type="checkbox" checked={listed} disabled={busy || !enabled}
-          onChange={(event) => void update(event.target.checked)} />
-        {target.kind === 'group' ? '本群在白名单中' : '该账号在白名单中'}
-      </label>
-      {access && mode !== 'whitelist' ? <small>当前未启用白名单模式。</small> : null}
-      {mode === 'whitelist' && value === undefined ? <small>服务端不支持快捷修改。</small> : null}
-      {!busy && !access && !error ? <small>当前无法读取出入许可。</small> : null}
+      <SwitchRow label={target.kind === 'group' ? '本群在白名单中' : '该账号在白名单中'}
+        value={listed} disabled={busy || !enabled} onChange={checked => void update(checked)}
+        hint={busy ? (access ? '正在核对白名单…' : '正在读取白名单…')
+          : !access ? (!error && '当前无法读取出入许可。')
+          : mode !== 'whitelist' ? '当前未启用白名单模式。'
+          : value === undefined ? '服务端不支持快捷修改。'
+          : !access.editable ? '当前账号只能查看白名单。' : undefined} />
       {error ? <p role="alert">{error}</p> : null}
     </div>
   );
@@ -560,8 +560,12 @@ export function WindowPolicy({ sessionId, accessTarget, groupReplyLimit, onGroup
     <section className="window-policy" aria-label="会话设置">
       {policy && originStatus(policy) === 'unknown' && <strong>平台实例来源未知</strong>}
       {accessTarget ? <WindowAllowlist key={`${accessTarget.kind}:${accessTarget.id}`} target={accessTarget} /> : null}
-      {groupReplyLimit !== undefined && policy?.origin_status === 'known' &&
-        <GroupAdvice key={sessionId + ':' + policy.instance_id} sessionId={sessionId} />}
+      {groupReplyLimit !== undefined && policy?.origin_status === 'known' && (
+        <div key={sessionId + ':' + policy.instance_id} className="group-account">
+          <GroupAdvice sessionId={sessionId} instanceId={policy.instance_id} />
+          <GroupLinks sessionId={sessionId} />
+        </div>
+      )}
       {groupReplyLimit !== undefined
         ? <GroupReplyLimit sessionId={sessionId} initial={groupReplyLimit} onSaved={onGroupReplyLimitSaved} />
         : null}
@@ -580,12 +584,12 @@ export function WindowPolicy({ sessionId, accessTarget, groupReplyLimit, onGroup
               const inherited = field.has_instance_override ? field.instance_override : field.global_value;
               const follow = '跟随' + parent + ' · ' + valueLabel(definition, inherited, personas);
               const link = dialogueTabHref('groups') + (field.has_instance_override
-                ? '&account=' + encodeURIComponent(policy.instance_scope + '/' + policy.instance_id) : '');
+                ? '&account=' + encodeURIComponent(policy.instance_scope + '/' + policy.instance_id) : '&section=defaults');
               return (
                 <div key={definition.key} className="window-policy__field">
                   <div>
                     <label htmlFor={id}>{definition.label}</label>
-                    <output style={{ display: 'block', color: 'var(--text-muted, #766e61)', fontSize: '0.85rem' }}>
+                    <output>
                       {valueLabel(definition, field.effective, personas)} · {field.source === 'instance'
                         ? '账号 ' + policy.instance_id : sourceLabel(field.source)}
                     </output>

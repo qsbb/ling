@@ -193,10 +193,17 @@
 
 /* ------------------------------------------------------------ 回到底部 / 未读新消息胶囊 */
 
+/* 随输入区上沿移动，多行文字、附件和引用都会改变它的位置。 */
+.chat-scroll-anchor {
+  position: relative;
+  flex: none;
+  height: 0;
+}
+
 .chat-scroll-bottom {
   position: absolute;
   right: clamp(16px, 3vw, 32px);
-  bottom: 92px;
+  bottom: 6px;
   z-index: 20;
   display: inline-flex;
   align-items: center;
@@ -270,6 +277,7 @@
 }
 
 .message__pin {
+  min-height: 28px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -579,12 +587,12 @@
   overflow: hidden;
 }
 
-.messages[data-prompt-open='true'] ~ .chat-scroll-bottom {
+.messages[data-prompt-open='true'] ~ .chat-scroll-anchor .chat-scroll-bottom {
   right: calc(clamp(420px, 34vw, 560px) + 16px);
 }
 
 @media (max-width: 1170px) {
-  .messages[data-prompt-open='true'] ~ .chat-scroll-bottom {
+  .messages[data-prompt-open='true'] ~ .chat-scroll-anchor .chat-scroll-bottom {
     right: 16px;
   }
 }
@@ -664,8 +672,7 @@
   }
 
   .chat-scroll-bottom {
-    bottom: 84px;
-    min-height: 40px;
+    min-height: 44px;
   }
 }
 

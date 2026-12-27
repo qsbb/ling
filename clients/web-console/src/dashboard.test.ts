@@ -20,7 +20,8 @@
 import { readFileSync } from 'node:fs';
 import { createElement as h, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { prerender } from 'react-dom/static';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { AppShell, mainPage, type MainPageProps } from './App';
 import {
   AgendaBody,
@@ -236,6 +237,14 @@ function routeFor(name: Route['name']): Route {
   if (name === 'notFound') return { name: 'notFound' };
   return parseRoute(routePath({ name } as Route));
 }
+
+// 先等真实页面模块载入，后续同步结构断言必须看到页面本身。
+beforeAll(async () => {
+  await Promise.all(ROUTE_NAMES.map(async (name) => {
+    const { prelude } = await prerender(mainPage(mainProps(routeFor(name))));
+    expect(await new Response(prelude).text(), name).not.toContain('页面加载失败');
+  }));
+});
 
 describe('路由表与页面表一一对应', () => {
   it('/dashboard 解析成 dashboard 路由，而不是被当成未知路径', () => {
@@ -879,7 +888,8 @@ describe('今天的安排：日期与状态（F4）', () => {
 });
 
 describe('账号页「新的登录名」（F11）', () => {
-  const markup = renderRoute({ name: 'account' });
+  let markup: string;
+  beforeAll(() => { markup = renderRoute({ name: 'account' }); });
 
   it('输入框从空白开始，不再预填当前登录名', () => {
     expect(markup).not.toContain('value="ling"');

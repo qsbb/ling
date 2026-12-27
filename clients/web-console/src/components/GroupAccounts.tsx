@@ -6,20 +6,43 @@ import { GroupLimitInput, describeLimit, validLimit } from './GroupLimitInput';
 
 const errorText = (e: unknown) => e instanceof ApiError ? e.message : '未能读取或保存账号设置，请重试。';
 
-function AccountForm({ scope, id }: { scope: ConversationPolicyScope; id: string }) {
+interface AccountProps {
+  revision: number;
+  onDirtyChange: (dirty: boolean) => void;
+}
+
+function AccountForm({ scope, id, revision, onDirtyChange }: AccountProps & { scope: ConversationPolicyScope; id: string }) {
   const [policy, setPolicy] = useState<InstanceDialoguePolicy>();
   const [change, setChange] = useState<WindowPolicyChange>({ set: {}, clear: [] });
-  const [preview, setPreview] = useState<InstanceDialoguePolicyPreview>();
+  const [review, setReview] = useState<{ revision: number; result: InstanceDialoguePolicyPreview }>();
+  const preview = review?.revision === revision ? review.result : undefined;
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [attempt, retry] = useState(0);
+  const [loaded, setLoaded] = useState(-1);
+  const [readError, setReadError] = useState('');
+  const dirty = change.clear.length > 0 || Object.keys(change.set).length > 0;
+  useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
+  // 全局规则发布后，保留这个账号尚未提交的覆盖项。继承值和预览需要重新读取。
   useEffect(() => {
     let live = true;
-    api.instanceDialoguePolicy(scope, id).then(p => { if (live) setPolicy(p); })
-      .catch(e => { if (live) setError(errorText(e)); });
+    setReadError('');
+    setReview(undefined);
+    setError('');
+    api.instanceDialoguePolicy(scope, id).then(p => {
+      if (live) {
+        setPolicy(p);
+        setLoaded(revision);
+      }
+    }).catch(e => { if (live) setReadError(errorText(e)); });
     return () => { live = false; };
-  }, [scope, id]);
-  if (!policy) return <p role="status">{error || '读取账号设置中…'}</p>;
+  }, [scope, id, revision, attempt]);
+  if (readError) return <div className="group-actions">
+    <span role="alert">{readError}</span>
+    <button type="button" className="button" onClick={() => retry(n => n + 1)}>重新读取</button>
+  </div>;
+  if (!policy || loaded !== revision) return <p role="status">读取账号设置中…</p>;
   type Key = 'group_attention_deferred' | 'group_turn_budget';
   const current = (key: Key) => {
     if (change.clear.includes(key)) return 'inherit';
@@ -37,23 +60,24 @@ function AccountForm({ scope, id }: { scope: ConversationPolicyScope; id: string
       Object.assign(set, { [key]: value });
     }
     setChange({ set, clear });
-    setPreview(undefined);
+    setReview(undefined);
     setError('');
     setSaved(false);
   }
   async function submit() {
+    if (busy || !dirty) return;
     setBusy(true);
     setError('');
     try {
       if (preview) {
         setPolicy(await api.saveInstanceDialoguePolicy(scope, id, change, preview.preview_token));
         setChange({ set: {}, clear: [] });
-        setPreview(undefined);
+        setReview(undefined);
         setSaved(true);
-      } else setPreview(await api.previewInstanceDialoguePolicy(scope, id, change));
+      } else setReview({ revision, result: await api.previewInstanceDialoguePolicy(scope, id, change) });
     } catch (e) {
       setError(errorText(e));
-      setPreview(undefined);
+      setReview(undefined);
     } finally { setBusy(false); }
   }
   const limit = current('group_turn_budget') as GroupLimit | 'inherit';
@@ -76,40 +100,63 @@ function AccountForm({ scope, id }: { scope: ConversationPolicyScope; id: string
       {preview.proposed.affected_archived_windows} 个已归档。已有单独设置的字段继续按会话设置执行。</p>}
     {error && <p role="alert">{error}</p>}
     {saved && <p role="status">已保存账号设置</p>}
-    <button type="button" className="ghost-button" onClick={() => void submit()}
-      disabled={busy || !validLimit(limit) || !(change.clear.length || Object.keys(change.set).length)}>
-      {preview ? '确认保存账号设置' : '预览账号变更'}
-    </button>
+    {dirty && <div className="group-actions">
+      <button type="button" className="button" disabled={busy} onClick={() => {
+        setChange({ set: {}, clear: [] });
+        setReview(undefined);
+        setError('');
+      }}>撤销改动</button>
+      <button type="button" className="button button--primary" onClick={() => void submit()}
+        disabled={busy || !validLimit(limit)}>
+        {busy ? '处理中…' : preview ? '确认保存账号设置' : '预览账号变更'}
+      </button>
+    </div>}
   </div>;
 }
 
-export function GroupAccounts() {
+export function GroupAccounts({ revision, pending, onDirtyChange }: AccountProps & { pending?: boolean }) {
   const requested = new URLSearchParams(window.location.search).get('account') ?? '';
   const [selected, setSelected] = useState(requested);
-  const [open, setOpen] = useState(Boolean(requested));
+  const [attempt, retry] = useState(0);
+  const [loading, setLoading] = useState(true);
   const [accounts, setAccounts] = useState<{ key: string; scope: ConversationPolicyScope; id: string; name: string }[]>([]);
   const [issue, setIssue] = useState('');
   useEffect(() => {
-    if (!open) return;
+    setLoading(true);
     let live = true;
     const platforms = ['onebot', 'qqbot'] as const;
     void Promise.allSettled(platforms.map(scope => api.connectorInstances(scope))).then(results => {
       if (!live) return;
-      setIssue(results.some(r => r.status === 'rejected') ? '部分平台的账号列表未加载，请重新展开。' : '');
+      setLoading(false);
+      setIssue(results.some(r => r.status === 'rejected') ? '部分平台的账号列表未加载。' : '');
       setAccounts(results.flatMap((result, i) => result.status === 'rejected' ? [] :
         (result.value.items ?? []).map(a => ({ key: platforms[i] + '/' + a.instance_id,
           scope: platforms[i]!, id: a.instance_id, name: a.display_name || a.instance_id }))));
     });
     return () => { live = false; };
-  }, [open]);
+  }, [attempt]);
   const account = accounts.find(a => a.key === selected);
-  return <details className="panel group-accounts" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>按账号设置</summary>
-    {issue && <p role="alert">{issue}</p>}
-    <label className="group-accounts__row">接收账号 <select value={selected} onChange={e => setSelected(e.target.value)}>
-      <option value="">选择账号</option>
-      {accounts.map(a => <option value={a.key} key={a.key}>{a.name} · {a.scope} / {a.id}</option>)}
-    </select></label>
-    {account && <AccountForm key={account.key} scope={account.scope} id={account.id} />}
-  </details>;
+  return (
+    <section className="editor-panel group-accounts">
+      <h2>账号设置</h2>
+      <p>未单独设置的选项跟随全局规则。保存前可以预览受影响的会话。</p>
+      {issue && <div className="group-actions">
+        <span role="alert">{issue}</span>
+        <button type="button" className="button" disabled={loading} onClick={() => retry(n => n + 1)}>重试</button>
+      </div>}
+      <label className="group-accounts__row">接收账号
+        <select value={selected} aria-describedby={pending ? 'account-switch-note' : undefined} disabled={!accounts.length} onChange={e => {
+          setSelected(e.target.value);
+          onDirtyChange(false);
+        }}>
+          <option value="">{loading ? '读取中…' : accounts.length ? '选择账号' : '暂无可选账号'}</option>
+          {accounts.map(a => <option value={a.key} key={a.key}>{a.name} · {a.scope} / {a.id}</option>)}
+        </select>
+      </label>
+      {pending && <small className="group-switch-note" id="account-switch-note">切换账号会舍弃这个账号未保存的修改。</small>}
+      {!loading && selected && !account && <p role="alert">没有找到该接收账号，请重新选择。</p>}
+      {account && <AccountForm key={account.key} scope={account.scope} id={account.id}
+        revision={revision} onDirtyChange={onDirtyChange} />}
+    </section>
+  );
 }

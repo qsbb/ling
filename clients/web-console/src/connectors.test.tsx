@@ -299,7 +299,7 @@ describe('连接表单只展示可配置项，密钥只有密码框', () => {
     }
   });
 
-  it('开关是 checkbox（并写出开/关），名单是 textarea', () => {
+  it('待保存的开关有成组的关闭和开启选项，名单允许多行输入', () => {
     const markup = render(
       makeConnector({
         fields: [
@@ -308,9 +308,9 @@ describe('连接表单只展示可配置项，密钥只有密码框', () => {
         ],
       }),
     );
-    expect(markup).toContain('type="checkbox"');
-    expect(markup).toContain('connector-switch__text');
-    expect(markup).toMatch(/connector-switch__text[^>]*>开</);
+    expect(openTagOf(markup, 'connector-input-LING_ONEBOT_FORWARD_PARSE_ENABLED')).toContain('role="radiogroup"');
+    expect(markup).toContain('>关闭</span>');
+    expect(markup).toMatch(/type="radio"[^>]*checked=""[^>]*><span>开启</);
     expect(markup).toContain('<textarea');
     expect(markup).toContain('a.example');
   });

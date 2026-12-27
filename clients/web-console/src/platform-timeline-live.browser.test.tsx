@@ -171,6 +171,49 @@ it.each([1440, 375])('平台会话在 %ipx 只跟随 Ling 的阅读进度', asyn
   } finally { await context.close(); }
 }, 30_000);
 
+it('网页私聊自动选中首条会话时保留刚打开的导航，空平台会话不显示发送入口', async () => {
+  const page = await browser.newPage({viewport:{width:375, height:720}});
+  const chat = {session_id:'here', window_id:'here', channel:'web', title:'网页私聊',
+    archived:false, created_at:DATE, updated_at:DATE, message_count:0};
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  try {
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      const path = url.pathname;
+      if (path === '/v1/auth/me') return route.fulfill({json:{user:{
+        id:'owner', username:'fixture', role:'owner', subject_id:'self',
+      }, config_revision:1, csrf_token:'fixture', test_mode:false}});
+      if (path === '/v1/sessions') {
+        await ready;
+        return route.fulfill({json:{sessions:[chat]}});
+      }
+      if (path.startsWith('/v1/')) return route.fulfill({json:{messages:[], voices:[], proposals:[]}});
+      return route.continue();
+    });
+    await page.goto(origin + '/chat');
+    await page.getByText('正在读取会话…').waitFor();
+    await page.getByTestId('nav-open').click();
+    const drawer = page.getByTestId('nav-drawer');
+    await drawer.waitFor();
+    release();
+    await page.waitForURL(origin + '/chat/here');
+    await page.locator('.composer__input:enabled').waitFor();
+    expect(await drawer.isVisible()).toBe(true);
+    await drawer.getByTestId('nav-chat').click();
+    await drawer.waitFor({state:'hidden'});
+    await page.getByText('暂无平台会话', {exact:true}).waitFor();
+    expect(await page.getByRole('textbox', {name:'消息输入框'}).count()).toBe(0);
+    await page.getByTestId('agent-chat-entry').click();
+    await page.locator('.composer__input:enabled').waitFor();
+    expect(new URL(page.url()).pathname).toBe('/chat/here');
+  } finally {
+    release();
+    await page.close();
+  }
+});
+
 it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，保留输入并按需取阅', async width => {
   const context = await browser.newContext({viewport:{width, height:860}});
   const page = await context.newPage();
@@ -224,13 +267,56 @@ it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，�
     const scroll = page.getByTestId('message-scroll');
     await scroll.getByText(first.text).waitFor();
     const input = page.getByRole('textbox',{name:'消息输入框'});
+    // 两侧栏同时展开，工具条放不下时，完整保留消息菜单。
+    const more = scroll.getByRole('button', {name:'更多消息操作'}).last();
+    const narrow = Math.min(width, 901);
+    await page.setViewportSize({width:narrow, height:860});
+    await more.click();
+    const menu = page.getByRole('menu');
+    await menu.waitFor();
+    for (const name of ['复制正文', '引用回复', '多选']) {
+      expect(await menu.getByRole('menuitem', {name, exact:true}).isVisible()).toBe(true);
+    }
+    const bounds = (await menu.boundingBox())!;
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(narrow);
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(860);
+    await menu.getByRole('menuitem', {name:'多选'}).click();
+    await page.getByTestId('batch-cancel-btn').click();
+    if (width === 1440) {
+      await page.setViewportSize({width, height:860});
+      await expect.poll(() => more.isVisible()).toBe(false);
+      await scroll.getByText(first.text).hover();
+      const toolbar = scroll.getByTestId('message-quickbar').last();
+      await toolbar.waitFor();
+      const bar = (await toolbar.boundingBox())!;
+      expect(bar.x + bar.width).toBeLessThanOrEqual(width);
+    }
     await input.fill('写到一半');
     const unchanged = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/sessions');
     await page.clock.fastForward(5000);
     await (await unchanged).finished();
     expect(calls).toEqual([null]);
     await scroll.evaluate(el => { el.scrollTop = 100; el.dispatchEvent(new Event('scroll')); });
-    await page.getByRole('button',{name:'回到底部'}).waitFor();
+    const scrollBack = page.getByRole('button',{name:'回到底部'});
+    await scrollBack.waitFor();
+    // 输入框随内容长高时，跳转按钮仍属于消息区。
+    await input.fill('写到一半\n'.repeat(5));
+    await expect.poll(() => input.evaluate(el => el.clientHeight)).toBeGreaterThan(100);
+    const scrollBackBox = (await scrollBack.boundingBox())!;
+    const composeBox = (await input.boundingBox())!;
+    expect(scrollBackBox.y + scrollBackBox.height).toBeLessThanOrEqual(composeBox.y);
+    expect(composeBox.width).toBeGreaterThanOrEqual(200);
+    if (width === 1440) {
+      const draft = '这是一个快要写完的测试草稿，把窗口变窄一点再回来。';
+      await input.fill(draft);
+      await page.setViewportSize({width:901, height:860});
+      await expect.poll(() => input.evaluate(el =>
+        el.clientWidth >= 200 && el.scrollHeight <= el.clientHeight + 1
+      )).toBe(true);
+      expect(await input.inputValue()).toBe(draft);
+      await page.setViewportSize({width, height:860});
+    }
+    await input.fill('写到一半');
     chat.latest_sequence = 5;
     chat.message_count++;
     chat.unread_count = 1;

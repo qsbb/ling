@@ -24,6 +24,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { api } from '../api';
 import { explainError } from '../errors';
 import type { LiveConnector, LiveConnectorInput } from '../live';
+import { ChoiceRow } from './EditorControls';
 import { RefreshIcon } from './Icons';
 import '../live-room.css';
 
@@ -84,6 +85,9 @@ export interface LiveRoomFormProps {
 export function LiveRoomForm({
   connector, busy, submit, submitLabel = '保存直播间', children,
 }: LiveRoomFormProps) {
+  const [enabled, setEnabled] = useState(connector?.enabled ?? true);
+  const [obsControl, setObsControl] = useState(connector?.obs_control ?? false);
+  const [clearing, setClearing] = useState<Record<string, boolean>>({});
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
@@ -92,8 +96,8 @@ export function LiveRoomForm({
     submit(connector?.id ?? field('id'), {
       display_name: field('display_name'),
       room_id: connector?.room_id ?? field('room_id'),
-      enabled: form.has('enabled'),
-      obs_control: form.has('obs_control'),
+      enabled,
+      obs_control: obsControl,
       source_ips: field('source_ips'),
       token: secret('token'),
       signing_secret: secret('signing_secret'),
@@ -123,20 +127,26 @@ export function LiveRoomForm({
         return (
           <div key={key}>
             <label>{label}<input className="field__input" name={key} type="password"
-              placeholder={set ? '已配置' : undefined} autoComplete="new-password" maxLength={256} /></label>
-            {set ? <label className="live-room__check"><input type="checkbox" name={`clear_${key}`} />清除{label}</label> : null}
+              placeholder={clearing[key] ? '保存后清除' : set ? '已配置' : undefined}
+              disabled={clearing[key]} autoComplete="new-password" maxLength={256} /></label>
+            {set && (
+              <label className="live-room__check">
+                <input type="checkbox" name={`clear_${key}`} checked={!!clearing[key]} disabled={busy}
+                  onChange={event => setClearing({ ...clearing, [key]: event.target.checked })} />
+                清除{label}
+              </label>
+            )}
           </div>
         );
       })}
       <h3 className="live-room__sub">启用与控制权限</h3>
       <div className="live-room__checks">
-        <label className="live-room__check"><input type="checkbox" name="enabled"
-          defaultChecked={connector?.enabled ?? true} />启用直播间</label>
-        <label className="live-room__check"><input type="checkbox" name="obs_control"
-          defaultChecked={connector?.obs_control ?? false} />允许主播模式启停 OBS 推流</label>
+        <ChoiceRow label="直播间" options={['停用', '启用']} value={enabled} onChange={setEnabled} disabled={busy} />
+        <ChoiceRow label="主播模式启停 OBS 推流" options={['不允许', '允许']}
+          value={obsControl} onChange={setObsControl} disabled={busy} />
       </div>
       <div className="live-room__actions">
-        <button className="button button--small" disabled={busy}>{submitLabel}</button>
+        <button className="button button--primary button--small" disabled={busy}>{submitLabel}</button>
         {children}
       </div>
     </form>

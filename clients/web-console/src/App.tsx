@@ -1,40 +1,64 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType, type ReactElement } from 'react';
 import { api, setUnauthorizedHandler } from './api';
-import { ChatPage } from './components/ChatPage';
-import { AboutPage } from './components/AboutPage';
-import { AccountPage } from './components/AccountPage';
-import { BackupRestorePage } from './components/BackupRestorePage';
 import { ChangePasswordView } from './components/ChangePasswordView';
 import type { DormMemory } from './dorm/Dorm';
-import { DashboardPage, type DashboardCache } from './components/DashboardPage';
-import { DesktopPage } from './components/DesktopPage';
+import type { DashboardCache } from './components/DashboardPage';
 import { LoginView } from './components/LoginView';
-import { ConsentPage } from './components/ConsentPage';
-import { ConnectorsPage } from './components/ConnectorsPage';
-import { ExtensionsPage } from './components/ExtensionsPage';
-import { ExternalPluginsPage } from './components/ExternalPluginsPage';
-import { LifeNowPage } from './components/LifeNowPage';
 import { LiveHeader, LiveStopDialog, useCurrentLive } from './components/LiveControls';
-import { LivePage } from './components/LivePage';
-import { SystemWorkspace } from './components/SystemWorkspace';
 import { PageSearch } from './components/PageSearch';
-import { LogsPage } from './components/LogsPage';
-import { MemoryPage } from './components/MemoryPage';
-import { DialoguePage } from './components/DialoguePage';
-import { PersonaPage } from './components/PersonaPage';
-import { IdentityPage } from './components/IdentityPage';
-import { SettingsHub } from './components/SettingsHub';
-import { SettingsPage } from './components/SettingsPage';
 import { TestModeBanner } from './components/TestModeBanner';
 import { AlertIcon, LogoutIcon, MenuIcon, NavIcon } from './components/Icons';
 import { NavDrawer, Sidenav, activeNavId, useAreaNavigation } from './components/Navigation';
 import { useNarrowLayout, useNavExpanded, useOverlay } from './shell';
-// 总览页的布局补丁单独成文件：styles.css 由并行任务在改，不去挤那份文件。
 import './dashboard.css';
 import './live.css';
 import { legacyRedirectTarget, navigate, routePath, useRoute, type Route } from './route';
 import { liveStatus } from './live';
 import type { AuthResponse, UserInfo } from './types';
+
+// 导航、登录和外观留在常驻外壳中，页面只在首次访问时载入。
+function loadPage<Props>(load: () => Promise<ComponentType<Props>>) {
+  return lazy(async () => {
+    try {
+      return { default: await load() };
+    } catch {
+      return { default: PageLoadError };
+    }
+  });
+}
+
+function PageLoadError() {
+  return (
+    <section className="page">
+      <h1 className="page__title">页面加载失败</h1>
+      <p role="alert">请检查网络连接，或刷新页面获取最新版本。</p>
+      <div>
+        <button type="button" className="button button--primary" onClick={() => window.location.reload()}>刷新页面</button>
+      </div>
+    </section>
+  );
+}
+
+const ChatPage = loadPage(() => import('./components/ChatPage').then((m) => m.ChatPage));
+const AboutPage = loadPage(() => import('./components/AboutPage').then((m) => m.AboutPage));
+const AccountPage = loadPage(() => import('./components/AccountPage').then((m) => m.AccountPage));
+const BackupRestorePage = loadPage(() => import('./components/BackupRestorePage').then((m) => m.BackupRestorePage));
+const DashboardPage = loadPage(() => import('./components/DashboardPage').then((m) => m.DashboardPage));
+const DesktopPage = loadPage(() => import('./components/DesktopPage').then((m) => m.DesktopPage));
+const ConsentPage = loadPage(() => import('./components/ConsentPage').then((m) => m.ConsentPage));
+const ConnectorsPage = loadPage(() => import('./components/ConnectorsPage').then((m) => m.ConnectorsPage));
+const ExtensionsPage = loadPage(() => import('./components/ExtensionsPage').then((m) => m.ExtensionsPage));
+const ExternalPluginsPage = loadPage(() => import('./components/ExternalPluginsPage').then((m) => m.ExternalPluginsPage));
+const LifeNowPage = loadPage(() => import('./components/LifeNowPage').then((m) => m.LifeNowPage));
+const LivePage = loadPage(() => import('./components/LivePage').then((m) => m.LivePage));
+const SystemWorkspace = loadPage(() => import('./components/SystemWorkspace').then((m) => m.SystemWorkspace));
+const LogsPage = loadPage(() => import('./components/LogsPage').then((m) => m.LogsPage));
+const MemoryPage = loadPage(() => import('./components/MemoryPage').then((m) => m.MemoryPage));
+const DialoguePage = loadPage(() => import('./components/DialoguePage').then((m) => m.DialoguePage));
+const PersonaPage = loadPage(() => import('./components/PersonaPage').then((m) => m.PersonaPage));
+const IdentityPage = loadPage(() => import('./components/IdentityPage').then((m) => m.IdentityPage));
+const SettingsHub = loadPage(() => import('./components/SettingsHub').then((m) => m.SettingsHub));
+const SettingsPage = loadPage(() => import('./components/SettingsPage').then((m) => m.SettingsPage));
 
 // Generic chat buttons always talk to Ling. The platform inbox can send as the connected account.
 const webChat = routePath({ name: 'agentChat', sessionId: null });
@@ -411,14 +435,18 @@ export function AppShell({
 
   const onArea = useAreaNavigation(user, onGo);
 
-  // 路由变化自动关闭浮层。带上 sessionId：`/s/a → /s/b` 也算换页。
+  // 进入聊天页后补全首个会话地址时，用户可能已重新打开导航。
+  // 切换页面或从一个具体会话切到另一个时才收起浮层。
   const isConversationPage = route.name === 'chat' || route.name === 'agentChat';
-  const routeKey = isConversationPage ? `${route.name}:${route.sessionId ?? ''}` : route.name;
+  const previousRoute = useRef(route);
   useEffect(() => {
-    overlay.close();
-    // 只在路由真的变了时收；overlay.close 是稳定引用。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeKey]);
+    const previous = previousRoute.current;
+    previousRoute.current = route;
+    if (previous.name !== route.name || (
+      (previous.name === 'chat' || previous.name === 'agentChat') &&
+      isConversationPage && previous.sessionId !== null && previous.sessionId !== route.sessionId
+    )) overlay.close();
+  }, [route, isConversationPage, overlay.close]);
 
   /*
    * 旧地址重定向：`parseRoute` 只负责报告「这条旧地址该去哪」（返回
@@ -536,22 +564,25 @@ export function AppShell({
         )}
         <div className="app__column">
           <main className="app-main">
-            {mainPage({
-              route,
-              user,
-              dashboardCache,
-              roomMemory: roomMemory.current,
-              sidebarOpen: overlay.active === 'session',
-              onCloseSidebar: overlay.close,
-              onTestMode,
-              onUserChange,
-              onLogout,
-              onGo,
-              live,
-              liveActivity,
-              siteUrl: siteUrlOf(),
-              onStopLive: () => { if (stopId) setConfirmLiveStop(stopId); },
-            })}
+            {/* 切换页面时立即卸载旧页面，录音、轮询等资源不能等新脚本加载完才释放。 */}
+            <Suspense key={route.name} fallback={<div className="page" role="status">正在打开页面…</div>}>
+              {mainPage({
+                route,
+                user,
+                dashboardCache,
+                roomMemory: roomMemory.current,
+                sidebarOpen: overlay.active === 'session',
+                onCloseSidebar: overlay.close,
+                onTestMode,
+                onUserChange,
+                onLogout,
+                onGo,
+                live,
+                liveActivity,
+                siteUrl: siteUrlOf(),
+                onStopLive: () => { if (stopId) setConfirmLiveStop(stopId); },
+              })}
+            </Suspense>
           </main>
         </div>
       </div>

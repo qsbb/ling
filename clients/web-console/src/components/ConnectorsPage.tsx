@@ -74,6 +74,7 @@ import {
   instanceFormKey,
 } from './ConnectorInstances';
 import { LiveRoomsPanel, useLiveRooms } from './LiveRooms';
+import { BinaryChoice, SwitchRow } from './EditorControls';
 import { ChannelWorkspace, type ChannelArea } from './ChannelWorkspace';
 import { savedOneBot, TRANSPORT } from '../connectors/onebot';
 import { OneBotConnection } from './OneBotConnection';
@@ -113,6 +114,7 @@ export {
 };
 
 interface ConnectorsPageProps {
+  onDirtyChange?: (dirty: boolean) => void;
   area?: ChannelArea;
   onBack: () => void;
   embedded?: boolean;
@@ -129,9 +131,23 @@ function AsyncPrivateCadenceSection({
   canEdit?: boolean;
   onToggle?: (key: CadenceKey, nextValue: boolean) => void;
 }) {
-  const merge = cadencePill(cadence.status, cadence.inboundMergeEnabled);
-  const available = cadencePill(cadence.status, cadence.replyWhenAvailable);
   const interactive = canEdit && cadence.status === 'ready' && typeof onToggle === 'function';
+  const items = [
+    {
+      id: 'merge',
+      key: 'inbound_merge_enabled',
+      label: 'QQ 私聊连发合并',
+      value: cadence.inboundMergeEnabled,
+      hint: '对方连发几条时等说完（约 1–3 秒）再一起看、只回一次，网页聊天不受影响。',
+    },
+    {
+      id: 'available',
+      key: 'reply_when_available',
+      label: 'QQ 私聊有空才回',
+      value: cadence.replyWhenAvailable,
+      hint: '她在忙、休息或睡觉时先放着消息，稍后再看并决定回复。紧急求助仍立即处理。开启时会自动打开连发合并。',
+    },
+  ] as const;
 
   return (
     <section
@@ -153,65 +169,30 @@ function AsyncPrivateCadenceSection({
         </button>
       </div>
       <div className="connector-cadence__items">
-        <div className="connector-cadence__item">
-          <div className="connector-cadence__row">
-            <span className="connector-cadence__name">QQ 私聊连发合并</span>
-            {interactive ? (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={cadence.inboundMergeEnabled === true}
-                disabled={cadence.saving}
-                className={`connector-cadence__switch connector-cadence__pill connector-cadence__pill--${merge.tone}`}
-                data-testid={`connector-${scope}-cadence-merge`}
-                onClick={() => onToggle('inbound_merge_enabled', !(cadence.inboundMergeEnabled === true))}
-              >
-                <span className="connector-cadence__switch-dot" aria-hidden="true" />
-                {cadence.saving ? '保存中…' : merge.label}
-              </button>
-            ) : (
-              <span
-                className={`connector-cadence__pill connector-cadence__pill--${merge.tone}`}
-                data-testid={`connector-${scope}-cadence-merge`}
-              >
-                {merge.label}
-              </span>
-            )}
-          </div>
-          <p className="connector-cadence__desc">
-            对方连发几条时等说完（约 1–3 秒）再一起看、只回一次，网页聊天不受影响。
-          </p>
-        </div>
-        <div className="connector-cadence__item">
-          <div className="connector-cadence__row">
-            <span className="connector-cadence__name">QQ 私聊有空才回</span>
-            {interactive ? (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={cadence.replyWhenAvailable === true}
-                disabled={cadence.saving}
-                className={`connector-cadence__switch connector-cadence__pill connector-cadence__pill--${available.tone}`}
-                data-testid={`connector-${scope}-cadence-available`}
-                onClick={() => onToggle('reply_when_available', !(cadence.replyWhenAvailable === true))}
-              >
-                <span className="connector-cadence__switch-dot" aria-hidden="true" />
-                {cadence.saving ? '保存中…' : available.label}
-              </button>
-            ) : (
-              <span
-                className={`connector-cadence__pill connector-cadence__pill--${available.tone}`}
-                data-testid={`connector-${scope}-cadence-available`}
-              >
-                {available.label}
-              </span>
-            )}
-          </div>
-          <p className="connector-cadence__desc">
-            她在忙、休息或睡觉时先放着消息，稍后再看并决定回复；紧急求助仍立即处理。开启时会自动打开连发合并。
-          </p>
-        </div>
+        {items.map(({ id, key, label, value, hint }) => {
+          const testId = `connector-${scope}-cadence-${id}`;
+          const state = cadencePill(cadence.status, value);
+          return (
+            <div key={key} className="connector-cadence__item">
+              {interactive ? (
+                <SwitchRow label={label} value={value === true} hint={hint} testId={testId}
+                  disabled={cadence.saving} onChange={(next) => onToggle(key, next)} />
+              ) : (
+                <>
+                  <div className="connector-cadence__row">
+                    <span className="connector-cadence__name">{label}</span>
+                    <span className={`connector-cadence__pill connector-cadence__pill--${state.tone}`} data-testid={testId}>
+                      {state.label}
+                    </span>
+                  </div>
+                  <p className="connector-cadence__desc">{hint}</p>
+                </>
+              )}
+            </div>
+          );
+        })}
       </div>
+      {cadence.saving && <p className="connector-cadence__status" role="status">正在保存私聊节律…</p>}
       {cadence.error ? (
         <p className="connector-cadence__status connector-cadence__status--error" role="alert">
           {cadence.error}
@@ -275,6 +256,7 @@ export function renderInlineCode(text: string): ReactNode[] {
 /* ------------------------------------------------------------------ 表单控件 */
 
 export interface FieldControlProps {
+  describedBy?: string | undefined;
   field: ConnectorField;
   draft: FieldDraft | undefined;
   cleared: boolean;
@@ -285,6 +267,7 @@ export interface FieldControlProps {
 
 /** 一个字段的输入控件。密钥**只有**密码框，没有"显示原值"这条路径。 */
 export function FieldControl({
+  describedBy,
   field,
   draft,
   cleared,
@@ -298,7 +281,7 @@ export function FieldControl({
     id,
     disabled,
     'aria-invalid': invalid ? true : undefined,
-    'aria-describedby': invalid ? `${id}-error` : undefined,
+    'aria-describedby': invalid ? `${id}-error` : describedBy,
     'data-testid': `connector-input-${key}`,
   } as const;
 
@@ -349,16 +332,10 @@ export function FieldControl({
       );
     case 'switch':
       return (
-        <label className="connector-switch">
-          <input
-            {...common}
-            type="checkbox"
-            className="connector-switch__box"
-            checked={draft.value}
-            onChange={(event) => onEdit({ kind: 'switch', value: event.target.checked })}
-          />
-          <span className="connector-switch__text">{draft.value ? '开' : '关'}</span>
-        </label>
+        <BinaryChoice id={id} testId={id} labelledBy={id + '-label'} invalid={invalid}
+          describedBy={common['aria-describedby']}
+          disabled={disabled} value={draft.value} options={['关闭', '开启']}
+          onChange={value => onEdit({ kind: 'switch', value })} />
       );
     case 'list':
       return (
@@ -482,6 +459,7 @@ export function FieldRow({
   const set = isFieldSet(field);
   const preset = fieldPresetOf(key);
   const hint = inactiveNote ?? preset?.hint ?? null;
+  const Name = cleared || draft?.kind === 'switch' ? 'span' : 'label';
   return (
     <li
       className={`connector-field${invalid ? ' connector-field--invalid' : ''}${
@@ -492,16 +470,18 @@ export function FieldRow({
       data-invalid={invalid ? 'true' : undefined}
       data-inactive={inactiveNote ? 'true' : undefined}
     >
-      <label
+      <Name
         className="connector-field__name"
-        htmlFor={cleared ? undefined : id}
+        id={id + '-label'}
+        htmlFor={Name === 'label' ? id : undefined}
         title={preset && preset.label !== field.label ? `${field.label}（${key}）` : key}
       >
         {key === 'LING_ACCESS_MODE' ? '访问方式' : key === 'LING_ACCESS_GROUPS' ? '群聊名单' : key === 'LING_ACCESS_LIST' ? '发送者名单' : preset?.label ?? field.label}
-      </label>
+      </Name>
       {hint ? (
         <p
           className={`connector-field__hint${inactiveNote ? ' connector-field__hint--inactive' : ''}`}
+          id={id + '-hint'}
           data-testid={`connector-hint-${key}`}
         >
           {hint}
@@ -530,6 +510,7 @@ export function FieldRow({
       </span>
       <div className="connector-field__control">
         <FieldControl
+          describedBy={hint ? id + '-hint' : undefined}
           field={field}
           draft={draft}
           cleared={cleared}
@@ -1347,7 +1328,17 @@ export function AccessCard({
 
 /* ------------------------------------------------------------------ 页面 */
 
-/** 一个 scope 的提交状态。 */
+function fieldInArea(field: ConnectorField, area: ChannelArea) {
+  const key = connectorFieldKey(field);
+  if (isInheritedCapability(field)) return area === 'access' && hasCapabilityRestriction(field);
+  if (key === 'LING_QQBOT_ACCEPT_FULL_GROUP') return area === 'access';
+  if (key === 'LING_QQBOT_PROACTIVE' || key === 'LING_QQBOT_OWN_GROUP_RECALL') return area === 'access';
+  if (area === 'connections') return !ONEBOT_FEATURE_KEYS.includes(key);
+  if (area === 'access') return key === 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
+  if (area === 'stickers') return (ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(key);
+  return (ONEBOT_INTERACTION_KEYS as readonly string[]).includes(key) && key !== 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
+}
+
 function ConnectionFields({ connector, instanceId, form, area, enabled }: {
   connector: ConnectorView; instanceId: string; form: ConnectorFormProps; area: ChannelArea; enabled: boolean;
 }) {
@@ -1402,7 +1393,7 @@ interface PendingState {
 
 const IDLE: PendingState = { saving: false, notice: null, fieldError: null };
 
-export function ConnectorsPage({ onBack, embedded = false, area = 'connections' }: ConnectorsPageProps) {
+export function ConnectorsPage({ onBack, onDirtyChange, embedded = false, area = 'connections' }: ConnectorsPageProps) {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
   const [platform, setPlatform] = useState<string | null>(null);
   const [forms, setForms] = useState<Record<string, FormState>>({});
@@ -1439,6 +1430,18 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
 
   const body = state.status === 'ready' ? state.body : null;
   const canEdit = body?.can_edit === true;
+  // 自动采集与消息工具的表单按账号分开存放。离开该分区时仍需标记其他账号的草稿。
+  useEffect(() => {
+    if (!onDirtyChange || !body || (area !== 'stickers' && area !== 'tools')) return;
+    const primary = body.connectors.find(view => view.id === 'onebot');
+    const views = { ...instanceViews, [instanceFormKey('onebot', DEFAULT_INSTANCE_ID)]: primary };
+    onDirtyChange(Object.entries(views).some(([key, view]) => {
+      const form = forms[key];
+      if (!form || view?.id !== 'onebot') return false;
+      const fields = view.fields.filter(field => fieldInArea(field, area));
+      return buildConnectorChange(fields, form.draft, form.clearKeys).dirty;
+    }));
+  }, [area, body, forms, instanceViews, onDirtyChange]);
   /*
    * 直播间：**不是**后端 `connectors[]` 里的 scope，所以不能混进 `platforms`
    * 那份数组（那份的每一项都对应 `?instance_id=` 与字段视图）。它作为左栏的
@@ -1931,16 +1934,7 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
       renderAccess={() => <AccessCard compact group={body.access}
         {...formPropsFor('access', DEFAULT_INSTANCE_ID, body.access.fields, body.access.generation)} />}
       renderFields={(connector, instanceId, enabled, implicit) => {
-        const fields = connector.fields.filter((field) => {
-          const key = connectorFieldKey(field);
-          if (isInheritedCapability(field)) return area === 'access' && hasCapabilityRestriction(field);
-          if (key === 'LING_QQBOT_ACCEPT_FULL_GROUP') return area === 'access';
-          if (key === 'LING_QQBOT_PROACTIVE' || key === 'LING_QQBOT_OWN_GROUP_RECALL') return area === 'access';
-          if (area === 'connections') return !ONEBOT_FEATURE_KEYS.includes(key);
-          if (area === 'access') return key === 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
-          if (area === 'stickers') return (ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(key);
-          return (ONEBOT_INTERACTION_KEYS as readonly string[]).includes(key) && key !== 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
-        });
+        const fields = connector.fields.filter(field => fieldInArea(field, area));
         if (!fields.length) return <p className="panel__note">此账号没有可用的设置。</p>;
         const form = formPropsFor(connector.id, instanceId, fields, connector.generation, implicit);
         return <ConnectionFields key={instanceFormKey(connector.id, instanceId)}

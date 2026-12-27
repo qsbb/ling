@@ -686,6 +686,22 @@ describe('记忆工作区：独立浏览器验收', () => {
     await visible(privacyControl(page));
   }, CASE_TIMEOUT);
 
+  it('记忆子视图保留链接，空格激活焦点所在页签', async () => {
+    const { page } = await openWorkspace({ start: '学习设置' });
+    const learning = page.getByTestId('mem-subtab-settings');
+    const privacy = page.getByTestId('mem-subtab-privacy');
+    await learning.press('ArrowRight');
+    expect(await privacy.getAttribute('href')).toContain('privacy');
+    expect(await privacy.getAttribute('aria-selected')).toBe('false');
+    await page.keyboard.press('Space');
+    await page.getByRole('tabpanel', { name: '隐私与清理' }).waitFor();
+    expect(await privacy.getAttribute('aria-selected')).toBe('true');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('Enter');
+    await page.getByRole('tabpanel', { name: '学习设置' }).waitFor();
+    expect(await learning.getAttribute('aria-selected')).toBe('true');
+  });
+
   it('学习设置发布每轮带入的旧记忆条数并回显零值', async () => {
     const { page } = await openWorkspace({ start: '学习设置' });
     let published = SETTINGS.memory;
@@ -707,11 +723,30 @@ describe('记忆工作区：独立浏览器验收', () => {
     expect(await field.inputValue()).toBe('3');
     expect(await field.getAttribute('min')).toBe('0');
     expect(await field.getAttribute('max')).toBe('12');
+    const save = page.getByRole('button', { name: '保存并发布' });
+    expect(await save.isDisabled()).toBe(true);
+    await field.fill('1.5');
+    expect(await field.getAttribute('aria-invalid')).toBe('true');
+    expect(await save.isDisabled()).toBe(true);
+    await field.fill('');
+    await field.press('Enter');
+    expect(await save.isDisabled()).toBe(true);
+    expect(revision).toBe(4);
     await field.fill('0');
+    expect(await save.isEnabled()).toBe(true);
     const mode = page.getByRole('combobox', { name: '经历记忆' });
     await mode.selectOption('active');
     const processing = page.getByRole('combobox', { name: '后台整理' });
     await processing.selectOption('pause');
+    await page.getByTestId('mem-subtab-privacy').click();
+    await expect.poll(() => field.isVisible()).toBe(false);
+    const learning = page.getByTestId('mem-subtab-settings');
+    expect(await learning.getAttribute('aria-label')).toContain('有未保存修改');
+    await learning.click();
+    await visible(field);
+    expect(await field.inputValue()).toBe('0');
+    expect(await processing.inputValue()).toBe('pause');
+
     await page.getByRole('button', { name: '保存并发布' }).click();
     await expect.poll(() => published.max_injected_memories, { timeout: WAIT }).toBe(0);
     await page.reload({ waitUntil: 'domcontentloaded' });

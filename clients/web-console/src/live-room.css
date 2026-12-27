@@ -9,10 +9,13 @@
 }
 .live-room__form > label,
 .live-room__form > div > label { display: grid; gap: 0.25rem; min-width: 0; font-size: 0.9rem; }
-.live-room__form input:not([type='checkbox']),
+.live-room__form input:not([type='checkbox'], [type='radio']),
 .live-room__form select { width: 100%; min-width: 0; }
-.live-room__form .live-room__check { display: flex; align-items: center; gap: 0.4rem; font-size: 0.9rem; }
-.live-room__checks,
+.live-room__form .live-room__check { display: flex; align-items: center; gap: 7px; min-height: 40px; font-size: 13px; }
+.live-room__checks { grid-column: 1 / -1; container: editor / inline-size; }
+.live-room__checks .choice-row { padding-block: 12px; }
+.live-room__checks .choice-row:first-child { padding-top: 0; }
+.live-room__check:has(:checked) { color: var(--danger); }
 .live-room__actions { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem 1rem; }
 .live-room__status { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem 1rem; font-size: 0.85rem; color: var(--ink-soft); }
 .live-room__status code { overflow-wrap: anywhere; }
