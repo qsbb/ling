@@ -14,20 +14,21 @@ from ling.contracts.v1 import MemoryProposal, Origin, Visibility
 from ling.domains.awareness.service import AwarenessService, IsolationMode
 from ling.domains.conversation import service as conversation
 from ling.domains.desktop import local_workshop
-from ling.domains.intent.service import IntentService
+from ling.domains.evidence_kinds import schedule_choice, schedule_outcome
 from ling.domains.memory import providers, recall, service
 from ling.domains.memory.consolidate import consolidate_night
 from ling.domains.persona.service import PersonaService
 from ling.domains.presence.service import PresenceService
 from ling.infra import models
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow, CommitmentRow, MemoryRow, Message, Operation
-from ling.kernel import context, env_facts, turn
+from ling.infra.models import ActivityRow, BodyEpisode, CommitmentRow, MemoryRow, Message, Operation
+from ling.kernel import activity_search, context, env_facts, turn
 from ling.kernel.autonomy import CHOICE_PROMPT
 from ling.kernel.independent_activity import STEP
 from ling.ports.model import ModelChunk
 from ling.settings.refresh import current_revision
 from ling.settings.user_preferences import save_user_timezone
+from tests.integration import test_phone_schedule_fallback as schedule
 from tests.integration.test_audience_snapshot import _window
 from tests.integration.test_w0_web import _send
 from tests.regression.chat_fixture import ScriptedProvider, install_provider
@@ -113,13 +114,60 @@ async def _verify_postcards(source, *, merged):
             assert _facts(summary.text) == list(POSTCARDS.values())
 
 
-async def replay(env, monkeypatch, *, days, persona, live=None):
+async def _offer_break(actor, now):
+    await schedule._seed_ready_segment(
+        kind="leisure", title="刚从老街回来，窗外下着雨，留一段时间独处"
+    )
+    async with session_scope() as db:
+        await worker._advance_timeline_boundaries(db, actor_id=actor, now=now)
+        slot = (
+            await db.scalars(
+                select(ActivityRow).where(ActivityRow.schedule_segment_id.is_not(None))
+            )
+        ).one()
+        assert schedule_outcome(slot) == "pending"
+    await worker.handle_activity_intent_consider({"source_activity_id": slot.id})
+    await worker.handle_intent_tick({})
+    return slot.id
+
+
+async def _observe_break(env, slot_id, now, report):
+    actor = env.settings.actor_id
+    async with session_scope() as db:
+        await worker._advance_timeline_boundaries(db, actor_id=actor, now=now)
+        slot = await db.get_one(ActivityRow, slot_id)
+        report["schedule"] = {"choice": schedule_choice(slot), "outcome": schedule_outcome(slot)}
+        item = (
+            await db.scalars(select(ActivityRow).where(ActivityRow.intent_id.is_not(None)))
+        ).one_or_none()
+        report["activity"] = item.state if item else None
+        if item:
+            report["outcome"] = item.checkpoint.get("outcome")
+            if item.state == "completed":
+                assert item.completion_evidence
+        report["body"] = [
+            {"kind": row.proposal.get("kind"), "outcome": row.result.get("outcome")}
+            for row in await db.scalars(
+                select(BodyEpisode).where(BodyEpisode.activity_id == slot_id)
+            )
+        ]
+    report["works"] = [
+        local_workshop.read_work(env.settings.data_dir, actor, name)["text"]
+        for name in local_workshop.inventory(env.settings.data_dir, actor)
+    ]
+
+
+async def replay(env, monkeypatch, *, days, persona, live=None, live_solitude=False):
     assert env.settings.test_mode and env.settings.db_search_path.startswith("t_")
     assert days in (30, 180, 365)
+    assert live or not live_solitude
     actor = env.settings.actor_id
     role = PERSONAS[persona]
     now = START.astimezone(UTC)
     set_clock(monkeypatch, lambda: now)
+    monkeypatch.setattr(schedule, "_today", lambda: now)
+    # Only the isolated local workshop and knowledge store are available during the break.
+    monkeypatch.setattr(activity_search, "search_sources", lambda *args: [])
     monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
     monkeypatch.setattr(providers, "build_embedding", lambda *a, **kw: None)
     monkeypatch.setattr(providers, "build_reranker", lambda *a, **kw: None)
@@ -140,7 +188,8 @@ async def replay(env, monkeypatch, *, days, persona, live=None):
     report = {
         "days": days,
         "persona": persona,
-        "mode": "live" if live else "scripted",
+        "mode": "live-solitude" if live_solitude else "live" if live else "scripted",
+        "life_calls": [],
         "nights": {"ok": 0, "skipped": 0},
         "archive_days": [],
         "checks": {},
@@ -171,15 +220,43 @@ async def replay(env, monkeypatch, *, days, persona, live=None):
         elif request.profile == "life.action":
             data = json.loads(raw)
             assert role in raw
-            if data["上一步真实结果"]:
-                assert WORK in raw
-                answer = {"action": "finish"}
-            elif "写成小诗" in data["角色"]:
-                answer = {"action": "save_work", "format": "md", "text": WORK}
+            if live_solitude:
+                assert not _facts(prompt)
+                phase = (
+                    "consider"
+                    if "刚开始的时段" in data
+                    else "body"
+                    if "尝试的动作" in data
+                    else "step"
+                )
+                # A model failure is not a reason to resample the same choice.
+                assert all((c["day"], c["phase"]) != (day, phase) for c in report["life_calls"])
+                trace = {"day": day, "phase": phase}
+                report["life_calls"].append(trace)
+                trace["model"], text = await live(request.messages)
+                # Observe the choice without repairing or replacing any model output.
+                try:
+                    choice = json.loads(text)
+                except json.JSONDecodeError:
+                    choice = None
+                if isinstance(choice, dict):
+                    trace.update(
+                        {k: choice[k] for k in ("action", "goal", "kind", "outcome") if k in choice}
+                    )
+                if phase != "body":
+                    report["actions"].append(trace.get("action"))
             else:
-                answer = {"action": "stop"}
-            report["actions"].append(answer["action"])
-            text = json.dumps(answer, ensure_ascii=False)
+                if "刚开始的时段" in data:
+                    answer = {"action": "act", "goal": "想想要不要把老街的雨写下来"}
+                elif data["上一步真实结果"]:
+                    assert WORK in raw
+                    answer = {"action": "finish"}
+                elif "写成小诗" in data["角色"]:
+                    answer = {"action": "save_work", "format": "md", "text": WORK}
+                else:
+                    answer = {"action": "stop"}
+                report["actions"].append(answer["action"])
+                text = json.dumps(answer, ensure_ascii=False)
         else:
             assert request.profile.startswith("dialogue."), request.profile
             assert role in prompt
@@ -272,28 +349,18 @@ async def replay(env, monkeypatch, *, days, persona, live=None):
             cancel = await env.client.post(f"/v1/commitments/{items['带画笔'].id}/cancel", json={})
             assert cancel.status_code == 200, cancel.text
         elif day == 7:
-            async with session_scope() as db:
-                await IntentService(db, actor_id=actor).propose(
-                    kind="act",
-                    goal="想想要不要把老街的雨写下来",
-                    source_kind="event",
-                    source_ref="walk-in-the-rain",
-                    visibility="actor_private",
-                )
-            await worker.handle_intent_tick({})
+            slot_id = await _offer_break(actor, now)
             await worker.drain_outbox(only_topic=STEP, limit=1)
         elif day == 8:
             await worker.drain_outbox(only_topic=STEP, limit=1)
-            async with session_scope() as db:
-                item = (
-                    await db.scalars(select(ActivityRow).where(ActivityRow.intent_id.is_not(None)))
-                ).one()
-                report["activity"] = item.state
-                assert item.state == ("completed" if persona == "writer" else "cancelled")
-            files = local_workshop.inventory(env.settings.data_dir, actor)
-            assert [
-                local_workshop.read_work(env.settings.data_dir, actor, f)["text"] for f in files
-            ] == ([WORK] if persona == "writer" else [])
+            await _observe_break(env, slot_id, now, report)
+            if live_solitude:
+                assert report["life_calls"] and all(c.get("model") for c in report["life_calls"])
+                assert report["life_calls"][0]["phase"] == "consider"
+            else:
+                assert report["schedule"] == {"choice": "act", "outcome": "delegated"}
+                assert report["activity"] == ("completed" if persona == "writer" else "cancelled")
+                assert report["works"] == ([WORK] if persona == "writer" else [])
         elif day in POSTCARDS:
             await _postcard(env.subject_id, source, day)
         elif day == days - 2:
