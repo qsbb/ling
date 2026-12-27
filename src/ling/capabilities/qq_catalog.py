@@ -11,7 +11,7 @@ from functools import lru_cache
 from importlib.resources import files
 from typing import Any
 
-from ling.capabilities import qq_qzone, qq_snowluma
+from ling.capabilities import qq_contacts, qq_qzone, qq_snowluma
 from ling.capabilities.qq_params import (
     ALIASES,
     GLOBAL,
@@ -193,7 +193,26 @@ def onebot_rows() -> list[dict[str, Any]]:
             else "bound_window_and_object",
             test_id="onebot:" + action,
         )
-        if action in qq_snowluma.ACTIONS:
+        if action == "set_doubt_friends_add_request":
+            # NapCat ignores approve=false. Only the reviewed SL variant can
+            # consume an SL-specific, one-use request from its own inbox.
+            sl_id = qq_contacts.REVIEW_DOUBT
+            signatures = {qq_snowluma.VERSION: "snowluma-2.4.2:" + action}
+            rows.append(
+                {
+                    **row,
+                    "versions": [qq_snowluma.VERSION],
+                    "model_callable": True,
+                    "route": "snowluma_variant",
+                    "grant_key": sl_id,
+                    "tool_id": sl_id,
+                    "capability_id": semantic_id(sl_id),
+                    "input_signatures": signatures,
+                    "output_signatures": signatures,
+                    "evidence": "仅处理原平台仍在等待的同一申请",
+                }
+            )
+        elif action in qq_snowluma.ACTIONS:
             row["versions"].append(qq_snowluma.VERSION)
             row["input_signatures"][qq_snowluma.VERSION] = "snowluma-2.4.2:" + action
             row["output_signatures"][qq_snowluma.VERSION] = "snowluma-2.4.2:" + action
@@ -201,6 +220,7 @@ def onebot_rows() -> list[dict[str, Any]]:
     by_action = {r["action"]: r for r in rows}
     # An invitation and a membership review require separate roles and event types.
     for name, label, action in [
+        (qq_contacts.LIKERS, "互动.查看给本账号点资料赞的人，可单独授权回赞", "get_profile_like"),
         ("qq_membership_review_applicant", "群请求.审核入群申请", "set_group_add_request"),
         (
             "qq_messages_send_attachment",

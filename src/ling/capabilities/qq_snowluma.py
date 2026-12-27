@@ -12,7 +12,7 @@ import json
 from copy import deepcopy
 from typing import Any, TypeGuard
 
-from ling.capabilities import qq_expressions
+from ling.capabilities import qq_contacts, qq_expressions
 from ling.capabilities import qq_snowluma_groups as groups
 from ling.capabilities.qq_observation import MID, NUM, cdn_url
 from ling.capabilities.qq_params import native_schema, valid
@@ -80,6 +80,7 @@ _NODE = _segment("node", {"id": "string", "nickname?": '=""', "content?": "=[]"}
 # particular, SL defaults a missing group card/name to an empty string.
 _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
     **groups.CONTRACTS,
+    **qq_contacts.CONTRACTS,
     "fetch_sys_faces": ({}, "expression"),
     "search_sys_faces": ({"query": "string"}, "expression"),
     "fetch_face_entity": ({"face_id": "integer"}, "expression"),
@@ -171,6 +172,7 @@ _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
 # Actions absent from the NapCat lock need their own product and evidence labels.
 EXCLUSIVE = {
     **groups.EXCLUSIVE,
+    **qq_contacts.EXCLUSIVE,
     "fetch_sys_faces": ("R", "表情.按分组浏览系统表情", "使用 emoji_ref 发原生表情"),
     "search_sys_faces": (
         "R",
@@ -229,6 +231,13 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
                     raise ScopeError("invalid_group_targets")
             else:
                 wire[key] = _number(p[key], message=key == "message_id")
+    if action == "set_friends_category":
+        wire["uin"] = _number(p["uin"])
+    if action == "set_diy_online_status":
+        code = p["face_id"]
+        if not code.isascii() or not code.isdigit() or len(code) > 6:
+            raise ScopeError("invalid_status_face")
+        wire["face_id"] = int(code)
     if action in groups.CONTRACTS:
         groups.prepare(action, p, wire)
     if action == "send_custom_face":
@@ -301,6 +310,8 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
     if action not in _CONTRACTS:
         return False
     shape = _CONTRACTS[action][1]
+    if action in qq_contacts.CONTRACTS and action in qq_contacts.READS:
+        return qq_contacts.valid_result(shape, p, data)
     if action in groups.READS:
         return groups.valid_result(shape, p, data)
     if shape == "expression":

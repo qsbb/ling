@@ -80,10 +80,12 @@ async def parameters(
     types: dict[str, Any],
     op_id: str,
 ) -> tuple[dict[str, Any], str, str | None]:
-    from ling.capabilities import qq_expressions
+    from ling.capabilities import qq_contacts, qq_expressions
     from ling.capabilities import qq_snowluma_groups as groups
     from ling.capabilities.qq_params import GROUP_ADMIN
 
+    if action == "set_friends_category":
+        return await qq_contacts.move_friend(db, c, s, args), s.target, None
     if types.get("snowluma") and action in groups.MARK:
         msg, mid = await witnessed(db, s, args["message_ref"])
         return {"message_id": mid, groups.MARK[action]: s.target}, s.target, msg.id
@@ -105,6 +107,25 @@ async def parameters(
             # This native method ignores approve in all locked implementations.
             # Never turn an explicit rejection into a different platform effect.
             raise ScopeError("native_handler_ignores_approve")
+        if kind == "sl_doubt":
+            from connectors.onebot.business import invoke
+
+            if not types.get("snowluma"):
+                raise ScopeError("wrong_request_type")
+            # The server uses a per-user uid, not a unique request id.
+            # Reject a replacement request even when its applicant is the same.
+            inbox = await invoke(c, "get_doubt_friends_add_request", {"count": 100})
+            pending = (
+                [x for x in inbox if isinstance(x, dict) and x.get("uid") == item["flag"]]
+                if isinstance(inbox, list)
+                else []
+            )
+            if (
+                len(pending) != 1
+                or str(pending[0].get("user_id")) != item["applicant"]
+                or pending[0].get("reqTime") != item["time"]
+            ):
+                raise ScopeError("request_no_longer_current")
         if kind == "add":
             await require_role(c, str(item["group"]), s.receiver)
         # Claim only after all checks. Caller commits this transaction before the external action.
@@ -112,6 +133,8 @@ async def parameters(
             db, s, box, args["request_ref"], {"req_" + kind}, account_request=True, claim=op_id
         )
         p = {"flag": item["flag"], "approve": args["approve"]}
+        if types.get("snowluma") and action == "set_group_add_request":
+            p["sub_type"] = kind
         k = "remark" if kind == "friend" else "reason"
         if k in args:
             p[k] = args[k]
@@ -276,6 +299,8 @@ async def parameters(
                 people = []
                 for ref in seq:
                     allowed = {"person"}
+                    if action == "send_like" and not s.group and not gp:
+                        allowed.add("profile_liker")
                     if s.group or gp:
                         allowed.add("member")
                     if action in {"get_stranger_info", "nc_get_user_status"}:

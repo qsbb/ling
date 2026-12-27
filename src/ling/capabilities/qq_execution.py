@@ -6,7 +6,13 @@ from typing import Any
 
 from connectors.onebot.business import invoke
 
-from ling.capabilities import qq_expressions, qq_qzone, qq_qzone_observation, qq_snowluma
+from ling.capabilities import (
+    qq_contacts,
+    qq_expressions,
+    qq_qzone,
+    qq_qzone_observation,
+    qq_snowluma,
+)
 from ling.capabilities import qq_snowluma_groups as sl_groups
 from ling.capabilities.qq_catalog import (
     field_types,
@@ -82,6 +88,24 @@ async def verify_effect(
     c: Any, s: BoundScope, action: str, p: dict[str, Any], target: str, *, sl: bool
 ) -> bool:
     """Use independent object/target-bound readback when the platform exposes it."""
+    if sl and action == "set_friends_category":
+        categories = await invoke(c, "get_friends_with_category", {})
+        if not qq_snowluma.validate_result("get_friends_with_category", {}, categories):
+            return False
+        found = [
+            x.get("categoryId")
+            for x in categories
+            for friend in x["buddyList"]
+            if str(friend["user_id"]) == p["uin"]
+        ]
+        return (
+            len(found) == 1
+            and type(found[0]) is int
+            and found[0] == p["categoryId"]
+            and await c.verified_recovery_receiver(refresh=True) == s.receiver
+        )
+    if sl and action == "delete_friend" and p.get("block"):
+        return False  # disappearance from the friends list cannot prove a block
     if sl and action in sl_groups.CONTRACTS:
         if await c.verified_recovery_receiver(refresh=True) != s.receiver:
             return False
@@ -467,7 +491,11 @@ async def execute_onebot(
                 }
         async with session_scope() as db:
             observed: Any
-            if sl and action in sl_groups.READS:
+            if capability == qq_contacts.LIKERS:
+                observed = await qq_contacts.likers(db, s, keybox(connector), data)
+            elif sl and action in qq_contacts.READS:
+                observed = await qq_contacts.observe(db, s, keybox(connector), action, data)
+            elif sl and action in sl_groups.READS:
                 observed = await sl_groups.observed_group(s, db, action, data)
             elif sl and action in qq_expressions.READS:
                 observed = await qq_expressions.observe(

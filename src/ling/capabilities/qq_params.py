@@ -34,6 +34,7 @@ REQUESTS = {
     "qq_membership_review_applicant": ("set_group_add_request", "add"),
     "qq_contacts_respond_request": ("set_friend_add_request", "friend"),
     "qq_set_doubt_friends_add_request": ("set_doubt_friends_add_request", "doubt"),
+    "qq_contacts_review_doubt": ("set_doubt_friends_add_request", "sl_doubt"),
 }
 READ_ADMIN = {"get_group_shut_list", "get_group_admin_settings", "get_group_admin_permissions"}
 GROUP_ADMIN = READ_ADMIN | {
@@ -69,6 +70,8 @@ GLOBAL = {
     "get_friend_list",
     "get_recent_contact",
     "get_friends_with_category",
+    "set_friends_category",
+    "_get_friend_dress",
     "get_group_list",
     "get_group_tags",
     "add_group_tag",
@@ -387,7 +390,7 @@ def field_plan(
 
 
 def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, Any]:
-    from ling.capabilities import qq_expressions
+    from ling.capabilities import qq_contacts, qq_expressions
     from ling.capabilities.qq_qzone import ACTIONS, plan
 
     if types.get("snowluma") and action in qq_expressions.READS | qq_expressions.FAVORITES:
@@ -400,8 +403,19 @@ def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, A
             {"group_number": NUMBER, "verification_answer": {**TEXT, "maxLength": 160}},
             ("group_number",),
         )
+    if tool_id == qq_contacts.LIKERS:
+        return obj(
+            {
+                "start": bound("start", "integer"),
+                "count": {"type": "integer", "minimum": 1, "maximum": 20},
+            }
+        )
+    if action == "set_friends_category":
+        return obj({"person_ref": REF, "category_ref": REF}, ("person_ref", "category_ref"))
     if tool_id in REQUESTS:
         props = {"request_ref": REF, "approve": {"type": "boolean"}}
+        if types.get("snowluma") and action != "set_group_add_request":
+            return obj(props, ("request_ref", "approve"))
         props["remark" if tool_id == "qq_contacts_respond_request" else "reason"] = {
             **TEXT,
             "maxLength": 128,

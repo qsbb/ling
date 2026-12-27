@@ -242,6 +242,10 @@ async def describe_review_refs(
                         + "，发起人："
                         + str(value["applicant"])
                     )
+                elif row.kind == "sl_category":
+                    result[label] = "好友分组 · " + (value["label"] or str(value["id"]))
+                elif row.kind == "profile_liker":
+                    result[label] = "资料赞来源 QQ 号 " + str(value)
                 elif row.kind == "sl_favorite":
                     result[label] = "本人收藏表情 · " + (value["label"] or "无备注")
                 elif row.kind == "sl_zone_card":

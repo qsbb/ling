@@ -29,7 +29,9 @@ def window(group=False):
 @pytest.mark.parametrize(("version", "count"), zip(VERSIONS, (172, 178, 180, 206), strict=True))
 def test_installation_vs_wire(version, count):
     actions = lock()["actions"]
-    raw = [r for r in onebot_rows() if r["action"] in actions and r["route"] != "napcat_variant"]
+    raw = [
+        r for r in onebot_rows() if r["action"] in actions and not r["route"].endswith("_variant")
+    ]
     assert len(raw) == len({r["action"] for r in raw}) == len(actions) == 206
     assert sum(version in r["versions"] for r in raw) == count
     specs = capability_specs(
