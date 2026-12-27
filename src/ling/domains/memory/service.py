@@ -620,7 +620,7 @@ class MemoryService:
                    code="" if result.hits else "no_hits", count=len(result.hits))
             return result
 
-    async def _current_facts(
+    async def _slot_facts(
         self,
         slot: str,
         *,
@@ -629,8 +629,9 @@ class MemoryService:
         now: datetime,
         audience: MemoryAudience | None,
         source_filter: Callable[[MemoryRow | MemoryEpisode], bool] | None,
+        past: bool,
     ) -> list[MemoryRow]:
-        """Find one current, sourced fact without the recency or lexical cutoffs."""
+        """Find sourced facts without letting current and closed intervals compete."""
         if audience is not None and not audience.allows_long_term_memory():
             return []
         scoped = select(MemoryRow).where(
@@ -644,6 +645,11 @@ class MemoryService:
                 MemoryRow.source_message_id.is_(None), MemoryRow.source_window_id == audience.window_id,
             ))
 
+        if past and audience is not None:
+            # A cross-device grant for current facts does not expose old messages.
+            scoped = scoped.where(or_(
+                MemoryRow.source_window_id.is_(None), MemoryRow.source_window_id == audience.window_id,
+            ))
         # Older corrections did not copy the slot. Follow reciprocal correction
         # links within the same subject and audience, including multiple edits.
         links = scoped.with_only_columns(MemoryRow.id, MemoryRow.subject_id, MemoryRow.superseded_by)
@@ -664,10 +670,13 @@ class MemoryService:
                 MemoryRow.source_event_ids[0].as_string().is_not(None),
                 active_source(MemoryRow),
                 or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
-                or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
+                MemoryRow.valid_until <= now if past else or_(
+                    MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now,
+                ),
                 self._retained_memory(now),
             ).order_by(
                 MemoryRow.origin == Origin.model_inference.value,
+                *([MemoryRow.valid_until.desc()] if past else []),
                 func.coalesce(MemoryRow.valid_from, MemoryRow.created_at).desc(),
                 MemoryRow.created_at.desc(),
                 MemoryRow.id.asc(),
@@ -678,6 +687,8 @@ class MemoryService:
             if recall_engine.visible_to_audience(row, audience)
             and (source_filter is None or source_filter(row))
         ]
+        if past or slot in {"has_pet", "ongoing_project"}:
+            return eligible
         if not eligible or not eligible[0].source_message_id:
             return eligible[:1]
         distinct = {

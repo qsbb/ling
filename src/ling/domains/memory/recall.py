@@ -20,6 +20,8 @@ from ling.domains.memory.recall_query import (
     has_progress_topic,
     is_progress_update,
     needs_recent_topic,
+    other_person_anchor,
+    question_body,
 )
 from ling.domains.memory_sources import ACTOR_IMPRESSION_SLOT
 from ling.infra.models import MemoryEntityRow, MemoryEpisode, MemoryRow, User, Window
@@ -141,7 +143,10 @@ _QUESTION_CUE = re.compile(r"[?？]|哪|什么|怎样|怎么|如何|几号|几�
 
 def _topic_tokens(text: str) -> set[str]:
     """Keep topic terms when conversational scaffolding would be the only match."""
-    return {token for token in _query_like_tokens(_RECALL_FILLER.sub(" ", text)) if len(token) >= 2}
+    return {
+        token for token in _query_like_tokens(_RECALL_FILLER.sub(" ", text))
+        if len(token) >= 2 and token not in {"的那", "的这", "说的"}
+    }
 
 
 def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
@@ -888,31 +893,48 @@ async def recall(
 
     allowed = {v.value for v in visibility_allow}
     if fact_slot is not None:
-        current = await service._current_facts(
+        facts = await service._slot_facts(
             fact_slot, subjects=subjects, allowed=allowed, now=now,
-            audience=audience, source_filter=source_filter,
+            audience=audience, source_filter=source_filter, past=include_history,
         )
-        result.strategy = "fact_conflict" if len(current) > 1 else "current_fact"
-        if len(current) == 1:
-            result.hits = [_assertion_hit(current[0], 1.0 / (RRF_K + 1))]
+        if include_history or fact_slot in {"has_pet", "ongoing_project"}:
+            # Multiple simultaneous projects or pets do not constitute a conflict.
+            result.strategy = "past_fact" if include_history else "current_fact"
+            result.hits = [_assertion_hit(row, 1.0 / (RRF_K + i)) for i, row in enumerate(facts[:limit], 1)]
+        else:
+            result.strategy = "fact_conflict" if len(facts) > 1 else "current_fact"
+            if len(facts) == 1:
+                result.hits = [_assertion_hit(facts[0], 1.0 / (RRF_K + 1))]
         return await service._finish_recall(result, query, trace_window_id) if record_log else result
 
     explicit = bool(_EXPLICIT_RECALL.search(query)) or wants_history(query) or needs_recent_topic(query.rsplit("\n", 1)[-1])
-    topics = _query_topics(query, explicit=explicit)
+    # Keep the actual turn intact for embeddings, traces, and source lookup.
+    lexical = question_body(query) if query.rstrip().endswith(("?", "？")) else query
+    topics = _query_topics(lexical, explicit=explicit)
+    other = other_person_anchor(query) if audience else None
     try:
         entities = await EntityService(session).resolve(subject_id=subject_id, text=query)
-        entity_ids = [entity.id for entity in entities]
     except Exception:  # The optional entity resolver may be unavailable.
-        entity_ids = []
+        entities = []
+    entity_ids = [entity.id for entity in entities]
     rows = await _assertion_candidates(
         service, subjects, now, allowed, audience, include_history, set().union(*topics),
         entity_ids, diag.assertion_paths,
     )
+    # A person can be mentioned under a different, previously linked alias.
+    person_ids = [
+        e.id for e in entities if e.kind == "person" and other
+        and other in (e.name, *(e.aliases or []))
+    ]
+    associated = await _linked_ids(session, person_ids, "memory", rows)
     use_gists = service.policy.gist_mode == "active"
     records_on_request = service.policy.records_on_request
     candidates = []
     for row in rows:
         if records_on_request and row.kind == "episode":
+            continue
+        # Overlap on a field like "birthday" alone cannot identify a person.
+        if other and row.kind == "assertion" and other not in row.text and row.id not in associated:
             continue
         if row.visibility not in allowed or service._retention_expired(row, now):
             continue

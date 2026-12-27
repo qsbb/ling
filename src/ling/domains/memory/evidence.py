@@ -153,6 +153,8 @@ def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
                 ref = refs.get(getattr(hit, "memory_id", ""))
                 marker = f"[{ref}] " if ref else ""
                 excerpt = evidence_excerpt(key, hit.text)
+                if hit.kind == "assertion" and hit.origin == Origin.user_statement and excerpt.startswith("我"):
+                    marker += "用户提供的记录（第一人称指用户）："
                 text = excerpt.replace("\n", "\n  ")
                 lines.append(f"- {marker}{text}")
             blocks.append(f"{label}：\n" + "\n".join(lines))
