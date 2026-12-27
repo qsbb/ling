@@ -2,7 +2,7 @@
  * 直播导航与工作台的端到端验收（真 API + 真 PostgreSQL + 真 Chromium）。
  *
  * 这一份只回答一个问题：**新实例、未配置、状态接口失效、计划中、直播中、
- * 结束后、普通用户**这七种状态下，「有权限的用户能不能从左栏找到直播工作台」。
+ * 结束后、普通用户**这七种状态下，「有权限的用户能不能从应用中心找到直播工作台」。
  *
  * 为什么不能只靠 web 单测：单测里的 `navigation_visible` 是手写的夹具，
  * 而这里要的是**后端真算出来的那个值**（`planned || active || recent`）——
@@ -43,7 +43,7 @@ let DB_NAME = null;
 const PYTHON = path.join(REPO_ROOT, '.venv', 'bin', 'python');
 const USERNAME = 'live_nav_e2e';
 const PASSWORD = 'live-nav-e2e-password';
-/** 普通用户（非 owner）：验证「左栏不给他直播、直开 /live 有可见说明」。 */
+/** 普通用户（非 owner）：验证「应用里不给他直播、直开 /live 有可见说明」。 */
 const MEMBER_NAME = 'live_nav_member';
 const MEMBER_PASSWORD = 'live-nav-member-password';
 const FORBIDDEN_PORTS = new Set([8080, 55432]);
@@ -361,17 +361,22 @@ async function gotoPage(page, href) {
   await page.waitForTimeout(250);
 }
 
-/** 左栏里的直播项（桌面）。 */
+/** 左栏里的应用入口及其直播状态。 */
+async function openLive(page) {
+  await railItem(page, 'nav-apps').click();
+  await page.locator('.dorm-drawer [data-app="live"]').click();
+}
+
 async function liveNavState(page) {
   return page.evaluate(() => {
     const scope = document.querySelector('.sidenav [aria-label="主导航"]');
     if (!scope) return { present: false, reason: '没有主导航 landmark' };
-    const items = [...scope.querySelectorAll('[data-testid="nav-live"]')];
+    const items = [...scope.querySelectorAll('[data-testid="nav-apps"]')];
     const list = scope.querySelector('[data-nav-group="reach"]');
     return {
       present: items.length > 0,
       count: items.length,
-      label: items[0] ? (items[0].textContent || '').trim() : null,
+      label: items[0]?.querySelector('.sidenav__label')?.textContent,
       inReachGroup: !!list?.contains(items[0]),
       groupFirst: list ? list.getAttribute('data-group-first') : null,
       hasDot: items[0] ? !!items[0].querySelector('.live-nav-dot') : false,
@@ -455,18 +460,18 @@ async function main(browser) {
   await loginUi(page);
   await shot(page, 'desktop-01-new-instance-dashboard');
   const freshNav = await liveNavState(page);
-  assert(freshNav.present, `未配置时左栏应有「直播」，实际 ${JSON.stringify(freshNav)}`);
-  assert(freshNav.count === 1, `左栏「直播」应恰好一个，实际 ${freshNav.count}`);
-  assert(freshNav.label === '直播', `左栏「直播」文字不对：${freshNav.label}`);
-  assert(freshNav.inReachGroup, '「直播」应在直播与桌面组里（data-nav-group="reach"）');
-  ok('桌面：未配置也有常驻「直播」，且在直播与桌面组里', JSON.stringify(freshNav));
+  assert(freshNav.present, `未配置时左栏应有「应用」，实际 ${JSON.stringify(freshNav)}`);
+  assert(freshNav.count === 1, `左栏「应用」应恰好一个，实际 ${freshNav.count}`);
+  assert(freshNav.label === '应用', `左栏「应用」文字不对：${freshNav.label}`);
+  assert(freshNav.inReachGroup, '「应用」应在应用组里（data-nav-group="reach"）');
+  ok('桌面：未配置也有常驻「应用」，且在应用组里', JSON.stringify(freshNav));
 
   // 点进去 → /live 工作台 + 空态三步 + 引导按钮
-  await railItem(page, 'nav-live').click();
+  await openLive(page);
   assert(await waitPath(page, '/live'), `点直播后应到 /live，实际 ${await pathOf(page)}`);
   await page.waitForSelector('[data-testid="live-page"]', { timeout: 20_000 });
   const current = await currentNav(page);
-  assert(current.count === 1 && current.testid === 'nav-live', `直播页高亮不对：${JSON.stringify(current)}`);
+  assert(current.count === 1 && current.testid === 'nav-apps', `直播页高亮不对：${JSON.stringify(current)}`);
   // 工作台的直播间列表是异步拉的（进入页面后 4s 一轮），空态要等第一轮回来。
   await waitUntil(
     async () => (await page.locator('[data-testid="live-empty"]').count()) > 0,
@@ -523,8 +528,8 @@ async function main(browser) {
   );
   await loginUi(brokenPage);
   const brokenNav = await liveNavState(brokenPage);
-  assert(brokenNav.present, `状态接口 500 时左栏仍应有「直播」，实际 ${JSON.stringify(brokenNav)}`);
-  await railItem(brokenPage, 'nav-live').click();
+  assert(brokenNav.present, `状态接口 500 时左栏仍应有「应用」，实际 ${JSON.stringify(brokenNav)}`);
+  await openLive(brokenPage);
   await brokenPage.waitForSelector('[data-testid="live-page"]', { timeout: 20_000 });
   const alerted = await waitUntil(
     async () => (await brokenPage.locator('[role="alert"]').count()) > 0,
@@ -549,8 +554,8 @@ async function main(browser) {
   await page.waitForSelector('main.app-main', { timeout: 25_000 });
   await page.waitForTimeout(400);
   const plannedNav = await liveNavState(page);
-  assert(plannedNav.present, `计划中左栏应有「直播」，实际 ${JSON.stringify(plannedNav)}`);
-  await railItem(page, 'nav-live').click();
+  assert(plannedNav.present, `计划中左栏应有「应用」，实际 ${JSON.stringify(plannedNav)}`);
+  await openLive(page);
   assert(await waitPath(page, '/live'), '计划中点直播应到 /live');
   await page.waitForSelector('[data-testid="live-plan"]', { timeout: 25_000 });
   await shot(page, 'desktop-06-live-planned');
@@ -569,9 +574,9 @@ async function main(browser) {
   await page.waitForSelector('main.app-main', { timeout: 25_000 });
   await page.waitForTimeout(400);
   const liveNav = await liveNavState(page);
-  assert(liveNav.present, `直播中左栏应有「直播」，实际 ${JSON.stringify(liveNav)}`);
-  await railItem(page, 'nav-live').locator('.live-nav-dot').waitFor({ state: 'visible' });
-  await railItem(page, 'nav-live').click();
+  assert(liveNav.present, `直播中左栏应有「应用」，实际 ${JSON.stringify(liveNav)}`);
+  await railItem(page, 'nav-apps').locator('.live-nav-dot').waitFor({ state: 'visible' });
+  await openLive(page);
   assert(await waitPath(page, '/live'), '直播中点直播应到 /live');
   await page.waitForSelector('[data-testid="live-run-status"]', { timeout: 25_000 });
   await shot(page, 'desktop-07-live-running');
@@ -621,8 +626,8 @@ async function main(browser) {
   await page.waitForSelector('main.app-main', { timeout: 25_000 });
   await page.waitForTimeout(400);
   const endedNav = await liveNavState(page);
-  assert(endedNav.present, `结束后左栏仍应有「直播」，实际 ${JSON.stringify(endedNav)}`);
-  await railItem(page, 'nav-live').click();
+  assert(endedNav.present, `结束后左栏仍应有「应用」，实际 ${JSON.stringify(endedNav)}`);
+  await openLive(page);
   assert(await waitPath(page, '/live'), '结束后点直播应到 /live');
   await page.waitForSelector('[data-testid="live-page"]', { timeout: 25_000 });
   await shot(page, 'desktop-08-live-ended');
@@ -635,43 +640,45 @@ async function main(browser) {
   await shot(mPage, 'mobile-01-dashboard');
   await mPage.locator('[data-testid="nav-open"]').click();
   await mPage.waitForSelector('[data-testid="nav-drawer"]', { timeout: 20_000 });
-  const drawerLive = await mPage.evaluate(() => {
+  const drawerApps = await mPage.evaluate(() => {
     const drawer = document.querySelector('[data-testid="nav-drawer"]');
     if (!drawer) return null;
-    const item = drawer.querySelector('[data-testid="nav-live"]');
+    const item = drawer.querySelector('[data-testid="nav-apps"]');
     const group = drawer.querySelector('[data-nav-group="reach"]');
     return {
       present: !!item,
-      label: item ? (item.textContent || '').trim() : null,
+      label: item?.querySelector('.sidenav__label')?.textContent,
       inReachGroup: !!group?.contains(item),
       rect: item ? item.getBoundingClientRect().toJSON() : null,
     };
   });
-  assert(drawerLive?.present, `窄屏抽屉里应有「直播」，实际 ${JSON.stringify(drawerLive)}`);
-  assert(drawerLive.label === '直播', `抽屉里「直播」文字不对：${drawerLive.label}`);
-  assert(drawerLive.inReachGroup, '抽屉里「直播」应在直播与桌面组里（与桌面同一份数据）');
+  assert(drawerApps?.present, `窄屏抽屉里应有「应用」，实际 ${JSON.stringify(drawerApps)}`);
+  assert(drawerApps.label === '应用', `抽屉里「应用」文字不对：${drawerApps.label}`);
+  assert(drawerApps.inReachGroup, '抽屉里「应用」应在应用组里（与桌面同一份数据）');
   assert(
-    drawerLive.rect && drawerLive.rect.height >= 44 - 0.5,
-    `抽屉里「直播」触控目标应 ≥44，实际 ${drawerLive.rect?.height}`,
+    drawerApps.rect && drawerApps.rect.height >= 44 - 0.5,
+    `抽屉里「应用」触控目标应 ≥44，实际 ${drawerApps.rect?.height}`,
   );
   await shot(mPage, 'mobile-02-drawer-live');
-  await drawerItem(mPage, 'nav-live').click();
-  assert(await waitPath(mPage, '/live'), `抽屉点直播应到 /live，实际 ${await pathOf(mPage)}`);
-  await mPage.waitForSelector('[data-testid="live-page"]', { timeout: 25_000 });
+  await drawerItem(mPage, 'nav-apps').click();
+  assert(await waitPath(mPage, '/dashboard?view=apps'), '抽屉点应用应到应用中心');
   const closed = await waitUntil(
     async () => (await mPage.locator('[data-testid="nav-drawer"]').count()) === 0,
-    '点直播后抽屉自动关闭',
+    '点应用后抽屉自动关闭',
     8_000,
     150,
   ).catch(() => false);
-  assert(closed, '点直播后抽屉应自动关闭');
+  assert(closed, '点应用后抽屉应自动关闭');
+  await mPage.locator('.dorm-drawer [data-app="live"]').tap();
+  assert(await waitPath(mPage, '/live'), `点直播应到 /live，实际 ${await pathOf(mPage)}`);
+  await mPage.waitForSelector('[data-testid="live-page"]', { timeout: 25_000 });
   await shot(mPage, 'mobile-03-live');
   const dims = await mPage.evaluate(() => ({
     scrollWidth: document.documentElement.scrollWidth,
     innerWidth: window.innerWidth,
   }));
   assert(dims.scrollWidth <= dims.innerWidth + 1, `窄屏 /live 出现横向滚动：${dims.scrollWidth}/${dims.innerWidth}`);
-  ok('窄屏：抽屉里同组「直播」可达、≥44、点完关闭抽屉、无横向滚动', JSON.stringify(drawerLive.rect));
+  ok('窄屏：抽屉里同组「应用」可达、≥44、点完关闭抽屉、无横向滚动', JSON.stringify(drawerApps.rect));
   await mobile.close();
 
   /* ---------------- 7. 普通用户（非 owner） ---------------- */
@@ -699,8 +706,11 @@ async function main(browser) {
     const memberPage = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
     await loginUi(memberPage, MEMBER_NAME, MEMBER_PASSWORD);
     const memberNav = await liveNavState(memberPage);
-    assert(!memberNav.present, `普通用户左栏不应有「直播」，实际 ${JSON.stringify(memberNav)}`);
-    await shot(memberPage, 'desktop-09-member-dashboard');
+    assert(memberNav.present && !memberNav.hasDot, '普通用户应能进入应用，但不能看到直播状态');
+    await railItem(memberPage, 'nav-apps').click();
+    await memberPage.locator('.dorm-drawer [data-app="qq"]').waitFor({ state: 'visible' });
+    assert(await memberPage.locator('.dorm-drawer [data-app="live"]').count() === 0, '普通用户应用中不应出现直播');
+    await shot(memberPage, 'desktop-09-member-apps');
     await gotoPage(memberPage, '/live');
     const hint = await memberPage.evaluate(() => {
       const el = document.querySelector('.page__hint');
@@ -708,7 +718,7 @@ async function main(browser) {
     });
     assert(hint && hint.includes('所有者'), `普通用户直开 /live 应有可见说明，实际 ${hint}`);
     await shot(memberPage, 'desktop-10-member-live');
-    ok('普通用户：左栏无直播、直开 /live 有可见权限说明', hint);
+    ok('普通用户：应用里无直播、直开 /live 有可见权限说明', hint);
   } else {
     console.log('NOTE  普通用户登录失败，跳过该场景（报告里如实标为未验证）');
   }

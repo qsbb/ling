@@ -12,6 +12,7 @@ interface Page {
 
 const aliases: Partial<Record<NavSectionId, string>> = {
   chat: '平台对话 会话管理',
+  apps: '应用中心 通讯 娱乐 创作 工具与资料',
   logs: '管理 系统 维护 待处理 异常 问题',
   messages: '入站 没回复 回复慢 第二条才回 发送不确定 回执',
   performance: '回复性能 耗时 延迟 阶段 首字 趋势',
@@ -27,7 +28,7 @@ const aliases: Partial<Record<NavSectionId, string>> = {
   extensions: '扩展与接入 消息渠道 连接器 QQ OneBot 群消息恢复 群消息接收',
   access: '出入许可 谁能使用 Ling 黑名单 白名单 群范围 群友互戳 围观互戳',
   model: '模型分配 生成 主备 角色职责 视频',
-  tools: '工具活动 扩展 通用能力 工具调用 搜索 联网 浏览器 浏览网页 必应 Brave B站 B 站 bilibili 选视频 读取字幕',
+  tools: '工具活动 扩展 通用能力 工具调用 搜索 联网 浏览器 浏览网页 必应 Brave 读取字幕',
   dialogue: '对话与主动性 回复规则 连发合并 休息 私聊 有空才回',
   world: '生活节奏 作息',
   persona: '角色设定 人格 身份 性格 说话风格',
@@ -72,6 +73,9 @@ export function searchPages(owner: boolean, admin: boolean, term: string): Page[
     {label: '消息工具', path: '/extensions?tab=message-tools', aliases: '合并转发 主动贴表情 解析 发送权限'},
     {label: 'QQ 授权与回执', path: '/extensions?tab=qq', aliases: 'QQ 能力 窗口授权 撤回 消息回执'},
     {label: 'MCP 服务', path: '/extensions?tab=mcp', aliases: '标准 MCP 服务器'},
+    {label: '哔哩哔哩', path: '/dashboard?view=apps&app=bilibili', aliases: 'B站 B 站 bilibili 视频筛选 选视频'},
+    {label: '直播', path: '/live', aliases: '开播 直播工作台'},
+    {label: '桌面', path: '/desktop', aliases: '电脑操作 桌面待确认'},
     {label: '直播间设置', path: '/extensions?tab=rooms', aliases: '房间 接入 舞台'},
     {label: '电脑配对', path: '/extensions?tab=devices', aliases: '设备 桌面 伴生'},
     {label: 'HTTP 插件', path: '/extensions?tab=plugins', aliases: '扩展 外部插件'},

@@ -9,6 +9,7 @@ import {
 } from '../computerUse';
 import { isoToLocalInput, localInputToIso, sinceText } from '../desktop';
 import { newRequestId } from '../desktop-polling';
+import { refreshDesktopAttention } from '../useDesktopAttention';
 import { ComputerArtifact } from './ComputerArtifact';
 import { ComputerReadings } from './ComputerReadings';
 import { ComputerTaskChange, PreviousAction } from './ComputerTaskChange';
@@ -372,6 +373,7 @@ export function ComputerUsePanel({ status, error, refresh, setup, devicePaused, 
       setIssue(computerError(err));
       return false;
     } finally {
+      refreshDesktopAttention();
       await refresh();
       active.current.delete(id);
       setBusy(last => last === id ? '' : last);

@@ -1,6 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType, type ReactElement } from 'react';
 import { api, setUnauthorizedHandler } from './api';
 import { ChangePasswordView } from './components/ChangePasswordView';
+import { AppStatusContext, type AppStatus } from './dorm/apps';
+import { useDesktopAttention } from './useDesktopAttention';
 import type { DormMemory } from './dorm/Dorm';
 import type { DashboardCache } from './components/DashboardPage';
 import { LoginView } from './components/LoginView';
@@ -89,16 +91,18 @@ export function mainPage(props: MainPageProps): ReactElement {
   switch (route.name) {
     case 'dashboard':
       return (
-        <DashboardPage
-          owner={user.role === 'owner'}
-          roomMemory={props.roomMemory}
-          cache={props.dashboardCache}
-          onOpenNow={() => onGo(routePath({ name: 'world' }))}
-          onOpenChat={goChat}
-          onOpenSettings={goSettings}
-          onOpenRelationships={() => onGo(routePath({ name: 'relationships' }))}
-          onOpenModel={() => onGo(routePath({ name: 'model' }))}
-        />
+        <AppStatusContext.Provider value={props.appStatus ?? {}}>
+          <DashboardPage
+            owner={user.role === 'owner'}
+            roomMemory={props.roomMemory}
+            cache={props.dashboardCache}
+            onOpenNow={() => onGo(routePath({ name: 'world' }))}
+            onOpenChat={goChat}
+            onOpenSettings={goSettings}
+            onOpenRelationships={() => onGo(routePath({ name: 'relationships' }))}
+            onOpenModel={() => onGo(routePath({ name: 'model' }))}
+          />
+        </AppStatusContext.Provider>
       );
     case 'chat':
     case 'agentChat':
@@ -151,7 +155,7 @@ export function mainPage(props: MainPageProps): ReactElement {
     }
     case 'desktop':
       return user.role === 'owner' ? (
-        <DesktopPage siteUrl={props.siteUrl} />
+        <DesktopPage siteUrl={props.siteUrl} pending={props.appStatus?.desktopPending} />
       ) : (
         <DesktopForbiddenPage />
       );
@@ -314,6 +318,7 @@ export interface MainPageProps {
   onGo: (path: string) => void;
   dashboardCache?: DashboardCache;
   roomMemory?: DormMemory;
+  appStatus?: AppStatus;
   live?: ReturnType<typeof useCurrentLive>;
   liveActivity?: string;
   onStopLive?: () => void;
@@ -399,17 +404,7 @@ export function AppShell({
   const livePresentation = running ? liveStatus(running, !live.error) : null;
   const liveActivity = livePresentation?.tone === 'live' ? livePresentation.label
     : live.data?.planned_connector_id && !live.error ? '计划直播' : undefined;
-  /*
-   * 左栏的「直播」入口**只由所有者可访问性决定**，不再看
-   * `navigation_visible`（那是 `planned || active || recent`，见
-   * `api/routes/live.py`）。按状态显隐的真实代价是：新实例、没配过直播的人
-   * 完全看不到这个工作台，也就没有任何入口去完成「第一次配置」——
-   * 而配置正是让 `navigation_visible` 变真的那条路。入口先存在，状态再说话。
-   *
-   * `navigation_visible` 仍然有用，但只作为状态提示的证据之一
-   * （`planned_connector_id` 参与 `liveActivity`），不再决定可见性。
-   */
-  const showLiveEntry = owner;
+  const desktopPending = useDesktopAttention(owner);
   const [confirmLiveStop, setConfirmLiveStop] = useState<string | null>(null);
   const stopId = running?.state !== 'stopping' ? running?.id : undefined;
 
@@ -555,9 +550,10 @@ export function AppShell({
             onArea={onArea}
             expanded={nav.expanded}
             version={version}
-            owner={showLiveEntry}
+            owner={owner}
             admin={user.role === 'admin'}
             liveTone={livePresentation?.tone}
+            desktopPending={desktopPending}
             onToggle={nav.toggle}
             onGo={onGo}
           />
@@ -579,6 +575,7 @@ export function AppShell({
                 onGo,
                 live,
                 liveActivity,
+                appStatus: { desktopPending, liveLabel: livePresentation?.label },
                 siteUrl: siteUrlOf(),
                 onStopLive: () => { if (stopId) setConfirmLiveStop(stopId); },
               })}
@@ -593,9 +590,10 @@ export function AppShell({
           active={active}
           onArea={onArea}
           version={version}
-          owner={showLiveEntry}
+          owner={owner}
           admin={user.role === 'admin'}
           liveTone={livePresentation?.tone}
+          desktopPending={desktopPending}
           accountName={user.display_name || user.username}
           onClose={overlay.close}
           onGo={onGo}

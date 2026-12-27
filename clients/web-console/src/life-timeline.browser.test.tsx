@@ -1577,6 +1577,7 @@ for (const width of [1440, 390]) {
     await page.route('**/v1/desktop**', async route => {
       const req = route.request();
       const url = new URL(req.url());
+      if (url.pathname === '/v1/desktop/computer/attention') return route.fulfill(json(false));
       if (url.pathname === '/v1/desktop') return route.fulfill(json({ paused: false, tasks: [],
         device: { name: '演示电脑', state: 'ready', last_seen_at: NOW, notepad_ready: false } }));
       if (url.pathname === '/v1/desktop/autonomy') return route.fulfill(json({ enabled: false }));

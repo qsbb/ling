@@ -95,6 +95,7 @@ function task(overrides: Record<string, unknown> = {}) {
 interface Scenario {
   path?: string;
   firstFetchFails?: boolean;
+  attention?: () => boolean;
   computer?: (req: Request) => { status: number; body?: string; contentType?: string };
   status?: Record<string, unknown>;
   grant?: Record<string, unknown> | null;
@@ -150,6 +151,9 @@ async function openDesktop(
     if (path === '/v1/version') return route.fulfill(json({ current: '0.0.15' }));
     if (path === '/v1/sessions') return route.fulfill(json({ sessions: [] }));
 
+    if (path === '/v1/desktop/computer/attention' && method === 'GET') {
+      return route.fulfill(json(scenario.attention?.() ?? false));
+    }
     if (scenario.computer && path.startsWith('/v1/desktop/computer')) return route.fulfill(scenario.computer(route.request()));
     if (path === '/v1/desktop' && method === 'GET') {
       polls += 1;
@@ -339,13 +343,15 @@ describe('Windows 桌面任务（真实浏览器）', () => {
 
   it('成员看到的是明确的"只对所有者开放"，不是 404', async (ctx) => {
     if (skip(ctx)) return;
-    const { page } = await openDesktop({ width: 1440, height: 900 }, {}, { ...USER, role: 'member' });
+    const { page, requests } = await openDesktop({ width: 1440, height: 900 }, {}, { ...USER, role: 'member' });
     const forbidden = page.locator('[data-testid="desktop-forbidden"]');
     await forbidden.waitFor({ timeout: TIMEOUT });
     expect(await forbidden.innerText()).toContain('只对所有者开放');
     expect(await page.locator('[data-testid="unknown-route"]').count(), '权限不足不该显示成"地址不存在"').toBe(0);
-    // 成员导航里没有「桌面」入口
-    expect(await page.locator('[data-testid="nav-desktop"]').count()).toBe(0);
+    await page.getByTestId('nav-apps').click();
+    await page.locator('.dorm-drawer [data-app="qq"]').waitFor();
+    expect(await page.locator('.dorm-drawer [data-app="desktop"]').count()).toBe(0);
+    expect(requests).toHaveLength(0);
   }, TIMEOUT);
 
   it('授权 pending 时，任务列表与授权结果分得开（queued ≠ 已写入）', async (ctx) => {
@@ -398,9 +404,14 @@ describe('电脑操作与配对页', () => {
     await page.getByTestId('desktop-pause').click();
     await page.getByTestId('desktop-resume').waitFor();
     await page.getByTestId('desktop-refresh').click();
-    expect(requests.length).toBeGreaterThanOrEqual(2);
+    expect(requests.filter(req => new URL(req.url()).pathname === '/v1/desktop').length).toBeGreaterThanOrEqual(2);
     for (const req of requests) {
       const url = new URL(req.url());
+      if (url.pathname === '/v1/desktop/computer/attention') {
+        expect(req.method()).toBe('GET');
+        expect(url.search).toBe('');
+        continue;
+      }
       expect(['/v1/desktop', '/v1/desktop/control']).toContain(url.pathname);
       expect(url.searchParams.get('device_only')).toBe('true');
     }
@@ -451,6 +462,7 @@ describe('电脑操作与配对页', () => {
       const { page } = await openDesktop({width,height:900}, {
         path:'/desktop?tab=computer',
         status:{device:{name:'演练电脑',state:'ready',last_seen_at:NOW,notepad_ready:false}},
+        attention: () => changes.length === 1,
         computer:req => {
           if (req.method() !== 'GET') {
             changes.push(req.postDataJSON());
@@ -478,6 +490,16 @@ describe('电脑操作与配对页', () => {
       expect(changes[0]).toMatchObject({mode:'operate',purposes:['work'],confirm_input:true});
       expect(await area.getByText('月光渡口').count()).toBe(0);
       expect(await area.getByText('允许这一步').count()).toBe(0);
+      const apps = page.getByTestId('nav-apps');
+      if (width === 390) await page.getByTestId('nav-open').click();
+      await expect.poll(() => apps.getAttribute('aria-description')).toBe('桌面待确认');
+      await apps.click();
+      const desktop = page.locator('.dorm-drawer [data-app="desktop"]');
+      await desktop.getByText('待确认').waitFor();
+      expect(await page.getByText('月光渡口').count()).toBe(0);
+      await desktop.click();
+      await page.waitForURL('**/desktop?tab=computer');
+      await page.getByTestId('desktop-computer').filter({ hasText: '待确认' }).waitFor();
       await press('查看本次委托');
       await area.getByText('标出西岸').waitFor();
       await area.getByText('月光渡口').waitFor();
@@ -485,6 +507,8 @@ describe('电脑操作与配对页', () => {
       await press('允许这一步');
       await expect.poll(() => changes[1]).toMatchObject({kind:'approve',expected_revision:3,decision_id:'q'});
       await area.getByText('月光渡口').waitFor({state:'hidden'});
+      if (width === 390) await page.getByTestId('nav-open').click();
+      await expect.poll(() => apps.getAttribute('aria-description')).toBeNull();
     }, TIMEOUT);
 
     it('按需查看两页的原文与判断，验收后清除，宽度 ' + width, async ctx => {

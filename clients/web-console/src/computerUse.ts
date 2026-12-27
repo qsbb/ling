@@ -138,6 +138,8 @@ function body(method: string, data: object) {
 }
 export const computerTaskPath = (id: string) => '/desktop?tab=computer&run=' + encodeURIComponent(id);
 export const computer = {
+  attention: (signal: AbortSignal) =>
+    request<boolean>(root + '/attention', { signal, cache: 'no-store' }),
   status: (signal?: AbortSignal, focus?: string) =>
     request<ComputerStatus>(focus ? root + '?focus=' + encodeURIComponent(focus) : root, { headers: { Accept }, signal, cache: 'no-store' }),
   readings: (id: string, signal: AbortSignal) =>

@@ -1346,7 +1346,7 @@ describe('日常与系统导航', () => {
       expect(await menu.getByTestId('nav-backup').count()).toBe(0);
       await menu.getByRole('button', { name: '系统维护' }).click();
       expect(await menu.getByTestId('nav-backup').isVisible()).toBe(true);
-      expect(await menu.getByTestId('nav-live').count()).toBe(0);
+      expect(await menu.getByTestId('nav-apps').count()).toBe(0);
       expect(await menu.getByTestId('nav-dialogue').count()).toBe(0);
       expect(await menu.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
       await page.screenshot({ path: `/tmp/ling-dev-nav-system-${width}.png` });
@@ -1358,8 +1358,9 @@ describe('日常与系统导航', () => {
       expect(await dashboard.getAttribute('aria-current')).toBe('page');
       expect(await daily.getAttribute('aria-pressed')).toBe('true');
       expect(await model.count()).toBe(0);
-      expect(await menu.getByTestId('nav-live').isVisible()).toBe(true);
-      expect(await menu.getByTestId('nav-desktop').isVisible()).toBe(true);
+      expect(await menu.getByTestId('nav-apps').isVisible()).toBe(true);
+      expect(await menu.getByTestId('nav-live').count()).toBe(0);
+      expect(await menu.getByTestId('nav-desktop').count()).toBe(0);
       expect(await menu.getByTestId('nav-extensions').count()).toBe(0);
       expect(await menu.getByTestId('nav-dialogue').isVisible()).toBe(true);
       await menu.getByTestId('nav-persona').click();
@@ -1430,6 +1431,7 @@ describe('日常与系统导航', () => {
     expect(await menu.getByTestId('nav-extensions').count()).toBe(0);
     await menu.getByRole('button', { name: '日常', exact: true }).click();
     expect(await menu.getByTestId('nav-dashboard').isVisible()).toBe(true);
+    expect(await menu.getByTestId('nav-apps').isVisible()).toBe(true);
     expect(await menu.getByTestId('nav-live').count()).toBe(0);
     expect(await menu.getByTestId('nav-desktop').count()).toBe(0);
     expect(await menu.getByTestId('nav-logs').count()).toBe(0);

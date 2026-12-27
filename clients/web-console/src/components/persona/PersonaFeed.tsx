@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { personaProfilesApi } from '../../api';
 import { explainError } from '../../errors';
+import '../../tool-activity.css';
 import type { FeedSelection } from '../../personaProfiles';
 
 const STATES: Record<string, string> = {

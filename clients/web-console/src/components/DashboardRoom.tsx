@@ -84,7 +84,7 @@ export function DashboardRoom({ owner, memory, data, now, schedule, recent, chil
 
   const detail = selected && (
     <Suspense fallback={<p role="status">正在打开…</p>}>
-      <Preview key={selected} id={selected} owner={owner} desk={desk} select={select} open={open} dismiss={dismiss} />
+      <Preview key={selected} id={selected} owner={owner} desk={desk} open={open} dismiss={dismiss} />
     </Suspense>
   );
   return (

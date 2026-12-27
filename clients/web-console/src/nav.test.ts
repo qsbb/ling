@@ -50,11 +50,11 @@ const NOOP = () => undefined;
 // 独立于产品注册表。版本徽标在两个分区都可用。
 const EXPECTED_ORDER = [
   'nav-dashboard', 'nav-agent-chat', 'nav-chat', 'nav-memory', 'nav-persona', 'nav-dialogue',
-  'nav-relationships', 'nav-world', 'nav-live', 'nav-desktop', 'nav-version',
+  'nav-relationships', 'nav-world', 'nav-apps', 'nav-version',
 ];
-const EXPECTED_LABELS = ['总览', '和 Ling 聊天', '平台会话', '记忆', '人设', '对话设置', '关系', '世界', '直播', '桌面'];
-const EXPECTED_ORDER_MEMBER = EXPECTED_ORDER.filter((id) => !['nav-dialogue', 'nav-live', 'nav-desktop'].includes(id));
-const EXPECTED_LABELS_MEMBER = EXPECTED_LABELS.filter((label) => !['对话设置', '直播', '桌面'].includes(label));
+const EXPECTED_LABELS = ['总览', '和 Ling 聊天', '平台会话', '记忆', '人设', '对话设置', '关系', '世界', '应用'];
+const EXPECTED_ORDER_MEMBER = EXPECTED_ORDER.filter((id) => id !== 'nav-dialogue');
+const EXPECTED_LABELS_MEMBER = EXPECTED_LABELS.filter((label) => label !== '对话设置');
 
 function renderShell(route: Route): string {
   return renderToStaticMarkup(
@@ -93,84 +93,34 @@ function renderDrawerPanel(owner = true): string {
   return renderToStaticMarkup(h(NavDrawerPanel, { ...DRAWER_PROPS, owner }));
 }
 
-/**
- * 直播入口的可见性。**这条测的是「入口存不存在」，不是「现在在不在播」。**
- *
- * 旧实现按 `navigation_visible`（`planned || active || recent`，见
- * `api/routes/live.py:111`）显隐，结果是新实例、没配过直播的人左栏里什么都没有——
- * 他既看不到工作台，也就没有入口去完成第一次配置。所以这里的三条分别钉住：
- * 1. 所有者**没有场次也没有状态点**时，入口仍在（旧实现下这条红）；
- * 2. 常驻项与 `liveTone` 解耦：有状态点时入口不会变成另一个地址；
- * 3. 普通用户看不到它（权限在 `App.tsx` 的 `/live` 分支上，导航必须同一条线）。
- */
-it('keeps the live entry for the owner even without a show (not gated by navigation_visible)', () => {
-  const active = activeNavId(parseRoute('/live'));
-  expect(active).toBe('live');
-  // 没有场次、没有状态点：正是「新实例 / 未配置」那一档。
-  const surfaces = [
-    renderToStaticMarkup(h(Sidenav, { active: 'dashboard', expanded: true, version: null, owner: true, onToggle: NOOP, onGo: NOOP })),
-    renderToStaticMarkup(h(NavDrawerPanel, { ...DRAWER_PROPS, owner: true })),
-  ];
-  for (const surface of surfaces) {
+it('侧栏和抽屉各保留一个应用入口，未开播和没有待确认操作时不显示提示', () => {
+  for (const surface of [renderSidenav(true), renderDrawerPanel(), renderSidenav(false)]) {
     const nav = navigationRegion(surface);
-    expect(nav).toContain('data-testid="nav-live"');
-    // 入口是**可点击的导航目的地**，不是只能展开的容器：直接跳 `/live`。
-    expect(nav).toMatch(/data-testid="nav-live"[^>]*class="sidenav__item/);
-    expect(labelsIn(nav)).toContain('直播');
-    // 没有状态点时不出现那个装饰元素，避免「有圆点=有场次」被反读成「没圆点=没入口」。
-    expect(nav).not.toContain('live-nav-dot');
+    expect(testidsIn(nav)).toEqual(EXPECTED_ORDER);
+    expect(labelsIn(nav)).toEqual(EXPECTED_LABELS);
+    expect(nav).toMatch(/data-nav-group="reach" data-group-first="true"><li[^>]*><button[^>]*data-testid="nav-apps"/);
+    expect(nav).not.toContain('sidenav__app-status');
   }
 });
 
-it('places live and desktop together after the daily content group', () => {
-  const active = activeNavId(parseRoute('/live'));
+it.each([true, false])('应用入口可以同时显示直播和桌面待确认，owner=%s', owner => {
+  const props = { active: 'apps', owner, liveTone: 'live', desktopPending: true, onGo: NOOP } as const;
   const surfaces = [
-    renderToStaticMarkup(h(Sidenav, {
-      active, expanded: true, version: null, owner: true, liveTone: 'attention', onToggle: NOOP, onGo: NOOP,
-    })),
-    renderToStaticMarkup(h(NavDrawerPanel, { ...DRAWER_PROPS, active, owner: true, liveTone: 'attention' })),
+    renderToStaticMarkup(h(Sidenav, { ...props, expanded: true, version: null, onToggle: NOOP })),
+    renderToStaticMarkup(h(Sidenav, { ...props, expanded: false, version: null, onToggle: NOOP })),
+    renderToStaticMarkup(h(NavDrawerPanel, { ...DRAWER_PROPS, ...props })),
   ];
   for (const surface of surfaces) {
     const nav = navigationRegion(surface);
-    // 按**元素标签**的位置排，不按字符串流：`data-nav-group="reach"` 这个属性
-    // 本身也含有 `nav-live` 字样，直接 `indexOf('nav-live')` 会命中那个属性，
-    // 于是位置比较变成「组容器 vs 生活项」，看起来像顺序错了。
-    const at = (testid: string) => nav.indexOf(`data-testid="${testid}"`);
-    // 内容链整体在直播组之前；直播组在版本号之前。
-    expect(at('nav-relationships')).toBeLessThan(at('nav-live'));
-    expect(at('nav-world')).toBeLessThan(at('nav-live'));
-    expect(at('nav-live')).toBeLessThan(at('nav-version'));
-    expect(nav).toMatch(/data-testid="nav-live"[^>]*aria-current="page"/);
-    // 组结构：直播单独一个 `<ul data-nav-group="reach">`，不是平铺进主组。
-    // 先定位到那个 `<ul>` 的真实起点（`data-nav-group` 出现在标签属性里，
-    // 直接从属性名切会从标签中间开始，取到的就不再是「这一组」）。
-    const liveListAt = nav.lastIndexOf('<ul', nav.indexOf('data-nav-group="reach"'));
-    const primaryListAt = nav.lastIndexOf('<ul', nav.indexOf('data-nav-group="interaction"'));
-    expect(primaryListAt).toBeGreaterThanOrEqual(0);
-    expect(liveListAt).toBeGreaterThan(primaryListAt);
-    // 第二个组带组边界标记（间距/分隔线的挂点）；第一个不带。
-    expect(nav).toContain('data-group-first="true"');
-    expect(nav.slice(primaryListAt, nav.indexOf('>', primaryListAt))).not.toContain('data-group-first');
-    // 直播项在它自己的组里、而且是那一组的第一项：切到本组 `</ul>` 为止。
-    const liveList = nav.slice(liveListAt, nav.indexOf('</ul>', liveListAt));
-    expect(testidsIn(liveList)).toEqual(['nav-live', 'nav-desktop']);
-    expect(labelsIn(liveList)).toEqual(['直播', '桌面']);
-    // 主组里没有直播：分组是真的分组，不是「主组多一项、外面再套个壳」。
-    const primaryList = nav.slice(primaryListAt, nav.indexOf('</ul>', primaryListAt));
-    expect(primaryList).not.toContain('nav-live');
+    expect(activeTestId(nav)).toBe('nav-apps');
+    expect(nav.includes('live-nav-dot')).toBe(owner);
+    expect(nav.includes('桌面待确认')).toBe(owner);
+    if (owner) {
+      expect(nav).toMatch(/data-testid="nav-apps"[^>]*aria-description="桌面待确认"/);
+      expect(nav).toContain('class="live-nav-dot" data-tone="live"');
+      expect(nav).toContain('class="sidenav__pending">桌面待确认');
+    }
   }
-});
-
-it('does not give a non-owner the live entry, and its group disappears with it', () => {
-  const html = renderToStaticMarkup(h(Sidenav, {
-    active: 'dashboard', expanded: true, version: null, owner: false, onToggle: NOOP, onGo: NOOP,
-  }));
-  const nav = navigationRegion(html);
-  expect(nav).not.toContain('nav-live');
-  expect(nav).not.toContain('data-nav-group="reach"');
-  // 负向断言必须配正向断言：主组照旧在，别把「没给直播」读成「导航坏了」。
-  expect(testidsIn(nav)).toEqual(EXPECTED_ORDER_MEMBER);
-  expect(labelsIn(nav)).toEqual(EXPECTED_LABELS_MEMBER);
 });
 
 /** 取出 `<nav aria-label="主导航">…</nav>` 这一段（取不到直接失败）。 */
@@ -206,7 +156,7 @@ function activeTestId(html: string): string | null {
 /* ------------------------------------------------------------------ 顺序 */
 
 describe('日常和系统各自的导航顺序与权限', () => {
-  it('日常区分 Web 聊天与平台会话，直播和桌面归入活动组', () => {
+  it('日常区分 Web 聊天与平台会话，直播和桌面合并为应用', () => {
     expect(testidsIn(navigationRegion(renderShell({ name: 'dashboard' })))).toEqual(EXPECTED_ORDER);
   });
 
@@ -271,7 +221,7 @@ describe('日常和系统各自的导航顺序与权限', () => {
     expect(labelsIn(navigationRegion(renderShell({ name: 'dashboard' })))).toEqual(EXPECTED_LABELS);
   });
 
-  it('入口仅向所有者展示：成员看不到「桌面」，其余顺序一字不变', () => {
+  it('成员打开总览也能进入应用中心', () => {
     const member: UserInfo = { ...USER, role: 'member' };
     const html = renderToStaticMarkup(
       h(AppShell, { route: { name: 'dashboard' }, user: member, testMode: false, onLogout: NOOP, onTestMode: NOOP, onUserChange: NOOP }),
@@ -279,12 +229,6 @@ describe('日常和系统各自的导航顺序与权限', () => {
     // 两条一起断：只有负向断言时，"导航整块没渲染"也会通过。
     expect(testidsIn(navigationRegion(html))).toEqual(EXPECTED_ORDER_MEMBER);
     expect(labelsIn(navigationRegion(html))).toEqual(EXPECTED_LABELS_MEMBER);
-  });
-
-  it('所有者的「桌面」项指向 /desktop，且打开时高亮它自己', () => {
-    const order = testidsIn(navigationRegion(renderShell({ name: 'desktop' })));
-    expect(order).toContain('nav-desktop');
-    expect(activeTestId(navigationRegion(renderShell({ name: 'desktop' })))).toBe('nav-desktop');
   });
 
   it('设置在系统，版本号固定在两个分区底部', () => {
@@ -333,6 +277,8 @@ describe('日常和系统各自的导航顺序与权限', () => {
  */
 const ALL_ROUTES: Array<{ route: Route; label: string; highlight: string | null }> = [
   { route: { name: 'dashboard' }, label: '/dashboard', highlight: 'nav-dashboard' },
+  { route: { name: 'live' }, label: '/live', highlight: 'nav-apps' },
+  { route: { name: 'desktop' }, label: '/desktop', highlight: 'nav-apps' },
   { route: { name: 'chat', sessionId: null }, label: '/', highlight: 'nav-chat' },
   { route: { name: 'chat', sessionId: 'sess-1' }, label: '/s/sess-1', highlight: 'nav-chat' },
   { route: { name: 'memory' }, label: '/memory', highlight: 'nav-memory' },

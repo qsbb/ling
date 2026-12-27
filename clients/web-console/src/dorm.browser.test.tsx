@@ -36,6 +36,7 @@ async function fixture(page: Page, role = 'owner', disconnected = false, clock =
     const user = { id: 'user', username: 'demo', role, subject_id: 'owner', display_name: '主人', must_change_password: false };
     const data: Record<string, unknown> = {
       '/v1/auth/me': { user, schema_version: 'v1', config_revision: 1, test_mode: false, csrf_token: 'csrf' },
+      '/v1/desktop/computer/attention': false,
       '/v1/version': { current: '0.0.1' },
       '/v1/dashboard': {
         schema_version: 'v1', generated_at: clock(), timezone: 'Asia/Shanghai',
@@ -400,18 +401,147 @@ it('宿舍物件从实际投影位置响应双击，单击、拖动、缩放与�
   } finally { await page.close(); }
 }, 60_000);
 
+for (const width of [1440, 390]) {
+  for (const theme of ['light', 'dark']) {
+    it(`应用分类共用视频筛选，打开、搜索、返回保持选择 · ${width} ${theme}`, async () => {
+      const narrow = width === 390;
+      const page = await browser.newPage({ viewport: { width, height: 876 }, reducedMotion: 'reduce' });
+      try {
+        page.setDefaultTimeout(5500);
+        const errors = await fixture(page);
+        await page.addInitScript(mode => localStorage.setItem('ling.theme', mode), theme);
+        const calls: unknown[] = [];
+        await page.route('**/v1/media/feed/select', async route => {
+          const data = route.request().postDataJSON();
+          calls.push(data);
+          await route.fulfill({ json: {
+            state: data.preview ? 'preview' : 'read', revision: 3,
+            candidates: [{ candidate: { title: '水彩练习', video_id: 'BV1234567890' }, blocked: false, score: 1 }],
+            receipt: data.preview ? null : { video_id: 'BV1234567890', excerpt: '先打湿画纸。' },
+          } });
+        });
+        await page.goto(origin + '/dashboard?view=apps');
+        const drawer = page.locator('.dorm-drawer');
+        const detail = page.locator('.dorm-detail');
+        await drawer.locator('[data-app=bilibili]').waitFor();
+        expect(await drawer.locator('h2').allTextContents()).toEqual(['通讯', '娱乐', '创作', '工具与资料']);
+        expect(await drawer.locator('button:disabled').evaluateAll(items => items.map(el => el.getAttribute('data-app'))))
+          .toEqual(['douyin', 'music', 'novel', 'game']);
+        expect(await drawer.getByRole('region', { name: '创作' }).getByText('直播').isVisible()).toBe(true);
+        expect(await drawer.getByRole('region', { name: '工具与资料' }).getByText('桌面').isVisible()).toBe(true);
+        expect(await page.locator('html').getAttribute('data-theme')).toBe(theme);
+        expect(await page.locator('.dorm').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await picture(page, `apps-${width}-${theme}`);
+        if (narrow) {
+          expect(await detail.count()).toBe(0);
+          await drawer.getByText('哔哩哔哩').click();
+        } else {
+          await drawer.getByText('QQ').click();
+          await detail.getByText('测试onebot').waitFor();
+          await drawer.getByText('哔哩哔哩').click();
+          await detail.getByText('手机 · 电脑').waitFor();
+          await detail.locator('textarea').fill('BV1234567890');
+          await detail.getByRole('button', { name: /打开/ }).click();
+        }
+        await page.waitForURL('**?view=apps&app=bilibili');
+        const input = detail.locator('textarea');
+        if (narrow) await input.fill('BV1234567890');
+        await page.keyboard.press('Control+k');
+        await page.getByRole('combobox', { name: '搜索内容' }).waitFor();
+        await page.keyboard.press('Escape');
+        await page.getByRole('dialog', { name: '功能搜索' }).waitFor({ state: 'hidden' });
+        expect(page.url()).toContain('&app=bilibili');
+        expect(await input.inputValue()).toBe('BV1234567890');
+        expect(calls).toEqual([]);
+        await detail.getByLabel('本次禁选主题').fill('剧透');
+        await detail.getByText('查看排序').click();
+        await detail.getByText(/已按当前人设排序/).waitFor();
+        await detail.getByText('选一条并读取字幕').click();
+        await detail.getByText('先打湿画纸。').waitFor();
+        expect(calls).toEqual([true, false].map(preview => ({
+          videos: ['BV1234567890'], blocked_topics: ['剧透'], preview,
+        })));
+        await picture(page, `apps-feed-${width}-${theme}`);
+        await detail.getByText('返回应用').click();
+        await page.waitForURL('**?view=apps');
+        await drawer.getByText('哔哩哔哩').waitFor();
+        expect(errors).toEqual([]);
+      } finally { await page.close(); }
+    }, 30_000);
+  }
+}
+
+it('手机和电脑进入同一个视频工具，可依次返回设备和宿舍，设备保留原入口', async () => {
+  const page = await browser.newPage({ viewport: { width: 1360, height: 900 }, reducedMotion: 'reduce' });
+  try {
+    page.setDefaultTimeout(5500);
+    const errors = await fixture(page);
+    await page.goto(origin + '/dashboard?view=room');
+    await page.locator('.label-control').click();
+    const detail = page.locator('.dorm-detail');
+    for (const [device, title] of Object.entries({ phone: '手机', computer: '电脑' })) {
+      await page.locator('.spot[data-to=' + device + ']').focus();
+      await page.keyboard.press('Enter');
+      await page.waitForURL('**?view=room&app=' + device);
+      expect(await detail.getByText('抖音').locator('..').isDisabled()).toBe(true);
+      expect(await detail.getByText('QQ').isVisible()).toBe(true);
+      expect(await detail.getByText('微信').isVisible()).toBe(true);
+      if (device === 'phone') await detail.getByText('全部会话').waitFor();
+      else {
+        await detail.getByText('直播').waitFor();
+        await detail.getByText('桌面').waitFor();
+      }
+      await picture(page, 'device-' + device);
+      await detail.getByText('哔哩哔哩').click();
+      await detail.getByText('按当前人设选视频').waitFor();
+      await detail.getByText('返回' + title).click();
+      await page.waitForURL('**?view=room&app=' + device);
+      await page.goBack();
+      await page.waitForURL('**?view=room');
+    }
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 30_000);
+
+it('成员与管理员在应用、设备和深链均看不到所有者工作台，不获取待确认内容', async () => {
+  for (const role of ['member', 'admin']) {
+    const page = await browser.newPage({ viewport: { width: 1180, height: 840 } });
+    try {
+      page.setDefaultTimeout(5500);
+      const errors = await fixture(page, role);
+      const privateReads: string[] = [];
+      page.on('request', req => {
+        if (/\/v1\/(desktop|live|media\/feed)/.test(req.url())) privateReads.push(req.url());
+      });
+      for (const key of ['live', 'desktop', 'bilibili']) {
+        await page.goto(origin + '/dashboard?view=apps&app=' + key);
+        await page.locator('.dorm-detail').getByText('测试onebot').waitFor();
+        expect(await page.locator('.dorm').innerText()).not.toMatch(/直播|桌面|衣柜|哔哩哔哩|按当前人设选视频/);
+      }
+      await page.goto(origin + '/dashboard?view=room&app=computer');
+      await page.locator('.dorm-detail').getByText('浏览器').waitFor();
+      expect(await page.locator('.dorm-detail').innerText()).not.toMatch(/直播|桌面|哔哩哔哩/);
+      expect(privateReads).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  }
+}, 30_000);
+
 it('抽屉分渠道且不暴露所有者操作，窄屏不横向溢出，减弱动效立即打开', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
   try {
     const errors = await fixture(page, 'user');
     await page.goto(origin + '/dashboard?view=apps');
     const apps = page.locator('.dorm-drawer'), detail = page.locator('.dorm-detail');
+    await apps.getByText('QQ').waitFor();
+    expect(await apps.innerText()).not.toMatch(/直播|桌面|衣柜/);
+    await picture(page, 'mobile-apps');
+    await apps.getByText('QQ').click();
     await detail.getByText('测试onebot').waitFor();
     expect(await detail.textContent()).toContain('测试qqbot');
     expect(await detail.textContent()).not.toMatch(/测试wechat|测试web/);
-    expect(await apps.innerText()).not.toMatch(/直播|桌面|衣柜/);
-    await picture(page, 'mobile-apps');
-    await apps.getByText('微信').dblclick();
+    await detail.getByText('返回应用').click();
+    await apps.getByText('微信').click();
     await detail.getByText('测试wechat').waitFor();
     await page.waitForURL('**&app=wx');
     expect(await detail.evaluate(el => el.getAnimations().length)).toBe(0);

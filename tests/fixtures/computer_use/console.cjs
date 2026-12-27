@@ -64,11 +64,20 @@ async function main() {
         await page.setViewportSize({width: 1440, height: 940});
         await page.reload();
         await step.waitFor();
+        // A fresh session must find the pending step through Apps without exposing its content.
+        await page.getByTestId("nav-apps").filter({hasText: "桌面待确认"}).click();
+        const desktop = page.locator('.dorm-drawer [data-app="desktop"]');
+        await desktop.getByText("待确认").waitFor();
+        assert.equal(await page.getByText(goal).count(), 0);
+        await desktop.click();
+        await page.waitForURL("**/desktop?tab=computer");
+        await step.waitFor();
       }
       assert(await page.locator("html").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
       await pending.getByRole("button", {name: "允许这一步"}).click();
     }
     await area.getByText("已发现副本", {exact: true}).waitFor();
+    await page.getByTestId("nav-apps").getByText("桌面待确认").waitFor({state: "detached"});
     await area.getByText("已核对指定位置出现新的非空副本，未核对内容").waitFor();
     await button("收回授权").click();
     await button("设置授权").waitFor();

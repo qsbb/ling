@@ -9,13 +9,12 @@
  *
  * 1. **未配置（新实例）**：`GET /v1/live/sessions/current` 返回
  *    `{session: null, planned_connector_id: null, navigation_visible: false}`、
- *    接入器列表为空时，左栏**仍然**有「直播」，点它进工作台——
- *    而不是先看到一个空荡荡的左栏、连入口都没有。
+ *    接入器列表为空时，所有者仍能从「应用」进入直播工作台。
  * 2. **空态可操作**：工作台说清三步，并且「添加直播间」**在本页打开设置弹窗**
  *    （不是把人送去另一个页面，也不是只画一个按钮）。
  * 3. **直播间与 OneBot / QQ 官方机器人同级**：三者都在「平台」列表里，点开能改
  *    连接参数；旧的「自定义接入器」折叠块已整体搬走，不再有第二个入口。
- * 4. **普通用户**：`role: 'member'` 时左栏没有「直播」；直接开 `/live` 也给可见的
+ * 4. **普通用户**：`role: 'member'` 时应用中心没有「直播」；直接开 `/live` 也给可见的
  *    「由所有者管理」，不是白屏。两条同时成立才算权限落在同一条线上。
  *
  * 没有浏览器时标 skipped，不静默 passed（与 `connector-instances.browser.test.tsx` 同一取舍）。
@@ -349,8 +348,13 @@ async function url(page: Page, pattern: RegExp, timeout = 15_000): Promise<void>
   await expect.poll(() => new URL(page.url()).pathname, { timeout }).toMatch(pattern);
 }
 
-/** 左栏（桌面）里「直播」那一项。窄屏在抽屉里，另有断言。 */
-const sidenavLive = (page: Page) => page.locator('[data-testid="sidenav"] [data-testid="nav-live"]');
+const sidenavApps = (page: Page) => page.getByTestId('sidenav').getByTestId('nav-apps');
+const liveTile = (page: Page) => page.locator('.dorm-drawer [data-app="live"]');
+
+async function openLive(page: Page) {
+  await sidenavApps(page).click();
+  await liveTile(page).click();
+}
 
 describe('直播入口与工作台（真浏览器）', () => {
   it('窄屏聊天时直播状态与停止都可点，取消确认后不请求停止', async ctx => {
@@ -395,9 +399,9 @@ describe('直播入口与工作台（真浏览器）', () => {
     const { page } = await open('/dashboard');
     const modulePath = '**/components/LivePage.tsx*';
     await page.route(modulePath, (route) => route.abort());
-    await sidenavLive(page).click();
+    await openLive(page);
     await visible(page.getByRole('heading', { name: '页面加载失败' }));
-    await visible(sidenavLive(page));
+    await visible(sidenavApps(page));
     await url(page, /^\/live$/);
 
     await page.unroute(modulePath);
@@ -406,26 +410,28 @@ describe('直播入口与工作台（真浏览器）', () => {
     await url(page, /^\/live$/);
   }, TIMEOUT);
 
-  it('新实例未配置时左栏仍有直播，进入后能看清第一次配置的三步', async (ctx) => {
+  it('新实例未配置时应用里仍有直播，进入后能看清第一次配置的三步', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await open('/dashboard');
 
-    // 1. 未配置也看得见入口——这是本次改动的核心，旧实现下这里会超时。
-    await visible(sidenavLive(page));
-    expect(await page.locator('[data-testid="nav-live"]').count()).toBe(1);
-
-    // 2. 点它真的到 /live，并且工作台是可用的（不是一句「由所有者管理」）。
-    await sidenavLive(page).click();
+    await visible(sidenavApps(page));
+    expect(await page.getByTestId('nav-live').count()).toBe(0);
+    expect(await page.getByTestId('nav-desktop').count()).toBe(0);
+    await sidenavApps(page).click();
+    await visible(liveTile(page));
+    expect(await liveTile(page).count()).toBe(1);
+    expect(await sidenavApps(page).getAttribute('aria-current')).toBe('page');
+    await liveTile(page).click();
     await visible(page.locator('[data-testid="live-page"]'));
     await url(page, /^\/live$/);
-    expect(await page.locator('[data-testid="nav-live"]').getAttribute('aria-current')).toBe('page');
+    expect(await sidenavApps(page).getAttribute('aria-current')).toBe('page');
 
-    // 3. 空态：三步 + 一个真的能走的入口。
+    // 空态：三步 + 一个真的能走的入口。
     const empty = page.locator('[data-testid="live-empty"]');
     await visible(empty);
     expect(await empty.locator('li').count()).toBe(3);
 
-    // 4. 「添加直播间」在本页打开设置弹窗——不是把人送去另一个页面。
+    // 「添加直播间」在本页打开设置弹窗——不是把人送去另一个页面。
     await page.locator('[data-testid="live-empty-setup"]').click();
     await visible(page.locator('[data-testid="live-room-settings"]'));
     // 正向配对：弹窗里真的是那个表单，而不是一个空壳。
@@ -596,20 +602,20 @@ describe('直播入口与工作台（真浏览器）', () => {
     const { page } = await open('/dashboard', { current: null });
 
     // 入口的可见性不依赖状态接口：它挂了，导航照样在。
-    await visible(sidenavLive(page));
-    await sidenavLive(page).click();
+    await visible(sidenavApps(page));
+    await openLive(page);
     await visible(page.locator('[data-testid="live-page"]'));
     // 工作台给出可见的失败原因，而不是一片空白。
     await visible(page.locator('[role="alert"]'));
   }, TIMEOUT);
 
-  it('普通用户：左栏没有直播，直接开 /live 得到可见的权限说明', async (ctx) => {
+  it('普通用户：应用里没有直播，直接开 /live 得到可见的权限说明', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await open('/dashboard', { user: MEMBER });
 
-    // 负向断言必须配正向断言：主组照旧渲染，否则「没有 nav-live」可能只是整页没起来。
-    await visible(page.locator('[data-testid="sidenav"] [data-testid="nav-dashboard"]'));
-    await gone(page.locator('[data-testid="nav-live"]'));
+    await sidenavApps(page).click();
+    await visible(page.locator('.dorm-drawer [data-app="qq"]'));
+    await gone(liveTile(page));
 
     // 直接开地址也给可见说明，不是白屏、不是 404。
     await page.goto(`${baseUrl}/live`, { waitUntil: 'networkidle' });
@@ -644,7 +650,7 @@ describe('系统管理入口', () => {
 });
 
 describe('窄屏抽屉（375px）', () => {
-  it('抽屉里与桌面是同一套导航：有直播、有分组、点完关抽屉', async (ctx) => {
+  it('抽屉可从应用进入直播，点应用后关闭抽屉', async (ctx) => {
     if (skip(ctx)) return;
     if (!browser) throw new Error('浏览器未就绪');
     const context = await browser.newContext({
@@ -669,16 +675,15 @@ describe('窄屏抽屉（375px）', () => {
     await visible(drawer);
 
     // 桌面 rail 在窄屏是 display:none；这里取到的是抽屉里那一份。
-    const drawerLive = drawer.locator('[data-testid="nav-live"]');
-    await visible(drawerLive);
+    const drawerApps = drawer.getByTestId('nav-apps');
+    await visible(drawerApps);
     expect(await drawer.locator('nav[aria-label="主导航"] [data-nav-group="reach"]').count()).toBe(1);
     // 图标可访问名称：按钮有可读文字（rail 态是视觉隐藏，这里抽屉是展开态）。
-    expect((await drawerLive.textContent()) ?? '').toContain('直播');
-
-    // 点「直播」→ 换页 + 抽屉自己关掉（不是留着挡住工作台）。
-    await drawerLive.click();
+    expect((await drawerApps.textContent()) ?? '').toContain('应用');
+    await drawerApps.tap();
+    await gone(drawer);
+    await liveTile(page).tap();
     await url(page, /^\/live$/);
     await visible(page.locator('[data-testid="live-page"]'));
-    await gone(page.locator('[data-testid="nav-drawer"]'));
   }, TIMEOUT);
 });

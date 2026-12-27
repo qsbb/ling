@@ -6,6 +6,7 @@ import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import { legacyRedirectTarget, parseRoute, routePath, useLocationHref, type Route } from '../route';
 import type { UserInfo } from '../types';
+import { available as appAvailable, deviceSource } from '../dorm/apps';
 import { isToolsTab } from '../tabs';
 import { useFocusTrap } from '../shell';
 import { AppearancePicker } from './AppearancePicker';
@@ -16,10 +17,8 @@ import {
   ChevronIcon,
   CloseIcon,
   DashboardIcon,
-  DesktopIcon,
   ExtensionsIcon,
   LifeIcon,
-  LiveIcon,
   LogoutIcon,
   LogsIcon,
   MemoryIcon,
@@ -37,7 +36,7 @@ type Area = 'daily' | 'system';
 
 export type NavSectionId =
   | 'dashboard' | 'agentChat' | 'chat' | 'memory' | 'persona' | 'relationships'
-  | 'world' | 'live' | 'desktop' | 'logs' | 'backup' | 'about' | 'model'
+  | 'world' | 'apps' | 'logs' | 'backup' | 'about' | 'model'
   | 'extensions' | 'plugins' | 'settings' | 'messages' | 'performance'
   | 'events' | 'calls' | 'jobs' | 'tests' | 'maintenance' | 'tasks' | 'tools' | 'access' | 'dialogue';
 
@@ -61,8 +60,7 @@ export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'dialogue', testid: 'nav-dialogue', label: '对话设置', path: '/settings/dialogue', group: 'character', access: 'owner' },
   { id: 'relationships', testid: 'nav-relationships', label: '关系', path: '/relationships', group: 'character' },
   { id: 'world', testid: 'nav-world', label: '世界', path: '/world', group: 'character' },
-  { id: 'live', testid: 'nav-live', label: '直播', path: '/live', group: 'reach', access: 'owner' },
-  { id: 'desktop', testid: 'nav-desktop', label: '桌面', path: '/desktop', group: 'reach', access: 'owner' },
+  { id: 'apps', testid: 'nav-apps', label: '应用', path: '/dashboard?view=apps', group: 'reach' },
   { id: 'logs', testid: 'nav-logs', label: '系统概览', path: '/logs', group: 'inbox', access: 'operator' },
   { id: 'messages', testid: 'nav-messages', label: '消息排查', path: '/logs?view=messages', group: 'diagnostics', access: 'operator' },
   { id: 'performance', testid: 'nav-performance', label: '回复耗时', path: '/logs?view=performance', group: 'diagnostics', access: 'operator' },
@@ -101,8 +99,12 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   world: <LifeIcon />,
   extensions: <ExtensionsIcon />,
   access: <RelationshipsIcon />,
-  desktop: <DesktopIcon />,
-  live: <LiveIcon />,
+  apps: <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+    <rect x="2" y="4" width="8" height="8" rx="2" />
+    <rect x="13" y="3" width="8" height="8" rx="2" transform="rotate(20 17 7)" />
+    <rect x="2" y="14" width="8" height="8" rx="2" />
+    <rect x="12" y="14" width="8" height="8" rx="2" />
+  </svg>,
   logs: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
     strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
     <path d="M2 12h5l3-8 4 16 3-8h5" />
@@ -131,6 +133,11 @@ export function activeNavId(route: Route, admin = false, href = ''): NavSectionI
   const params = new URLSearchParams(href.split('?')[1]);
   const view = params.get('view');
   switch (route.name) {
+    case 'dashboard':
+      return view === 'apps' ? 'apps' : 'dashboard';
+    case 'live':
+    case 'desktop':
+      return 'apps';
     case 'logs':
       if (view === 'messages' && params.get('models') === '1') return 'calls';
       if (view === 'messages' || view === 'performance' || view === 'events' || view === 'calls' || view === 'jobs') return view;
@@ -159,34 +166,40 @@ export function activeNavId(route: Route, admin = false, href = ''): NavSectionI
   }
 }
 
-interface NavItemProps {
+interface AppNavStatus {
+  liveTone?: 'live' | 'attention' | 'neutral';
+  desktopPending?: boolean;
+}
+
+interface NavItemProps extends AppNavStatus {
   item: NavItemSpec;
   active: boolean;
   expanded: boolean;
-  liveTone?: 'live' | 'attention' | 'neutral';
   onGo: (path: string) => void;
 }
 
-function NavItem({ item, active, expanded, liveTone, onGo }: NavItemProps): ReactElement {
+function NavItem({ item, active, expanded, liveTone, desktopPending, onGo }: NavItemProps): ReactElement {
+  const pending = item.id === 'apps' && desktopPending;
   return (
     <button
       type="button"
       data-testid={item.testid}
       className={`sidenav__item${active ? ' sidenav__item--active' : ''}`}
       aria-current={active ? 'page' : undefined}
-      title={expanded ? undefined : item.label}
+      title={pending ? '应用 · 桌面待确认' : expanded ? undefined : item.label}
+      aria-description={pending ? '桌面待确认' : undefined}
       onClick={() => onGo(item.path)}
     >
       <span className="sidenav__icon" aria-hidden="true">
         {ICONS[item.id]}
       </span>
       <span className="sidenav__label">{item.label}</span>
-      {/*
-        状态点只是「现在在播 / 待开播」的补充，**不承担入口的可见性**：
-        `nav-live` 本身对所有者恒在，没有状态点时它就是一个普通导航项。
-        `aria-hidden`：它没有可读语义，状态已由 aria-current 与页内文案表达。
-      */}
-      {item.id === 'live' && liveTone ? <span className="live-nav-dot" data-tone={liveTone} aria-hidden="true" /> : null}
+      {item.id === 'apps' && (liveTone || pending) && (
+        <span className="sidenav__app-status" aria-hidden="true">
+          {liveTone && <span className="live-nav-dot" data-tone={liveTone} />}
+          {pending && <span className="sidenav__pending">桌面待确认</span>}
+        </span>
+      )}
     </button>
   );
 }
@@ -209,14 +222,24 @@ function areaPage(href: string, user: UserInfo) {
   const route = parseRoute(href);
   if (route.name === 'notFound' || route.name === 'legacyRedirect') return;
   const admin = user.role === 'admin';
+  const owner = user.role === 'owner';
+  if ((route.name === 'live' || route.name === 'desktop') && !appAvailable(route.name, owner)) return;
   const active = activeNavId(route, admin, href);
-  const item = allowedPages(user.role === 'owner', admin).find(page => page.id === active);
+  const item = allowedPages(owner, admin).find(page => page.id === active);
   if (!item) return;
   const params = new URLSearchParams(href.split('?')[1]);
   const page = new URLSearchParams();
   for (const key of ['view', 'tab', 'mode', 'metrics', 'models', 'symptom', 'channel', 'measure']) {
     const value = params.get(key);
     if (value && /^[a-zA-Z0-9_-]+$/.test(value)) page.set(key, value);
+  }
+  if (route.name === 'dashboard' && (page.get('view') === 'apps' || page.get('view') === 'room')) {
+    const app = params.get('app');
+    if (appAvailable(app, owner)) {
+      page.set('app', app);
+      const from = page.get('view') === 'room' && deviceSource(app, params.get('from'));
+      if (from) page.set('from', from);
+    }
   }
   if (active === 'messages' && !page.has('view')) page.set('view', 'messages');
   return { area: areaOf(item), path: routePath(route) + (page.size ? '?' + page : '') };
@@ -274,7 +297,7 @@ function SystemFolder({ group, items, active, expanded, onGo }: {
   </li>;
 }
 
-function NavigationMenu({ owner, admin, active, expanded, liveTone, version, onGo, onArea }: MenuProps): ReactElement {
+function NavigationMenu({ owner, admin, active, expanded, liveTone, desktopPending, version, onGo, onArea }: MenuProps): ReactElement {
   const available = allowedPages(Boolean(owner), admin);
   const current = available.find(item => item.id === active);
   const area = current ? areaOf(current) : 'daily';
@@ -307,7 +330,8 @@ function NavigationMenu({ owner, admin, active, expanded, liveTone, version, onG
               <SystemFolder group={key} items={items} active={active} expanded={expanded} onGo={onGo} /> :
               items.map((item) => (
               <li key={item.testid} className="sidenav__list-item">
-                <NavItem item={item} active={active === item.id} expanded={expanded} liveTone={liveTone} onGo={onGo} />
+                <NavItem item={item} active={active === item.id} expanded={expanded} onGo={onGo}
+                  liveTone={owner ? liveTone : undefined} desktopPending={owner && desktopPending} />
               </li>
             ))}
           </ul>
@@ -356,21 +380,19 @@ export function VersionBadge({ version, onGo }: VersionBadgeProps): ReactElement
   );
 }
 
-export interface SidenavProps {
+export interface SidenavProps extends AppNavStatus {
   active: NavSectionId | null;
   onArea?: ReturnType<typeof useAreaNavigation>;
   expanded: boolean;
   version: string | null;
-  /** 是否展示所有者可用的直播与桌面入口。 */
   owner?: boolean;
   admin?: boolean;
-  liveTone?: 'live' | 'attention' | 'neutral';
   onToggle: () => void;
   onGo: (path: string) => void;
 }
 
 /** 桌面左导航：56px 图标 rail ↔ 200px 展开。 */
-export function Sidenav({ active, expanded, version, owner = false, admin, liveTone, onToggle, onGo, onArea }: SidenavProps): ReactElement {
+export function Sidenav({ active, expanded, version, owner = false, admin, liveTone, desktopPending, onToggle, onGo, onArea }: SidenavProps): ReactElement {
   return (
     <aside
       className="sidenav"
@@ -390,21 +412,19 @@ export function Sidenav({ active, expanded, version, owner = false, admin, liveT
         <ChevronIcon className={expanded ? 'sidenav__chevron' : 'sidenav__chevron sidenav__chevron--rail'} />
       </button>
       <NavigationMenu key={active} active={active} onArea={onArea} owner={owner} admin={admin}
-        expanded={expanded} version={version} liveTone={liveTone} onGo={onGo} />
+        expanded={expanded} version={version} liveTone={liveTone} desktopPending={desktopPending} onGo={onGo} />
       <AppearancePicker />
     </aside>
   );
 }
 
-export interface NavDrawerProps {
+export interface NavDrawerProps extends AppNavStatus {
   open: boolean;
   active: NavSectionId | null;
   onArea?: ReturnType<typeof useAreaNavigation>;
   version: string | null;
-  /** 同 `SidenavProps.owner`：所有者可访问性，不是场次状态。 */
   owner?: boolean;
   admin?: boolean;
-  liveTone?: 'live' | 'attention' | 'neutral';
   /** 抽屉底部账号区显示的名字（`display_name || username`）。 */
   accountName: string;
   onClose: () => void;
@@ -425,6 +445,7 @@ export function NavDrawerPanel({
   owner = false,
   admin,
   liveTone,
+  desktopPending,
   accountName,
   onArea,
   onClose,
@@ -450,7 +471,7 @@ export function NavDrawerPanel({
       </div>
 
       <NavigationMenu key={active} active={active} onArea={onArea} owner={owner} admin={admin}
-        expanded version={version} liveTone={liveTone} onGo={onGo} />
+        expanded version={version} liveTone={liveTone} desktopPending={desktopPending} onGo={onGo} />
 
       <AppearancePicker />
 
@@ -494,6 +515,7 @@ export function NavDrawer({
   owner,
   admin,
   liveTone,
+  desktopPending,
   accountName,
   onArea,
   onClose,
@@ -522,6 +544,7 @@ export function NavDrawer({
         owner={owner}
         admin={admin}
         liveTone={liveTone}
+        desktopPending={desktopPending}
         accountName={accountName}
         onArea={onArea}
         onClose={onClose}
