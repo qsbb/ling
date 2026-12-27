@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ApiError } from '../../api';
 import { SearchIcon } from '../../components/Icons';
 import { failure, videoApi, type Discovery, type Hit, type Item, type Overview } from './api';
 import { ErrorNote, metadata, Original, precise, Progress, usePages } from './shared';
@@ -15,7 +16,7 @@ export function SearchVideos({ enabled, read, add, related }: {
   const pages = useRef(new Map<number, ResultPage>());
   const heading = useRef<HTMLDivElement>(null);
   const shouldScroll = useRef(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<{message: string; query?: string}>();
   const [busy, setBusy] = useState(false);
   const active = useRef<AbortController | null>(null);
   const previous = useRef<Discovery | undefined>(undefined);
@@ -23,7 +24,7 @@ export function SearchVideos({ enabled, read, add, related }: {
     if (!enabled) return;
     active.current?.abort();
     const controller = active.current = new AbortController();
-    setError('');
+    setError(undefined);
     const cached = paging && pages.current.get(request.page);
     if (cached) {
       shouldScroll.current = true;
@@ -44,7 +45,10 @@ export function SearchVideos({ enabled, read, add, related }: {
       shouldScroll.current = paging && page.request.page !== result?.request.page;
       setResult(page);
     } catch (e) {
-      if (!controller.signal.aborted) setError(failure(e));
+      if (!controller.signal.aborted) {
+        const limited = e instanceof ApiError && (e.status === 429 || e.status === 503);
+        setError({ message: failure(e), query: limited && request.source === 'search' ? request.query : undefined });
+      }
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
@@ -61,7 +65,7 @@ export function SearchVideos({ enabled, read, add, related }: {
       pages.current.clear();
       setResult(undefined);
       setBusy(false);
-      setError('');
+      setError(undefined);
     }
     if (enabled && related && previous.current !== related) {
       previous.current = related;
@@ -87,7 +91,12 @@ export function SearchVideos({ enabled, read, add, related }: {
         onClick={() => void discover({ source: 'popular', page: 1 })}>看热门</button>
     </form>
     {busy && <p role="status">正在读取公开列表…</p>}
-    <ErrorNote error={error} />
+    <ErrorNote error={error?.message ?? ''} />
+    {error?.query && input.trim() === error.query && <div className="vid-actions">
+      <a className="button button--small" href={'https://search.bilibili.com/all?' +
+        new URLSearchParams({ keyword: error.query })} target="_blank" rel="noopener noreferrer">去 B 站搜索 ↗</a>
+      <small>原站可能记录搜索词。{read && '找到作品后可复制链接，点「推荐给她」。'}</small>
+    </div>}
     {error && result && <p>暂时保留上次的结果和选择。</p>}
     {read && selected.length > 0 && <div className="vid-selection">
       <details>

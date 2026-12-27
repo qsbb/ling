@@ -938,3 +938,45 @@ for (const width of [1440, 390, 320]) {
     } finally { await page.close(); }
   }, 25_000);
 }
+
+it('B 站搜索受限时只给同一关键词的原站入口，编辑、权限关闭或恢复后收起', async () => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 790 }, reducedMotion: 'reduce' });
+  try {
+    const errors = await fixture(page);
+    const calls: string[] = [], external: string[] = [];
+    const input = '水彩 & 夜景#街灯';
+    let status = 429;
+    page.setDefaultTimeout(4000);
+    page.on('request', r => { if (new URL(r.url()).hostname === 'search.bilibili.com') external.push(r.url()); });
+    await page.route('**/v1/media/videos/bilibili/discover', route => {
+      calls.push(route.request().postDataJSON().query);
+      return route.fulfill({ status, json: status === 200 ? { items: [], next: null } :
+        { error: { code: status === 429 ? 'rate_limited' : 'forbidden', message: status === 429 ? '请稍后再试' : '已停用' } } });
+    });
+    await page.goto(origin + '/dashboard?view=apps&app=bilibili&tab=discover');
+    const app = page.locator('.video-app'), query = app.getByLabel('搜索 B 站');
+    const link = app.getByRole('link', { name: '去 B 站搜索 ↗' });
+    await query.fill(input);
+    expect(await link.count()).toBe(0);
+    await query.press('Enter');
+    await link.waitFor();
+    const href = new URL((await link.getAttribute('href'))!);
+    expect(href.origin + href.pathname).toBe('https://search.bilibili.com/all');
+    expect([...href.searchParams]).toEqual([['keyword', input]]);
+    expect(await link.getAttribute('rel')).toContain('noreferrer');
+    expect(await link.getAttribute('target')).toBe('_blank');
+    await layout(page);
+    await query.fill('别的词');
+    expect(await link.count()).toBe(0);
+    status = 403;
+    await query.press('Enter');
+    await app.getByText('已停用').waitFor();
+    expect(await link.count()).toBe(0);
+    status = 200;
+    await query.press('Enter');
+    await app.getByText(/没有找到作品/).waitFor();
+    expect(await link.count()).toBe(0);
+    expect(calls).toEqual([input, '别的词', '别的词']);
+    expect([...external, ...errors]).toEqual([]);
+  } finally { await page.close(); }
+}, 20000);
