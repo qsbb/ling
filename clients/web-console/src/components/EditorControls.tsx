@@ -7,6 +7,7 @@ interface EditorSection<K> {
   label: string;
   icon: ReactNode;
   detail: string;
+  badge?: ReactNode;
   pending?: boolean;
   error?: boolean;
 }
@@ -26,13 +27,13 @@ export function SectionEditor<K extends string>({
     <div className="section-editor">
       <div className="section-editor__layout">
         <div className="section-nav" role="group" aria-label={label}>
-          {sections.map(({ key, label, icon, detail, pending, error }) => (
+          {sections.map(({ key, label, icon, detail, badge, pending, error }) => (
             <button key={key} type="button" aria-pressed={current === key} aria-controls={editorId}
               data-pending={pending} data-error={error}
               aria-label={[label, detail, error ? '请检查输入' : pending && '有未保存修改'].filter(Boolean).join('，')}
               onClick={() => onSelect(key)}>
               {icon}
-              <span>{label}<small>{error ? '请检查输入' : detail}</small></span>
+              <span>{label}{badge}<small>{error ? '请检查输入' : detail}</small></span>
               <ChevronIcon size={15} />
             </button>
           ))}

@@ -38,7 +38,7 @@ export const CANDIDATE_BATCH_LIMIT = 100;
 
 export const CANDIDATE_FILTERS: readonly { value: CandidatePoolFilter; label: string }[] = [
   { value: 'pending_review', label: '待审核' },
-  { value: 'pending_tag', label: 'VLM 识别中' },
+  { value: 'pending_tag', label: '识别中' },
   { value: 'rejected', label: '已忽略' },
 ];
 
@@ -68,7 +68,7 @@ function chunked<T>(values: readonly T[], size: number): T[][] {
 }
 
 const DONE_TEXT: Record<StickerCandidateBatchAction, (count: number) => string> = {
-  approve: (count) => `已收录 ${count} 张，可在「已收录图库」里查看。`,
+  approve: (count) => `已收录 ${count} 张，可在「表情图库」里查看。`,
   reject: (count) => `已忽略 ${count} 张。`,
   block: (count) => `已拉黑 ${count} 张，同一张图之后不会再进池。`,
 };
@@ -81,6 +81,7 @@ interface PoolNotice {
 }
 
 export interface StickerCandidatePoolProps {
+  onDirtyChange?: (dirty: boolean) => void;
   /** 待审核数量（`null` = 还没读到）。 */
   onPendingCountChange?: (count: number | null) => void;
   /** 有候选被收录进正式图库：调用方据此刷新图库。 */
@@ -88,6 +89,7 @@ export interface StickerCandidatePoolProps {
 }
 
 export function StickerCandidatePool({
+  onDirtyChange,
   onPendingCountChange,
   onApproved,
 }: StickerCandidatePoolProps): React.ReactElement {
@@ -99,7 +101,7 @@ export function StickerCandidatePool({
   const [error, setError] = useState<ExplainedError | null>(null);
   const [notice, setNotice] = useState<PoolNotice | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
-  const [drafts, setDrafts] = useState<Record<string, CandidateDraft>>({});
+  const [drafts, setDrafts] = useState<Record<string, CandidateDraft & { changed: boolean }>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const [batchBusy, setBatchBusy] = useState(false);
@@ -277,8 +279,12 @@ export function StickerCandidatePool({
     });
   }
 
-  const allSelected = items.length > 0 && items.every((item) => selected.has(item.id));
   const selectedCount = items.filter((item) => selected.has(item.id)).length;
+  const allSelected = selectedCount > 0 && selectedCount === items.length;
+  const partial = selectedCount > 0 && !allSelected;
+  // 筛选只改变可见列表，其他状态下编辑过的候选仍有草稿。
+  const hasEdits = Object.values(drafts).some(draft => draft.changed);
+  useEffect(() => { onDirtyChange?.(hasEdits); }, [onDirtyChange, hasEdits]);
   const actionsLocked = batchBusy || loading;
 
   function toggleAll(): void {
@@ -286,7 +292,8 @@ export function StickerCandidatePool({
   }
 
   function updateDraft(candidate: StickerCandidate, draft: CandidateDraft): void {
-    setDrafts((prev) => ({ ...prev, [candidate.id]: draft }));
+    const changed = !!overridesFor(candidate, draft);
+    setDrafts((prev) => ({ ...prev, [candidate.id]: { ...draft, changed } }));
   }
 
   function resetDraft(candidate: StickerCandidate): void {
@@ -308,7 +315,8 @@ export function StickerCandidatePool({
   }, [filter]);
 
   return (
-    <section className="panel stk-pool" data-testid="sticker-candidate-pool" aria-label="偷图待审池">
+    <section className="panel stk-pool" data-testid="sticker-candidate-pool" aria-label="表情包待审池">
+      <h2>表情包待审池</h2>
       <div className="stk-pool__toolbar">
         <div className="stk-pool__filters" role="group" aria-label="候选状态">
           {CANDIDATE_FILTERS.map((option) => (
@@ -318,6 +326,7 @@ export function StickerCandidatePool({
               className={`stk__freq-btn${filter === option.value ? ' stk__freq-btn--active' : ''}`}
               aria-pressed={filter === option.value}
               data-testid={`candidate-filter-${option.value}`}
+              disabled={loadingMore}
               onClick={() => setFilter(option.value)}
             >
               {option.label}
@@ -329,6 +338,7 @@ export function StickerCandidatePool({
             <input
               type="checkbox"
               checked={allSelected}
+              ref={input => { if (input) input.indeterminate = partial; }}
               disabled={actionsLocked}
               onChange={toggleAll}
               data-testid="candidate-select-all"

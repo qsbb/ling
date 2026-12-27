@@ -42,10 +42,13 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
   const [repliesDirty, setRepliesDirty] = useState(false);
   const [groupsDirty, setGroupsDirty] = useState(false);
   const [voiceDirty, setVoiceDirty] = useState(false);
+  const [stickersDirty, setStickersDirty] = useState(false);
+  const [collectionDirty, setCollectionDirty] = useState(false);
   const tabs = TABS.map(item => ({
     ...item,
     pending: (item.key === 'replies' && repliesDirty) || (item.key === 'groups' && groupsDirty)
-      || (item.key === 'voice' && voiceDirty),
+      || (item.key === 'voice' && voiceDirty)
+      || (item.key === 'expressions' && (stickersDirty || collectionDirty)),
   }));
   return (
     <section className="page settings-view dialogue-settings">
@@ -61,9 +64,10 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
       <PageTabPanel tab="voice" current={tab} keepMounted={voiceDirty}>
         <VoicePolicy onBack={onBack} onDirtyChange={setVoiceDirty} />
       </PageTabPanel>
-      <PageTabPanel tab="expressions" current={tab}>
-        <ConnectorsPage onBack={onBack} embedded area="stickers" />
-        <StickerExpressionPanel />
+      <PageTabPanel tab="expressions" current={tab} keepMounted={stickersDirty || collectionDirty}>
+        <StickerExpressionPanel onDirtyChange={setStickersDirty} collectionDirty={collectionDirty}>
+          <ConnectorsPage onBack={onBack} embedded area="stickers" onDirtyChange={setCollectionDirty} />
+        </StickerExpressionPanel>
       </PageTabPanel>
     </section>
   );

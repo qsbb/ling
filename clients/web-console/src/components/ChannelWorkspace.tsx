@@ -210,10 +210,12 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
         </select> : <small>{selected.display_name} · {platform(selected.scope)}</small>}</header>
       {fields(selected)}
     </div>}
-    {area === 'tools' && <>
-      {!selected && accounts && <p>暂无支持这些消息工具的账号。<button className="ch-text" onClick={() => navigate('/extensions')}>接入账号 →</button></p>}
-
-    </>}
+    {!selected && accounts && (area === 'tools' || area === 'stickers') && !issues.length && (
+      <div className="ch-panel">
+        <p>{area === 'stickers' ? '还没有可自动采集表情包的 OneBot 账号。' : '暂无支持这些消息工具的账号。'}</p>
+        <button type="button" className="ch-text" onClick={() => navigate('/extensions')}>接入账号 →</button>
+      </div>
+    )}
   </section>;
 
   const adding = screen.task === 'add';

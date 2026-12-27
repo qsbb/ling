@@ -4,7 +4,7 @@ import { dialogueTabFromHref, dialogueTabHref } from '../tabs';
 
 /** 功能搜索和会话设置可以指向具体分区。页签内切换不增加浏览器返回的层数。 */
 export function useDialogueSection<const K extends string>(
-  tab: 'replies' | 'groups', keys: readonly [K, ...K[]],
+  tab: 'replies' | 'groups' | 'expressions', keys: readonly [K, ...K[]],
 ) {
   const href = useLocationHref();
   const params = new URL(href, window.location.href).searchParams;
@@ -15,7 +15,7 @@ export function useDialogueSection<const K extends string>(
 
   function select(next: K) {
     const path = dialogueTabHref(tab);
-    navigate(path + (tab === 'groups' ? '&' : '?') + 'section=' + next, { replace: true });
+    navigate(path + (tab === 'replies' ? '?' : '&') + 'section=' + next, { replace: true });
   }
   return [target ?? last, select] as const;
 }

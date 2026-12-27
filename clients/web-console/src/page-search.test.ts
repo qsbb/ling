@@ -28,7 +28,8 @@ describe('正式系统目录和搜索', () => {
   it('按原有功能找到唯一编辑入口，成员不能搜索所有者页面', () => {
     for (const [term, target] of Object.entries({
       '群消息恢复':'/extensions', '谁能使用 Ling':'/extensions?tab=access', '合并转发':'/extensions?tab=message-tools',
-      '表情包自动采集':'/settings/dialogue?tab=expressions',
+      '表情包自动采集':'/settings/dialogue?tab=expressions&section=collect',
+      '表情包待审池':'/settings/dialogue?tab=expressions&section=review',
     })) {
       expect(searchPages(true, false, term)[0]?.path).toBe(target);
       expect(searchPages(false, false, term)).toEqual([]);

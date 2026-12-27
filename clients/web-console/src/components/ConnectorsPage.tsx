@@ -113,6 +113,7 @@ export {
 };
 
 interface ConnectorsPageProps {
+  onDirtyChange?: (dirty: boolean) => void;
   area?: ChannelArea;
   onBack: () => void;
   embedded?: boolean;
@@ -1402,7 +1403,7 @@ interface PendingState {
 
 const IDLE: PendingState = { saving: false, notice: null, fieldError: null };
 
-export function ConnectorsPage({ onBack, embedded = false, area = 'connections' }: ConnectorsPageProps) {
+export function ConnectorsPage({ onBack, onDirtyChange, embedded = false, area = 'connections' }: ConnectorsPageProps) {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
   const [platform, setPlatform] = useState<string | null>(null);
   const [forms, setForms] = useState<Record<string, FormState>>({});
@@ -1439,6 +1440,19 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
 
   const body = state.status === 'ready' ? state.body : null;
   const canEdit = body?.can_edit === true;
+  // 自动采集的表单按账号分开存放。离开该分区时仍需标记其他账号的草稿。
+  useEffect(() => {
+    if (!onDirtyChange || !body || area !== 'stickers') return;
+    const primary = body.connectors.find(view => view.id === 'onebot');
+    const views = { ...instanceViews, [instanceFormKey('onebot', DEFAULT_INSTANCE_ID)]: primary };
+    onDirtyChange(Object.entries(views).some(([key, view]) => {
+      const form = forms[key];
+      if (!form || view?.id !== 'onebot') return false;
+      const fields = view.fields.filter(field =>
+        (ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(connectorFieldKey(field)));
+      return buildConnectorChange(fields, form.draft, form.clearKeys).dirty;
+    }));
+  }, [area, body, forms, instanceViews, onDirtyChange]);
   /*
    * 直播间：**不是**后端 `connectors[]` 里的 scope，所以不能混进 `platforms`
    * 那份数组（那份的每一项都对应 `?instance_id=` 与字段视图）。它作为左栏的
