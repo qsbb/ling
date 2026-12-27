@@ -119,6 +119,30 @@ it('可在核对来源后分开保留误合并的经历，取消时不更改', a
   expect(change).toHaveBeenCalledExactlyOnceWith(item, { action: 'unmerge' });
 });
 
+it('保留所选的对照记录，区分排队、未完成和没有关联，刷新不会重发', async () => {
+  const item = { id: 'e', title: '旧书店', revision: 2, gist: '喜欢门外的银杏。', kind: 'live' as const };
+  const page = (review_state: 'pending' | 'interrupted' | 'empty') => ({ model, items: [{ ...item, review_state }] });
+  vi.spyOn(api, 'comparableGists')
+    .mockResolvedValueOnce(page('pending'))
+    .mockResolvedValueOnce(page('interrupted'))
+    .mockResolvedValueOnce(page('empty'));
+  const send = vi.spyOn(api, 'reviewGists').mockResolvedValue({ state: 'pending' });
+  const reload = vi.fn();
+  render(<GistEditor item={entry} onChanged={reload} />);
+  fireEvent.click(screen.getByText('和另一段经历一起整理'));
+  fireEvent.change(await screen.findByLabelText('选择另一段经历'), { target: { value: item.id } });
+  fireEvent.click(screen.getByText('刷新整理结果'));
+  await screen.findByText(/上次整理未完成/);
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('确认发送并整理'));
+  fireEvent.click(await screen.findByText('刷新整理结果'));
+  await screen.findByText(/没有足够依据建立关联/);
+  expect(screen.getByText(item.gist)).toBeTruthy();
+  expect(screen.queryByText('确认发送并整理')).toBeNull();
+  expect(send).toHaveBeenCalledExactlyOnceWith(entry, expect.objectContaining({ id: 'e' }), model.model_ref);
+  expect(reload).not.toHaveBeenCalled();
+});
+
 it('仅在本人私聊场景传递窗口，切到群聊清掉私聊结果', async () => {
   vi.spyOn(api, 'recallWindows').mockResolvedValue({ windows: windows.slice(0, 1), gist_mode: 'active', budget: 3 });
   const run = vi.fn().mockResolvedValue({ hits: [], rendered_evidence: '模拟窗口的旧摘要' });

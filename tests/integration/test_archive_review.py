@@ -49,6 +49,49 @@ async def job():
         ))).one()
 
 
+async def test_pair_status_distinguishes_waiting_interrupted_and_no_link(logged_in, monkeypatch):
+    env, c = logged_in, logged_in.client
+    _, router, url, body = await setup(env, monkeypatch)
+
+    async def current():
+        response = await c.get(url + "/review?revision=1")
+        assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+        assert "fake private error" not in response.text and "archive_review" not in response.text
+        [choice] = response.json()["items"]
+        return choice.get("review_state")
+
+    assert not await current()
+    assert (await c.post(url + "/review", json=body)).status_code == 200
+    assert await current() == "pending" and not router.calls
+    first = await job()
+    router.result = {"memories": [{**REVIEW, "kind": "update", "refs": ["e0"]}]}
+    with pytest.raises(RuntimeError, match="未通过核对"):
+        await worker.handle_memory_gist(first)
+    assert len(await _index(env)) == 2
+    async with session_scope() as db:
+        await db.execute(update(OutboxEvent).where(
+            OutboxEvent.payload["archive_review"].as_string() == first["archive_review"],
+        ).values(state="dead", last_error="fake private error"))
+    assert await current() == "interrupted"
+    assert (await c.post(url + "/review", json=body)).json()["state"] == "pending"
+    assert await current() == "pending"
+    async with session_scope() as db:
+        latest_job = (await db.scalars(select(OutboxEvent.payload).where(
+            OutboxEvent.payload["archive_review"].as_string() == first["archive_review"],
+            OutboxEvent.state == "pending",
+        ))).one()
+    router.result = {"memories": []}
+    await worker.handle_memory_gist(latest_job)
+    assert await current() == "empty"
+    assert (await c.post(url + "/review", json=body)).json()["state"] == "reviewed"
+    assert len(router.calls) == 2 and len(await _index(env)) == 2
+    # A new revision is a different comparison. Do not inherit the old verdict.
+    assert (await c.post(BASE + body["other_id"], json={
+        "action": "correct", "revision": 1, "title": "取材", "gist": "那次绕路看了路灯。",
+    })).status_code == 200
+    assert not await current()
+
+
 async def test_selected_pair_creates_a_two_way_continuation_outside_shared_keywords(logged_in, monkeypatch):
     env, c = logged_in, logged_in.client
     w, router, url, body = await setup(env, monkeypatch)
@@ -88,6 +131,8 @@ async def test_selected_pair_creates_a_two_way_continuation_outside_shared_keywo
     text, _ = await _compile(env, w, "你还记得美术社的明信片吗？")
     assert OLD in text and GIST in text and RAW not in text, text
     assert (await c.post(url + "/review", json=body)).json()["state"] == "reviewed"
+    [choice] = (await c.get(url + "/review?revision=1")).json()["items"]
+    assert choice["review_state"] == "reviewed"
     async with session_scope() as db:
         period = (await db.scalars(select(MemoryGistBatch).where(MemoryGistBatch.kind == "period"))).one()
         assert len(period.import_ids) == 1 and period.message_ids

@@ -1935,7 +1935,9 @@ export const api = {
   },
 
   comparableGists(item: GistDetail, q: string, signal: AbortSignal):
-    Promise<{ items: (GistLink & { gist: string })[]; model: ArchiveModel | null }> {
+    Promise<{ items: (GistLink & {
+      gist: string; review_state?: 'pending' | 'interrupted' | 'empty' | 'reviewed';
+    })[]; model: ArchiveModel | null }> {
     const params = new URLSearchParams({ q, revision: String(item.revision), limit: '50' });
     return request(`/v1/memory/gists/${encodeURIComponent(item.id)}/review?${params}`, { cache: 'no-store', signal });
   },

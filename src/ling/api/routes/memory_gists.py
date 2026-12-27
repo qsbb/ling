@@ -217,12 +217,14 @@ async def comparison_options(
     policy = await published_memory_policy(session)
     if policy.gist_mode != "active" or not policy.can_consolidate:
         raise _missing()
+    model = archive_model.destination(await config.effective())
     options = await candidates(
         session, auth.user.subject_id, policy.max_retention_days, key, revision, q.strip(), limit,
+        model["model_ref"] if model else None,
     )
     if options is None:
         raise _missing()
-    return {"items": options, "model": archive_model.destination(await config.effective())}
+    return {"items": options, "model": model}
 
 
 class Compare(BaseModel):

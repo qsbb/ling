@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_decisions import available_for_grouping
@@ -26,8 +26,37 @@ def _readable(subject: str, days: int):
     )
 
 
+def _stamp(pair: dict[str, int]) -> str:
+    return hashlib.sha256(json.dumps(sorted(pair.items())).encode()).hexdigest()
+
+
+async def _states(
+    db: AsyncSession, subject: str, days: int, stamps: set[str], model_ref: str | None, generation: int,
+) -> dict[str, str]:
+    """Only report the exact, currently readable pairs. A committed result wins over a late job receipt."""
+    if not stamps:
+        return {}
+    stamp = Batch.basis["archive_review"].as_string()
+    has_result = select(Gist.id).where(Gist.batch_id == Batch.id).correlate(Batch).exists()
+    completed = await db.execute(select(stamp, has_result).select_from(Batch).where(
+        Batch.subject_id == subject, Batch.kind == "period", stamp.in_(stamps),
+        available_batch(retention_days=days),
+    ))
+    states = {key: "reviewed" if linked else "empty" for key, linked in completed}
+    if missing := stamps - states.keys():
+        job = OutboxEvent.payload["archive_review"].as_string()
+        active = and_(OutboxEvent.state.in_(("pending", "in_flight")),
+                      OutboxEvent.payload["model_ref"].as_string() == model_ref)
+        pending = await db.execute(select(job, func.bool_or(active)).where(
+            OutboxEvent.subject_id == subject, OutboxEvent.topic == TOPIC,
+            OutboxEvent.forget_generation == generation, job.in_(missing),
+        ).group_by(job))
+        states.update({key: "pending" if running else "interrupted" for key, running in pending})
+    return states
+
+
 async def candidates(
-    db: AsyncSession, subject: str, days: int, key: str, revision: int, query: str, limit: int,
+    db: AsyncSession, subject: str, days: int, key: str, revision: int, query: str, limit: int, model_ref: str | None,
 ) -> list[dict] | None:
     from ling.domains.memory.gist_library import brief, display_zone
 
@@ -46,7 +75,13 @@ async def candidates(
         stmt = stmt.where(func.lower(func.concat_ws(" ", Gist.title, Gist.gist)).contains(query.lower(), autoescape=True))
     zone = await display_zone(db, subject)
     rows = await db.execute(stmt.order_by(Gist.mentioned_at.desc(), Gist.id).limit(limit))
-    return [{**brief(event, batch, zone), "gist": event.gist} for event, batch in rows]
+    results = [{**brief(event, batch, zone), "gist": event.gist} for event, batch in rows]
+    stamps = [_stamp({key: revision, item["id"]: item["revision"]}) for item in results]
+    states = await _states(db, subject, days, set(stamps), model_ref, await current_generation(db, subject))
+    for item, stamp in zip(results, stamps, strict=True):
+        if stamp in states:
+            item["review_state"] = states[stamp]
+    return results
 
 
 async def selected(
@@ -75,21 +110,12 @@ async def submit(
     rows = await selected(db, subject, days, pair)
     if not rows:
         return None
-    stamp = hashlib.sha256(json.dumps(sorted(pair.items())).encode()).hexdigest()
-    prior = await db.scalar(select(Batch.id).where(
-        Batch.subject_id == subject, Batch.kind == "period", Batch.basis["archive_review"].as_string() == stamp,
-        available_batch(retention_days=days),
-    ).limit(1))
-    if prior:
-        return {"state": "reviewed"}
+    stamp = _stamp(pair)
     generation = await current_generation(db, subject)
-    job = await db.scalar(select(OutboxEvent.id).where(
-        OutboxEvent.subject_id == subject, OutboxEvent.topic == TOPIC,
-        OutboxEvent.forget_generation == generation, OutboxEvent.state.in_(("pending", "in_flight")),
-        OutboxEvent.payload["archive_review"].as_string() == stamp,
-        OutboxEvent.payload["model_ref"].as_string() == model_ref,
-    ).limit(1))
-    if not job:
+    prior = (await _states(db, subject, days, {stamp}, model_ref, generation)).get(stamp)
+    if prior in {"reviewed", "empty"}:
+        return {"state": "reviewed"}
+    if prior != "pending":
         root = next(b for _, b in rows.values() if b.kind == "archive")
         db.add(OutboxEvent(
             id=new_id("obx"), topic=TOPIC, subject_id=subject, forget_generation=generation,
