@@ -141,6 +141,64 @@ async def test_revision_and_old_context_are_retired_after_confirmed_replacement(
     assert response.status_code == 200, response.text
     text, _ = await _compile(env, w, question)
     assert old not in text and updated not in text
+    # Separating the originals must not undo a later decision from the owner.
+    assert (await c.post(BASE + event["id"], json={"action": "unmerge", "revision": 2})).status_code == 422
+    assert not (await c.get(BASE + event["id"] + "?revision=2")).json().get("can_unmerge")
+
+
+@pytest.mark.parametrize("relation", ["merge", "update"])
+async def test_undo_mistaken_pair_restores_both_originals_even_after_replay(logged_in, monkeypatch, relation):
+    from sqlalchemy import delete
+
+    from ling.domains.memory.gist_decisions import Decision
+    from ling.domains.memory.restore_privacy import ForgetState
+    from ling.infra.models import MemoryGist, MemoryGistDecision
+    from ling.kernel.pending_reply import projections_current
+    from ling.kernel.restore_privacy import replay_forgetting
+
+    env, c = logged_in, logged_in.client
+    w, router, path, body = await setup(env, monkeypatch)
+    command = {"action": "unmerge", "revision": 1}
+    assert (await c.post(path, json=command)).status_code == 422
+    first = {item["id"] for item in await _index(env)}
+    assert (await c.post(path + "/review", json=body)).status_code == 200
+    router.result = {"memories": [{**REVIEW, "kind": relation}]}
+    comparison = await job()
+    await worker.handle_memory_gist(comparison)
+    [group] = await _index(env)
+    url = BASE + group["id"]
+    detail = (await c.get(url + "?revision=1")).json()
+    assert detail.get("can_unmerge") and {link["id"] for link in detail["related"]} == first
+    assert (await c.post(url, json={**command, "revision": 2})).status_code == 409
+    async with session_scope() as db:
+        previous = await db.get_one(MemoryGist, group["id"])
+        basis = (await db.get_one(MemoryGistBatch, previous.batch_id)).basis
+    text, refs = await _compile(env, w, "那张夜景明信片是怎么取材的？")
+    assert REVIEW["gist"] in text
+    assert (await c.post(url, json=command)).status_code == 200
+    await worker.handle_memory_gist(comparison)
+    assert len(router.calls) == 1
+    assert {item["id"] for item in await _index(env)} == first
+    assert (await c.get(url + "?revision=1")).status_code == 404
+    text, _ = await _compile(env, w, "你还记得美术社的明信片吗？")
+    assert OLD in text and REVIEW["gist"] not in text
+    async with session_scope() as db:
+        assert not await projections_current(db, sources=refs, subject_id=env.subject_id, window_id=w)
+        state = ForgetState(decisions=[
+            Decision.model_validate(row) for row in await db.scalars(select(MemoryGistDecision))
+        ])
+        assert len(state.decisions) == 1 and OLD not in state.model_dump_json()
+        # Simulate restoring the snapshot from just before the owner separated them.
+        batch = await db.get_one(MemoryGistBatch, previous.batch_id)
+        batch.version = batch.processed = 1
+        batch.basis = basis
+        await db.execute(delete(MemoryGistDecision))
+        await db.merge(previous)
+    assert [e["id"] for e in await _index(env)] == [group["id"]]
+    for _ in range(2):
+        async with session_scope() as db:
+            await replay_forgetting(db, ForgetState.model_validate_json(state.model_dump_json()))
+        assert {item["id"] for item in await _index(env)} == first
 
 
 async def test_debug_recall_in_real_private_window_and_aggregate_view_are_distinct(logged_in, monkeypatch):

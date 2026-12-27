@@ -101,6 +101,24 @@ it('只有确认后才把两段大意交给展示的模型核对', async () => {
   expect(screen.queryByText('确认发送并整理')).toBeNull();
 });
 
+it('可在核对来源后分开保留误合并的经历，取消时不更改', async () => {
+  const change = vi.spyOn(api, 'changeGist').mockResolvedValue(undefined);
+  const reload = vi.fn();
+  const pair = { ...entry, kind: 'period' as const, relation: 'merge' as const, can_review: false };
+  const { rerender } = render(<GistEditor item={pair} onChanged={reload} />);
+  expect(screen.queryByText('分开保留')).toBeNull();
+  const item = { ...pair, can_unmerge: true };
+  rerender(<GistEditor item={item} onChanged={reload} />);
+  fireEvent.click(screen.getByText('分开保留'));
+  expect(screen.getByText(/恢复整理前的两段经历/)).toBeTruthy();
+  fireEvent.click(screen.getByText('取消'));
+  expect(change).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('分开保留'));
+  fireEvent.click(screen.getByText('确认分开'));
+  await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+  expect(change).toHaveBeenCalledExactlyOnceWith(item, { action: 'unmerge' });
+});
+
 it('仅在本人私聊场景传递窗口，切到群聊清掉私聊结果', async () => {
   vi.spyOn(api, 'recallWindows').mockResolvedValue({ windows: windows.slice(0, 1), gist_mode: 'active', budget: 3 });
   const run = vi.fn().mockResolvedValue({ hits: [], rendered_evidence: '模拟窗口的旧摘要' });

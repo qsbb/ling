@@ -188,6 +188,18 @@ async def related_events(
     ]
 
 
+def can_unmerge(item: Gist, batch: Batch, related: list[dict]) -> bool:
+    """Separate an untouched archive comparison only while both originals are still usable."""
+    basis = batch.basis or {}
+    originals = {row["id"] for row in related if not row["muted"]}
+    return (
+        batch.kind == "period" and bool(basis.get("archive_review"))
+        and batch.version == 1 and not item.edited and not item.muted
+        and item.evidence.get("relationship") in {"merge", "update"}
+        and len(originals) == 2 and originals == set(basis.get("folded", []))
+    )
+
+
 async def detail(db: AsyncSession, subject: str, policy: MemoryPolicy, item: Gist, batch: Batch) -> dict:
     result = {**brief(item, batch, await display_zone(db, subject)), "gist": item.gist, "detail": item.detail}
     if batch.import_ids:
@@ -196,7 +208,10 @@ async def detail(db: AsyncSession, subject: str, policy: MemoryPolicy, item: Gis
     if timing := item.evidence.get("time_window"):
         result["time_source"] = references(item).index(timing["source"])
     if batch.kind == "period" and item.evidence.get("relationship") != "impression":
-        result["related"] = await related_events(db, subject, policy, item, batch)
+        originals = await related_events(db, subject, policy, item, batch)
+        result["related"] = originals
+        if can_unmerge(item, batch, originals):
+            result["can_unmerge"] = True
     if not item.muted and batch.kind in {"live", "history", "archive"}:
         from ling.domains.memory.gist_links import related
 

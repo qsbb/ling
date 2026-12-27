@@ -1900,7 +1900,7 @@ export const api = {
   changeGist(item: GistDetail, change:
     | { action: 'correct'; title: string; gist: string }
     | { action: 'split'; pieces: Array<{ title: string; gist: string; sources: number[] }> }
-    | { action: 'mute' | 'resume' }
+    | { action: 'mute' | 'resume' | 'unmerge' }
     | { action: 'remove'; ticket: string }
     | { action: 'forget'; position: number; ticket: string },
   ): Promise<void> {

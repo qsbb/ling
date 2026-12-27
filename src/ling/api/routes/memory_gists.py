@@ -352,7 +352,7 @@ class Piece(BaseModel):
 class Change(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     revision: int = Field(ge=1)
-    action: Literal["correct", "mute", "resume", "remove", "split", "forget"]
+    action: Literal["correct", "mute", "resume", "remove", "split", "forget", "unmerge"]
     title: str | None = Field(None, min_length=1, max_length=120)
     gist: str | None = Field(None, min_length=1, max_length=240)
     position: int | None = Field(None, ge=0, le=255)
@@ -368,6 +368,10 @@ def _invalid() -> LingError:
 async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSession, request: Request) -> dict:
     subject = auth.user.subject_id
     item, batch = await _current(session, subject, key, body.revision, lock=True)
+    if body.action == "unmerge":
+        originals = await library.related_events(session, subject, await published_memory_policy(session), item, batch)
+        if not library.can_unmerge(item, batch, originals):
+            raise _invalid()
     refs = library.references(item)
     messages: dict[str, Message | MemoryRow] = {
         m.id: m for m in await session.scalars(select(Message).where(Message.id.in_(set(refs) & set(batch.message_ids))))
@@ -450,7 +454,7 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
     from ling.domains.memory.gist_store import invalidate_periods, queue_period, withdraw_shares
 
     await invalidate_periods(session, batch)
-    if body.action in {"remove", "split"}:
+    if body.action in {"remove", "split", "unmerge"}:
         await withdraw_shares(session, MemoryGist.id == item.id, erase=True)
         await session.delete(item)
     # Keep coverage to prevent a replay or a history import from undoing the user's choice.

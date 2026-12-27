@@ -23,7 +23,7 @@ class Decision(BaseModel):
     # Visibility can change several times after the content was corrected.
     # No snapshot up to this version may supply the old wording again.
     superseded_through: int = Field(default=0, ge=0)
-    action: Literal["remove", "mute", "resume", "correct", "split", "retire", "ungroup"]
+    action: Literal["remove", "mute", "resume", "correct", "split", "retire", "ungroup", "unmerge"]
     sources: list[str] = Field(max_length=256)
     changed_at: AwareDatetime
 
@@ -85,12 +85,22 @@ async def _remember_members(db: AsyncSession, event: MemoryGist, batch: MemoryGi
         ))
 
 
+def _unmerge(batch: MemoryGistBatch) -> None:
+    basis = batch.basis or {}
+    if batch.kind != "period" or not basis.get("archive_review"):
+        raise ValueError("invalid_archive_pair")
+    batch.basis = {**basis, "folded": []}
+
+
 async def remember_decision(
     db: AsyncSession, event: MemoryGist, batch: MemoryGistBatch, action: str, refs: list[str],
 ) -> None:
-    if action not in {"mute", "resume", "remove", "correct", "split"}:
+    if action not in {"mute", "resume", "remove", "correct", "split", "unmerge"}:
         return
-    if batch.kind == "period" and action != "resume":
+    if action == "unmerge":
+        # Unlike removal, a mistaken pairing says nothing about either original.
+        _unmerge(batch)
+    elif batch.kind == "period" and action != "resume":
         await _remember_members(db, event, batch)
     await _store(db, Decision.model_validate({
         "event_id": event.id, "batch_id": batch.id, "subject_id": batch.subject_id, "window_id": batch.window_id,
@@ -105,7 +115,9 @@ async def _store(db: AsyncSession, marker: Decision) -> int:
     # Writers serialize on the parent batch. The marker can outlive that batch,
     # so a later mute must preserve the older correction and its original refs.
     prior = await db.get(MemoryGistDecision, marker.event_id, populate_existing=True, with_for_update=True)
-    obsolete = marker.through if marker.action in {"remove", "correct", "split", "retire"} else marker.superseded_through
+    obsolete = marker.through if marker.action in {
+        "remove", "correct", "split", "retire", "unmerge",
+    } else marker.superseded_through
     row = marker.model_dump()
     if prior:
         if (prior.subject_id, prior.window_id, prior.batch_id) != (
@@ -142,6 +154,8 @@ async def restore_decision(db: AsyncSession, marker: Decision, *, versions: dict
     original = versions.setdefault(batch.id, batch.version)
     if original > marker.through:
         return
+    if marker.action == "unmerge":
+        _unmerge(batch)
     await invalidate_periods(db, batch)
     if event:
         await withdraw_shares(db, MemoryGist.id == marker.event_id, erase=True)

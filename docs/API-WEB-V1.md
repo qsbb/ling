@@ -1077,6 +1077,7 @@ function importBody(files: File[]) {
 | `GET /gists/{id}?revision=…` | 查看大意和 `related`，从 `via` 和 `label` 判断关联依据。可用 `GET /gists/{id}/source/{position}?revision=…` 核对来源。位置从 0 开始，旧摘要角色为 `archive`。可选的 `span` 是按 Unicode 码点计数、左闭右开的原文区间 |
 | `GET /gists/{id}/review?revision=…&q=…` | 从一段导入经历查找同私聊的独立经历，返回候选和接收模型 |
 | `POST /gists/{id}/review` | 传 `revision`、`other_id`、`other_revision` 和模型确认字段。返回 `state=pending` 或 `reviewed` |
+| `POST /gists/{id}` | 详情含 `can_unmerge=true` 时可传 `{"action":"unmerge","revision":1}` 分开保留误合并的两段经历。限导入对照产生的首次合并或更新，且两段仍可读。操作移除该合并结果，保留两段原经历 |
 | `GET /recall-debug/windows` | 返回可模拟的本人私聊、`gist_mode` 与注入条数上限 `budget` |
 | `POST /recall-debug` | `{"scope":"private","window_id":"…","query":"还记得那家旧书店吗？"}` 按所选私聊模拟召回，返回 `hits` 和 `rendered_evidence`。群聊模拟不接受私聊窗口 |
 

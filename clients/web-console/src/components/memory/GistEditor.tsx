@@ -170,7 +170,7 @@ export function GistControls({ pending, retryable, oldestSeconds, onReload }: {
 }
 
 type Change = Parameters<typeof api.changeGist>[1];
-type Mode = 'read' | 'correct' | 'split' | 'remove' | 'forget' | 'retain';
+type Mode = 'read' | 'correct' | 'split' | 'unmerge' | 'remove' | 'forget' | 'retain';
 
 export function GistEditor({ item, onChanged, trail = [], sameAsSource = false }: {
   item: GistDetail; onChanged: () => void; trail?: string[]; sameAsSource?: boolean;
@@ -339,6 +339,8 @@ export function GistEditor({ item, onChanged, trail = [], sameAsSource = false }
       {mode === 'read' ? (
         <div className="mg-gist-actions">
           <button className="ghost-button" disabled={busy} onClick={() => edit(false)}>纠正理解</button>
+          {item.can_unmerge && <button className="ghost-button" disabled={busy}
+            onClick={() => setMode('unmerge')}>分开保留</button>}
           {item.kind !== 'period' && indexes.length > 0 && <>
             <button className="ghost-button" disabled={busy} onClick={() => edit(true)}>拆分经历</button>
             {item.kind !== 'archive' && <button className="ghost-button" disabled={busy} onClick={() => {
@@ -360,6 +362,7 @@ export function GistEditor({ item, onChanged, trail = [], sameAsSource = false }
           if (mode === 'correct') void change({ action: 'correct', title: first.title, gist: first.gist });
           if (mode === 'retain') void retain();
           if (mode === 'split') void change({ action: 'split', pieces });
+          if (mode === 'unmerge') void change({ action: 'unmerge' });
           if (mode === 'remove' && review) void change({ action: 'remove', ticket: review.ticket });
           if (mode === 'forget' && selected !== null && review) {
             void change({ action: 'forget', position: selected, ticket: review.ticket });
@@ -370,7 +373,10 @@ export function GistEditor({ item, onChanged, trail = [], sameAsSource = false }
           {mode === 'forget' && <p>{original?.role === 'archive'
             ? '将遗忘这条导入记录、已核实的同源副本和依赖它们的经历。再次导入时会跳过这些来源。'
             : '这轮聊天仍可查看，原话和依赖它的内容将不再用于记忆。'}旧备份按保留期清理。此操作无法撤销。</p>}
-          {mode === 'remove' && <p>从星图和回想中移除这段经历。原始记录仍可查看。</p>}
+          {mode === 'unmerge' && <p>恢复整理前的两段经历，以后可以分别回想。合并后的大意将被移除。</p>}
+          {mode === 'remove' && <p>{item.can_unmerge
+            ? '合并后的大意和原来的两段经历都会停止用于回想。若要保留原来的两段，请取消并选择「分开保留」。'
+            : '从星图和回想中移除这段经历。原始记录仍可查看。'}</p>}
           {mode === 'retain' && <p>{review
             ? `确认后会停用 ${review.turns} 轮原话及其派生记忆，可能影响同批其他经历。聊天记录仍可查看。下面的大意将作为你确认的内容参与回忆。此操作无法撤销。`
             : '请核对并改写要保留的内容。原聊天仍可查看，原话不再作为历史或记忆送给模型。旧备份按保留期清理，已发出的内容无法收回。'}</p>}
@@ -395,7 +401,9 @@ export function GistEditor({ item, onChanged, trail = [], sameAsSource = false }
             <button type="submit" className="button button--small"
               disabled={busy || (mode === 'split' && pieces.some(p => !p.sources.length))
                 || ((mode === 'forget' || mode === 'remove') && !review)}>
-              {mode === 'retain' ? (review ? '确认仅保留大意' : '预览影响') : mode === 'forget' ? '确认忘掉' : mode === 'remove' ? '确认移除' : '保存'}
+              {mode === 'retain' ? (review ? '确认仅保留大意' : '预览影响')
+                : mode === 'forget' ? '确认忘掉' : mode === 'remove' ? '确认移除'
+                  : mode === 'unmerge' ? '确认分开' : '保存'}
             </button>
             <button type="button" className="ghost-button" disabled={busy}
               onClick={() => { setReview(null); setMode('read'); }}>取消</button>

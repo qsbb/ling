@@ -571,6 +571,7 @@ export interface GistLink {
 export interface GistDetail {
   archive_positions?: number[];
   can_review?: boolean;
+  can_unmerge?: boolean;
   time_source?: number;
   related?: GistLink[];
   kind?: GistLink['kind'];
