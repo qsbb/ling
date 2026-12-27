@@ -841,6 +841,7 @@
 }
 
 .connector-instances__error {
+  overflow-wrap: anywhere;
   border-style: solid;
   border-left: 4px solid var(--danger);
 }

@@ -51,9 +51,12 @@
 }
 
 .ep-notice__body {
+  overflow-wrap: anywhere;
   flex: 1;
   min-width: 0;
 }
+
+.ep-notice > button { flex: none; }
 
 .ep-notice__body strong {
   display: block;
@@ -128,6 +131,7 @@
 
 .ep-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   padding: 4px 16px 16px;
   border-top: 1px solid var(--line);
@@ -225,6 +229,7 @@
 }
 
 .ep-grant__body {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 2px;

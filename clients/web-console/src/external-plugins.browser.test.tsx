@@ -418,6 +418,22 @@ describe('演练：失败时看得懂下一步', () => {
     expect(text).toContain('/v1/manifest');
     expect(text).toContain('min/max_host_version');
     expect(text).toContain('trace-abc123');
+
+    // 外观只改变展示，保留登记失败后的端点、授权选项与排查信息。
+    await page.getByTestId('theme-toggle').click();
+    const appearance = page.getByRole('dialog', { name: '外观' });
+    await appearance.getByRole('radio', { name: '青竹' }).check();
+    await appearance.getByRole('radio', { name: '夜间' }).check();
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 320, height: 750 });
+    expect(await page.locator('#ep-endpoint').inputValue()).toBe('http://127.0.0.1:1/dead');
+    expect(await page.getByTestId('ep-grant-tools').isChecked()).toBe(true);
+    expect(await page.getByTestId('ep-notice').innerText()).toContain('trace-abc123');
+    // 外层有 overflow:clip，直接检查表单内容和错误提示，防止局部裁切。
+    const overflows = await page.locator('.ep-register, .ep-form, .ep-notice, .ep-notice__body')
+      .evaluateAll(els => els.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className));
+    expect(overflows).toEqual([]);
+    await page.getByRole('button', { name: '关闭提示' }).click();
     await page.close();
   }, TIMEOUT);
 
