@@ -1349,7 +1349,7 @@ def test_evidence_render_states_conflict_priority() -> None:
     from ling.domains.memory.service import render_evidence
 
     hit = SimpleNamespace(
-        text="用户住在杭州", origin=Origin.user_statement, confidence=0.9,
+        kind="assertion", text="用户住在杭州", origin=Origin.user_statement, confidence=0.9,
         source_event_ids=["e1"], occurred_at=None, valid_until=None,
     )
     text = render_evidence([hit])
