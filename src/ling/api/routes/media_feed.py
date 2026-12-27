@@ -21,7 +21,7 @@ from ling.domains.persona.profile import (
 )
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.world import bili_watch
-from ling.domains.world.bili_video import BiliVideoError, parse_video_url
+from ling.domains.world.bili_video import BiliVideoError, parse_video_input, resolve_lines
 from ling.infra.db import short_session_scope
 from ling.infra.security import new_id
 from ling.ports.model import ModelError
@@ -37,19 +37,6 @@ class FeedInput(BaseModel):
     preview: bool = False
 
 
-def _video_ids(values: list[str]) -> list[str]:
-    ids = []
-    for value in values:
-        text = value.strip()
-        if len(text) > 300:
-            raise ValueError("video")
-        ref = parse_video_url(text if "://" in text else f"https://www.bilibili.com/video/{text}")
-        if ref is None or ref.bvid is None:
-            raise ValueError("video")
-        ids.append(ref.bvid)
-    return list(dict.fromkeys(ids))
-
-
 @router.post("/select")
 async def select_feed(
     body: FeedInput, auth: OwnerWrite, settings: SettingsDep, session: DbSession,
@@ -57,10 +44,8 @@ async def select_feed(
 ) -> dict:
     if not settings.bili_watch_enabled:
         return {"persona_id": "", "revision": None, "candidates": [], "state": "disabled"}
-    try:
-        video_ids = _video_ids(body.videos)
-    except ValueError as exc:
-        raise LingError(ErrorCode.invalid_request, "请输入有效的 B 站 BV 号或视频链接", status_code=422) from exc
+    if not any(parse_video_input(value) for value in body.videos):
+        raise LingError(ErrorCode.invalid_request, "请输入 BV 号、av 号或有效的 B 站视频链接", status_code=422)
     effective = await config.effective()
     persona_id = PersonaIdSnapshot(effective.persona_id or "")
     persona = await PersonaService(session).get_or_none(persona_id)
@@ -72,18 +57,11 @@ async def select_feed(
     )
     response: dict = {"persona_id": str(persona_id), "revision": revision, "candidates": []}
     async with bili_watch._open_client() as client:
-        catalog = {}
-        try:
-            async with timeout(25):
-                for video_id in video_ids:
-                    try:
-                        info = await client.view(video_id)
-                    except BiliVideoError:
-                        continue
-                    if info.bvid == video_id:
-                        catalog[video_id] = info
-        except TimeoutError:
-            pass
+        lines = await resolve_lines(client, body.videos)
+        catalog = {line.target.selection_id: line.target for line in lines if line.target}
+        response["issues"] = [
+            {"line": line.line, "reason": line.issue} for line in lines if line.issue
+        ]
         ranked = feed.rank_candidates(
             [feed.feed_candidate(info) for info in catalog.values()], preferences, body.blocked_topics,
         )

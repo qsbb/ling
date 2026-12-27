@@ -138,6 +138,7 @@ class VideoRef:
     aid: int | None = None
     short_code: str | None = None
     page: int | None = None
+    start_sec: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -146,6 +147,7 @@ class VideoRef:
             or (self.aid is not None and self.aid <= 0)
             or (self.short_code is not None and not _SHORT_CODE.fullmatch(self.short_code))
             or (self.page is not None and self.page <= 0)
+            or (self.start_sec is not None and self.start_sec < 0)
         ):
             raise ValueError("B 站视频引用无效")
 
@@ -157,7 +159,8 @@ class VideoRef:
             if self.short_code is not None
             else f"https://www.bilibili.com/video/{self.bvid or f'av{self.aid}'}"
         )
-        return f"{base}?p={self.page}" if self.page is not None else base
+        query = urlencode({k: v for k, v in (("p", self.page), ("t", self.start_sec)) if v is not None})
+        return f"{base}?{query}" if query else base
 
 
 def _split_url(url: str) -> SplitResult | None:
@@ -197,21 +200,39 @@ def parse_video_url(url: str) -> VideoRef | None:
     parsed = _split_url(url)
     if parsed is None:
         return None
-    page = next((_int(value) for key, value in parse_qsl(parsed.query) if key == "p"), 0)
-    part = page if page > 0 else None
+    params = {}
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if key not in ("p", "t"):
+            continue
+        if key in params or not re.fullmatch(r"[0-9]{1,10}", value):
+            return None
+        params[key] = int(value)
+    part, start = params.get("p"), params.get("t")
+    if part == 0:
+        return None
     if parsed.hostname == "b23.tv":
         short = re.fullmatch(r"/([A-Za-z0-9]+)/?", parsed.path)
-        return VideoRef(short_code=short[1], page=part) if short else None
+        return VideoRef(short_code=short[1], page=part, start_sec=start) if short else None
     if parsed.hostname not in _VIDEO_HOSTS:
         return None
     path = re.fullmatch(r"/video/([^/]+)/?", parsed.path)
     if path is None:
         return None
     if _BVID.fullmatch(path[1]):
-        return VideoRef(bvid=path[1], page=part)
+        return VideoRef(bvid=path[1], page=part, start_sec=start)
     av = _AVID.fullmatch(path[1])
     aid = _int(av[1]) if av else 0
-    return VideoRef(aid=aid, page=part) if aid > 0 else None
+    return VideoRef(aid=aid, page=part, start_sec=start) if aid > 0 else None
+
+
+def parse_video_input(value: str) -> VideoRef | None:
+    """A single owner-entered BV/av number or an exact platform URL."""
+    value = value.strip()
+    if len(value) > 2048:
+        return None
+    if value.startswith(("BV", "av")):
+        value = f"https://www.bilibili.com/video/{value}"
+    return parse_video_url(value)
 
 
 def find_video_refs(text: str, *, limit: int = 1) -> list[VideoRef]:
@@ -285,6 +306,41 @@ class VideoInfo:
     stats: VideoStats
     tags: tuple[str, ...] = ()
     tags_missing: str | None = None
+
+
+@dataclass(frozen=True)
+class VideoTarget:
+    """Selection identity includes the requested position. Library identity uses BV + cid."""
+
+    info: VideoInfo
+    part: VideoPage
+    start_sec: int
+
+    @property
+    def bvid(self) -> str:
+        return self.info.bvid
+
+    @property
+    def ref(self) -> VideoRef:
+        return VideoRef(
+            bvid=self.bvid, page=self.part.page if self.part.page != 1 else None,
+            start_sec=self.start_sec or None,
+        )
+
+    @property
+    def selection_id(self) -> str:
+        return self.ref.url.rsplit("/", 1)[-1]
+
+    @classmethod
+    def from_info(cls, info: VideoInfo, ref: VideoRef) -> VideoTarget:
+        if (ref.bvid and info.bvid != ref.bvid) or (ref.aid and info.aid != ref.aid) or ref.short_code:
+            raise BiliVideoError("identity_mismatch")
+        parts = [part for part in info.pages if part.page == (ref.page or 1)]
+        if len(parts) != 1 or parts[0].cid <= 0:
+            raise BiliVideoError("missing_part")
+        if ref.start_sec and ref.start_sec >= parts[0].duration_sec:
+            raise BiliVideoError("invalid_start")
+        return cls(info, parts[0], ref.start_sec or 0)
 
 
 @dataclass(frozen=True)
@@ -594,7 +650,10 @@ class BiliVideoClient:
         if target is None or target.short_code is not None:
             raise BiliVideoError("invalid_redirect")
         self._success("short_link")
-        return replace(target, page=ref.page or target.page)
+        return replace(
+            target, page=ref.page or target.page,
+            start_sec=ref.start_sec if ref.start_sec is not None else target.start_sec,
+        )
 
     async def view(self, bvid: str | None = None, *, aid: int | None = None) -> VideoInfo:
         """取视频元数据。标签接口失败时仍返回已有元数据。"""
@@ -783,6 +842,48 @@ class BiliVideoClient:
         items = _danmaku_items(body)
         self._success(_DANMAKU)
         return fold_danmaku_digest(items)
+
+
+@dataclass(frozen=True)
+class ResolvedLine:
+    line: int
+    target: VideoTarget | None = None
+    issue: str = ""
+
+
+async def resolve_lines(client: BiliVideoClient, values: Sequence[str]) -> list[ResolvedLine]:
+    """Keep partial results and distinguish bad input from a temporarily unavailable source."""
+    refs = [parse_video_input(value) for value in values]
+    results = [
+        ResolvedLine(i, issue="读取超时" if ref else "请输入 BV 号、av 号或有效的 B 站视频链接")
+        for i, ref in enumerate(refs, 1)
+    ]
+    cache: dict[str | int, VideoInfo] = {}
+    try:
+        async with asyncio.timeout(25):
+            for i, ref in enumerate(refs):
+                if ref is None:
+                    continue
+                try:
+                    if ref.short_code:
+                        ref = await client.resolve_short_link(ref)
+                    info = cache.get(ref.bvid or ref.aid or 0)
+                    if info is None:
+                        info = await client.view(ref.bvid) if ref.bvid else await client.view(aid=ref.aid)
+                    target = VideoTarget.from_info(info, ref)
+                    cache[info.bvid] = cache[info.aid] = info
+                    results[i] = ResolvedLine(i + 1, target)
+                except BiliVideoError as exc:
+                    issue = {
+                        "missing_part": "找不到指定分 P，请重新选集",
+                        "invalid_start": "起点超出分集时长",
+                        "identity_mismatch": "返回的作品与链接不一致",
+                        "invalid_redirect": "短链未指向可识别的视频",
+                    }.get(exc.reason, "暂时无法读取视频资料")
+                    results[i] = ResolvedLine(i + 1, issue=issue)
+    except TimeoutError:
+        pass
+    return results
 
 
 def _video_info(data: dict[str, Any]) -> VideoInfo:

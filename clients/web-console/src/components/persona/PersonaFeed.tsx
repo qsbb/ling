@@ -49,12 +49,13 @@ export function PersonaFeed() {
       <p className="page__hint">读取字幕需要启用 B 站观看能力，搜索权限单独管理。</p>
       <label className="field">
         <span className="field__label">B 站 BV 号或视频链接，每行一条，最多八条</span>
-        <textarea className="field__input" value={source} rows={4} onChange={(event) => setSource(event.target.value)} />
+        <textarea className="field__input" value={source} rows={4} disabled={busy}
+          onChange={(event) => { setSource(event.target.value); setResult(null); setError(''); }} />
       </label>
       <label className="field">
         <span className="field__label">本次禁选主题</span>
         <input className="field__input" value={banned} placeholder="主题用顿号分开"
-          onChange={(event) => setBanned(event.target.value)} />
+          disabled={busy} onChange={(event) => { setBanned(event.target.value); setResult(null); setError(''); }} />
       </label>
       <div className="panel__actions">
         <button type="button" className="button" disabled={busy || videos.length === 0 || videos.length > 8}
@@ -62,10 +63,12 @@ export function PersonaFeed() {
         <button type="button" className="button button--primary" disabled={busy || videos.length === 0 || videos.length > 8}
           onClick={() => void run(false)}>选一条并读取字幕</button>
       </div>
+      {videos.length > 8 && <p role="alert">一次最多八条，请分批提交。</p>}
       {error && <p role="alert" className="banner banner--error">{error}</p>}
       {result && <div aria-live="polite">
         <p>{STATES[result.state] || '本次无法完成读取'}
           {result.revision !== null ? ` · 人设修订 ${result.revision}` : ''}</p>
+        {result.issues?.map(({ line, reason }) => <p key={line}>第 {line} 条 · {reason}</p>)}
         <ol>{result.candidates.map(({ candidate, blocked, score }) => (
           <li key={candidate.video_id}>
             {candidate.title || candidate.video_id}
