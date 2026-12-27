@@ -542,6 +542,8 @@ async def test_folder_continuations_use_local_handles_not_platform_identifiers(g
     assert inside["parent"] == {"name": "水边"} and "inside-folder" not in str(content)
     assert "qq_get_group_files_by_folder" not in offered
     assert "qq_get_group_file_url" not in offered and DISCOVER in offered
+    assert offered == {"activity_finish", "activity_stop", DISCOVER}
+    assert all(name in content["此刻"] for name in offered)
     assert [
         params["folder_id"] for action, params in f.calls if action == "get_group_files_by_folder"
     ] == ["raw-folder"]
@@ -572,6 +574,7 @@ async def test_folder_can_still_lead_to_a_bound_link_but_not_file_contents(galle
         rev = 4
     [(ctx, menu)] = await decide(f, rev, url_tool, {"file_ref": "file_1"})
     assert url_tool in menu and "白帆.txt" in str(ctx)
+    assert DISCOVER not in ctx["此刻"]  # A directly usable action remains.
     assert "qq_get_group_files_by_folder" in menu and FILES_ROOT not in menu
     await dispatch(f)
     [(ctx, menu)] = await decide(f, rev + 1, "activity_stop")

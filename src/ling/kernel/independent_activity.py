@@ -354,6 +354,17 @@ async def _decision(
     if external and discovery_scope:
         fitted = tool_discovery.fit_optional(cfg, profile, messages, local_choices, external, pinned_target)
         definitions = (*local_choices, *fitted)
+        # After opening an album or folder, the receipt still names the previous
+        # reader. If only navigation remains, describe the actual, fitted options.
+        if listing_view and listing_view.data.get("parent") and {t.name for t in definitions} == {
+            "activity_stop", "activity_finish", tool_discovery.DISCOVER,
+        }:
+            context["此刻"] = (
+                "对照最初目的。已看完可用 activity_finish，想了解其他操作可用 discover_tools，想放下可用 activity_stop。"
+            )
+            messages[-1] = ChatMessageIn(
+                role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":")),
+            )
     response = BehaviorResponse(allow_fallback=can_retry, native_tools=True)
     call = None
     call_id = None
