@@ -130,7 +130,9 @@ async def test_model_selects_a_fact_from_beyond_the_recent_candidate_budget(
         first = endpoint.requests[0]
         schema = next(item["function"]["parameters"] for item in first["tools"]
                       if item["function"]["name"] == MEMORY_CURRENT_FACT_TOOL_ID)
-        assert schema["properties"]["slot"]["enum"] == ["works_at", "lives_in"]
+        assert set(schema["properties"]["slot"]["enum"]) == {
+            "works_at", "lives_in", "birthday", "name", "has_pet", "ongoing_project",
+        }
         assert fact not in str(first["messages"])
         async with session_scope() as session:
             traced = await session.scalar(select(MemoryRetrievalLog).where(
@@ -353,3 +355,19 @@ async def test_injection_budget_does_not_change_the_recall_shortlist(logged_in: 
                 assert sum(line in evidence.text for line in texts) == expected
                 assert estimate_tokens(evidence.text) <= evidence.token_budget
                 assert trace is not None and set(trace.hit_ids) == {f"paper_{i}" for i in range(4)}
+
+
+async def test_semantic_lookup_cannot_substitute_the_speakers_birthday_for_a_colleagues(
+    logged_in: TestEnv, endpoint: _ToolEndpoint,
+) -> None:
+    await _bind_model(logged_in, enabled=True)
+    async with session_scope() as session:
+        session.add(_fact(logged_in, "birth", "我的生日是三月十五日", slot="birthday", value="三月十五日"))
+    endpoint.tool_name = MEMORY_CURRENT_FACT_TOOL_ID
+    endpoint.arguments = {"slot": "birthday"}
+    await _web_reply(logged_in, text="每年给我庆生，该在哪天订蛋糕呀？")
+    assert "三月十五日" not in str(endpoint.requests[0]["messages"])
+    assert "三月十五日" in _tool_payload(endpoint)["data"]
+    endpoint.requests.clear()
+    await _web_reply(logged_in, text="你还记得同事阿星的生日是哪一天吗？")
+    assert "三月十五日" not in _tool_payload(endpoint)["data"]

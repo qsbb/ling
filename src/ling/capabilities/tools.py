@@ -692,6 +692,13 @@ def build_default_registry(
             partial(_search_knowledge, audience=knowledge_audience, context_sources=context_sources),
         )
 
+    # These personal fields have a scoped, sourced read path. The model may
+    # translate a paraphrase into a field, but not choose a different account.
+    fact_fields = {
+        "works_at": "任职地点", "lives_in": "住处", "name": "姓名", "birthday": "生日",
+        "has_pet": "宠物", "ongoing_project": "正在做的项目",
+    }
+
     def fact(tool_id: str) -> tuple[ToolSpec, ToolHandler]:
         assert current_fact_lookup is not None
         return (
@@ -699,7 +706,7 @@ def build_default_registry(
                 tool_id=tool_id,
                 version="1.0.0",
                 description=(
-                    "需要确认当前说话人的任职地点或住处时，补查一条仍有效的记忆。"
+                    "按问题的含义补查当前说话人本人仍有效的事实。不要用来回答你自己、其他人或过去的情况。"
                     "没有结果时表示缺少这类记录。用当前对话确认发生的变化。"
                 ),
                 risk=ToolRisk.read_only,
@@ -710,8 +717,8 @@ def build_default_registry(
                     "type": "object",
                     "properties": {"slot": {
                         "type": "string",
-                        "enum": ["works_at", "lives_in"],
-                        "description": "works_at 为任职地点，lives_in 为住处",
+                        "enum": list(fact_fields),
+                        "description": "，".join(f"{key} 为{label}" for key, label in fact_fields.items()),
                     }},
                     "required": ["slot"],
                     "additionalProperties": False,
@@ -778,7 +785,7 @@ def build_default_registry(
             ToolSpec(
                 tool_id=tool_id,
                 version="1.0.0",
-                description="按当前说话人、话题和日期补查原话，或按时间核对有来源的事实。",
+                description="按话题和日期补查原话，或用 past 核对说话人本人过去的事实、current 核对现状。",
                 risk=ToolRisk.read_only,
                 requires_confirmation=False,
                 reversible=True,
@@ -789,7 +796,7 @@ def build_default_registry(
                     "properties": {
                         "query": {"type": "string", "minLength": 1, "maxLength": 160},
                         "mode": {"type": "string", "enum": ["originals", "past", "current"]},
-                        "slot": {"type": "string", "enum": ["likes", "works_at", "lives_in"]},
+                        "slot": {"type": "string", "enum": ["likes", *fact_fields]},
                         "date": {"type": "string", "description": "要核对的 UTC 日期 YYYY-MM-DD"},
                     },
                     "required": ["query"],

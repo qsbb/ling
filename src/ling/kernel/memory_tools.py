@@ -4,6 +4,7 @@ from typing import Any
 
 from ling.domains.memory.experience import CURRENT_FACT_PREFIX, current_fact_evidence
 from ling.domains.memory.extract import ALLOWED_SLOTS
+from ling.domains.memory.recall_query import other_person_anchor, personal_fact_question
 from ling.domains.memory.service import MemoryService, render_evidence
 from ling.infra.db import session_scope
 from ling.infra.models import Window
@@ -11,14 +12,24 @@ from ling.kernel.audience import AudienceSnapshot, visibility_set
 from ling.settings.service import published_memory_policy
 
 
+def _subject_mismatch(text: str | None, mode: str) -> bool:
+    if not text:
+        return False
+    if other_person_anchor(text):
+        return True
+    question = personal_fact_question(text)
+    return question is not None and question.past != (mode == "past")
+
+
 async def recall_current_fact(
     args: dict[str, Any], *, audience: AudienceSnapshot, context_sources: set[str] | None = None,
+    requested_text: str | None = None,
 ) -> str:
     slot = args.get("slot")
     if not isinstance(slot, str) or slot not in ALLOWED_SLOTS:
         raise ValueError("不支持的事实类型。")
     empty = "没有查到可用的当前记录。"
-    if not audience.allows_long_term_memory():
+    if not audience.allows_long_term_memory() or _subject_mismatch(requested_text, "current"):
         return empty
     async with session_scope() as session:
         window = await session.get(Window, audience.window_id)
@@ -152,6 +163,8 @@ async def recall_experience(
             slot = args.get("slot")
             if not isinstance(slot, str) or slot not in ALLOWED_SLOTS:
                 raise ValueError("请指定要回查的事实类型。")
+            if _subject_mismatch(requested_text, mode):
+                return "本人的这类记录不能作为所问人物或时段的依据。"
             result = await search_facts(
                 session, window=window, subject_id=audience.subject_id, slot=slot, mode=mode,
                 retention_days=policy.max_retention_days, group_source_ids=current.whole_group_source_ids,
