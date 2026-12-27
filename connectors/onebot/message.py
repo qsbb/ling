@@ -365,24 +365,43 @@ def _card_text(raw: object) -> tuple[str, str]:
             raw = json.loads(raw)
     except (ValueError, RecursionError):
         return "", ""
-    meta = raw.get("meta") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict):
+        return "", ""
+    meta = raw.get("meta")
     if not isinstance(meta, dict):
         return "", ""
-    for key in ("detail_1", "music", "news"):
+    miniapp = raw.get("app") in ("com.tencent.miniapp_01", "com.tencent.miniapp")
+    keys = ("detail_1", "notification") if miniapp else ("detail_1", "music", "news")
+    read = _miniapp_field if miniapp else _card_field
+    for key in keys:
         fields = meta.get(key)
         if not isinstance(fields, dict):
             continue
-        title = _card_field(fields, "title", "desc", "name")
-        author = _card_field(fields, "author", "artist", "singer", "publisher", "source", "tag")
-        summary = _card_field(fields, "summary", "description", "desc")
+        title = read(fields, "title", "desc", "name")
+        summary = read(fields, "summary", "description", "desc")
         urls: tuple[object, ...]
-        if key == "news":
-            # 新闻卡片由主跳转链接决定来源，别名只用于主字段缺省的卡片。
-            urls = (fields.get("jumpUrl") or fields.get("jump_url") or fields.get("url"),)
-        else:
-            urls = tuple(
-                fields.get(name) for name in ("qqdocurl", "jumpUrl", "jump_url", "url", "musicUrl")
+        web = None
+        if miniapp:
+            info = fields.get("appInfo")
+            author = read(fields, "appName", "source")
+            if not author and isinstance(info, dict):
+                author = read(info, "appName")
+            author = author or read(raw, "desc")
+            # detail_1.url 通常是启动小程序的私有路径，只有已识别的专用卡片才解释它。
+            web = (
+                fields.get("qqdocurl") or fields.get("webUrl")
+                or fields.get("jumpUrl") or fields.get("jump_url")
             )
+            urls = (web, fields.get("url"), fields.get("musicUrl")) if key == "detail_1" else ()
+        else:
+            author = read(fields, "author", "artist", "singer", "publisher", "source", "tag")
+            if key == "news":
+                # 新闻卡片由主跳转链接决定来源，别名只用于主字段缺省的卡片。
+                urls = (fields.get("jumpUrl") or fields.get("jump_url") or fields.get("url"),)
+            else:
+                urls = tuple(
+                    fields.get(name) for name in ("qqdocurl", "jumpUrl", "jump_url", "url", "musicUrl")
+                )
         label = ""
         for url in urls:
             if not isinstance(url, str):
@@ -390,8 +409,8 @@ def _card_text(raw: object) -> tuple[str, str]:
             ref = parse_video_url(url)
             if ref is not None:
                 if key == "detail_1":
-                    title = _card_field(fields, "desc", "title", "name")
-                    author = author or _card_field(fields, "title")
+                    title = read(fields, "desc", "title", "name")
+                    author = author or read(fields, "title")
                 return _format_card("分享了B站视频", title, author, summary, url=ref.url), ""
             try:
                 link = urlsplit(url)
@@ -406,6 +425,13 @@ def _card_text(raw: object) -> tuple[str, str]:
                 label = "QQ音乐"
             elif host == "mp.weixin.qq.com":
                 label = "公众号文章"
+            if not title:
+                continue
+            if miniapp:
+                locator = _miniapp_web_url(url) if url == web or label else ""
+                if label or locator:
+                    return _format_card(label or "QQ小程序", title, author, summary), locator
+                continue
             locator = ""
             if (label or key == "news") and not host.endswith(".invalid"):
                 try:
@@ -414,9 +440,63 @@ def _card_text(raw: object) -> tuple[str, str]:
                     pass
                 else:
                     locator = url
-            if title and (label or locator):
+            if label or locator:
                 return _format_card(label or "链接卡片", title, author, summary), locator
+        if miniapp and title:
+            return _format_card("QQ小程序", title, author, summary), ""
     return "", ""
+
+
+_MINIAPP_PRIVATE = re.compile(
+    r"[{}<>\\]|://|(?:^|\s)/\S|\[CQ:"
+    r"|Bearer\s+|(?:cookie|token|rkey|authorization|password|skey|ticket|session_id|api_key)\s*[:=]",
+    re.I,
+)
+_MINIAPP_NON_TEXT = re.compile(
+    r'(?:pages?|\.[a-z]{2,})/|^\s*\[\s*["\[\d]'
+    r"|(?:system|developer|assistant|user|系统|指令)\s*:"
+    r"|ignore\s+(?:all\s+|previous\s+|above\s+)*instructions?\b"
+    r"|忽略(?:以上|之前|前面|所有)?的?(?:系统)?(?:指令|提示|规则)",
+    re.I,
+)
+
+
+def _miniapp_field(fields: dict, *keys: str) -> str:
+    """只取卡面短文本，跳过命令、定位信息和嵌入的结构化数据。"""
+    for key in keys:
+        value = fields.get(key)
+        if not isinstance(value, str):
+            continue
+        clean = _field(" ".join(value.split()), 120)
+        if not clean:
+            continue
+        text = unicodedata.normalize("NFKC", clean)
+        if not _MINIAPP_PRIVATE.search(text) and not _MINIAPP_NON_TEXT.search(text):
+            return clean.translate(_CARD_TRANSLATION)
+    return ""
+
+
+def _miniapp_web_url(url: str) -> str:
+    """只登记能原样绑定到公开网页入口的跳转。实际打开时再校验 DNS 和重定向。"""
+    from ling.capabilities.web_read import _DOMAIN, _LOCAL_SUFFIXES, _checked_url
+
+    if "#" in url or not CHAT_HTTP_URL.fullmatch(url) or url.endswith((".", ",", ";", "!")):
+        return ""
+    try:
+        checked = _checked_url(url)
+    except ValueError:
+        return ""
+    host = checked.raw_host.decode("ascii")
+    if (
+        len(host) > 253 or not _DOMAIN.fullmatch(host)
+        or host.endswith((*_LOCAL_SUFFIXES, ".invalid", ".lan"))
+    ):
+        return ""
+    if host in {"q.qq.com", "miniapp.qq.com"} or host.endswith((".q.qq.com", ".miniapp.qq.com")):
+        return ""
+    if _MINIAPP_PRIVATE.search(checked.path.removeprefix("/")):
+        return ""
+    return url
 
 
 _CARD_TRANSLATION = str.maketrans("/《》[]", "／〈〉［］")
