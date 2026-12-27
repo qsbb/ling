@@ -475,6 +475,23 @@ describe('对话工具设置', () => {
     });
   }, TIMEOUT);
 
+  it.for([
+    ['免打扰开始', '23:00', 1380, 0],
+    ['免打扰结束', '07:00', 0, 420],
+  ] as const)('只改%s，仍提交完整时段，保留午夜零值', { timeout: TIMEOUT }, async ([label, time, start, end], ctx) => {
+    if (skip(ctx)) return;
+    const { page, drafts } = await openDialogue();
+    await page.getByTestId('dialogue-tab-replies').click();
+    await page.getByRole('button', { name: /^主动联系/ }).click();
+    await page.getByLabel(label).fill(time);
+    await page.getByText('1 项修改尚未发布').waitFor();
+    await save(page);
+    await page.getByText(/已发布。新策略/).waitFor();
+    expect(drafts.map(d => d.body)).toEqual([{
+      dialogue: { quiet_start_minute: start, quiet_end_minute: end },
+    }]);
+  });
+
   it('发布以草稿的基准版本为准，冲突保留输入，重试使用新草稿', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await openDialogue();

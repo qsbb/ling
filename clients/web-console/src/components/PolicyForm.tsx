@@ -259,8 +259,13 @@ export function PolicyForm({
       // 否则界面显示已配好、库里还是上一份（"控件能看见、值到不了后端"）。
       const extra = extraValues?.() ?? {};
       // 多个独立页面共用 dialogue，不能把读取时的其他页面配置一并写回。
-      // 未编辑的字段可能已经在其他页面更新，交给服务端从当前生效版本继承。
+      // 未编辑的设置可能已经在其他页面更新，交给服务端从当前生效版本继承。
       const patch = Object.fromEntries(Array.from(changed, key => [key, values[key]]));
+      // 免打扰以整个时段为准。拼接两个窗口的起止时间可能让起止相同，意外关闭免打扰。
+      if (section === 'dialogue' && (changed.has('quiet_start_minute') || changed.has('quiet_end_minute'))) {
+        patch.quiet_start_minute = values.quiet_start_minute ?? 0;
+        patch.quiet_end_minute = values.quiet_end_minute ?? 0;
+      }
       const draft = await api.saveDraft({ [section]: { ...patch, ...extra } });
       // 段外的字段（音色）由调用方自己去标——它没有对应的数字字段。
       onDraftIssues?.(draft.validation_errors);
