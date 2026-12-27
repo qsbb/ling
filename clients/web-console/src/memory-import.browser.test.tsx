@@ -261,6 +261,21 @@ async function previewFile(page: Page, file: UploadFile | string = FILE) {
 }
 
 describe('导入旧记忆', () => {
+  it('只有新增的遗忘标记也会说明影响并等候确认', async () => {
+    const counts = { formats: { portable: 1, livingmemory: 1 }, total: 2, skipped: 2,
+      skip_reasons: { forgotten: 2 }, duplicates: 0, linked_sources: 2, inherited_forgets: 2 };
+    const { page, imports } = await open({
+      previewBody: { ...counts, accepted: 0, sample: [] },
+      commitBody: { ...counts, imported: 0, queued: 0 },
+    });
+    await previewFile(page);
+    await page.getByText(/2 个沿用遗忘选择，仅保存不含正文的标记/).waitFor();
+    expect(imports).toHaveLength(1);
+    await page.getByRole('button', { name: '补充同源编号' }).click();
+    await page.getByText(/其中 2 个已沿用遗忘选择/).waitFor();
+    expect(imports).toHaveLength(2);
+  }, CASE_TIMEOUT);
+
   it.each([{ mobile: true, dark: true }, { mobile: false, dark: false }])(
     '两插件混合上传可区分人格、来源库与接续窗口 $mobile $dark', async ({ mobile, dark }) => {
       const identity = { owner_qq: DESTINATION.qq, bot_qq: DESTINATION.bot_qq };

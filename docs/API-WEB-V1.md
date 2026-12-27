@@ -1054,7 +1054,7 @@ function importBody(files: File[]) {
 - 可选的 `X-Ling-Import-Library` 标识旧库，同一库保持一致。库名最长 64 个可见字符，库名与旧人格请求头都按 `encodeURIComponent` 编码。不指定库名时使用空字符串。
 - `include_group=true` 另选合格的群聊记录。`window_id` 指定接续私聊，使用预览返回的 `windows[].id`。两个参数都放在查询串。只有一个符合条件的窗口时可自动选中。改选后重新预览，确认以最新预览为准。
 - `total = accepted + duplicates + skipped`，确认后用 `imported` 替代 `accepted`。`formats` 按格式统计文件数，`incomplete` 提示数量不符的类别。`scope_counts` 和 `scope_skip_reasons` 分范围统计，`skip_reasons` 只列非零项。`sample` 最多 12 条，每条最多 400 字符。
-- `experiences` 和 `needs_model` 分别表示可直接整理的短摘要和需要另行确认的长摘要。`changed` 提示同源正文差异，`speaker_links` 和 `linked_sources` 分别表示人物关联和同源编号，`withdrawn` 表示明确受限或已替换、需要停用的旧记录。不得把这些计数与新增条数相加。
+- `experiences` 和 `needs_model` 分别表示可直接整理的短摘要和需要另行确认的长摘要。`changed` 提示同源正文差异，`speaker_links` 和 `linked_sources` 分别表示人物关联和同源编号。`inherited_forgets` 是同源编号中沿用遗忘选择、只增加无正文标记的数量。`withdrawn` 表示因来源限制、替换或已知遗忘关系需要停用的旧记录。不得把这些计数与新增条数相加。
 - 无需写入时，确认凭据和过期时间均为 `null`。即使没有新增，仍可确认补充关联或停用旧记录。凭据有效期为 15 分钟，绑定文件内容和顺序、会话用户、账号绑定、目标、范围、受影响的旧记录、遗忘代次和保留策略。重复提交不会再新增同一来源。若收到 `409 preview_invalid`，先重新预览。
 
 | 跳过原因 | 含义 |

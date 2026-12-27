@@ -462,6 +462,8 @@ class ImportTarget:
     source_persona: str = ""
     library: str = ""
     withdrawals: tuple[str, ...] = ()
+    restricted_links: tuple[tuple[str, str], ...] = ()
+    inherited_forgets: tuple[str, ...] = ()
 
 
 def sign_confirmation(
@@ -469,12 +471,12 @@ def sign_confirmation(
     reviewed_at: int, expires: int, retention_days: int,
 ) -> str:
     payload = json.dumps([
-        "ling:astrbot-memory-import:v8", user_id, target.destination.subject_id,
+        "ling:astrbot-memory-import:v9", user_id, target.destination.subject_id,
         target.destination.qq, target.destination.bot_qq,
         target.binding_id, target.binding_revision, target.forget_generation,
         target.actor_id, target.persona_id, target.instance_id, target.include_group,
         target.window_id, target.window_stamp, target.library, target.source_persona, target.withdrawals,
-        digest, reviewed_at, expires, retention_days,
+        target.restricted_links, target.inherited_forgets, digest, reviewed_at, expires, retention_days,
     ], separators=(",", ":")).encode()
     signature = hmac.digest(root_key, payload, "sha256").hex()
     return f"{reviewed_at}.{expires}.{signature}"
@@ -524,6 +526,7 @@ class ImportCounts(BaseModel):
     library: str = ""
     changed: int = 0
     linked_sources: int = 0
+    inherited_forgets: int = 0
     withdrawn: int = 0
 
 
@@ -608,8 +611,9 @@ async def process_archive(
     from ling.domains.memory.archive_gists import MAX_SUMMARY, queue_import
 
     total = duplicates = accepted = speaker_links = experiences = needs_model = 0
-    changed = linked_sources = 0
-    seen_mappings: dict[str, str] = {}
+    changed = 0
+    seen_mappings = {key for key, _ in target.restricted_links} | set(target.inherited_forgets)
+    linked_sources = len(seen_mappings)
     accepted_scopes: Counter[str] = Counter()
     with timing.stage("prepare"):
         if write:
@@ -670,7 +674,8 @@ async def process_archive(
                         continue
                     if alias in resolved.existing:
                         continue
-                    mappings[alias] = seen_mappings[alias] = root
+                    mappings[alias] = root
+                    seen_mappings.add(alias)
                 if known and known.text_hash != hashlib.sha256(record.content.encode()).hexdigest():
                     changed += 1
                 if mid in candidates:
@@ -753,7 +758,8 @@ async def process_archive(
             scope_counts=dict(accepted_scopes),
             scope_skip_reasons={scope: dict(reasons) for scope, reasons in scope_skip_reasons.items()},
             speaker_links=speaker_links, experiences=experiences, needs_model=needs_model,
-            changed=changed, linked_sources=linked_sources, withdrawn=len(target.withdrawals),
+            changed=changed, linked_sources=linked_sources, inherited_forgets=len(target.inherited_forgets),
+            withdrawn=len(target.withdrawals),
             formats=dict(archive.inventory.formats) if archive.inventory else {},
             incomplete=sorted(archive.inventory.incomplete) if archive.inventory else [],
             source_persona=target.source_persona, library=target.library,

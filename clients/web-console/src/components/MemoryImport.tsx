@@ -772,9 +772,11 @@ function Handling({ preview, busy, onWindow }: {
       {!!preview.incomplete?.length &&
         <p className="import-caution">导出声明与文件中的条数不符（{preview.incomplete.join('、')}），建议核对完整档案。</p>}
       {!!preview.changed && <p>重复项里有 {preview.changed} 条正文不同，保留当前库中的内容。</p>}
-      {!!preview.linked_sources && <p>可以为已有记忆补充 {preview.linked_sources} 个同源编号。</p>}
+      {!!preview.linked_sources && <p>可补充 {preview.linked_sources} 个同源编号。
+        {!!preview.inherited_forgets && <>其中 {preview.inherited_forgets} 个沿用遗忘选择，仅保存不含正文的标记，防止再次导入。</>}
+      </p>}
       {!!preview.withdrawn && <p className="import-caution">
-        原插件已限制或替换 {preview.withdrawn} 条已导入的记忆。确认后，这些记录和依赖它们的经历将退出使用。
+        有 {preview.withdrawn} 条已导入的记忆涉及来源限制、替换或遗忘。确认后，这些记录和依赖它们的经历将退出使用。
       </p>}
       {(canProject || long > 0) && <>
         {windows.length > 1
@@ -983,8 +985,10 @@ function ResultStage({
           {preview.gist_mode === 'active' && '可在星图查看整理结果和相关经历。'}</p>}
         {!result.queued && !!result.experiences && <p>已保存 {result.experiences} 条私聊摘要，暂未安排整理。</p>}
         {!!result.needs_model && <p>{result.needs_model} 条长摘要待你选择是否交给模型整理。</p>}
-        {!!result.withdrawn && <p>已停用 {result.withdrawn} 条来源受限或已被替换的记忆。</p>}
-        {!!result.linked_sources && <p>已补齐 {result.linked_sources} 个同源编号。</p>}
+        {!!result.withdrawn && <p>已停用 {result.withdrawn} 条记忆及相关经历。</p>}
+        {!!result.linked_sources && <p>已补齐 {result.linked_sources} 个同源编号。
+          {!!result.inherited_forgets && <>其中 {result.inherited_forgets} 个已沿用遗忘选择。</>}
+        </p>}
         {preview.gist_mode === 'shadow' && <p>当前仅后台整理，切换使用方式后才会在星图和对话里看到大意。</p>}
       </div>}
 

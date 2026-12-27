@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from sqlalchemy import String, any_, bindparam, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY, insert
@@ -33,16 +33,17 @@ def _companion_key(source: SourcePair, library: str, identifier: str) -> str:
     return _import_key(source, identifier)
 
 
+def _document_key(source: SourcePair, library: str, session: str, document_id: str) -> str:
+    # Only a migrated documents row carries the same identity as original_id.
+    # Atom and graph ids are local to their own tables.
+    return _hash("livingmemory", library, source.owner_qq, session, source.persona_id, "documents", document_id)
+
+
 def key_chain(source: SourcePair, library: str, record: ArchiveRecord) -> tuple[str, ...]:
     own = _companion_key(source, library, record.id)
     if not record.document_id:
         return (own,)
-    # Only a migrated documents row carries the same identity as original_id.
-    # Atom and graph ids are local to their own tables.
-    origin = _hash(
-        "livingmemory", library, source.owner_qq, record.original_session,
-        record.persona_id, "documents", record.document_id,
-    )
+    origin = _document_key(source, library, record.original_session, record.document_id)
     return (origin,) if record.export_format in {"livingmemory", "csv"} else (origin, own)
 
 
@@ -68,6 +69,11 @@ class Resolution:
     aliases: dict[str, str]
 
     def root(self, chain: tuple[str, ...]) -> str:
+        if self.forgotten:
+            for key in chain:
+                root = self.aliases.get(key, key)
+                if root in self.forgotten:
+                    return root
         for key in chain:
             if key in self.aliases:
                 return self.aliases[key]
@@ -99,30 +105,53 @@ class Addresses:
         return tuple(keys)
 
 
+def _expand(
+    source: SourcePair, library: str, chain: tuple[str, ...], refs: set[tuple[str, str]],
+) -> Addresses:
+    if refs:
+        companions = (_companion_key(source, library, key) for key, _ in sorted(refs))
+        chain = tuple(dict.fromkeys((*chain, *companions)))
+    if library or not source.persona_id:
+        return Addresses(chain, ())
+    legacy = tuple((_import_key(source, key), session) for key, session in sorted(refs))
+    return Addresses(chain, legacy)
+
+
 def addresses(archive: Archive, library: str, record: ArchiveRecord) -> Addresses:
     """Use the entire upload's explicit copy links before processing a single batch."""
     source = archive.source
     chain = key_chain(source, library, record)
     refs = archive.inventory.companion_refs(record, source.bot_qq) if archive.inventory else set()
-    if refs:
-        companions = (_companion_key(source, library, key) for key, _ in sorted(refs))
-        chain = tuple(dict.fromkeys((*chain, *companions)))
-    if library or not record.persona_id:
-        return Addresses(chain, ())
-    if record.export_format in {"portable", "panel"} and not refs:
-        refs = {(record.id, record.session_id)}
-    legacy = tuple((_import_key(source, key), session) for key, session in sorted(refs))
-    return Addresses(chain, legacy)
+    if record.export_format in {"portable", "panel"} and not refs and source.persona_id and not library:
+        return Addresses(chain, ((_import_key(source, record.id), record.session_id),))
+    return _expand(source, library, chain, refs)
+
+
+def _documents(archive: Archive, target: ImportTarget) -> set[Addresses]:
+    """Only consider copy proofs inside the selected audience and persona."""
+    documents: set[Addresses] = set()
+    if archive.inventory:
+        source = archive.source
+        for (scope, peer, bot, session, persona, doc), refs in archive.inventory.copies.items():
+            if bot != source.bot_qq or persona != source.persona_id:
+                continue
+            if (scope == "group" and not target.include_group) or (scope == "private" and peer != source.owner_qq):
+                continue
+            origin = _document_key(source, target.library, session, doc)
+            documents.add(_expand(source, target.library, (origin,), refs))
+    return documents
 
 
 async def resolve(db: AsyncSession, subject: str, keys: set[str]) -> Resolution:
     if not keys:
         return Resolution({}, set(), {})
     aliases = dict((await db.execute(select(Alias.alias_key, Alias.source_key).where(
-        Alias.alias_key.in_(keys),
+        Alias.alias_key == any_(bindparam("alias_keys", list(keys), type_=ARRAY(String))),
     ))).tuples().all())
     all_keys = keys | set(aliases.values())
-    forgotten = set(await db.scalars(select(Forgotten.source_key).where(Forgotten.source_key.in_(all_keys))))
+    forgotten = set(await db.scalars(select(Forgotten.source_key).where(
+        Forgotten.source_key == any_(bindparam("marker_keys", list(all_keys), type_=ARRAY(String))),
+    )))
     # Materialize the small indexed lookup before checking subject ownership.
     # PostgreSQL stats can lag during a large atomic import.
     indexed = select(
@@ -177,22 +206,41 @@ async def earlier_replacements(db: AsyncSession, subject: str) -> set[str]:
     )))
 
 
-async def withdrawals(db: AsyncSession, archive, target: ImportTarget) -> tuple[str, ...]:
-    """Only an explicit replacement/restriction in this owner's selected scope can retire an old row."""
+async def plan_restrictions(db: AsyncSession, archive: Archive, target: ImportTarget) -> ImportTarget:
+    """Bind newly proven copies of withdrawn or forgotten rows to the owner's confirmation."""
     from sqlalchemy import and_, false, func
 
     from ling.infra.memory_privacy import verified_archive
 
     index = archive.inventory
-    if not index or not (index.withdrawn or index.blocked):
-        return ()
-    pending = [
+    if not index or not (index.withdrawn or index.blocked or index.copies):
+        return target
+    pending = {
         addresses(archive, target.library, record) for record in index.withdrawn
         if record.belongs_to(archive.source) and (target.include_group or not record.is_group)
-    ]
-    resolved = await resolve(db, target.destination.subject_id, {k for item in pending for k in item.lookup()})
-    keys = {k for item in pending for k in item.confirmed(resolved)}
-    keys.update([resolved.aliases[k] for k in keys if k in resolved.aliases])
+    }
+    proofs = pending | _documents(archive, target)
+    resolved = await resolve(db, target.destination.subject_id, {k for item in proofs for k in item.lookup()})
+    keys: set[str] = set()
+    markers: set[str] = set()
+    links: dict[str, str] = {}
+    for item in proofs:
+        chain = item.confirmed(resolved)
+        root = resolved.root(chain)
+        family_keys = set(chain) | {resolved.aliases[k] for k in chain if k in resolved.aliases}
+        if root in resolved.forgotten:
+            # Keep independent content-free tombstones, never rebuild an
+            # erased link or keep evidence text about the forgotten family.
+            markers.update(family_keys - resolved.forgotten)
+        elif item in pending and root in resolved.existing:
+            for alias in chain:
+                if alias not in resolved.existing and alias not in resolved.aliases:
+                    links[alias] = root
+        else:
+            continue
+        keys.update(family_keys)
+    if not keys and not index.blocked:
+        return target
     info = MemoryRow.import_source
     peer_filter = []
     for scope, peer in index.blocked:
@@ -211,7 +259,10 @@ async def withdrawals(db: AsyncSession, archive, target: ImportTarget) -> tuple[
         verified_archive(target.destination.subject_id), MemoryRow.archived_at.is_(None),
         or_(MemoryRow.import_key == any_(bindparam("retire_keys", list(keys), type_=ARRAY(String))), by_policy),
     ).order_by(MemoryRow.id)
-    return tuple(await db.scalars(stmt))
+    return replace(
+        target, withdrawals=tuple(await db.scalars(stmt)), inherited_forgets=tuple(sorted(markers)),
+        restricted_links=tuple(sorted((k, v) for k, v in links.items() if k not in markers)),
+    )
 
 
 async def withdraw(db: AsyncSession, target: ImportTarget) -> None:
@@ -221,6 +272,13 @@ async def withdraw(db: AsyncSession, target: ImportTarget) -> None:
     from ling.domains.memory.graph import clear_memory_graph
     from ling.infra.models import utcnow
 
+    await remember(db, dict(target.restricted_links))
+    if target.inherited_forgets:
+        at = utcnow()
+        await db.execute(insert(Forgotten).on_conflict_do_nothing(), [
+            {"source_key": key, "subject_id": target.destination.subject_id, "forgotten_at": at}
+            for key in target.inherited_forgets
+        ])
     ids = list(target.withdrawals)
     if ids:
         await invalidate(db, ids)

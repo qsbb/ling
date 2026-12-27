@@ -93,9 +93,9 @@ async def _destination(
 ) -> tuple[importer.ImportTarget, list[dict[str, str]]]:
     from dataclasses import replace
 
-    from ling.domains.memory.archive_lineage import withdrawals
+    from ling.domains.memory.archive_lineage import plan_restrictions
 
-    target = replace(target, withdrawals=await withdrawals(session, archive, target))
+    target = await plan_restrictions(session, archive, target)
     choices = await archive_gists.destinations(
         session, target.destination.subject_id, actor=target.actor_id, persona=target.persona_id,
     ) if enabled else []

@@ -942,6 +942,7 @@ export interface MemoryImportCounts {
   library?: string;
   changed?: number;
   linked_sources?: number;
+  inherited_forgets?: number;
   withdrawn?: number;
   experiences?: number;
   needs_model?: number;

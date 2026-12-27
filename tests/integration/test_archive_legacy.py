@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from ling.domains.memory import astrbot_import
 from ling.infra.db import session_scope
-from ling.infra.models import MemoryRow
+from ling.infra.models import MemoryImportAlias, MemoryRow
 from tests.integration.test_astrbot_archives import (
     BOT_QQ,
     EARLY,
@@ -68,6 +68,14 @@ async def test_legacy_forget_covers_a_proven_copy_but_not_an_unrelated_library(l
         assert EARLY not in str(p)
     other = await _preview(env, data, headers={"X-Ling-Import-Library": "separate"})
     assert (other["accepted"], other["duplicates"]) == (1, 1)
+    async with session_scope() as db:
+        assert not await db.scalar(select(MemoryImportAlias.alias_key))
+    assert p["linked_sources"] == p["inherited_forgets"] == 2 and p["confirmation_token"]
+    receipt = await _commit(env, data, p)
+    assert receipt["inherited_forgets"] == 2 and receipt["imported"] == 0
+    for file in (living, copy):
+        again = await _preview(env, file)
+        assert again["skip_reasons"] == {"forgotten": 1} and again["confirmation_token"] is None
 
 
 async def test_restricted_living_copy_retires_the_pre_upgrade_companion_row(logged_in):
@@ -80,6 +88,24 @@ async def test_restricted_living_copy_retires_the_pre_upgrade_companion_row(logg
     await _commit(env, data, p)
     async with session_scope() as db:
         assert (await db.scalars(select(MemoryRow))).one().archive_reason == "source_restricted"
+    assert (await _preview(env, _lm(_lm_row())))["accepted"] == 0
+
+
+async def test_copy_proof_can_retire_a_standalone_import_only_on_confirmation(logged_in):
+    env = logged_in
+    key = await _legacy(env)
+    assert (await env.client.post(f"/v1/memory/{key}/forget")).status_code == 200
+    living = _lm(_lm_row())
+    # Without the copy there is no proof of the relationship.
+    await _commit(env, living, await _preview(env, living))
+    copy = _native_archive(_copy())
+    p = await _preview(env, copy)
+    assert (p["accepted"], p["withdrawn"], p["skip_reasons"]) == (0, 1, {"forgotten": 1})
+    listing = "/v1/memory?view=library&source=astrbot&include=all"
+    assert (await env.client.get(listing)).json()["total"] == 1
+    await _commit(env, copy, p)
+    assert (await env.client.get(listing)).json()["total"] == 0
+    assert (await _preview(env, living))["accepted"] == 0
 
 
 async def test_current_unattributed_record_and_other_personas_keep_their_own_ids(logged_in):
