@@ -129,15 +129,15 @@ def _event(payload: dict, kind: str, receiver: str) -> tuple[str, str, str | Non
         raise ScopeError("invalid_group_ban")
 
     actor = _required_id(payload.get("user_id"))
-    who = "你" if actor == receiver else "一位群成员"
+    who = "你" if actor == receiver else f"群成员（QQ 号 {actor}）"
     if kind == "group_increase" and actor != receiver and sub in ("approve", "invite"):
-        return actor, group, None, "有新成员加入本群。"
+        return actor, group, None, f"有新成员加入本群（QQ 号 {actor}）。"
     if kind == "group_decrease" and actor != receiver and sub in ("leave", "kick"):
         return (
             actor,
             group,
             None,
-            "一位群成员退出了本群。" if sub == "leave" else "一位群成员被移出了本群。",
+            f"{who}退出了本群。" if sub == "leave" else f"{who}被移出了本群。",
         )
     if kind == "group_ban":
         duration = payload.get("duration")
@@ -201,7 +201,7 @@ def _event(payload: dict, kind: str, receiver: str) -> tuple[str, str, str | Non
             actor,
             group,
             mid,
-            f"一位群成员在{{source}}上{action}了表情回应（编号 {'、'.join(emojis)}）。",
+            f"{who}在{{source}}上{action}了表情回应（编号 {'、'.join(emojis)}）。",
         )
     if kind == "group_admin":
         if sub not in ("set", "unset"):
@@ -217,7 +217,7 @@ def _event(payload: dict, kind: str, receiver: str) -> tuple[str, str, str | Non
     field, change = {
         "group_card": ("card_new", f"{who}的群名片有变动。"),
         "title": ("title", f"{who}的群头衔有变动。"),
-        "group_name": ("name_new", "本群的名称有变动。"),
+        "group_name": ("name_new", f"本群的名称有变动，修改者为{who}。"),
     }[kind]
     if not isinstance(payload.get(field), str):
         raise ScopeError("invalid_group_change")
@@ -351,8 +351,21 @@ async def observe_notice(
                 raise ScopeError("notice_window_unavailable")
             window = matches[0]
             scope = _scope(window, connector)
-            if not _observable(await current_access_snapshot(db, settings=settings), actor, scope):
+            access = await current_access_snapshot(db, settings=settings)
+            if not _observable(access, actor, scope):
                 raise ScopeError("notice_not_allowed")
+            operator = None
+            if kind in ("group_ban", "essence") or (
+                kind == "group_decrease" and payload.get("sub_type") == "kick"
+            ):
+                # A missing/hidden moderator does not invalidate the visible change.
+                try:
+                    candidate = _required_id(payload.get("operator_id"))
+                except ScopeError:
+                    pass
+                else:
+                    if _observable(access, candidate, scope):
+                        operator = candidate
             if (
                 not group
                 and await IdentityService(db).resolve_account(scope.instance, actor)
@@ -363,7 +376,8 @@ async def observe_notice(
             sender = actor if kind == "essence" else None
             if mid:
                 source, label = await _reaction_target(db, window, scope, mid, sender)
-                text = text.format(source=label)
+                author = f"，作者 QQ 号 {sender}" if sender and sender != receiver else ""
+                text = text.format(source=f"{label}（原消息号 {mid}{author}）")
             else:
                 source = await db.scalar(
                     select(Message.id)
@@ -372,6 +386,7 @@ async def observe_notice(
                         Message.state == "completed",
                         Message.role == "user",
                         Message.retracted_at.is_(None),
+                        Message.recalled_at.is_(None),
                         Message.memory_hidden_at.is_(None),
                         Message.recovery_record_only.is_(False),
                     )
@@ -395,7 +410,14 @@ async def observe_notice(
                 connector._qq_ref_box,
                 kind=_KIND,
                 source_message=source,
-                value={"actor": actor, "stamp": stamp, "text": text, "mid": mid, "sender": sender},
+                value={
+                    "actor": actor,
+                    "stamp": stamp,
+                    "text": text,
+                    "mid": mid,
+                    "sender": sender,
+                    "operator": operator,
+                },
                 event_key=json.dumps(event),
                 ttl=max(1, min(_LIFETIME, int(stamp + _LIFETIME - now))),
             )
@@ -477,6 +499,11 @@ async def current_notices(
                     continue
             stamp = datetime.fromtimestamp(data["stamp"], tz=now.tzinfo)
             line = f"{stamp:%m-%d %H:%M:%S} {data['text']}"
+            operator = data.get("operator")
+            if operator and scope.group and _observable(access, operator, scope):
+                line += (
+                    " 操作者为你。" if operator == scope.receiver else f" 操作者 QQ 号 {operator}。"
+                )
             if len(line) + 1 > remaining:
                 continue
             lines.append(line)

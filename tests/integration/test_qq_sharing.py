@@ -132,6 +132,11 @@ async def test_upload_does_not_send_and_every_node_remains_witnessed(snow, group
             ]
         )
     dest = {"group_id": 33333} if group else {}
+    current = await run("qq_messages_current_objects", {})
+    assert {i["platform_message_id"]: i["message_ref"] for i in current["data"]["messages"]} == {
+        "-456": SOURCE,
+        "-457": SECOND,
+    }
     res["upload_forward_msg"] = FORWARD | dest
     args = {"source_message_refs": [SOURCE, SECOND]}
     for bad in (

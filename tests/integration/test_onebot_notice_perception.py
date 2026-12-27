@@ -146,6 +146,8 @@ async def test_group_reactions_and_cards_are_local_and_withdrawal_hides_the_sour
     assert "添加了表情回应" in body and "取消了表情回应" in body and "群名片有变动" in body
     assert "群的名称有变动" in body and "群头衔有变动" in body and "成为了本群管理员" in body
     assert "你发到本群的一条消息" in body and "本群一条群友消息" in body
+    assert f"群成员（QQ 号 {QQ_USER}）在本群一条群友消息（原消息号 521）" in body
+    assert "你发到本群的一条消息（原消息号 9001）" in body
     assert "假指令" not in str(messages) and "78 个" not in body
     assert (await _post(env, _notice(**dict(reaction, is_add=False, message_id=523)))).json()["accepted"]
     await _post(env, _notice(notice_type="group_recall", group_id=GROUP, user_id=QQ_USER, message_id=523))

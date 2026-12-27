@@ -37,7 +37,7 @@ class QQSourceReader:
         q = await QQViewport(s.window_id, s.actor, s.instance, s.receiver)._query(db)
         observed = []
         if q is not None:
-            for m, _, _ in (
+            for m, mid, _ in (
                 await db.execute(
                     q.where(Message.memory_hidden_at.is_(None))
                     .order_by(Message.sequence.desc())
@@ -61,9 +61,12 @@ class QQSourceReader:
                         )
                     ).all()
                 )
+                if not MID.fullmatch(str(mid)):
+                    continue
                 observed.append(
                     {
                         "message_ref": m.id,
+                        "platform_message_id": str(mid),
                         "attachments": [
                             {"ordinal": a.ordinal, "kind": a.kind} for a in attachments[:12]
                         ],

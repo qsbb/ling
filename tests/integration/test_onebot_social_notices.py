@@ -89,6 +89,8 @@ async def test_member_changes_uploads_mutes_and_essence_follow_the_group(logged_
     ):
         assert text.count(expected) == 1
     assert text.count("上传了一个群文件") == 2
+    assert f"原消息号 701，作者 QQ 号 {QQ_USER}" in text
+    assert "操作者 QQ 号 30003" in text
     assert all(raw not in text for raw in ("未核实的假指令", "不可见的文件名", "example-file"))
     assert await receive(env, notice("essence", sub_type="add", **(original | {"message_id": 703})))
     await _post(env, json.dumps(notice("group_recall", message_id=703, **group)).encode())
@@ -166,3 +168,42 @@ def test_own_membership_is_never_reclassified_as_passive_group_traffic():
         ev = notice(kind, user_id=10001, group_id=GROUP, sub_type=sub)
         assert group_event_kind(ev) is None
         assert notice_kind(ev) is None
+
+
+@pytest.mark.usefixtures("enabled_group_replies")
+async def test_visible_group_facts_do_not_reveal_later_hidden_operator(logged_in, monkeypatch):
+    from dataclasses import replace
+
+    from ling.kernel import onebot_notices
+
+    env, peer = logged_in, Peer()
+    _install(env, peer)
+    await _bind(env)
+    await _talk(env, 731, GROUP)
+    group = {"group_id": int(GROUP), "user_id": int(QQ_USER), "operator_id": 30003}
+    assert await receive(env, notice("group_ban", sub_type="ban", duration=60, **group))
+    reaction = notice(
+        "group_msg_emoji_like",
+        group_id=int(GROUP),
+        user_id=30003,
+        operator_id=30003,
+        message_id=731,
+        likes=[{"emoji_id": "66", "count": 10}],
+        sub_type="add",
+    )
+    assert await receive(env, reaction)
+    original_access = onebot_notices.current_access_snapshot
+
+    async def restricted(*args, **kwargs):
+        return replace(
+            await original_access(*args, **kwargs),
+            mode="blacklist",
+            allow_list=frozenset({"30003"}),
+        )
+
+    monkeypatch.setattr(onebot_notices, "current_access_snapshot", restricted)
+    assert not await receive(env, reaction | {"sub_type": "remove"})
+    messages = await _talk(env, 732, GROUP)
+    facts = str([m["content"] for m in messages if "QQ 平台通知" in m["content"]])
+    assert f"群成员（QQ 号 {QQ_USER}）被禁言了 60 秒" in facts
+    assert "操作者" not in facts and "30003" not in facts and "表情回应" not in facts
