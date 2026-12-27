@@ -87,8 +87,17 @@ def work_prompt(view: dict) -> str:
     if view.get("方向"):
         rules.append("关联方向变化前可 wait 配 condition=goal_changed，可加 until 限时。")
     kinds = {item.get("kind") for item in view.get("可用工具", [])}
-    if any(t["id"] == DISCOVER for t in view.get("可用工具", [])):
-        rules.append("已列出的工具可以直接按 schema 提出调用。需要其他工具时，discover_tools 可按用途查找或留空浏览，last 是查到的工具名。")
+    catalogue = next((t for t in view.get("可用工具", []) if t["id"] == DISCOVER), None)
+    if catalogue:
+        if (catalogue.get("last") or {}).get("matches"):
+            rules.append("已查过工具目录。last 列出找到的工具名，尚未执行。要使用时选 invoke，tool 填本页具体工具的 id，args 按它的 schema 填。也可以继续查找。")
+        elif not kinds & {"http", "mcp"}:
+            rules.append(
+                '还有工具未展开。找工具用 {"action":"invoke","tool":"discover_tools","args":{}} 浏览，'
+                "或在 args 里用 query 填用途。search 只查本地资料。查目录本身不执行具体工具。"
+            )
+        else:
+            rules.append("已列出的工具可以直接按 schema 提出调用。需要其他工具时，discover_tools 可按用途查找或留空浏览，last 是查到的工具名。")
     if kinds & {"http", "mcp"}:
         rules.append("HTTP 和 MCP 只可引用委托人提供的原文参数。")
     if any(t["id"] == "computer.perform" for t in view.get("可用工具", [])):

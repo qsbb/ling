@@ -31,6 +31,42 @@ async def remote(e, peer):
     return wid, name, store, server
 
 
+async def test_browse_example_is_a_real_local_invocation_and_retires_after_lookup(logged_in, peer):
+    e = logged_in
+    window = await _window(e)
+    await configure(e, background_tools=["mcp"])
+    _, _, name = station_catalog(e, peer)
+    wid = (await post(e, dict(objective="先看看能用什么", material="海棠路站", window_id=window)))[
+        "id"
+    ]
+    model = Model()
+    example = ""
+
+    async def browse():
+        nonlocal example
+        assert name not in str(model.inputs[-1]["可用工具"])
+        prompt = model.rules[-1]
+        start = prompt.index('{"action":"invoke"')
+        choice, length = json.JSONDecoder().raw_decode(prompt[start:])
+        example = prompt[start : start + length]
+        assert choice == invoke(DISCOVER)
+        return choice
+
+    model.script.extend([browse, invoke(name, keyword="海棠路站")])
+    assert await advance(e.settings, model)
+    assert not peer.methods and not any(
+        a["runner"] == "tool" for a in (await get(e, wid))["attempts"]
+    )
+    assert await advance(e.settings, model)
+    tools = {t["id"]: t for t in model.inputs[-1]["可用工具"]}
+    assert name in tools and name in tools[DISCOVER]["last"]["matches"]
+    assert tools[DISCOVER]["last"]["executed"] is False
+    assert example not in model.rules[-1]
+    pending = [a for a in (await get(e, wid))["attempts"] if a["runner"] == "tool"]
+    assert len(pending) == 1 and pending[0]["state"] == "approval"
+    assert not peer.methods
+
+
 async def test_cold_mcp_discovery_uses_only_local_catalog_until_approved(logged_in, peer):
     e = logged_in
     wid, name, store, _ = await remote(e, peer)
