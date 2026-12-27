@@ -290,7 +290,8 @@
           "schema_version": "string",
           "simulation_name": "null",
           "started_at": "string",
-          "state": "string"
+          "state": "string",
+          "video_items": []
         }
       ],
       "generated_at": "string",
