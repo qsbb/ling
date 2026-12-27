@@ -541,6 +541,8 @@ async def consider(
         # A private class/shift grants no free text, contact or device action.
         motive = _SLOT_CHOICE + '这次是固定安排。只返回 {"action":"simulate"} 或 {"action":"rest"} 略过。'
         decision_input = {**slot, "当前状态": clues["当前状态"]}
+    else:
+        motive += '选择原安排时只返回 {"action":"simulate"}，略过时只返回 {"action":"rest"}。这两种选择都只写 action。'
     checks: _StreamChecks = {"recheck_authorization": recheck}
     choice = await _decision(
         settings, router, motive, decision_input,
