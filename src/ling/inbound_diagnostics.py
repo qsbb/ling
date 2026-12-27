@@ -487,7 +487,7 @@ _RECEIPT_STATES = ("succeeded", "failed", "unknown", "denied", "observed", "subm
 
 def _tool_summary(evidence: dict) -> dict:
     """Strict projection for log readers, independent of the full prompt access policy."""
-    eligible = evidence.get("eligible")
+    eligible = evidence.get("offered", evidence.get("eligible"))
     offered = [name for name in _PUBLIC_TOOLS if isinstance(eligible, list) and name in eligible]
     executed = []
     raw = evidence.get("executed")

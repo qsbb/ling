@@ -69,6 +69,7 @@ def external_tool_spec(
     return ToolSpec(
         tool_id=external_tool_id(plugin, name),
         version=plugin.version,
+        binding_revision=str(plugin.updated_at),
         description=str(declaration.get("description") or "")[:500],
         risk=ToolRisk.external_call if writable else ToolRisk.read_only,
         requires_confirmation=False,

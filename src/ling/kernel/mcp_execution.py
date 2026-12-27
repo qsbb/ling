@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +40,10 @@ def grant_fingerprint(server: McpServerRecord, grant: McpToolGrant) -> str:
     return digest([server.id, server.endpoint, server.generation, server.auth_header_name, grant.model_dump()])
 
 
+def _closed_object(schema: dict) -> dict:
+    return {"type": "object", "properties": {}, **schema, "additionalProperties": False}
+
+
 def restricted_schema(schema: dict) -> dict:
     # Do not let a remote schema trigger reference resolution or inject arbitrary regexes.
     def check(value: Any, depth: int = 0) -> None:
@@ -55,7 +61,7 @@ def restricted_schema(schema: dict) -> dict:
     if len(json.dumps(schema)) > 12000 or schema.get("type", "object") != "object":
         raise Unavailable()
     check(schema)
-    result = {"type": "object", "properties": {}, **schema, "additionalProperties": False}
+    result = _closed_object(schema)
     try:
         Draft202012Validator.check_schema(result)
     except SchemaError as exc:
@@ -85,30 +91,63 @@ def from_source(value: Any, text: str, schema: Any) -> bool:
 
 def current_grant(settings: Settings, p: dict) -> tuple[McpServerRecord, McpToolGrant, dict]:
     store = McpServerStore(settings.data_dir / MCP_SERVERS_FILENAME)
-    server = store.get_server(p["server"])
-    if not server or not server.enabled:
+    selected = store.for_execution(p["server"], p["name"])
+    if not selected:
         raise Unavailable()
-    grants = [grant for grant in server.tools if grant.name == p["name"]]
+    server, headers = selected
+    if not server.enabled:
+        raise Unavailable()
+    grants = server.tools
     if len(grants) != 1 or not grants[0].enabled or grant_fingerprint(server, grants[0]) != p["fingerprint"]:
         raise Unavailable()
-    return server, grants[0], store.get_auth_headers(server.id)
+    return server, grants[0], headers
 
 
-def catalogue(store: McpServerStore):
-    """Yield only enabled grants with a unique name and locally usable schema."""
-    for server in store.list_servers():
-        if not server.enabled:
+def enabled_grants(server: McpServerRecord):
+    """Local identities only. New grants still require schema validation in catalogue()."""
+    if not server.enabled:
+        return
+    counts = Counter(t.name for t in server.tools)
+    for grant in server.tools:
+        if not grant.enabled or counts[grant.name] != 1:
             continue
-        for grant in server.tools:
-            if not grant.enabled or sum(t.name == grant.name for t in server.tools) != 1:
+        slug = re.sub("[^A-Za-z0-9_-]", "_", grant.name)[:32]
+        yield grant, f"mcp_{slug}_{digest([server.id, grant.name])[:16]}"
+
+
+# Keep only the schema digests of one complete scan. Concurrent readers can replace
+# this immutable set without sharing any descriptions, grants, handlers or secrets.
+# An eviction just repeats syntax validation. Live peer schemas always go through
+# restricted_schema, even if the local registration has already been checked.
+_CATALOGUE_SCHEMA_DIGESTS: frozenset[bytes] = frozenset()
+
+
+def catalogue(store: McpServerStore, *, only: str | None = None):
+    """Yield only enabled grants with a unique name and locally usable schema."""
+    global _CATALOGUE_SCHEMA_DIGESTS
+    previous = _CATALOGUE_SCHEMA_DIGESTS if only is None else frozenset()
+    checked: set[bytes] = set()
+    for server in store.list_servers():
+        for grant, tool_id in enabled_grants(server):
+            if only is not None and tool_id != only:
                 continue
             try:
-                schema = restricted_schema(grant.input_schema or {}) if grant.input_schema is not None else {"type": "object"}
+                if grant.input_schema is None:
+                    schema = {"type": "object"}
+                else:
+                    raw = json.dumps(grant.input_schema, allow_nan=False)
+                    key = hashlib.sha256(raw.encode()).digest()
+                    if key in checked or key in previous:
+                        schema = _closed_object(grant.input_schema)
+                    else:
+                        schema = restricted_schema(grant.input_schema)
+                    schema = deepcopy(schema)
+                    checked.add(key)
             except (ValueError, RecursionError, TypeError):
                 continue
-            slug = re.sub("[^A-Za-z0-9_-]", "_", grant.name)[:32]
-            tool_id = f"mcp_{slug}_{digest([server.id, grant.name])[:16]}"
             yield server, grant, schema, tool_id
+    if only is None:
+        _CATALOGUE_SCHEMA_DIGESTS = frozenset(checked)
 
 
 def validate_session(listing, grant: McpToolGrant, args: dict):

@@ -323,6 +323,7 @@ async def observe_data(
 ) -> Any:
     """Only trusted native identifiers become handles. Never publish a signed URL, flag or filesystem path."""
     budget = [75]
+    clipped = False
 
     async def ref(kind: str, v: Any) -> str:
         return await remember(
@@ -330,13 +331,16 @@ async def observe_data(
         )
 
     async def walk(x: Any, depth: int = 0, key: str = "") -> Any:
+        nonlocal clipped
         if budget[0] <= 0 or depth > 5:
+            clipped = True
             return None
         budget[0] -= 1
         if isinstance(x, list):
             rows = []
-            for t in x[:25]:
-                if budget[0] <= 0:
+            for i, t in enumerate(x):
+                if i >= 25 or budget[0] <= 0:
+                    clipped = True
                     break
                 v = await walk(t, depth + 1, key)
                 if v is not None:
@@ -404,6 +408,7 @@ async def observe_data(
                 }:
                     continue  # actor-private contact remarks/profile must not become group-visible
                 if budget[0] <= 0:
+                    clipped = True
                     break
                 if k in KINDS and type(v) in (int, str) and 0 < len(str(v)) <= 512:
                     kind = KINDS[k]
@@ -548,7 +553,18 @@ async def observe_data(
             "platform": await walk(value),
             "authenticated_requests": await request_items(db, scope, box),
         }
-    return await walk(value)
+    visible = await walk(value)
+    if clipped and visible and action in {
+        "get_qun_album_list",
+        "get_group_album_media_list",
+        "get_group_root_files",
+        "get_group_files_by_folder",
+    }:
+        if isinstance(visible, dict):
+            visible["incomplete"] = True
+        elif isinstance(visible, list):
+            visible = {"items": visible, "incomplete": True}
+    return visible
 
 
 async def keyboard_objects(

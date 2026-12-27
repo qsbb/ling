@@ -40,6 +40,8 @@ _ACTION_FIELDS = {
         "check": field(enum=["explore", "review", "copy", "artifact"]),
     },
     "rest": {},
+    "stop": {},
+    "finish": {},
     "act": {"goal": field(minLength=1, maxLength=512)},
     "reach_out": {"goal": field(minLength=1, maxLength=512)},
     "edit_private": {},
@@ -62,12 +64,14 @@ _LABELS = {
     "write": "提交当前已授权的桌面写作任务",
     "computer_use": "用已授权的电脑做这一步。scope_ref 从自用范围中选择，goal 写目的。explore 是探索，review 请本人验收，copy 仅核对副本出现，artifact 核对原件、导出并请本人验收",
     "rest": "维持原状",
+    "stop": "停下当前活动或休息，不声明目标已完成",
+    "finish": "已经从上一步的真实结果得到所需内容，结束这次活动",
     "act": "提出自己的新活动意向",
     "reach_out": "提交联系原受众的意向，不等于已发送",
     "edit_private": "在私稿中接着编辑刚读到的作品，下一步再决定如何写",
     "open_work": "读自己的作品",
     "check_python": "静态检查自己的作品，不执行",
-    "save_work": "保存自己的作品",
+    "save_work": "保存 Markdown 正文或 Python 源码。新版本自动命名并读回，连续原样保存不会新增版本。",
     "creative_draft": "保存一份画作或模拟拍照草稿。只记录配文和画面构思，不生图、不发送。",
     "share_link": "经既有投递层分享已核准的来源",
     "start_live": "在本次已授权的时段与舞台申请开播；平台回执另行验证",
@@ -83,7 +87,7 @@ def definitions(offered: Sequence[str], *, private_draft: bool = False) -> tuple
     return tuple(
         ToolDefinition(
             name="activity_" + name,
-            description=_LABELS[name],
+            description="将完整的 Markdown 正文保存为私人草稿。" if private_draft and name == "save_work" else _LABELS[name],
             parameters={
                 "type": "object",
                 "properties": fields(name),

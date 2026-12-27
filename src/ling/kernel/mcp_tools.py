@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import timedelta
@@ -26,6 +27,7 @@ from ling.kernel.mcp_execution import (
     Unavailable,
     catalogue,
     current_grant,
+    enabled_grants,
     from_source,
     grant_fingerprint,
 )
@@ -38,6 +40,7 @@ from ling.ops.diagnostics import record
 
 KIND = "mcp.call"
 WAIT = "awaiting_confirmation"
+WAIT_DETAIL = "待本人在「工具与插件」确认。工具尚未执行，没有发出请求，也没有得到结果。"
 TTL = timedelta(minutes=10)
 
 
@@ -76,8 +79,27 @@ async def _check(db, settings: Settings, p: dict, subject: str, *, review: bool 
     return current_grant(settings, p)
 
 
-def project(settings: Settings, window: Window, turn_id: str, text: str,
-            privacy_revision: int) -> list[tuple[ToolSpec, ToolHandler]]:
+async def current_bindings(settings: Settings, window: Window, names: set[str]) -> dict[str, str]:
+    """Only retain previously validated signatures with identical grant and window bindings."""
+    store = McpServerStore(settings.data_dir / MCP_SERVERS_FILENAME)
+    permit = EmergencyStopRegistry(settings.data_dir / EMERGENCY_STOP_FILENAME).permit(window.id)
+    if not permit or not store.path.is_file():
+        return {}
+    binding = _binding(window)
+
+    def read():
+        return {
+            name: _digest([binding, permit, grant_fingerprint(server, grant)])
+            for server in store.list_servers()
+            for grant, name in enabled_grants(server)
+            if name in names
+        }
+
+    return await asyncio.to_thread(read)
+
+
+async def project(settings: Settings, window: Window, turn_id: str, text: str,
+                  privacy_revision: int) -> list[tuple[ToolSpec, ToolHandler]]:
     """Local catalogue only. Dispatch checks the live schema before submitting any arguments."""
     store = McpServerStore(settings.data_dir / MCP_SERVERS_FILENAME)
     if not store.path.is_file() or not text.strip():
@@ -85,28 +107,38 @@ def project(settings: Settings, window: Window, turn_id: str, text: str,
     permit = EmergencyStopRegistry(settings.data_dir / EMERGENCY_STOP_FILENAME).permit(window.id)
     if not permit:
         return []
-    result: list[tuple[ToolSpec, ToolHandler]] = []
     subject = window.subject_id
-    for server, grant, schema, tool_id in catalogue(store):
-        params = {
-            "server": server.id, "name": grant.name, "fingerprint": grant_fingerprint(server, grant),
-            "source": window.id, "binding": _binding(window), "turn": turn_id,
-            "revision": window.external_tools_revision, "privacy_revision": privacy_revision,
-            "channel": window.channel, "permit": permit,
-        }
+    binding = _binding(window)
+    common = {
+        "source": window.id, "binding": binding, "turn": turn_id,
+        "revision": window.external_tools_revision, "privacy_revision": privacy_revision,
+        "channel": window.channel, "permit": permit,
+    }
 
-        async def handle(args: dict, p=params) -> str:
-            return await _propose(settings, p, subject, args, text)
+    def read() -> list[tuple[ToolSpec, ToolHandler]]:
+        result: list[tuple[ToolSpec, ToolHandler]] = []
+        for server, grant, schema, tool_id in catalogue(store):
+            params = {
+                **common, "server": server.id, "name": grant.name,
+                "fingerprint": grant_fingerprint(server, grant),
+            }
 
-        note = "提交后需在工具与插件确认。" if grant.requires_confirmation else ""
-        spec = ToolSpec(
-            tool_id=tool_id, version="1.0.0", risk=ToolRisk.external_call, reversible=False,
-            requires_confirmation=False, model_callable=True, idempotent=False, action_receipt=True,
-            timeout_seconds=18, input_schema=schema, output_untrusted=True,
-            description=f"外部 MCP · {grant.name}。{grant.description[:240]} 只使用本条消息中的参数。{note}",
-        )
-        result.append((spec, handle))
-    return result
+            async def handle(args: dict, p=params) -> str:
+                return await _propose(settings, p, subject, args, text)
+
+            note = "提交后需在工具与插件确认。" if grant.requires_confirmation else ""
+            spec = ToolSpec(
+                tool_id=tool_id, version="1.0.0", risk=ToolRisk.external_call, reversible=False,
+                requires_confirmation=False, model_callable=True, idempotent=False, action_receipt=True,
+                timeout_seconds=18, input_schema=schema, output_untrusted=True,
+                binding_revision=_digest([binding, permit, params["fingerprint"]]),
+                description=f"外部 MCP · {grant.name}。{grant.description[:240]} 只使用本条消息中的参数。{note}",
+            )
+            result.append((spec, handle))
+        return result
+
+    # Keep parsing, schema validation and binding fingerprints off the event loop.
+    return await asyncio.to_thread(read)
 
 
 async def _propose(settings: Settings, p: dict, subject: str, args: dict, text: str) -> str:
@@ -143,7 +175,7 @@ async def _propose(settings: Settings, p: dict, subject: str, args: dict, text: 
     if not decision.allowed:
         record("tool", "mcp", "waiting", owner_only=True, operation_id=op_id,
                stage="confirmation", code="awaiting_confirmation", executed=False)
-        return _reply(WAIT, "尚未执行，可在「工具与插件」核对并确认。")
+        return _reply(WAIT, WAIT_DETAIL)
     return await _dispatch(settings, op_id, p, subject, args, confirmed=False)
 
 

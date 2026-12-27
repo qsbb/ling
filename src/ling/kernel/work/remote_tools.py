@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -15,9 +16,13 @@ from ling.capabilities.mcp_client import (
 from ling.capabilities.tool_plugins import ToolPlugin, load_tool_plugins, register_tool_plugin
 from ling.capabilities.tools import ToolOutcome, ToolRegistry
 from ling.domains.work.service import UNKNOWN, attempts, digest, ensure, policy
-from ling.infra.models import Window, utcnow
-from ling.kernel import mcp_execution
+from ling.infra.models import Window, WorkAttempt, utcnow
+from ling.kernel import mcp_execution, tool_discovery
 from ling.kernel.work import external
+from ling.ports.model import ToolDefinition
+
+_MENU_CHARS = 16_000
+_MENU_COUNT = 24
 
 
 @dataclass(frozen=True)
@@ -36,18 +41,20 @@ def destination(endpoint):
     return f"{url.scheme}://{url.netloc}"
 
 
-def configured(settings, enabled, scope):
+def configured(settings, enabled, scope, *, only: str | None = None):
     if "http" in enabled:
         try:
             plugins = load_tool_plugins(settings.data_dir)
         except ValueError:
             plugins = ()
         for plugin in plugins:
-            if not plugin.enabled or not plugin.model_callable:
+            if not plugin.enabled or not plugin.model_callable or (only and plugin.tool_id != only):
                 continue
             registry = ToolRegistry()
             register_tool_plugin(registry, plugin, text="", natural=True)
             spec = registry.spec(plugin.tool_id)
+            if spec is None:
+                continue
             yield Offer(
                 {
                     "id": plugin.tool_id,
@@ -64,7 +71,7 @@ def configured(settings, enabled, scope):
     if "mcp" in enabled:
         store = McpServerStore(settings.data_dir / MCP_SERVERS_FILENAME)
         try:
-            for server, grant, schema, name in mcp_execution.catalogue(store):
+            for server, grant, schema, name in mcp_execution.catalogue(store, only=only):
                 dest = destination(server.endpoint)
                 if grant.input_schema is None or not dest:
                     continue
@@ -91,7 +98,7 @@ def configured(settings, enabled, scope):
             return
 
 
-async def offers(db, w, settings):
+async def offers(db, w, settings, *, only: str | None = None):
     if not w.window_id or not w.subject_id or w.source["kind"] not in {"chat", "owner"}:
         return []
     rev, options = await policy(db, w.actor_id)
@@ -102,15 +109,67 @@ async def offers(db, w, settings):
         return []
     window = await db.get(Window, w.window_id)
     scope.update(policy=rev, channel=window.channel)
-    # Advertise only complete schemas, without remote URLs, headers or session data.
-    result = []
-    size = 0
-    for offer in configured(settings, options.background_tools, scope):
-        length = len(json.dumps(offer.card, ensure_ascii=False))
-        if size + length <= 16000 and len(result) < 24:
-            result.append(offer)
+    # Apply aggregate bounds to the page, not to the searchable and re-bindable catalogue.
+    enabled = options.background_tools
+
+    def read():
+        result = list(configured(settings, enabled, scope, only=only))
+        counts = Counter(o.card["id"] for o in result)
+        return [o for o in result if counts[o.card["id"]] == 1
+                and len(json.dumps(o.card, ensure_ascii=False)) <= _MENU_CHARS]
+
+    return await asyncio.to_thread(read)
+
+
+async def menu(db, w, settings):
+    cards = [o.card for o in await offers(db, w, settings)]
+    if len(cards) <= _MENU_COUNT and sum(len(json.dumps(c, ensure_ascii=False)) for c in cards) <= _MENU_CHARS:
+        return cards, None
+    # An identical success is already available as a receipt and cannot be
+    # resubmitted. Do not keep suggesting it solely because the goal is unchanged.
+    # A fresh search can still select this tool, for example with a different input.
+    open_tool = None
+    if call_id := (w.progress.get("observation") or {}).get("tool_attempt"):
+        prior = await db.get(WorkAttempt, call_id)
+        if (prior and prior.work_id == w.id and prior.revision == w.revision
+                and prior.runner == "tool" and prior.state == "succeeded"):
+            open_tool = prior.package.get("tool")
+    return await asyncio.to_thread(
+        _page, cards, [w.id, w.epoch, w.revision, w.window_id, w.subject_id],
+        f"{w.objective} {w.requirements or ''}", w.progress.get("tool_page"), open_tool,
+    )
+
+
+def _page(cards, identity, goal, saved, open_tool):
+    scope = digest([*identity, sorted((c["id"], c["version"]) for c in cards)])
+    index = tool_discovery.Directory(
+        [ToolDefinition(c["id"], c["purpose"], c["schema"]) for c in cards],
+        scope=scope, max_entries=_MENU_COUNT - 1,
+    )
+    last = index.restore(saved)
+    view = index.project(
+        goal, selected=last.matches if last else (),
+        browse_on_miss=bool(last and last.status == "no_match"),
+    )
+    lookup = {
+        "id": index.lookup.name, "version": index.revision,
+        "purpose": index.lookup.description, "schema": index.lookup.parameters,
+        **({"last": last.result()} if last else {}),
+    }
+    by_name = {c["id"]: c for c in cards}
+    visible = []
+    size = len(json.dumps(lookup, ensure_ascii=False))
+    for tool in view:
+        if tool.name == index.lookup.name or (
+            tool.name == open_tool and not (last and tool.name in last.matches)
+        ):
+            continue
+        item = by_name[tool.name]
+        length = len(json.dumps(item, ensure_ascii=False))
+        if length + size <= _MENU_CHARS:
+            visible.append(item)
             size += length
-    return result
+    return [*visible, lookup], index
 
 
 def from_request(w, args, schema):
@@ -158,7 +217,9 @@ async def binding(db, w, a, settings):
     p = a.package
     if not p.get("effect") or p.get("request") != signature(a):
         return None
-    for offer in await offers(db, w, settings):
+    # History rereads validate this exact definition. Avoid rebuilding every
+    # unrelated schema for every receipt in the same history.
+    for offer in await offers(db, w, settings, only=p["tool"]):
         if (
             offer.card["id"] == p["tool"]
             and digest(offer.card) == p["definition"]

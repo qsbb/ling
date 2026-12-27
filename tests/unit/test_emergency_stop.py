@@ -243,6 +243,7 @@ async def test_intra_batch_emergency_stop_blocks_subsequent_calls(tmp_path, stop
         rounds=rounds,
         step=1,
         proposals=proposals,
+        advertised=(turn.ToolDefinition(CLOCK_NOW_TOOL_ID),),
         token=SimpleNamespace(stopped=False),
         queue=asyncio.Queue(),
         window_id=WINDOW,
