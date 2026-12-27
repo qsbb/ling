@@ -74,6 +74,7 @@ async def test_cold_mcp_discovery_uses_only_local_catalog_until_approved(logged_
     assert await advance(e.settings, model)
     menu = model.inputs[0]["可用工具"]
     assert next(t for t in menu if t["id"] == name)["approval"]
+    assert "invoke 提交审批" in model.rules[0] and "ask" in model.rules[0]
     assert next(t for t in menu if t["id"] == DISCOVER)["last"]["matches"] == [name]
     assert len(json.dumps(menu, ensure_ascii=False)) < 16_000 and not peer.methods
     attempts = (await get(e, wid))["attempts"]

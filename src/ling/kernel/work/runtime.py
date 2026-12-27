@@ -58,7 +58,7 @@ search 用 text 查共享资料和本人允许事项使用的世界书条目。o
 _OPTIONAL_ACTIONS = {
     "read": "read 用 ref 打开稿件。",
     "check": "check 用稿件编号 ref 和 text 逐字核对。check_for 默认 present，absent 表示应当不存在，inspect 只探索。",
-    "invoke": "invoke 只选可用工具中的 tool（填 id）和 args（按 schema 的对象）。一次只提一个，等真实回执。标明 approval 的工具需另行授权。",
+    "invoke": "invoke 只选可用工具中的 tool（填 id）和 args（按 schema 的对象）。一次只提一个，等真实回执。",
     "read_tool": "重读其他回执用 read_tool，target 填可重读回执中的调用编号。",
     "switch": "switch 用 target 先做同范围内另一件事。",
     "delegate": "delegate 用 runner 选可用助手，text 只写分配的任务，ref 指可分享的稿件，step 指计划节点。",
@@ -86,6 +86,8 @@ def work_prompt(view: dict) -> str:
         rules.append("等待已委派事项可用 wait 配 condition=children。")
     if view.get("方向"):
         rules.append("关联方向变化前可 wait 配 condition=goal_changed，可加 until 限时。")
+    if any(item.get("approval") for item in view.get("可用工具", [])):
+        rules.append("标明 approval 的工具用 invoke 提交审批，获批后才可执行。ask 只留问题，不能提交审批。")
     kinds = {item.get("kind") for item in view.get("可用工具", [])}
     catalogue = next((t for t in view.get("可用工具", []) if t["id"] == DISCOVER), None)
     if catalogue:
