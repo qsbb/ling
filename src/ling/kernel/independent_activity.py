@@ -1087,10 +1087,14 @@ async def step(
             if prior.get("tool") == "workshop" and prior.get("file") not in files:
                 # The resume gate already reread this exact file; newer drafts do not displace it.
                 files.append(prior["file"])
-            if files:
-                desk_actions.append("open_work")
-            if any(file.endswith(".py") for file in files):
-                desk_actions.append("check_python")
+            # Continuity just verified this version. Offering only the same read
+            # again would end in no_new_observation. Keep other files, other
+            # operations on this file and an explicit selection available.
+            last_read = prior if selected is None and prior.get("tool") == "workshop" else {}
+            for reader, suffix in (("open_work", ""), ("check_python", ".py")):
+                already_read = last_read.get("file") if last_read.get("action") == reader else None
+                if any(file != already_read and file.endswith(suffix) for file in files):
+                    desk_actions.append(reader)
         context = {
             "目的": row.checkpoint["goal"],
             "工具": ["search"]
@@ -1275,8 +1279,9 @@ async def step(
             )
     elif private_association:
         prompt += LIFE_ASSOCIATION_STOP if restricted_actions else life_association.PROMPT
-        if restricted_actions and context["工具"]:
-            prompt += "也可用 open_work 或 check_python 读取已列作品，file 要完全等于一个已列作品标识。"
+        readers = [name for name in context.get("工具", ()) if name in {"open_work", "check_python"}]
+        if restricted_actions and readers:
+            prompt += f"也可用 {' 或 '.join(readers)} 读取已列作品，file 要完全等于一个已列作品标识。"
         if private_edit:
             prompt += '想从刚读到的版本另起私稿，选 edit_private，不传其他参数，下一步再构思正文。'
     if public or (row.checkpoint.get("observation") or {}).get("tool") == "web.search":
@@ -1292,6 +1297,15 @@ async def step(
         action_tools.extend(offers)
     listing_view = None
     receipt = row.checkpoint.get("observation") or {}
+    if (selected is None and receipt.get("tool") == "workshop" and not receipt.get("derived")
+            and receipt.get("file") in context.get("自己的作品", ())):
+        if receipt.get("action") == "save_work":
+            context["作品进展"] = "这版已保存并读回。若已达到目的，可用 finish 收尾。"
+            if "save_work" in context["工具"]:
+                context["作品进展"] += "想改动正文可用 save_work 另存新版。"
+        elif (receipt.get("action") == "open_work" and receipt["file"].endswith(".py")
+              and "check_python" in context["工具"]):
+            context["作品进展"] = "这一步只打开了源码。可用 check_python 核对这份作品的语法。"
     if (receipt.get("evidence_type") == "bound_native_observation"
             and receipt.get("status") == "observed" and receipt.get("tool") in qq_activity.LISTINGS):
         from ling.kernel.channel_actions import activity_listing

@@ -46,6 +46,7 @@ async def test_save_check_revise_from_private_intent(logged_in, monkeypatch, tmp
         if len(inputs) in {2, 4}:
             assert (root / last["file"]).is_file()
             assert {"open_work","check_python"} <= set(data["工具"])
+            assert "finish" in data["作品进展"] and "save_work" in data["作品进展"]
             return {"action": "check_python", "file": last["file"]}
         if len(inputs) == 3:
             assert last["syntax_ok"] is False
@@ -118,3 +119,56 @@ async def test_consecutive_saves_compare_the_full_version_before_writing(logged_
             assert entries == sorted([(".md", original), ("." + form, updated)])
             assert activity.checkpoint["step"] == 2
             assert (root / activity.checkpoint["observation"]["file"]).read_text() == updated
+
+
+@pytest.mark.parametrize("extra", [None, "md", "py"])
+async def test_available_readers_follow_the_open_version(logged_in, extra):
+    from tests.integration.test_computer_activity import Planner
+
+    settings = logged_in.settings
+    root = settings.data_dir / "actor-workspaces" / settings.actor_id
+    root.mkdir(parents=True)
+    script = "work-" + "a" * 24 + ".py"
+    (root / script).write_text("answer = 42")
+    if extra:
+        (root / ("work-" + "b" * 24 + "." + extra)).write_text("other = 2")
+    async with session_scope() as db:
+        intent = await IntentService(db, actor_id=settings.actor_id).propose(
+            source_kind="event",
+            source_ref="synthetic:readers",
+            goal="打开小程序，看看语法对不对",
+            kind="act",
+            visibility="actor_private",
+        )
+    await worker.handle_intent_tick({})
+    async with session_scope() as db:
+        aid = (
+            await db.scalars(
+                select(ActivityRow.id).where(ActivityRow.intent_id == intent.intent_id)
+            )
+        ).one()
+
+    async def choose(revision, action):
+        plan = Planner({"action": action, **({"file": script} if action != "finish" else {})})
+        await lane.step(
+            settings, plan, activity_id=aid, revision=revision, clock=lambda: datetime.now(UTC)
+        )
+        assert len(plan.menus) == 1
+        return plan.menus[0]
+
+    initial = await choose(0, "open_work")
+    assert {"open_work", "check_python", "save_work"} <= set(initial["工具"])
+    opened = await choose(1, "check_python")
+    assert opened["上一步真实结果"]["text"] == "answer = 42"
+    assert "check_python" in opened["作品进展"]
+    assert script in opened["自己的作品"]
+    assert ("open_work" in opened["工具"]) == (extra is not None)
+    assert {"check_python", "save_work"} <= set(opened["工具"])
+    checked = await choose(2, "finish")
+    assert checked["上一步真实结果"]["syntax_ok"] is True
+    assert "作品进展" not in checked
+    assert ("check_python" in checked["工具"]) == (extra == "py")
+    assert {"open_work", "save_work"} <= set(checked["工具"])
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        assert row.state == "completed" and "语法检查通过" in row.completion_evidence
