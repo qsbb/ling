@@ -1299,3 +1299,43 @@ async def test_unrecognized_installation_and_unattested_fork_wire_match_dispatch
         r = await run("qq_get_group_list", {})
         assert r["status"] == ("observed" if should_reach else "unsupported")
         assert any(a == "get_group_list" for a, _ in calls[before:]) is should_reach
+
+
+async def test_napcat_profile_likes_and_group_card_check_actual_objects(setup):
+    run, _, calls, res, window, *_ = setup
+    res["get_version_info"]["app_version"] = "4.18.42"
+    res["send_like"] = None
+    res["get_profile_like"] = {
+        "uid": "ignore_this",
+        "favoriteInfo": {"total_count": 16, "today_count": 3},
+        "voteInfo": {"new_count": 2, "userInfos": [{"uid": "ignore_this"}]},
+    }
+    assert (await run("qq_send_like", {}))["status"] == "submitted"
+    assert calls[-1] == ("send_like", {"user_id": "22222", "times": 1})
+    info = await run("qq_get_profile_like", {})
+    assert ("get_profile_like", {"start": 0, "count": 10}) in calls
+    assert info["data"]["voteInfo"] == {"new_count": 2}
+    assert info["data"]["favoriteInfo"]["today_count"] == 3 and "ignore_this" not in str(info)
+    res["get_online_clients"] = []
+    assert (await run("qq_get_online_clients", {}))["status"] == "unknown"
+    res["set_qq_profile"] = {"result": 0}
+    res["get_stranger_info"] = {"user_id": 11111, "nickname": "小夏", "long_nick": "下雨了"}
+    changes = {"nickname": "小夏", "personal_note": "晴天"}
+    assert (await run("qq_set_qq_profile", changes))["status"] == "submitted"
+    res["get_stranger_info"]["long_nick"] = "晴天"
+    assert (await run("qq_set_qq_profile", changes))["status"] == "succeeded"
+    assert ("get_stranger_info", {"user_id": "11111", "no_cache": True}) in calls
+    res["set_self_longnick"] = {"result": 0}
+    res["get_stranger_info"]["long_nick"] = ""
+    assert (await run("qq_set_self_longnick", {"longNick": ""}))["status"] == "succeeded"
+
+    window.visibility = "group_scope"
+    window.connector_window_ref = "onebot-test:group:33333"
+    assert (await run("qq_get_profile_like", {}))["status"] == "denied"
+    assert (await run("qq_send_like", {}))["status"] == "denied"
+    assert (await run("qq_set_group_card", {}))["status"] == "denied"
+    res["set_group_card"] = None
+    res["get_group_member_info"] = {"group_id": 33333, "user_id": 11111, "card": "小夏"}
+    assert (await run("qq_set_group_card", {"card": "小夏"}))["status"] == "succeeded"
+    assert ("set_group_card", {"group_id": "33333", "user_id": "11111", "card": "小夏"}) in calls
+    assert sum(a == "send_like" for a, _ in calls) == 1

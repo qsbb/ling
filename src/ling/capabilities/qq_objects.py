@@ -277,6 +277,8 @@ async def parameters(
                         raise ScopeError("wrong_member_context")
                     people.append(str(raw))
                 p[key] = people if isinstance(v, list) else people[0]
+            elif action == "set_group_card":
+                p[key] = s.receiver
             elif (
                 not s.group
                 and not gp
@@ -320,6 +322,11 @@ async def parameters(
                 p[key] = str(v)
             else:
                 p[key] = v
+    if action == "get_profile_like" and "start" in types.get("fields", {}):
+        p.setdefault("start", 0)
+        p.setdefault("count", 10)
+    if action == "send_like" and "times" in types.get("fields", {}):
+        p.setdefault("times", 1)
     # Some native schemas hide a required alternative behind several optional keys.
     alternatives = {
         "get_file": ("file", "file_id"),

@@ -29,13 +29,14 @@ def compact(schema: dict | None) -> Any:
         if "properties" not in schema:
             return "map"
         return {
+            **({"open": True} if schema.get("additionalProperties") == {} else {}),
             "fields": {
                 k
                 + ("" if k in schema.get("required", []) and "default" not in v else "?"): compact(
                     v
                 )
                 for k, v in schema["properties"].items()
-            }
+            },
         }
     if schema.get("type") == "array":
         return [compact(schema.get("items"))]

@@ -80,7 +80,10 @@ async def remember(
     # Source locators and flags are small; raw messages, file bodies and binary media
     # never belong in this short-lived handle table.
     raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    if len(raw.encode()) > 8192 or not (0 < ttl <= 86400):
+    # Qzone pagination and reactions require the complete upstream object
+    # (including unknown fields). Keep the ordinary locator bound unchanged.
+    zone = kind.startswith(("nc_zone_", "sl_zone_", "nc_public_", "sl_public_"))
+    if len(raw.encode()) > (65536 if zone else 8192) or not (0 < ttl <= 86400):
         raise ScopeError("source_too_large")
     if event_key:
         ident = box.onebot_source_label(
@@ -239,6 +242,19 @@ async def describe_review_refs(
                         + "，发起人："
                         + str(value["applicant"])
                     )
+                elif row.kind == "post" or row.kind.startswith(
+                    ("nc_zone_", "sl_zone_", "nc_public_", "sl_public_")
+                ):
+                    excerpt = value.get("label") if isinstance(value, dict) else None
+                    family = row.kind.rsplit("_", 1)[-1]
+                    description = {
+                        "post": "本账号的说说",
+                        "feed": "动态",
+                        "comment": "评论",
+                        "reply": "回复",
+                        "cursor": "翻页位置",
+                    }[family]
+                    result[label] = description + (" · " + excerpt if excerpt else "（无文字摘要）")
                 elif row.kind in {"group", "person", "found_person", "found_group", "member"}:
                     result[label] = (
                         "群号 " if row.kind in {"group", "found_group"} else "QQ 号 "

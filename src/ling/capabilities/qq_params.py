@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 READ = frozenset("RF")
 NON_BUSINESS = frozenset("IOTZS")
-VERSIONS = ("4.18.9", "4.18.28", "4.18.41-local")
+VERSIONS = ("4.18.9", "4.18.28", "4.18.41-local", "4.18.42")
 ALIASES = {
     "ArkShareGroup": "send_group_ark_share",
     "ArkSharePeer": "send_ark_share",
@@ -83,8 +83,7 @@ GLOBAL = {
     "set_self_longnick",
     "delete_friend",
     "set_friend_remark",
-    "send_qzone_msg",
-    "delete_qzone_msg",
+    "get_profile_like",
     "set_friend_add_request",
     "set_group_add_request",
     "set_doubt_friends_add_request",
@@ -150,7 +149,6 @@ NUMS = {
     "tip_window_type": (0, 20),
     "file_index": (0, 500),
     "sex": (0, 2),
-    "ugc_right": (0, 16),
     "add_type": (0, 8),
     "policy": (0, 8),
     "visible": (0, 1),
@@ -271,6 +269,10 @@ def arr(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def bound(name: str, types: Any) -> dict[str, Any]:
+    if name == "ugc_right":
+        from ling.capabilities.qq_qzone import RIGHT
+
+        return RIGHT
     if name == "out_format":
         return {"type": "string", "enum": ["mp3", "amr", "wma", "m4a", "spx", "ogg", "wav", "flac"]}
     if name == "words":
@@ -371,6 +373,10 @@ def field_plan(
 
 
 def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, Any]:
+    from ling.capabilities.qq_qzone import ACTIONS, plan
+
+    if action in ACTIONS:
+        return plan(action, types)
     if tool_id == "qq_membership_apply":
         return obj(
             {"group_number": NUMBER, "verification_answer": {**TEXT, "maxLength": 160}},
@@ -383,6 +389,35 @@ def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, A
             "maxLength": 128,
         }
         return obj(props, ("request_ref", "approve"))
+    if action == "get_profile_like":
+        return obj(
+            {
+                "person_ref": {**REF, "description": "不填则查看本账号的名片点赞统计"},
+                "start": {**bound("start", "integer"), "default": 0},
+                "count": {**bound("count", "integer"), "default": 10},
+            }
+        )
+    if action == "send_like":
+        return obj(
+            {
+                "person_ref": {**REF, "description": "私聊不填则给当前联系人点赞，群内须指定成员"},
+                "times": {**bound("times", "integer"), "default": 1},
+            }
+        )
+    if action == "set_group_card":
+        return obj(
+            {
+                "group_ref": REF,
+                "person_ref": {**REF, "description": "不填则修改自己的群名片"},
+                "card": {"type": "string", "maxLength": 128, "description": "空字符串清空群名片"},
+            },
+            ("card",),
+        )
+    if action == "set_self_longnick":
+        return obj(
+            {"longNick": {"type": "string", "maxLength": 128, "description": "空字符串清空签名"}},
+            ("longNick",),
+        )
     if action == "delete_custom_face":
         return obj({"face_ref": REF}, ("face_ref",))
     if action == "set_custom_face_desc":
@@ -453,6 +488,8 @@ def native_schema(shape: Any) -> dict[str, Any]:
     """Pinned executable schema (business DTOs are intentionally narrower than native shapes)."""
     import json
 
+    if shape == "map":
+        return {"type": "object"}
     if isinstance(shape, list):
         return {"type": "array", "items": native_schema(shape[0])}
     if isinstance(shape, dict):
@@ -463,7 +500,7 @@ def native_schema(shape: Any) -> dict[str, Any]:
         raw = shape["fields"]
         return {
             "type": "object",
-            "additionalProperties": False,
+            "additionalProperties": shape.get("open", False),
             "properties": {k.rstrip("?"): native_schema(v) for k, v in raw.items()},
             "required": [k for k in raw if not k.endswith("?")],
         }

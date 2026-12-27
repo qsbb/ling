@@ -26,10 +26,11 @@ def window(group=False):
     )
 
 
-@pytest.mark.parametrize(("version", "count"), zip(VERSIONS, (172, 178, 180), strict=True))
+@pytest.mark.parametrize(("version", "count"), zip(VERSIONS, (172, 178, 180, 206), strict=True))
 def test_installation_vs_wire(version, count):
-    raw = [r for r in onebot_rows() if r["action"] and r["route"] != "napcat_variant"]
-    assert len(raw) == len({r["action"] for r in raw}) == 180
+    actions = lock()["actions"]
+    raw = [r for r in onebot_rows() if r["action"] in actions and r["route"] != "napcat_variant"]
+    assert len(raw) == len({r["action"] for r in raw}) == len(actions) == 206
     assert sum(version in r["versions"] for r in raw) == count
     specs = capability_specs(
         channel="onebot",
@@ -82,6 +83,24 @@ def test_no_unbound_or_privileged_fallback():
         "qq_set_doubt_friends_add_request",
     }  # native no-op/ignored parameter
     assert len({r["channel"] for r in capability_catalog()}) == 2
+
+
+def test_napcat_space_access_is_private_and_writes_need_confirmation():
+    rows = [row for row in onebot_rows() if "qzone" in (row["action"] or "")]
+    assert len(rows) == 28
+    for row in rows:
+        read = row["action"].startswith("get_")
+        assert row["audience"] == "account_private"
+        assert (row["effect"] == "read_only") == read
+        assert row["requires_confirmation"] != read
+        assert (row["effect"] == "destructive") == row["action"].startswith("delete_")
+    assert not capability_specs(
+        channel="onebot",
+        grants=frozenset(row["grant_key"] for row in rows),
+        window=window(group=True),
+        connector=NS(_qq_observed_version="4.18.42"),
+        group_role="owner",
+    )
 
 
 @pytest.mark.parametrize("action", sorted(lock()["actions"]))

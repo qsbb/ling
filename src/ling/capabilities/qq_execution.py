@@ -6,16 +6,17 @@ from typing import Any
 
 from connectors.onebot.business import invoke
 
+from ling.capabilities import qq_qzone, qq_qzone_observation, qq_snowluma
 from ling.capabilities.qq_catalog import (
-    common_contract,
     field_types,
     lock,
     observe_version,
     row_for,
+    version_allowed,
     window_scope_allowed,
 )
 from ling.capabilities.qq_objects import parameters, require_role
-from ling.capabilities.qq_observation import MID, NUM, observe_data
+from ling.capabilities.qq_observation import MID, NUM, clean, observe_data
 from ling.capabilities.qq_params import GROUP_ADMIN, OWNER, REQUESTS, VERSIONS, plan_schema, valid
 from ling.capabilities.qq_state import BoundScope, ScopeError, keybox, remember
 from ling.domains.conversation.service import split_window_ref
@@ -76,10 +77,47 @@ def err(exc: ChannelError, write: bool) -> dict[str, Any]:
     return result("failed", "platform_rejected_or_unavailable", "平台拒绝操作或未能读取结果。")
 
 
-async def verify_effect(c: Any, s: BoundScope, action: str, p: dict[str, Any], target: str) -> bool:
+async def verify_effect(
+    c: Any, s: BoundScope, action: str, p: dict[str, Any], target: str, *, sl: bool
+) -> bool:
     """Use independent object/target-bound readback when the platform exposes it."""
+    if action in {"set_qq_profile", "set_self_longnick", "set_qzone_profile"}:
+        if await c.verified_recovery_receiver(refresh=True) != s.receiver:
+            return False
+        if action == "set_qzone_profile":
+            d = await invoke(c, "get_qzone_profile", {})
+            profile_fields = p
+        else:
+            lookup = (
+                {"user_id": int(s.receiver)} if sl else {"user_id": s.receiver, "no_cache": True}
+            )
+            d = await invoke(c, "get_stranger_info", lookup)
+            if (
+                not isinstance(d, dict)
+                or str(d.get("user_id")) != s.receiver
+                or not d.get("nickname")
+            ):
+                return False
+            profile_fields = {
+                "long_nick" if k in {"longNick", "personal_note"} else k: v for k, v in p.items()
+            }
+            if "sex" in p:
+                # Some private values also appear as unknown. That cannot prove a change to 0.
+                if not p["sex"]:
+                    return False
+                profile_fields["sex"] = {1: "male", 2: "female"}.get(p["sex"])
+        return (
+            isinstance(d, dict)
+            and bool(profile_fields)
+            and all(d.get(k) == v for k, v in profile_fields.items())
+            and await c.verified_recovery_receiver(refresh=True) == s.receiver
+        )
     if action in {"set_group_name", "set_group_remark", "set_group_whole_ban"}:
-        d = await invoke(c, "get_group_info", {"group_id": target})
+        d = await invoke(
+            c,
+            "get_group_info",
+            {"group_id": int(target), "no_cache": True} if sl else {"group_id": target},
+        )
         k = {
             "set_group_name": "group_name",
             "set_group_remark": "group_remark",
@@ -176,7 +214,9 @@ async def verify_effect(c: Any, s: BoundScope, action: str, p: dict[str, Any], t
     if action in {"set_friend_remark", "delete_friend", "set_group_leave"}:
         group = action == "set_group_leave"
         items = await invoke(
-            c, "get_group_list" if group else "get_friend_list", {"no_cache": True}
+            c,
+            "get_group_list" if group else "get_friend_list",
+            {} if sl and not group else {"no_cache": True},
         )
         key = "group_id" if group else "user_id"
         if not isinstance(items, list) or not all(
@@ -278,11 +318,11 @@ async def execute_onebot(
         version = await observe_version(
             connector, refresh=True, stable_instance=window.origin_instance_id
         )
-        if version not in (row["versions"] or ()) and not (
-            version == "4.18.41-unattested" and common_contract(action)
-        ):
+        if not version_allowed(row, version, window):
             return result("unsupported", "unverified_version", "当前绑定版本没有已核实的接口合同。")
-        types = field_types(action, version if version in VERSIONS else None)
+        sl = version == qq_snowluma.VERSION
+        zone = action in qq_qzone.ACTIONS
+        types = field_types(action, version if version in row["versions"] else None)
         if not valid(plan_schema(action, types, capability), args):
             raise ScopeError("invalid_typed_arguments")
         if action == "delete_msg" and str(args.get("message_ref", "")).startswith("msg_"):
@@ -308,13 +348,18 @@ async def execute_onebot(
                 else result("unknown", "recall_not_confirmed", "未核实原消息撤回，不自动重发。")
             )
         async with session_scope() as db:
-            p, target, source = await parameters(
-                db, connector, s, action, capability, args, types, operation_id
-            )
+            if zone:
+                p = await qq_qzone.parameters(db, connector, s, action, args, sl=sl)
+                target, source = s.target, None
+            else:
+                p, target, source = await parameters(
+                    db, connector, s, action, capability, args, types, operation_id
+                )
             from ling.capabilities.qq_params import native_schema
 
             if action != "upload_file_stream" and not valid(native_schema(types), p):
                 raise ScopeError("native_signature_mismatch")
+            wire_params = qq_snowluma.prepare(action, p) if sl and not zone else p
             if action in GROUP_ADMIN or capability == "qq_membership_dissolve":
                 await require_role(
                     connector,
@@ -339,13 +384,19 @@ async def execute_onebot(
     except ChannelError as ex:
         return err(ex, False)
     try:
-        data = await invoke(connector, action, p)
+        data = await invoke(connector, action, wire_params)
     except ChannelError as ex:
         return err(ex, row["effect"] != "read_only")
     if isinstance(data, dict) and (
         (type(data.get("result")) is int and data["result"] != 0) or data.get("ok") is False
     ):
         return result("failed", "negative_native_receipt", "平台明确返回失败。")
+    if (sl and not zone and not qq_snowluma.validate_result(action, p, data)) or (
+        zone
+        and row["effect"] != "read_only"
+        and not qq_qzone_observation.valid_write(action, p, data)
+    ):
+        return result("unknown", "malformed_native_receipt", "接口回包与本次操作不符，结果未核实。")
     if action == "delete_msg":
         # Only a claimed own_message reference can reach this branch. invoke()
         # already checked the OneBot status and retcode, including null data.
@@ -361,13 +412,17 @@ async def execute_onebot(
                     return result(
                         "unknown", "native_object_mismatch", "平台返回了不同对象；未展示内容。"
                     )
-        applicable = version if version in VERSIONS else VERSIONS[-1]
-        shape = lock()["returns"][lock()["actions"][action]["versions"][applicable][1]][0]
-        if data is None or (
-            shape in {"object", "array", "string"}
-            and not isinstance(data, {"object": dict, "array": list, "string": str}[shape])
-        ):
-            return result("unknown", "malformed_read_receipt", "没有取得可核验的读取结果。")
+        if not sl:
+            applicable = version if version in VERSIONS else VERSIONS[-1]
+            shape = lock()["returns"][lock()["actions"][action]["versions"][applicable][1]][0]
+            if data is None or (
+                shape in {"object", "array", "string"}
+                and not isinstance(data, {"object": dict, "array": list, "string": str}[shape])
+            ):
+                return result("unknown", "malformed_read_receipt", "没有取得可核验的读取结果。")
+        if action == "get_online_clients" and data == []:
+            # NapCat can return a constant empty list after triggering a separate device probe.
+            return result("unknown", "no_client_list_evidence", "未取得可核实的在线设备列表。")
         if action in {"get_group_ignore_add_request", "get_group_ignored_notifies"}:
             # These APIs return account-wide notifications without a group parameter.
             # Only project rows from groups where this bound account can currently review applicants.
@@ -391,9 +446,14 @@ async def execute_onebot(
                     if k in {"join_requests", "invited_requests", "InvitedRequest"}
                 }
         async with session_scope() as db:
-            observed = await observe_data(
-                db, s, keybox(connector), action, data, target=target, source=source
-            )
+            if zone:
+                observed = await qq_qzone_observation.observe(
+                    db, s, keybox(connector), action, data, args, p, sl=sl
+                )
+            else:
+                observed = await observe_data(
+                    db, s, keybox(connector), action, data, target=target, source=source
+                )
         if observed is None or (observed == {} and data):
             return result(
                 "unknown",
@@ -405,6 +465,23 @@ async def execute_onebot(
             "bound_native_observation",
             "已读取当前授权范围的结果；不会因此标记聊天已读。",
             data=observed,
+        )
+    if action == "send_qzone_msg":
+        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+            return result("unknown", "write_account_rotated", "账号已变动，无法核准新动态。")
+        async with session_scope() as db:
+            ref = await remember(
+                db,
+                s,
+                keybox(connector),
+                kind="sl_zone_post" if sl else "post",
+                value={"value": data["tid"], "label": clean(p["content"])[:160]},
+            )
+        return result(
+            "submitted",
+            "native_object_receipt",
+            "QQ 返回了新说说的标识，可见范围尚未独立核实。",
+            data={"tid_ref": ref},
         )
     if action == "upload_images_to_qun_album":
         # The native aggregate response has no trustworthy mapping from input array positions to
@@ -478,14 +555,16 @@ async def execute_onebot(
             data={"own_message_ref": ref},
         )
     try:
-        if await verify_effect(connector, s, action, p, target):
+        if await verify_effect(connector, s, action, p, target, sl=sl):
             return result("succeeded", "native_state_readback", "已从原账号读回目标状态。")
     except ChannelError:
         return result(
             "unknown", "readback_unavailable", "已派发，但原账号无法核实最终变化，不重复执行。"
         )
-    if isinstance(data, dict) and any(
-        k in data for k in {"file_id", "tid", "fileset_id", "task_id"}
+    if (
+        not zone
+        and isinstance(data, dict)
+        and any(k in data for k in {"file_id", "fileset_id", "task_id"})
     ):
         async with session_scope() as db:
             info = await observe_data(

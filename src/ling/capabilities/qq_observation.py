@@ -143,6 +143,7 @@ FIELDS = FIELDS | {
     "translateText",
     "textStr",
     "pttText",
+    "long_nick",
 }
 CONTAINERS = CONTAINERS | {
     "collectionSearchList",
@@ -186,7 +187,6 @@ KINDS = {
     "folderId": "folder",
     "fileset_id": "fileset",
     "fileSetId": "fileset",
-    "tid": "post",
     "lloc": "media",
     "album_id": "album",
     "albumId": "album",
@@ -377,6 +377,7 @@ async def observe_data(
                     "voteInfo",
                     "age",
                     "sex",
+                    "long_nick",
                     "area",
                 }:
                     continue  # actor-private contact remarks/profile must not become group-visible
@@ -440,6 +441,20 @@ async def observe_data(
             return None
         return x if type(x) in (int, float, bool) else None
 
+    if action == "get_profile_like":
+        if scope.group or not isinstance(value, dict):
+            return None
+        counts = {}
+        for section, keys in (
+            ("favoriteInfo", ("total_count", "today_count", "last_time")),
+            ("voteInfo", ("total_count", "new_count", "new_nearby_count", "last_visit_time")),
+        ):
+            info = value.get(section)
+            if isinstance(info, dict):
+                stats = {k: info[k] for k in keys if type(info.get(k)) is int and info[k] >= 0}
+                if stats:
+                    counts[section] = stats
+        return counts or None
     if action in {"get_file", "get_image", "get_record"} and isinstance(value, dict):
         # Metadata and a completed binary read are separate evidence; no base64 is projected.
         import base64
@@ -463,7 +478,7 @@ async def observe_data(
         return meta
     if action in {"send_group_ark_share", "send_ark_share", "get_mini_app_ark"}:
         # A newly created share card is a private object, not a sent message.
-        card = value.get("data", value) if isinstance(value, dict) else value
+        card = value.get("arkMsg", value.get("data", value)) if isinstance(value, dict) else value
         if isinstance(card, (dict, str)) and card:
             return {"card_ref": await ref("share_card", card), "kind": "platform_share_card"}
         return None

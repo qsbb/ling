@@ -11,6 +11,7 @@ from functools import lru_cache
 from importlib.resources import files
 from typing import Any
 
+from ling.capabilities import qq_qzone, qq_snowluma
 from ling.capabilities.qq_params import (
     ALIASES,
     GLOBAL,
@@ -33,6 +34,8 @@ def lock() -> dict[str, Any]:
 
 
 def field_types(action: str, version: str | None = None) -> dict[str, Any]:
+    if version == qq_snowluma.VERSION:
+        return qq_snowluma.field_types(action)
     info = lock()["actions"][action]
     version = version or next(v for v in reversed(VERSIONS) if v in info["versions"])
     return lock()["schemas"][info["versions"][version][0]]
@@ -64,16 +67,15 @@ async def observe_version(
         data = await invoke(connector, "get_version_info", {})
     except ChannelError:
         data = None
-    v = None
+    v = qq_snowluma.recognize(data)
     if (
-        isinstance(data, dict)
+        v is None
+        and isinstance(data, dict)
         and data.get("app_name") == "NapCat.Onebot"
         and data.get("protocol_version") == "v11"
     ):
         ver = str(data.get("app_version", "")).removeprefix("v")
-        if ver in VERSIONS[:2]:
-            v = ver
-        elif ver in {"4.18.41", "4.18.41-local"}:
+        if ver in {"4.18.41", "4.18.41-local"}:
             # The local manifest has this native app_version; the runtime string cannot
             # establish that its two fork-only methods exist. Use only common contracts.
             from connectors.onebot.verify_qq_contracts import verified_installation
@@ -83,6 +85,8 @@ async def observe_version(
                 if verified_installation(connector, stable_instance, "4.18.41-local")
                 else "4.18.41-unattested"
             )
+        elif ver in VERSIONS:
+            v = ver
     connector._qq_version_stable = stable_instance
     connector._qq_observed_version = v
     connector._qq_version_until = monotonic() + 30
@@ -90,8 +94,21 @@ async def observe_version(
 
 
 def common_contract(action: str) -> bool:
-    versions = lock()["actions"][action]["versions"]
+    versions = lock()["actions"].get(action, {}).get("versions", {})
     return set(versions) == set(VERSIONS) and len({tuple(x) for x in versions.values()}) == 1
+
+
+def version_allowed(row: dict[str, Any], version: str | None, window: Any) -> bool:
+    action = row["action"]
+    if (
+        version == qq_snowluma.VERSION
+        and action in qq_snowluma.GROUP_ONLY
+        and window.visibility != "group_scope"
+    ):
+        return False
+    return version in row["versions"] or (
+        version == "4.18.41-unattested" and common_contract(action)
+    )
 
 
 def onebot_rows() -> list[dict[str, Any]]:
@@ -165,9 +182,15 @@ def onebot_rows() -> list[dict[str, Any]]:
             retry="fresh_read_only"
             if row["effect"] == "read_only"
             else "never_repeat_without_evidence",
-            audience="account_private" if action in GLOBAL else "bound_window_and_object",
+            audience="account_private"
+            if action in GLOBAL or action in qq_qzone.ACTIONS
+            else "bound_window_and_object",
             test_id="onebot:" + action,
         )
+        if action in qq_snowluma.ACTIONS:
+            row["versions"].append(qq_snowluma.VERSION)
+            row["input_signatures"][qq_snowluma.VERSION] = "snowluma-2.4.2:" + action
+            row["output_signatures"][qq_snowluma.VERSION] = "snowluma-2.4.2:" + action
         rows.append(row)
     by_action = {r["action"]: r for r in rows}
     # An invitation and a membership review require separate roles and event types.
@@ -311,6 +334,7 @@ def window_scope_allowed(row: dict[str, Any], window: Any) -> bool:
         vis == "group_scope"
         and (
             row["action"] in GLOBAL
+            or row["action"] in qq_qzone.ACTIONS
             or row["tool_id"] in {*REQUESTS, "qq_membership_apply", "qq_resources_list_published"}
             or row["action"]
             in {
@@ -364,13 +388,10 @@ def capability_specs(
         actual_version = getattr(connector, "_qq_observed_version", None)
         if row["route"] == "client" and row["capability_id"] not in client_grants:
             continue
-        if action and not (
-            actual_version in row["versions"]
-            or actual_version == "4.18.41-unattested" and common_contract(action)
-        ):
+        if action and not version_allowed(row, actual_version, window):
             continue
         data = (
-            field_types(action, actual_version if actual_version in VERSIONS else None)
+            field_types(action, actual_version if actual_version in row["versions"] else None)
             if action
             else {}
         )
