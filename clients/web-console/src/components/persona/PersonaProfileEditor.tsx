@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { FilePicker } from '../FilePicker';
 import { personaProfilesApi } from '../../api';
 import { explainError } from '../../errors';
 import { createUuid } from '../../format';
@@ -307,10 +308,12 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
         </div>
         <details>
           <summary>从文档一键填写</summary>
-          <label className="field"><span className="field__label">TXT、Markdown 或 DOCX</span>
-            <input type="file" className="field__input" accept=".txt,.md,.docx"
-              onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
-          </label>
+          <div className="panel__actions persona-profile__source">
+            <FilePicker label={file ? '更换文档' : '选择文档'} accept=".txt,.md,.docx"
+              aria-describedby="profile-source" onPick={setFile} />
+            <span id="profile-source">{file ? file.name : '支持 TXT、Markdown 或 DOCX'}</span>
+            {file && <button type="button" className="button button--ghost" onClick={() => setFile(null)}>移除文档</button>}
+          </div>
           {!file && <label className="field"><span className="field__label">粘贴资料</span>
             <textarea className="field__input" value={source} rows={5} maxLength={96000}
               onChange={(event) => setSource(event.target.value)} />

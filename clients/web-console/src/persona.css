@@ -532,3 +532,6 @@
 }
 .look-text { align-content: start; }
 .look-text label { gap: 8px; }
+
+.persona-profile__source { flex-wrap: wrap; }
+.persona-profile__source > span { min-width: 0; overflow-wrap: anywhere; color: var(--ink-soft); font-size: 13px; }

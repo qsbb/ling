@@ -23,7 +23,8 @@
  * `kind` 为空 = 还没配。那时的文案是"她暂时只会发文字"，**不是**"已就绪"。
  * 后端原话：没音色时运行时会降级发文字（`voice_requirement_issue` 的注释）。
  */
-import { useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from 'react';
+import { FilePicker } from './FilePicker';
+import { useState, type Dispatch, type SetStateAction } from 'react';
 import { api } from '../api';
 import type { VoiceDraft, VoiceField } from '../voiceSettings';
 import {
@@ -41,12 +42,10 @@ import type { VoiceKind, VoiceReferenceUpload } from '../types';
 
 interface UploadState {
   phase: 'idle' | 'uploading' | 'done' | 'failed';
-  /** 最近一次成功的结果（用于展示格式/大小）。失败时**不清**它： */
-  /** 已经传上去的那一份仍然有效，界面不该假装它没了。 */
+  /** 本次上传的结果。仍在使用的素材以草稿里的 reference_asset_id 为准。 */
   result: VoiceReferenceUpload | null;
   reason: string | null;
   hint: string | null;
-  retriable: boolean;
   /** 失败时保留文件名，好让用户知道"是哪一段没传上"。 */
   failedName: string | null;
 }
@@ -56,7 +55,6 @@ const IDLE_UPLOAD: UploadState = {
   result: null,
   reason: null,
   hint: null,
-  retriable: false,
   failedName: null,
 };
 
@@ -68,7 +66,7 @@ function issueFor(issues: ReadonlyMap<VoiceField | 'kind', string>, field: Voice
 function FieldError({ message, testid }: { message: string | null; testid: string }) {
   if (!message) return null;
   return (
-    <span className="voice-form__error" role="alert" data-testid={testid}>
+    <span className="voice-form__error" role="alert" id={testid} data-testid={testid}>
       {message}
     </span>
   );
@@ -103,7 +101,6 @@ export function VoiceSettings({
   onUploadingChange,
 }: VoiceSettingsProps) {
   const [upload, setUpload] = useState<UploadState>(IDLE_UPLOAD);
-  const fileInput = useRef<HTMLInputElement | null>(null);
 
   const uploading = upload.phase === 'uploading';
   const disabled = saving || uploading;
@@ -112,6 +109,7 @@ export function VoiceSettings({
   const setKind = (next: VoiceKind | null) => {
     // 这一步就是"清残留"：见文件头注释。`switchVoiceKind` 是纯函数，
     // 测试可以直接钉住"切到 mimo 后 speed/vol/pitch 都是空"。
+    setUpload(IDLE_UPLOAD);
     onDraft((current) => switchVoiceKind(current, next));
   };
 
@@ -120,9 +118,10 @@ export function VoiceSettings({
   };
 
   const runUpload = async (file: File | undefined) => {
-    if (!file) return;
+    if (!file || disabled) return;
     setUpload((current) => ({
       ...current,
+      result: null,
       phase: 'uploading',
       reason: null,
       hint: null,
@@ -138,7 +137,6 @@ export function VoiceSettings({
         result,
         reason: null,
         hint: null,
-        retriable: false,
         failedName: null,
       });
     } catch (error) {
@@ -150,18 +148,11 @@ export function VoiceSettings({
         result: null,
         reason: explained.reason,
         hint: explained.hint,
-        retriable: explained.retriable,
         failedName: file.name,
       });
     } finally {
-      if (fileInput.current) fileInput.current.value = '';
       onUploadingChange?.(false);
     }
-  };
-
-  const onFile = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    void runUpload(file);
   };
 
   return (
@@ -169,8 +160,8 @@ export function VoiceSettings({
       {/* ------------------------------------------------------ 语音偏好 */}
       <section className="voice-form__block" data-testid="voice-willingness">
         <label className="voice-form__title" htmlFor="voice-preference">语音偏好</label>
-        <textarea className="policy-preference" rows={3} id="voice-preference" maxLength={500}
-          disabled={saving} value={preference} onChange={event => onPreference(event.target.value)}
+        <textarea className="voice-form__preference" rows={2} id="voice-preference" maxLength={500}
+          disabled={disabled} value={preference} onChange={event => onPreference(event.target.value)}
           placeholder="比如，念诗时喜欢用语音，发地址时习惯用文字。" />
         <p className="voice-form__intro">留空沿用人设。此偏好适用于所有支持语音的会话。</p>
       </section>
@@ -178,7 +169,7 @@ export function VoiceSettings({
       {/* ---------------------------------------------------------- 音色 */}
       <section className="voice-form__block" data-testid="voice-voice">
         <h2 className="voice-form__title">她用谁的声音</h2>
-        {kind !== null && <p className="voice-form__intro">切换服务会清空当前音色参数。</p>}
+        {kind !== null && <p className="voice-form__intro">切换服务会重置专属参数，请核对音色。</p>}
 
         <div className="voice-form__choices voice-form__choices--kinds" role="radiogroup" aria-label="音色类型">
           <label
@@ -190,7 +181,7 @@ export function VoiceSettings({
               name="voice-kind"
               value=""
               checked={kind === null}
-              disabled={saving}
+              disabled={disabled}
               data-testid="voice-kind-input-none"
               onChange={() => setKind(null)}
             />
@@ -211,7 +202,7 @@ export function VoiceSettings({
                 name="voice-kind"
                 value={option.value}
                 checked={kind === option.value}
-                disabled={saving}
+                disabled={disabled}
                 data-testid={`voice-kind-input-${option.value}`}
                 onChange={() => setKind(option.value)}
               />
@@ -232,15 +223,15 @@ export function VoiceSettings({
                 className="memory-form__input voice-form__input--wide"
                 type="text"
                 value={draft.voice_id}
-                disabled={saving}
+                disabled={disabled}
                 placeholder={kind === 'fishaudio_tts' ? 'FishAudio 的 reference_id' : 'MiniMax 的 voice_id'}
                 data-testid="voice-input-voice_id"
+                aria-invalid={issues.has('voice_id')} aria-errormessage="voice-error-voice_id"
                 onChange={(event) => patch('voice_id', event.target.value)}
               />
             </span>
             <span className="memory-form__hint">
-              去 {kind === 'fishaudio_tts' ? 'FishAudio' : 'MiniMax'} 那边复制现成的 id 填进来。
-              这个值只对这一家有意义，换一家要重新填。
+              请填写 {kind === 'fishaudio_tts' ? 'FishAudio' : 'MiniMax'} 提供的音色 ID。
             </span>
             <FieldError message={issueFor(issues, 'voice_id')} testid="voice-error-voice_id" />
           </label>
@@ -259,8 +250,9 @@ export function VoiceSettings({
                   min={0.5}
                   max={2}
                   value={draft.speed}
-                  disabled={saving}
+                  disabled={disabled}
                   data-testid="voice-input-speed"
+                  aria-invalid={issues.has('speed')} aria-errormessage="voice-error-speed"
                   onChange={(event) => patch('speed', event.target.value)}
                 />
               </span>
@@ -277,8 +269,9 @@ export function VoiceSettings({
                   min={0}
                   max={10}
                   value={draft.vol}
-                  disabled={saving}
+                  disabled={disabled}
                   data-testid="voice-input-vol"
+                  aria-invalid={issues.has('vol')} aria-errormessage="voice-error-vol"
                   onChange={(event) => patch('vol', event.target.value)}
                 />
               </span>
@@ -295,8 +288,9 @@ export function VoiceSettings({
                   min={-12}
                   max={12}
                   value={draft.pitch}
-                  disabled={saving}
+                  disabled={disabled}
                   data-testid="voice-input-pitch"
+                  aria-invalid={issues.has('pitch')} aria-errormessage="voice-error-pitch"
                   onChange={(event) => patch('pitch', event.target.value)}
                 />
               </span>
@@ -310,9 +304,10 @@ export function VoiceSettings({
                   className="memory-form__input voice-form__input--wide"
                   type="text"
                   value={draft.emotion}
-                  disabled={saving}
+                  disabled={disabled}
                   placeholder="留空 = 不指定"
                   data-testid="voice-input-emotion"
+                  aria-invalid={issues.has('emotion')} aria-errormessage="voice-error-emotion"
                   onChange={(event) => patch('emotion', event.target.value)}
                 />
               </span>
@@ -326,26 +321,23 @@ export function VoiceSettings({
           <div className="memory-form__row" data-testid="voice-field-reference_asset_id">
             <span className="memory-form__head">
               <span className="memory-form__label">参考音频</span>
-              <input
-                ref={fileInput}
-                className="voice-form__file"
-                type="file"
-                // 只作提示：后端**按字节头**判定，不看扩展名也不看 Content-Type。
+              <FilePicker
+                label={upload.phase === 'failed' ? '重新选择音频' : draft.reference_asset_id ? '更换音频' : '选择音频'}
                 accept=".wav,.mp3,.flac,.ogg,.m4a,audio/wav,audio/mpeg,audio/flac,audio/ogg,audio/mp4"
                 disabled={disabled}
                 data-testid="voice-upload-input"
-                onChange={onFile}
+                aria-describedby="voice-upload-hint"
+                onPick={file => void runUpload(file)}
               />
             </span>
-            <span className="memory-form__hint">
-              MiMo 走声音克隆：给一段这个人说话的音频，不用填 id。选完会自动上传，
-              上限 {MAX_VOICE_BYTES / (1024 * 1024)} MB，支持 {VOICE_CONTAINERS.join(' / ')}。
-              服务端按文件内容判定格式，扩展名写错也会被拒。
+            <span className="memory-form__hint" id="voice-upload-hint">
+              选择后自动上传，用于 MiMo 声音克隆。上限 {MAX_VOICE_BYTES / (1024 * 1024)} MB，
+              支持 {VOICE_CONTAINERS.join(' / ')}。
             </span>
 
             {uploading ? (
               <p className="voice-form__note" role="status" data-testid="voice-upload-uploading">
-                正在上传…上传完成之前不能保存（否则存下去的音色没有参考音频）。
+                正在上传，完成后即可保存。
               </p>
             ) : null}
 
@@ -354,37 +346,25 @@ export function VoiceSettings({
                 <strong data-testid="voice-upload-error-reason">{upload.reason}</strong>
                 {upload.hint ? <div className="banner__detail">{upload.hint}</div> : null}
                 {upload.failedName ? (
-                  <div className="banner__detail">没传上去的是：{upload.failedName}</div>
+                  <div className="banner__detail">上传失败的文件为 {upload.failedName}</div>
                 ) : null}
-                <button
-                  type="button"
-                  className="button button--small"
-                  disabled={disabled}
-                  data-testid="voice-upload-retry"
-                  // 重新打开文件选择器：失败后必须能立刻重试，不能卡死。
-                  onClick={() => fileInput.current?.click()}
-                >
-                  {upload.retriable ? '重新选择并重试' : '换一段音频'}
-                </button>
               </div>
             ) : null}
 
             {upload.result ? (
               <p className="voice-form__ok" role="status" data-testid="voice-upload-result">
-                已上传：{upload.result.format.toUpperCase()} · {formatBytes(upload.result.size_bytes)}
-                {` · asset_id ${upload.result.asset_id.slice(0, 8)}…`}
+                已上传 {upload.result.format.toUpperCase()} · {formatBytes(upload.result.size_bytes)}
                 {upload.result.retention_days === 0 ? '（不会自动过期）' : ''}
               </p>
             ) : null}
 
             {draft.reference_asset_id ? (
               <p className="voice-form__note" data-testid="voice-reference-asset">
-                当前参考素材：<code>{draft.reference_asset_id.slice(0, 8)}…</code>
-                （完整的 64 位 id 会随保存一起提交）
+                当前参考素材 <code>{draft.reference_asset_id.slice(0, 8)}…</code>
               </p>
             ) : (
               <p className="voice-form__note" role="status" data-testid="voice-reference-missing">
-                还没上传参考音频：选了 MiMo 但没有素材时不能保存。
+                请先上传参考音频，再保存音色。
               </p>
             )}
             <FieldError

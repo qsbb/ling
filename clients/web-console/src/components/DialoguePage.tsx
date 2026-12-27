@@ -41,9 +41,11 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
   const tab = dialogueTabFromHref(useLocationHref());
   const [repliesDirty, setRepliesDirty] = useState(false);
   const [groupsDirty, setGroupsDirty] = useState(false);
+  const [voiceDirty, setVoiceDirty] = useState(false);
   const tabs = TABS.map(item => ({
     ...item,
-    pending: (item.key === 'replies' && repliesDirty) || (item.key === 'groups' && groupsDirty),
+    pending: (item.key === 'replies' && repliesDirty) || (item.key === 'groups' && groupsDirty)
+      || (item.key === 'voice' && voiceDirty),
   }));
   return (
     <section className="page settings-view dialogue-settings">
@@ -56,8 +58,8 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
       <PageTabPanel tab="groups" current={tab} keepMounted={groupsDirty}>
         <GroupSettings onBack={onBack} onDirtyChange={setGroupsDirty} />
       </PageTabPanel>
-      <PageTabPanel tab="voice" current={tab}>
-        <VoicePolicy onBack={onBack} />
+      <PageTabPanel tab="voice" current={tab} keepMounted={voiceDirty}>
+        <VoicePolicy onBack={onBack} onDirtyChange={setVoiceDirty} />
       </PageTabPanel>
       <PageTabPanel tab="expressions" current={tab}>
         <ConnectorsPage onBack={onBack} embedded area="stickers" />
@@ -111,14 +113,17 @@ interface VoiceState {
   error: ExplainedError | null;
 }
 
-function VoicePolicy({ onBack }: DialoguePageProps) {
+function VoicePolicy({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyChange: (dirty: boolean) => void }) {
   const [voice, setVoice] = useState<VoiceState>({
     loaded: false,
     preference: '',
     draft: voiceDraftFrom(null),
     error: null,
   });
+  const [initial, setInitial] = useState(voice);
   const [uploading, setUploading] = useState(false);
+  const changed = !voice.error && voice.loaded && (uploading || voice.preference !== initial.preference ||
+    JSON.stringify(voice.draft) !== JSON.stringify(initial.draft));
   /** 字段级错误（音色）：键是短名。 */
   const [fieldIssues, setFieldIssues] = useState<ReadonlyMap<VoiceField | 'kind', string>>(
     new Map(),
@@ -128,13 +133,15 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
     try {
       const dialogue = config.dialogue ?? {};
       const legacy = normalizeWillingness(dialogue.voice_willingness);
-      setVoice({
+      const loaded = {
         loaded: true,
         preference: dialogue.voice_preference || (legacy === 'natural' ? ''
           : VOICE_WILLINGNESS_OPTIONS.find(option => option.value === legacy)?.detail ?? ''),
         draft: voiceDraftFrom(dialogue.voice),
         error: null,
-      });
+      };
+      setVoice(loaded);
+      setInitial(loaded);
       setFieldIssues(new Map());
     } catch (err) {
       setVoice((current) => ({ ...current, loaded: true, error: explainError(err) }));
@@ -230,7 +237,8 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
     <PolicyForm
       title="语音"
       hint=""
-      fields={[]}
+      externalDirty={changed}
+      onDirtyChange={onDirtyChange}
       section="dialogue"
       onBack={onBack}
       embedded
@@ -260,7 +268,7 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
                 <div>
                   <strong>没能读取语音设置</strong>
                   <div className="banner__detail">
-                    {voice.error.reason}。下面的音色是默认值，不是你之前存的那份。
+                    {voice.error.reason}。请重新打开语音设置。
                   </div>
                 </div>
               </div>

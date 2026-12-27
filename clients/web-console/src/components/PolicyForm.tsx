@@ -46,6 +46,8 @@ interface PolicyFormProps {
   fields?: PolicyField[];
   editor?: PolicyEditor;
   onDirtyChange?: (dirty: boolean) => void;
+  /** 附加表单持有自己的字段时，由它判断是否改动。 */
+  externalDirty?: boolean;
   /** 从 /v1/settings/config 的哪一段读初值。 */
   section: 'memory' | 'life' | 'dialogue';
   onBack: () => void;
@@ -149,6 +151,7 @@ export function PolicyForm({
   fields = [],
   editor,
   onDirtyChange,
+  externalDirty,
   section,
   onBack,
   backLabel = '返回设置',
@@ -209,10 +212,11 @@ export function PolicyForm({
       if (!equal) changed.add(key);
     }
   }
-  const dirty = changed.size > 0;
+  const tracked = !!editor || externalDirty !== undefined;
+  const dirty = changed.size > 0 || !!externalDirty;
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
   const localIssues = editor && values ? editor.validate(values) : new Map<string, string>();
-  const blockedByEditor = !!editor && (!dirty || localIssues.size > 0);
+  const blockedByEditor = tracked && (!dirty || localIssues.size > 0);
 
   function edit(key: string, value: Values[string]) {
     setValues(current => current && { ...current, [key]: value });
@@ -314,12 +318,14 @@ export function PolicyForm({
     setError(null);
   }
 
+  const status = localIssues.size ? '请检查输入'
+    : externalDirty ? '语音设置尚未发布'
+    : dirty ? changed.size + ' 项修改尚未发布'
+    : message || '修改将在发布后生效';
   const actions = (
     <div className="memory-form__actions">
-      {editor && <span className="policy-groups__status" role="status">
-        {localIssues.size ? '请检查输入' : dirty ? changed.size + ' 项修改尚未发布' : message || '修改将在发布后生效'}
-      </span>}
-      {(!editor || dirty) && <button type="button" className="button" onClick={discard} disabled={disabled}>
+      {tracked && <span className="policy-groups__status" role="status">{status}</span>}
+      {(!tracked || dirty) && <button type="button" className="button" onClick={discard} disabled={disabled}>
         放弃修改
       </button>}
       <button type="submit" className="button button--primary" disabled={disabled || blockedByEditor}>
@@ -329,7 +335,7 @@ export function PolicyForm({
   );
 
   return (
-    <section className={editor ? 'policy-editor' : embedded ? 'page page--embedded' : 'page'}>
+    <section className={tracked ? 'policy-editor' : embedded ? 'page page--embedded' : 'page'}>
       {embedded ? null : (
         <>
           <button type="button" className="back-link" onClick={onBack}>
@@ -358,10 +364,10 @@ export function PolicyForm({
         </div>
       ) : null}
 
-      {!editor && message ? <div className="banner banner--ok" role="status">{message}</div> : null}
+      {!tracked && message ? <div className="banner banner--ok" role="status">{message}</div> : null}
 
       {values ? (
-        <form className={editor ? 'policy-groups' : 'memory-form'} onSubmit={save}
+        <form className={tracked ? 'policy-groups' : 'memory-form'} onSubmit={save}
           onChange={() => { if (message) setMessage(null); }}>
           {editor ? (
             <editor.Fields values={values} edit={edit} saving={disabled} changed={changed}
@@ -383,7 +389,7 @@ export function PolicyForm({
                   )}
                 </label>
               ))}
-              {sections?.({ saving: disabled, issues })}
+              {!loading && sections?.({ saving: disabled, issues })}
               {actions}
             </>
           )}

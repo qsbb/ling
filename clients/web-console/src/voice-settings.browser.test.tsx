@@ -506,6 +506,34 @@ describe('语音设置：自然语言偏好', () => {
     }, TIMEOUT);
   }
 
+  it('窄屏调整音色后跨页签保留草稿，放弃修改清除未发布的素材', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page, drafts } = await openDialogue({}, [{ kind: 'ok' }]);
+    await page.setViewportSize({ width: 320, height: 740 });
+    const tab = page.getByTestId('dialogue-tab-voice');
+    const form = page.locator('#domain-panel-voice');
+    for (const kind of ['minimax_tts', 'fishaudio_tts', 'mimo_tts'] as const) {
+      await pickKind(page, kind);
+      expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    }
+    await page.getByLabel('选择音频').setInputFiles({
+      name: 'voice.wav', mimeType: 'audio/wav', buffer: Buffer.from('RIFF0000'),
+    });
+    await page.getByTestId('voice-upload-result').waitFor();
+    await page.getByLabel('语音偏好').fill('喜欢听她念诗');
+    await page.getByTestId('dialogue-tab-replies').click();
+    expect(await tab.getAttribute('data-pending')).toBe('true');
+    await tab.click();
+    expect(await page.getByLabel('语音偏好').inputValue()).toBe('喜欢听她念诗');
+    expect(await checkedKind(page)).toBe('mimo_tts');
+    await page.getByRole('button', { name: '放弃修改' }).click();
+    await page.getByTestId('voice-not-configured').waitFor();
+    expect(await page.getByLabel('语音偏好').inputValue()).toBe('');
+    await pickKind(page, 'mimo_tts');
+    expect(await page.getByTestId('voice-upload-result').count()).toBe(0);
+    expect(drafts).toEqual([]);
+  }, TIMEOUT);
+
   it('只提交音色与手写偏好，清空可恢复默认', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue({ voice_willingness: 'expressive' });
@@ -681,9 +709,10 @@ describe('语音设置：MiMo 参考音频上传', () => {
     expect(await page.getByTestId('voice-reference-missing').count()).toBe(1);
 
     // 重试：按钮还在、可点，再选一次就成功。
-    const retry = page.getByTestId('voice-upload-retry');
+    const retry = page.getByLabel('重新选择音频');
     await expect.poll(() => retry.isEnabled()).toBe(true);
-    await page.getByTestId('voice-upload-input').setInputFiles({
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), retry.press('Enter')]);
+    await chooser.setFiles({
       name: 'good.wav',
       mimeType: 'audio/wav',
       buffer: Buffer.from('RIFFgood'),
