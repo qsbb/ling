@@ -349,6 +349,22 @@ async function url(page: Page, pattern: RegExp, timeout = 15_000): Promise<void>
 const sidenavLive = (page: Page) => page.locator('[data-testid="sidenav"] [data-testid="nav-live"]');
 
 describe('直播入口与工作台（真浏览器）', () => {
+  it('页面脚本加载失败时保留导航，刷新后回到原来的地址', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page } = await open('/dashboard');
+    const modulePath = '**/components/LivePage.tsx*';
+    await page.route(modulePath, (route) => route.abort());
+    await sidenavLive(page).click();
+    await visible(page.getByRole('heading', { name: '页面加载失败' }));
+    await visible(sidenavLive(page));
+    await url(page, /^\/live$/);
+
+    await page.unroute(modulePath);
+    await page.getByRole('button', { name: '刷新页面' }).click();
+    await visible(page.getByTestId('live-page'));
+    await url(page, /^\/live$/);
+  }, TIMEOUT);
+
   it('新实例未配置时左栏仍有直播，进入后能看清第一次配置的三步', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await open('/dashboard');

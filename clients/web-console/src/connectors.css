@@ -1613,3 +1613,20 @@
   background-color: var(--paper-sunken);
   border-color: var(--line-strong);
 }
+
+@media (max-width: 690px) {
+  .extensions-page .domain-tabs[aria-label="扩展分区"] {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+  }
+  .extensions-page .domain-tabs[aria-label="扩展分区"] .domain-tab {
+    flex: 1 0 auto;
+    min-width: 0;
+    white-space: nowrap;
+    font-size: 12px;
+    padding: 6px 5px;
+  }
+  .extensions-page .domain-tabs[aria-label="扩展分区"]:has([data-testid="ext-tab-mcp"]) .domain-tab { flex: 1 0 27%; }
+  .extensions-page .domain-tabs[aria-label="扩展分区"]:has([data-testid="ext-tab-mcp"]) .domain-tab:nth-child(n+4) { flex-basis: 42%; }
+}

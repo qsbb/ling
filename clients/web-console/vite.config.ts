@@ -21,6 +21,8 @@ export default defineConfig({
     },
   },
   build: {
+    // 页面脚本按需载入，共享控件的样式顺序保持固定。
+    cssCodeSplit: false,
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,

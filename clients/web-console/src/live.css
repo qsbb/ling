@@ -42,7 +42,7 @@
   color: var(--ink-soft);
 }
 
-.live-setup h2 { margin-bottom: 14px; }
+.live-page .live-setup h2 { margin-bottom: 14px; }
 .live-plan {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

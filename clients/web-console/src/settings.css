@@ -571,11 +571,23 @@
 
 /* ---------------------------------------------------------------- 设置卡片 */
 
-/*
- * 等宽 2 列。**列数只在这里声明一次**（不在窄屏断点里重写成别的值）：
- * 上一轮总览网格的 bug 就是 12 列模板写进了手机断点，窄屏反而退化成 12 列
- * 细条。这里只做「2 → 1」的降级，别的一概不碰。
- */
+.sys-tz { margin-block: 4px; }
+.sys-tz summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--accent);
+  font-weight: 500;
+}
+.sys-tz summary strong { color: var(--ink); font-size: 14px; }
+.sys-tz summary span { font-size: 13px; }
+.sys-tz[open] summary { margin-bottom: 14px; }
+.sys-tz[open] summary span { display: none; }
+.settings-page .settings-card__tile { margin-top: 10px; }
+/* 账号卡片等宽，时区和提醒各占整行。 */
+.settings-group--runtime .settings-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

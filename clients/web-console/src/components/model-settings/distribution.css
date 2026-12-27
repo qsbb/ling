@@ -219,3 +219,10 @@
   .ms-routing *, .ms-routing *::before { animation:none!important;transition:none!important }
   .ms-routing button:enabled:active { transform:none }
 }
+
+.lx-follow summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--accent);
+  font-weight: 500;
+}
