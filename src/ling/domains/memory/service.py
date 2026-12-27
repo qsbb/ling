@@ -927,7 +927,9 @@ class MemoryService:
             window_id = await self._session.scalar(select(MemoryGistBatch.window_id).where(
                 MemoryGistBatch.subject_id == old.subject_id, MemoryGistBatch.kind == "archive",
                 MemoryGistBatch.import_ids.contains([old.id]),
-            ).limit(1))
+            ).limit(1)) or (old.import_source or {}).get("target_window")
+            if window_id:
+                new_row.import_source = {**(old.import_source or {}), "target_window": window_id}
             if window_id and self.policy.can_consolidate:
                 dest = archive_gists.choose(
                     await archive_gists.destinations(self._session, old.subject_id), window_id,

@@ -983,6 +983,7 @@ async def _insert_memories(
                 "replaces": replaced_keys(source, target.library, record),
                 "target_actor": target.actor_id,
                 "target_persona": target.persona_id,
+                "target_window": target.window_id if record.is_summary and not is_group else None,
                 "sayability": record.sayability,
                 "record_id": record.id,
                 "memory_type": record.memory_type,

@@ -36,6 +36,23 @@ from ling.infra.models import MemoryGistBatch as Batch
 PRIVATE = ("subject_private", "window_private")
 
 
+def _private_summary() -> ColumnElement[bool]:
+    # The original private-only importer stored the entire QQ session id
+    # before it started recording scope. Check the peer, not just the channel.
+    meta = MemoryRow.import_source
+    session = meta["session_id"].as_string()
+    return or_(
+        meta["scope"].as_string() == "private",
+        and_(
+            meta["scope"].as_string().is_(None), meta["source"].as_string() == "astrbot_memory_companion",
+            meta["platform"].as_string().in_(("qq", "onebot", "aiocqhttp")),
+            func.coalesce(meta["group_id"].as_string(), "") == "",
+            session.op("~*")("^[^:]+:(friendmessage|privatemessage|friend|private):[1-9][0-9]{4,19}$"),
+            func.split_part(session, ":", 3) == meta["owner_qq"].as_string(),
+        ),
+    )
+
+
 def usable_import(
     now: datetime, *, subject: str | None = None, assertions: bool = False,
 ) -> ColumnElement[bool]:
@@ -46,7 +63,7 @@ def usable_import(
         row.kind.in_(("episode", "assertion")) if assertions else row.kind == "episode",
         row.visibility == "subject_private",
         row.source_visibility == "subject_private", row.source_window_id.is_(None),
-        row.import_source["scope"].as_string() == "private",
+        _private_summary(),
         row.source_message_id.is_(None), row.archived_at.is_(None), row.retracted.is_(False),
         row.superseded_by.is_(None), row.text != "", row.created_at <= now,
         row.created_at + func.make_interval(0, 0, 0, row.retention_days) > now,

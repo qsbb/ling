@@ -131,6 +131,7 @@ def _matches(dest: Destination):
     return (
         or_(data["target_actor"].as_string().is_(None), data["target_actor"].as_string() == dest.window.actor_id),
         or_(data["target_persona"].as_string().is_(None), data["target_persona"].as_string() == dest.window.persona_id),
+        or_(data["target_window"].as_string().is_(None), data["target_window"].as_string() == dest.window.id),
     )
 
 
@@ -141,7 +142,7 @@ def _unfinished(subject: str):
     )
 
 
-def _covered(subject: str, dest: Destination | None = None, model_ref: str | None = None):
+def is_covered(subject: str, dest: Destination | None = None, model_ref: str | None = None):
     # A changed model cannot consume a grant issued to the old destination.
     # An explicit new scan can restart that work from the source, without mixing drafts.
     current = []
@@ -174,7 +175,7 @@ async def model_scope(
     # The import timestamp is historical. A new upload can predate the sweep,
     # so a date cursor alone cannot restrict a grant to the previewed rows.
     rows = await db.execute(candidates(subject, policy, utcnow(), dest).where(
-        ~_covered(subject, dest, model_ref), func.length(MemoryRow.text) > MAX_SUMMARY,
+        ~is_covered(subject, dest, model_ref), func.length(MemoryRow.text) > MAX_SUMMARY,
     ).with_only_columns(archive_fingerprint(), func.length(MemoryRow.text)).order_by(MemoryRow.id))
     versions: list[str] = []
     chars = 0
@@ -192,7 +193,7 @@ async def preview(
     options = await destinations(db, subject)
     dest = choose(options, window_id)
     rows = await db.execute(candidates(subject, policy, utcnow(), dest).with_only_columns(
-        _covered(subject, dest, model_ref).label("done"), (func.length(MemoryRow.text) > MAX_SUMMARY).label("long"),
+        is_covered(subject, dest, model_ref).label("done"), (func.length(MemoryRow.text) > MAX_SUMMARY).label("long"),
         func.count(), func.sum(func.length(MemoryRow.text)), maintain_column_froms=True,
     ).group_by("done", "long"))
     ready = waiting = covered = chars = 0
@@ -254,7 +255,7 @@ async def project(
     if not policy.can_consolidate:
         return 0, 0, False
     stmt = candidates(subject, policy, through, dest).where(
-        ~_covered(subject, dest, model_ref),
+        ~is_covered(subject, dest, model_ref),
     )
     included = [func.length(MemoryRow.text) <= MAX_SUMMARY]
     if model_ref and approved:

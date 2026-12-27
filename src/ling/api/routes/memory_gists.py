@@ -104,11 +104,13 @@ class Scan(BaseModel):
     allow_model_transfer: bool = Field(False, strict=True)
 
 
-async def _approved(config: ConfigDep, ref: str | None, allow: bool) -> None:
+async def _approved(config: ConfigDep, ref: str | None, allow: bool) -> dict[str, str]:
     if not allow:
         raise LingError(ErrorCode.forbidden, "请先确认整理模型和发送范围", status_code=403)
-    if not archive_model.approved(await config.effective(), ref):
+    model = archive_model.destination(await config.effective())
+    if not model or model["model_ref"] != ref:
         raise LingError(ErrorCode.conflict, "整理模型已变更，请重新核对接收方", status_code=409)
+    return model
 
 
 @router.get("/history")
@@ -146,6 +148,50 @@ async def history(body: Scan, auth: SameOriginWrite, session: DbSession, config:
         if body.model_ref:
             raise LingError(ErrorCode.conflict, "可整理的旧摘要已变化，请重新核对", status_code=409)
         raise _missing()
+    return result
+
+
+@router.get("/imports/{key}")
+async def imported(
+    key: str, auth: CurrentAuth, session: DbSession, config: ConfigDep, response: Response,
+    window_id: str | None = Query(None, min_length=1, max_length=64),
+) -> dict:
+    from ling.domains.memory.archive_inspector import inspect
+
+    _private(response)
+    result = await inspect(
+        session, auth.user.subject_id, await published_memory_policy(session),
+        key, window_id, archive_model.destination(await config.effective()),
+    )
+    if not result:
+        raise _missing()
+    return result
+
+
+class ProjectImport(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    window_id: str = Field(min_length=1, max_length=64)
+    scope_ref: str = Field(min_length=64, max_length=64)
+    model_ref: str | None = Field(None, min_length=64, max_length=64)
+    allow_model_transfer: bool = False
+
+
+@router.post("/imports/{key}")
+async def project_import(
+    key: str, body: ProjectImport, auth: SameOriginWrite, session: DbSession, config: ConfigDep, response: Response,
+) -> dict:
+    from ling.domains.memory.archive_inspector import project_one
+
+    _private(response)
+    model = None
+    if body.model_ref or body.allow_model_transfer:
+        model = await _approved(config, body.model_ref, body.allow_model_transfer)
+    result = await project_one(
+        session, auth.user.subject_id, await published_memory_policy(session),
+        key, body.window_id, body.scope_ref, model,
+    )
+    if not result:
+        raise LingError(ErrorCode.conflict, "记忆或整理范围已变化，请刷新后核对", status_code=409)
     return result
 
 
