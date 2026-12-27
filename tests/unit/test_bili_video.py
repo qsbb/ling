@@ -490,3 +490,11 @@ def test_render_strips_instruction_lines_in_uploader_controlled_fields() -> None
         "整条都是恶意字幕",
     ):
         assert injected not in rendered
+
+
+async def test_reordered_material_never_fetches_another_episodes_subtitles_or_reactions() -> None:
+    mock = _BiliMock()
+    async with mock.client as client:
+        digest = await watch_video(VideoRef(bvid=_BV, page=2), client=client, expected_cid=101)
+    assert not digest.available and digest.missing == ("part_changed",)
+    assert not any(request.url.path in {_PLAYER, _DM} for request in mock.requests)

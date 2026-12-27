@@ -38,7 +38,7 @@ export function Library({ data, open, revision }: {data: Overview; open: (id: st
   </div>;
 }
 
-function SourceInfo({ url }: {url: string}) {
+function SourceInfo({ url, cid, add }: {url: string; cid?: number; add: (url: string) => void}) {
   const [material, setMaterial] = useState<Materials>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -49,7 +49,7 @@ function SourceInfo({ url }: {url: string}) {
     setError('');
     setBusy(true);
     try {
-      const value = await videoApi.materials(url, token.signal);
+      const value = await videoApi.materials(url, cid, token.signal);
       if (!token.signal.aborted) setMaterial(value);
     } catch (e) { if (!token.signal.aborted) setError(failure(e)); }
     finally { if (!token.signal.aborted) setBusy(false); }
@@ -61,8 +61,16 @@ function SourceInfo({ url }: {url: string}) {
       <p>以下内容来自 B 站，不计入她的记录。</p>
       <details className="vid-tools"><summary>作品简介</summary><p>{material.intro || '暂无简介'}</p></details>
       <details className="vid-tools"><summary>字幕节选 · {material.subtitles.length} 句</summary>
-        {material.subtitles.map((cue, i) => <p key={i}><time>{stamp(cue.start_sec)}</time>　{cue.text}</p>)}
-        {!material.subtitles.length && <p>本次未取得可读字幕。</p>}
+        {material.subtitles.map((cue, i) => <div className="vid-line" key={i}>
+          <p>{cue.text}</p>
+          <div><button className="button button--small" onClick={() => {
+            const link = new URL(url);
+            link.searchParams.set('t', String(Math.floor(cue.start_sec)));
+            add(link.href);
+          }}>从 {stamp(cue.start_sec)} 推荐</button></div>
+        </div>)}
+        {!material.subtitles.length && <p>{material.missing?.includes('subtitles_login_required') ?
+          '公开来源没有返回字幕，可能需要在原站登录查看。' : '本次未取得可读字幕。'}</p>}
       </details>
       <details className="vid-tools"><summary>热门评论 · {material.comments.length} 条</summary>
         {material.comments.map((line, i) => <p key={i}>{line}</p>)}
@@ -138,7 +146,8 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
         <button className="button button--small" onClick={() => search({ source: 'related', bvid: d.bvid, page: 1 })}>找相关作品</button>
         {item.author && <button className="button button--small" onClick={() => search({ source: 'search', query: item.author, page: 1 })}>搜作者名</button>}
       </div>}
-      {d.kind === 'bilibili' && d.url && data.capabilities.read && <SourceInfo key={d.url} url={d.url} />}
+      {d.kind === 'bilibili' && d.url && data.capabilities.read &&
+        <SourceInfo key={d.url + d.cid} url={d.url} cid={d.cid} add={add} />}
       <ErrorNote error={actionError} />
       <section className="vid-stack vid-section">
         <h3>本地片库</h3>

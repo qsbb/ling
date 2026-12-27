@@ -47,6 +47,10 @@ class Links(Input):
     links: list[str] = Field(min_length=1, max_length=8)
 
 
+class Materials(Links):
+    expected_cid: int | None = Field(None, strict=True, gt=0)
+
+
 class Add(Links):
     action: Literal["suggest", "save"]
     message: str = Field(default="", max_length=300)
@@ -302,7 +306,7 @@ async def resolve_links(
     await session.commit()
     lines = await resolve(platform, body.links)
     return {"results": [
-        {"line": r.line, "issue": r.issue, "parts": r.parts, **(r.source.preview() if r.source else {})}
+        {"line": r.line, "issue": r.issue, "parts": r.parts, **(r.source.preview() if r.source else r.correction or {})}
         for r in lines
     ]}
 
@@ -396,21 +400,26 @@ async def discover(
 
 
 @router.post("/bilibili/materials")
-async def materials(body: Links, auth: OwnerWrite, session: DbSession, settings: SettingsDep) -> dict:
+async def materials(body: Materials, auth: OwnerWrite, session: DbSession, settings: SettingsDep) -> dict:
     _readable("bilibili", settings)
     if len(body.links) != 1 or not (ref := parse_video_input(body.links[0])):
         raise invalid("请指定一条 B 站视频")
     await session.commit()
     try:
         async with timeout(bili_watch.WATCH_TIMEOUT_SECONDS), bili_watch._open_client() as client:
-            digest = await watch_video(ref, client=client)
+            digest = await watch_video(ref, client=client, expected_cid=body.expected_cid)
     except (BiliVideoError, TimeoutError) as exc:
         raise LingError(ErrorCode.provider_unavailable, "读取视频资料失败", status_code=503) from exc
+    if "part_changed" in digest.missing:
+        raise LingError(ErrorCode.conflict, "原站分集已变更，请重新选集后再查看", status_code=409)
+    if any(reason.endswith("_rate_limited") for reason in digest.missing) and not digest.available:
+        raise LingError(ErrorCode.rate_limited, "B 站暂时限制读取，请稍后重试", status_code=429)
     if not digest.available:
         raise not_found("当前无法读取这条作品的资料")
     return {
         "title": digest.title, "comments": digest.hot_comments, "danmaku": digest.danmaku_summary,
         "subtitles": [asdict(cue) for cue in digest.subtitle_excerpt], "intro": digest.description_summary,
+        "missing": list(digest.missing),
     }
 
 

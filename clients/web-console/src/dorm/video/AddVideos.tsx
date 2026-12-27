@@ -26,24 +26,26 @@ function PreviewLine({ row, change, disabled }: { row: Entry; change: (value: En
   const selected = row.parts.find(p => p.page === row.page);
   const dest = target(row);
   return <div className="vid-line">
-    <strong>{row.line} · {row.issue || row.title}</strong>
+    <strong>{row.line} · {row.title || row.issue}</strong>
     {row.author && <p>{row.author}</p>}
-    {!row.issue && <div className="vid-actions">
-      {selected && <>
+    {row.title && row.issue && <p role="alert">{row.issue}</p>}
+    {(!row.issue || row.parts.length > 0) && <div className="vid-actions">
+      {row.parts.length > 0 && <>
         <label className="field vid-grow">
           <span className="field__label">选择分 P</span>
           <select className="field__input" disabled={disabled} value={row.page}
-            onChange={e => change({ ...row, page: Number(e.target.value), start: '0' })}>
+            onChange={e => change({ ...row, page: Number(e.target.value), start: '0', issue: '' })}>
+            {!selected && <option value="0" disabled>请选择分集</option>}
             {row.parts.map(p => <option key={p.page} value={p.page}>
               P{p.page} · {p.title || row.title}{p.duration_sec ? ' · ' + stamp(p.duration_sec) : ''}
             </option>)}
           </select>
         </label>
-        <label className="field vid-start">
+        {selected && <label className="field vid-start">
           <span className="field__label">起点（秒）</span>
           <input className="field__input" inputMode="numeric" value={row.start} disabled={disabled}
             onChange={e => change({ ...row, start: e.target.value })} aria-invalid={!dest} />
-        </label>
+        </label>}
       </>}
       {dest && <Original url={dest.url} />}
     </div>}
@@ -121,7 +123,7 @@ export function AddVideos({ data, initial, close, changed, open, invite, busy, s
     try {
       const { results } = await videoApi.resolve(data.platform, lines, token.signal);
       if (!token.signal.aborted) setEntries(results.map(row => ({
-        ...row, start: String(row.start_sec ?? 0), page: row.details?.page ?? 1,
+        ...row, start: String(row.start_sec ?? 0), page: row.issue ? 0 : row.details?.page ?? 1,
       })));
     } catch (e) { if (!token.signal.aborted) setError(failure(e)); }
     finally { if (!token.signal.aborted) setWorking(false); }

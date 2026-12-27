@@ -64,6 +64,8 @@ async def test_previews_are_read_only_and_submissions_match_verified_parts(logge
     assert calls == [BV]
     assert preview[0]["parts"][1]["cid"] == 22
     assert preview[2]["start_sec"] == 12 and preview[3]["issue"] and preview[4]["issue"]
+    assert [p["cid"] for p in preview[4]["parts"]] == [11, 22]
+    assert preview[4]["title"] == "街角" and "page" not in preview[4]["details"]
     assert (await client.get(BILI + "/items")).json()["items"] == []
 
     changed = await client.post(BILI + "/items", json={
@@ -187,3 +189,32 @@ async def test_discover_respects_search_independently_of_watch(logged_in, monkey
         else:
             assert result.status_code == 403 and not calls
     assert (await client.post(BILI + "/resolve", json={"links": [BV]})).status_code == 403
+
+
+async def test_materials_stop_before_a_reordered_episode_and_offer_explicit_reselection(logged_in, monkeypatch):
+    from tests.unit.test_bili_video import _BV, _DM, _PLAYER, _BiliMock
+
+    client = logged_in.client
+    monkeypatch.setattr(logged_in.app.state, "settings", replace(logged_in.settings, bili_watch_enabled=True))
+    mocks = []
+
+    @asynccontextmanager
+    async def provider():
+        mock = _BiliMock()
+        mocks.append(mock)
+        async with mock.client as http:
+            yield http
+
+    monkeypatch.setattr(bili_watch, "_open_client", provider)
+    body = {"links": [_BV + "?p=2"], "expected_cid": 101}
+    changed = await client.post(BILI + "/materials", json=body)
+    assert changed.status_code == 409 and "分集已变更" in changed.text
+    assert not any(r.url.path in {_PLAYER, _DM} for r in mocks[-1].requests)
+    current = await client.post(BILI + "/materials", json={**body, "expected_cid": 202})
+    assert current.status_code == 200 and current.json()["subtitles"][0]["text"] == "开头"
+    invalid = {"links": [_BV + "?p=2&t=120"]}
+    line = (await client.post(BILI + "/resolve", json=invalid)).json()["results"][0]
+    assert line["issue"] and line["parts"][1]["cid"] == 202 and "page" not in line["details"]
+    added = await client.post(BILI + "/items", json={**invalid, "action": "suggest"})
+    assert added.json()["results"][0]["issue"]
+    assert not (await client.get(BILI + "/items")).json()["items"]

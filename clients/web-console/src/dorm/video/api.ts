@@ -44,6 +44,7 @@ export type Hit = { url: string; title: string; author: string; snippet: string;
 export type Discovery = { source: 'search' | 'popular' | 'related'; query?: string; bvid?: string; page: number };
 export type Materials = {
   title: string; comments: string[]; danmaku: string; subtitles: {start_sec: number; text: string}[]; intro: string;
+  missing?: string[];
 };
 export type Added = { line: number; issue?: string; changed?: boolean; item_id?: string; start_sec?: number };
 export type Mutation = 'save' | 'unsave' | 'favorite' | 'unfavorite' | 'hide' | 'unhide' | 'withdraw' | 'remove';
@@ -90,8 +91,8 @@ export const videoApi = {
     post<{results: Added[]}>(home(platform) + '/items', { links, action, message, expected_cids }),
   discover: (body: Discovery, signal?: AbortSignal) =>
     post<{items: Hit[]; next: number | null}>(home('bilibili') + '/discover', body, signal),
-  materials: (url: string, signal?: AbortSignal) =>
-    post<Materials>(home('bilibili') + '/materials', { links: [url] }, signal),
+  materials: (url: string, expected_cid?: number, signal?: AbortSignal) =>
+    post<Materials>(home('bilibili') + '/materials', { links: [url], expected_cid }, signal),
   upload: (body: FormData) => request<{item_id: string; changed: boolean}>(home('douyin') + '/local', { method: 'POST', body }),
   sample: (id: string, page: number) => home('douyin') + '/local/' + encodeURIComponent(id) + '/' + page,
 };

@@ -200,6 +200,11 @@ it('发现只按操作请求，翻页、限流、作品资料与并发修改都�
     await app.getByText('路灯的颜色好温暖').waitFor();
     await app.getByText('字幕节选 · 1 句').click();
     await app.getByText(/趁湿画出倒影/).waitFor();
+    expect(history.find(h => h.path === '/materials')?.payload).toEqual({ links: [url + '?p=2'], expected_cid: 22 });
+    await app.getByText('从 00:14 推荐').click();
+    const editor = app.getByRole('dialog');
+    expect(await editor.locator('textarea').inputValue()).toBe(url + '?p=2&t=14');
+    await editor.getByText('关闭').click();
     await app.getByText('本地收藏', { exact: true }).filter({visible:true}).click();
     await app.getByText('另一台设备已更新').waitFor();
     await app.getByRole('button', {name:'本地收藏'}).click();
@@ -429,6 +434,38 @@ it('同一分集的多个稍后看起点只邀请选中的一个', async () => {
     await target.getByText('从这里邀请').click();
     await expect.poll(() => history.length).toBe(1);
     expect(history[0]).toMatchObject({ path: '/sessions', payload: { item_id: 'work', start_sec: 8 } });
+    expect([...invalid, ...errors]).toEqual([]);
+  } finally { await page.close(); }
+}, 25_000);
+
+it('找不到分 P 时只提供重选，明确选中前不能提交', async () => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 812 } });
+  try {
+    const errors = await fixture(page);
+    const { item, history, invalid } = await catalog(page);
+    await page.route('**/v1/media/videos/bilibili/resolve', route => route.fulfill({
+      json: { results: [{
+        line: 1, title: item.title, author: item.author, issue: '找不到指定分 P，请重新选集',
+        parts, details: { kind: 'bilibili', url },
+      }] },
+    }));
+    page.setDefaultTimeout(5000);
+    await page.goto(origin + '/dashboard?view=apps&app=bilibili');
+    await page.getByRole('button', {name:'推荐给她'}).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('textarea').fill(bv + '?p=3');
+    await dialog.getByText('核对作品').click();
+    await dialog.getByText('找不到指定分 P，请重新选集').waitFor();
+    expect(await dialog.getByLabel('选择分 P').inputValue()).toBe('0');
+    expect(await dialog.getByText('递给她 · 1 条').count()).toBe(0);
+    await dialog.getByLabel('选择分 P').selectOption('2');
+    await dialog.getByLabel('起点（秒）').fill('14');
+    await layout(page);
+    await dialog.getByText('递给她 · 1 条').click();
+    await dialog.getByText(/已放入她的待选/).waitFor();
+    expect(history).toEqual([{ path: '/items', payload: {
+      links: [url + '?p=2&t=14'], expected_cids: [22], action: 'suggest', message: '',
+    } }]);
     expect([...invalid, ...errors]).toEqual([]);
   } finally { await page.close(); }
 }, 25_000);

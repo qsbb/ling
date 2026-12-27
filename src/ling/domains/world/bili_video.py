@@ -883,6 +883,7 @@ class ResolvedLine:
     line: int
     target: VideoTarget | None = None
     issue: str = ""
+    alternatives: VideoInfo | None = None
 
 
 async def resolve_lines(client: BiliVideoClient, values: Sequence[str]) -> list[ResolvedLine]:
@@ -898,6 +899,7 @@ async def resolve_lines(client: BiliVideoClient, values: Sequence[str]) -> list[
             for i, ref in enumerate(refs):
                 if ref is None:
                     continue
+                info = None
                 try:
                     if ref.short_code:
                         ref = await client.resolve_short_link(ref)
@@ -915,7 +917,11 @@ async def resolve_lines(client: BiliVideoClient, values: Sequence[str]) -> list[
                         "rate_limited": "B 站暂时限制读取，请稍后重试",
                         "invalid_redirect": "短链未指向可识别的视频",
                     }.get(exc.reason, "暂时无法读取视频资料")
-                    results[i] = ResolvedLine(i + 1, issue=issue)
+                    alternatives = None
+                    if info and exc.reason in {"missing_part", "invalid_start"}:
+                        alternatives = info
+                        cache[info.bvid] = cache[info.aid] = info
+                    results[i] = ResolvedLine(i + 1, issue=issue, alternatives=alternatives)
     except TimeoutError:
         pass
     return results
@@ -1123,6 +1129,7 @@ async def watch_video(
     client: BiliVideoClient,
     sessdata: str | None = None,
     budget_chars: int = _DEFAULT_BUDGET,
+    expected_cid: int | None = None,
 ) -> VideoWatchDigest:
     """在共享截止时间内取数，保留所有已成功取得的部分。"""
     with client._time_budget():
@@ -1140,6 +1147,13 @@ async def watch_video(
         danmaku = ""
         comments: tuple[str, ...] = ()
         page = next((item for item in info.pages if item.page == (ref.page or 1)), None)
+        if expected_cid is not None:
+            try:
+                match = VideoTarget.from_info(info, ref).part.cid == expected_cid
+            except BiliVideoError:
+                match = False
+            if not match:
+                return VideoWatchDigest(ref, available=False, missing=("part_changed",))
         if page is None:
             if ref.page is not None:
                 missing.append("part_unavailable")

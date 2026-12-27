@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from ling.domains.media.library import Source
 from ling.domains.world import bili_watch
-from ling.domains.world.bili_video import VideoTarget, resolve_lines
+from ling.domains.world.bili_video import VideoRef, VideoTarget, resolve_lines
 
 
 @dataclass(frozen=True)
@@ -17,6 +17,7 @@ class Resolution:
     source: Source | None = None
     issue: str = ""
     parts: tuple[dict, ...] = ()
+    correction: dict | None = None
 
 
 def bilibili(target: VideoTarget) -> Source:
@@ -79,11 +80,19 @@ async def resolve(platform: str, values: list[str]) -> list[Resolution]:
         return results
     async with bili_watch._open_client() as client:
         for line in await resolve_lines(client, values):
-            if not line.target:
+            info = line.target.info if line.target else line.alternatives
+            if not info:
                 results.append(Resolution(line.line, issue=line.issue))
             else:
                 parts = tuple({
                     "page": p.page, "cid": p.cid, "title": p.title[:180], "duration_sec": p.duration_sec,
-                } for p in line.target.info.pages)
-                results.append(Resolution(line.line, bilibili(line.target), parts=parts))
+                } for p in info.pages)
+                if line.target:
+                    results.append(Resolution(line.line, bilibili(line.target), parts=parts))
+                else:
+                    # No valid source exists until the owner explicitly selects an actual part.
+                    results.append(Resolution(line.line, issue=line.issue, parts=parts, correction={
+                        "title": info.title, "author": info.uploader,
+                        "details": {"url": VideoRef(bvid=info.bvid).url, "kind": "bilibili"},
+                    }))
     return results
