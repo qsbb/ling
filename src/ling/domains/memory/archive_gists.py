@@ -235,6 +235,12 @@ def _batch(row: MemoryRow, dest: Destination, revision: int, policy: MemoryPolic
     )
 
 
+def topic_labels(row: MemoryRow) -> list[str]:
+    if row.supersedes:
+        return []
+    return [row.text[i:i + 2] for i in (row.import_source or {}).get("topic_offsets", [])]
+
+
 def _event(row: MemoryRow, batch: Batch) -> MemoryGist:
     from ling.domains.memory.gist_links import cues
 
@@ -242,7 +248,8 @@ def _event(row: MemoryRow, batch: Batch) -> MemoryGist:
     heading = re.split(r"[。！？\n]", text, maxsplit=1)[0].strip() or text
     title = heading if len(heading) <= 48 else heading[:47] + "…"
     return MemoryGist(
-        id=new_id("gist"), batch_id=batch.id, title=title, gist=text, cues=cues(title, text), mentioned_at=row.created_at,
+        id=new_id("gist"), batch_id=batch.id, title=title, gist=text,
+        cues=cues(title, text, labels=topic_labels(row)), mentioned_at=row.created_at,
         evidence={"title": [row.id], "gist": [[row.id]], "detail": []},
     )
 

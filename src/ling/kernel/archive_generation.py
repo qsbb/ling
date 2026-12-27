@@ -14,6 +14,7 @@ from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.memory.archive_gists import topic_labels
 from ling.domains.memory.entities import EntityService, ObjectKind
 from ling.domains.memory.gist_links import cues
 from ling.domains.memory.gist_proposal import Shape, validate_proposal
@@ -133,13 +134,18 @@ async def store(
         MemoryEntityRow.record_type == "memory", MemoryEntityRow.role == "mentioned",
     ))).tuples())
     seen: set[str] = set()
+    labels = topic_labels(source)
     for item in drafts:
         if item["gist"] in seen:
             continue
         seen.add(item["gist"])
+        quote = source.text[item["start"]:item["end"]]
+        supported = [s for s in labels if s in quote]
+        supported.extend(o["name"] for o in item["objects"])
         db.add(MemoryGist(
             id=new_id("gist"), batch_id=batch.id, title=item["title"], gist=item["gist"],
-            cues=cues(item["title"], item["gist"]), mentioned_at=source.created_at,
+            cues=cues(item["title"], item["gist"], labels=supported),
+            mentioned_at=source.created_at,
             evidence={"title": [source.id], "gist": [[source.id]], "detail": [],
                       "span": [item["start"], item["end"]]},
         ))

@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from ling import worker
 from ling.infra.db import session_scope
@@ -377,3 +377,47 @@ async def test_mixed_migration_manifest_and_unattributed_rows(logged_in):
     await _commit(env, data, p)
     p = await _preview(env, files[1], headers={"X-Ling-Import-Owner-QQ": OWNER_QQ, "X-Ling-Import-Persona": ""})
     assert p["accepted"] == 0
+
+
+@pytest.mark.parametrize("format_name", ["livingmemory", "companion"])
+async def test_two_character_labels_need_literal_support_and_do_not_imply_identity(logged_in, monkeypatch, format_name):
+    from tests.integration.test_archive_gists import GRAPH
+    from tests.integration.test_memory_gists import GIST
+
+    env, c = logged_in, logged_in.client
+    await _bind(env)
+    w = await consolidate(env, monkeypatch)
+    async with session_scope() as db:
+        await db.execute(update(Message).values(created_at=Message.created_at - timedelta(days=7)))
+    old = "自己做了个路灯造型的摆件，涂了柠檬黄。"
+    labels = ["路灯", "下班", "不在正文里的旧标签"]
+    unmarked = "在下班前回了封信。"
+    data = (_lm(_lm_row(text=old, metadata={"topics": labels}), _lm_row(18, text=unmarked))
+            if format_name == "livingmemory" else _native_archive(
+                _native_entry("toy", content=old, tags=labels), _native_entry("letter", content=unmarked),
+            ))
+    p = await _preview(env, data)
+    assert p["accepted"] == 2
+    await _commit(env, data, p)
+    await worker.handle_memory_gist(await _job())
+    [theme] = (await c.get(GRAPH)).json()["themes"]
+    assert theme["summary_origin"] == "shared_topic" and theme["summary"] == "路灯"
+    assert len(theme["event_ids"]) == 2
+    archive_url = None
+    for item in await _index(env):
+        url = f"/v1/memory/gists/{item['id']}"
+        detail = (await c.get(url + "?revision=1")).json()
+        if detail["gist"] == unmarked:
+            assert not detail.get("related")
+            continue
+        [link] = detail["related"]
+        assert link["label"] == "路灯" and link["via"] == "topic"
+        if detail["gist"] == old:
+            archive_url = url
+    text, _ = await _compile(env, w, "还记得那个柠檬黄的摆件吗？")
+    assert old in text and GIST in text and unmarked not in text
+    assert archive_url
+    assert (await c.post(archive_url, json={
+        "action": "correct", "revision": 1, "title": "黄色摆件", "gist": "那个柠檬黄的摆件其实是一座风车。",
+    })).status_code == 200
+    assert not (await c.get(GRAPH)).json()["themes"]

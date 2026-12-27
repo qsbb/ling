@@ -141,6 +141,7 @@ class ArchiveRecord(BaseModel):
     document_id: Annotated[str, Field(max_length=64)] = ""
     original_session: Annotated[str, Field(max_length=200)] = ""
     replaces: list[Reference] = Field(default_factory=list)
+    topic_offsets: list[int] = Field(default_factory=list)
 
     @field_validator("content")
     @classmethod
@@ -307,7 +308,7 @@ def _native_memory(data: dict) -> ArchiveRecord | None:
         metadata = {}
 
     record = {key: data[key] for key in ArchiveRecord.model_fields if key in data and key not in {
-        "export_format", "document_id", "original_session", "replaces",
+        "export_format", "document_id", "original_session", "replaces", "topic_offsets",
     }}
     message_ids = _reference_ids([data.get("message_id")]) + _reference_ids(
         metadata.get("source_message_ids")
@@ -371,7 +372,8 @@ def _records(file: BinaryIO, *, native: bool) -> Iterator[ArchiveRecord | None]:
 
 def _migration_record(record: str) -> ArchiveRecord:
     parsed = ArchiveRecord.model_validate_json(record, strict=True)
-    if parsed.export_format != "migration" or parsed.document_id or parsed.replaces or parsed.original_session:
+    if (parsed.export_format != "migration" or parsed.document_id or parsed.replaces
+            or parsed.original_session or parsed.topic_offsets):
         raise ValueError("Invalid migration record")
     return parsed
 
@@ -995,6 +997,7 @@ async def _insert_memories(
                 "source": LM_SOURCE if living else SOURCE,
                 "source_plugin": record.source_plugin,
                 "export_format": record.export_format,
+                **({"topic_offsets": record.topic_offsets} if record.topic_offsets else {}),
                 "persona_id": record.persona_id,
                 "library": target.library,
                 "original_session": record.original_session or None,

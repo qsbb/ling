@@ -79,6 +79,15 @@ def _ids(value: object) -> list[str]:
     return [_sid(i) for i in value if _sid(i)] if isinstance(value, list) else []
 
 
+def _topics(text: str, *fields: object) -> list[int]:
+    # Ordinary topic links already match phrases of three or more characters.
+    # Keep offsets, never a plugin label that is absent from the visible text.
+    if not isinstance(text, str):
+        raise ValueError
+    labels = {s for field in fields for s in _ids(field) if re.fullmatch(r"[\u4e00-\u9fff]{2}", s)}
+    return sorted({i for label in labels if (i := text.find(label)) >= 0})
+
+
 def _restricted(meta: dict) -> bool:
     visibility = str(meta.get("visibility") or "public").strip().lower()
     return visibility not in {"public", "private"} or (
@@ -197,7 +206,7 @@ def _lm(row: dict, *, csv_file: bool = False) -> ArchiveRecord:
         source_event_ids=[], source_message_ids=list(dict.fromkeys(
             mid for m in messages if (mid := _sid(m.get("id"))) and mid != "0"
         )),
-        replaces=replacements,
+        replaces=replacements, topic_offsets=_topics(row["content"], row.get("topics"), meta.get("topics")),
     )
 
 
@@ -218,6 +227,7 @@ def _companion(row: dict, *, panel: bool = False) -> ArchiveRecord:
         "export_format": "panel" if panel else "portable",
         "persona_id": _sid(meta.get("source_persona_id") or row.get("persona_id") or meta.get("persona_id")),
         "source_plugin": _sid(row.get("source_plugin")) or "memory_companion",
+        "topic_offsets": _topics(record.content, row.get("tags"), meta.get("topics"), lm.get("topics") if migrated else None),
         "replaces": _ids([row.get("supersedes_id")]),
         "original_session": "", "document_id": "",
     }

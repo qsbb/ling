@@ -12,7 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import String, bindparam, or_, select
+from sqlalchemy import String, bindparam, func, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,16 +28,18 @@ Pair = tuple[Gist, Batch]
 # Consecutive word fragments are navigation hints, never evidence that two
 # people are the same, an appointment happened or a preference changed.
 _WORDS = re.compile(r"[\u4e00-\u9fff]+|[a-zA-Z][a-zA-Z0-9_-]{2,}")
+_SHORT = re.compile(r"[\u4e00-\u9fff]{2}")
+_BIGRAMS = re.compile(r"(?=([\u4e00-\u9fff]{2}))")
 _BREAKS = re.compile(
     r"对方|用户|这次|这件事|说过|提到|表示|聊天|可能|之前|后来|原来|记得|因为|"
     r"喜欢|一起|今天|昨天|明天|时候|一个|还是|自己|我们|这个|那个|[我你他她它的了是和与在也有]"
 )
 
 
-def cues(title: str, gist: str) -> list[str]:
-    """Two adjacent Chinese bigrams, a named work, or a whole Latin word."""
-    terms = []
+def cues(title: str, gist: str, *, labels: list[str] | None = None) -> list[str]:
+    """Two adjacent Chinese bigrams, a supported short label, a named work or a Latin word."""
     text = f"{title} {gist}"
+    terms = [s for s in labels or () if _SHORT.fullmatch(s) and s in text and not _BREAKS.search(s)]
     terms.extend(re.findall(r"《([^《》\n]{2,64})》", text))
     for word in _WORDS.findall(_BREAKS.sub(" ", text)):
         if word.isascii():
@@ -92,15 +94,27 @@ def _group(items: list[Pair], labels: dict[str, dict[str, str]], focus: Gist | N
     # Index the events once. A popular topic is one group, not a complete graph.
     buckets: dict[tuple[str, str, str], list[Pair]] = defaultdict(list)
     names: dict[str, str] = {}
+    short: set[str] = set()
+    anchors: dict[str, set[str]] = defaultdict(set)
     for event, batch in items:
         terms = event.cues if event.cues is not None else cues(event.title, event.gist)
         for term in terms:
             buckets[batch.window_id, "topic", term].append((event, batch))
+            if len(term) == 2 and _SHORT.fullmatch(term):
+                short.add(term)
+                anchors[term].add(event.id)
         linked = {k: n for ref in library.references(event) for k, n in labels.get(ref, {}).items()}
         for key, name in linked.items():
             if name in event.title or name in event.gist:
                 names[key] = name
                 buckets[batch.window_id, "object", key].append((event, batch))
+    # Only a supported label opens a short match. The second story can use
+    # the same word in a different sentence without sharing an entity id.
+    if short:
+        for event, batch in items:
+            for term in short.intersection(_BIGRAMS.findall(f"{event.title} {event.gist}")):
+                if event.id not in anchors[term]:
+                    buckets[batch.window_id, "topic", term].append((event, batch))
     result: dict[frozenset[str], Link] = {}
     for (_, reason, key), group in buckets.items():
         if len(group) < 2 or not any(b.kind == "archive" for _, b in group):
@@ -121,6 +135,8 @@ def _group(items: list[Pair], labels: dict[str, dict[str, str]], focus: Gist | N
             if reason == "topic" and len(pairs) > MAX_TOPIC_EVENTS:
                 continue
             ids = frozenset(e.id for e, _ in pairs)
+            if reason == "topic" and key in short and anchors[key].isdisjoint(ids):
+                continue
             if (focus and focus.id not in ids) or len({b.id for _, b in pairs}) < 2:
                 continue
             if ids in result and reason != "object":
@@ -155,7 +171,12 @@ async def groups(
         event, parent = focus
         # Older gists predate the cue index. They are still considered.
         terms = event.cues if event.cues is not None else cues(event.title, event.gist)
-        matches = [Gist.cues.is_(None), Gist.cues.overlap(terms), Gist.id == event.id]
+        text = f"{event.title} {event.gist}"
+        lookup = list(set(terms).union(_BIGRAMS.findall(text)))
+        matches = [Gist.cues.is_(None), Gist.cues.overlap(lookup), Gist.id == event.id]
+        short = [s for s in terms if _SHORT.fullmatch(s)]
+        if short:
+            matches.append(func.concat_ws(" ", Gist.title, Gist.gist).op("~")("|".join(short)))
         keys = {k for ref in library.references(event) for k in labels.get(ref, {})}
         if keys:
             refs = [ref for ref, entities in labels.items() if keys.intersection(entities)]
