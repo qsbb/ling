@@ -266,3 +266,77 @@ async def test_forgetting_a_turn_keeps_a_later_independent_fact(logged_in: TestE
         assert await db.get(MemoryRow, ids[0]) is None
         assert not (await db.get_one(MemoryRow, ids[1])).retracted
     assert "松林书社" in await _context(env, "我现在哪儿工作？")
+
+
+@pytest.mark.parametrize("shortened", [False, True])
+async def test_expiring_summary_releases_only_unexpired_sources(logged_in: TestEnv, shortened: bool) -> None:
+    from ling.ports.config import MemoryPolicy
+    env = logged_in
+    now = datetime.now(UTC)
+    window = await _new_session(env.client)
+    async with session_scope() as db:
+        service = MemoryService(db, policy=MemoryPolicy(max_retention_days=365))
+        for i, (value, days) in enumerate((("雪莲", 180), ("玉兰", 90), ("绿萝", 80))):
+            db.add(MemoryRow(
+                id=f"plant-{i}", subject_id=env.subject_id, kind="assertion",
+                text=f"用户喜欢{value}", origin="user_statement", visibility="subject_private",
+                source_window_id=window, turn_id=f"origin-{i}", source_event_ids=[f"turn:origin-{i}"],
+                slot="likes", value=value, confidence=0.25, created_at=now - timedelta(days=days),
+            ))
+        await db.flush()
+        member = await db.get_one(MemoryRow, "plant-1")
+        original = member.created_at, member.turn_id, member.source_event_ids, member.visibility
+        assert (await service.compact_low_value(now=now))["groups"] == 1
+        summary = await db.scalar(select(MemoryRow).where(MemoryRow.value.is_(None)))
+        assert summary
+        if shortened:
+            service = MemoryService(db, policy=MemoryPolicy(max_retention_days=175))
+        when = now if shortened else now + timedelta(days=186)
+        assert await service.archive_expired(now=when) == 1
+        assert summary.archived_at == when
+        assert await service.archive_expired(now=when) == 0
+        assert (await service.compact_low_value(now=when))["groups"] == 0
+        await db.refresh(member)
+        assert (member.created_at, member.turn_id, member.source_event_ids, member.visibility) == original
+        assert member.archived_at is None and member.archive_reason is None and member.superseded_by is None
+        assert (await db.get_one(MemoryRow, "plant-0")).archived_at is not None
+    prompt = await _context(env, "你还记得我喜欢什么？")
+    assert "玉兰" in prompt and "绿萝" in prompt and "雪莲" not in prompt
+
+
+async def test_archival_waits_for_source_edits_and_respects_withdrawal(logged_in: TestEnv) -> None:
+    from ling.infra.models import Subject
+    from ling.ports.config import MemoryPolicy
+
+    env = logged_in
+    summary_id = await _compact(env)
+    now = datetime.now(UTC)
+    policy = MemoryPolicy(max_retention_days=85)
+    async with session_scope() as db:
+        for key in ("dessert-1", "dessert-2"):
+            (await db.get_one(MemoryRow, key)).created_at = now - timedelta(days=75)
+    async with session_scope() as editing:
+        await editing.get_one(Subject, env.subject_id, with_for_update=True)
+        async with session_scope() as maintenance:
+            assert await MemoryService(maintenance, policy=policy).archive_expired(now=now) == 0
+        await MemoryService(editing).retract(summary_id, subject_id=env.subject_id, reason="整组撤回")
+    async with session_scope() as db:
+        assert await MemoryService(db, policy=policy).archive_expired(now=now) == 0
+        assert (await db.get_one(MemoryRow, "dessert-1")).archived_at is not None
+
+
+async def test_expiry_keeps_invalid_or_unrelated_members_hidden(logged_in: TestEnv) -> None:
+    from ling.ports.config import MemoryPolicy
+
+    await _compact(logged_in)
+    now = datetime.now(UTC)
+    async with session_scope() as db:
+        for key in ("dessert-0", "dessert-1", "dessert-2"):
+            (await db.get_one(MemoryRow, key)).created_at = now - timedelta(days=75)
+        (await db.get_one(MemoryRow, "dessert-0")).retracted = True
+        (await db.get_one(MemoryRow, "dessert-1")).valid_until = now
+        (await db.get_one(MemoryRow, "dessert-2")).subject_id = "split-account"
+        await db.flush()
+        service = MemoryService(db, policy=MemoryPolicy(max_retention_days=85))
+        assert await service.archive_expired(now=now) == 1
+        assert await db.scalar(select(MemoryRow.id).where(MemoryRow.archived_at.is_(None))) is None

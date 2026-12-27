@@ -35,7 +35,7 @@ from ling.domains.goals.service import (
 )
 from ling.domains.knowledge.service import PROCEDURE_SOURCE_SLOT
 from ling.domains.memory import recall as recall_engine
-from ling.domains.memory.compaction import COMPACTION_PREFIX, dissolve_compactions
+from ling.domains.memory.compaction import COMPACTION_PREFIX, dissolve_compactions, restore_members
 from ling.domains.memory.evidence import (
     HISTORY_QUERY_MARKERS,
     classify_usage,
@@ -1268,7 +1268,7 @@ class MemoryService:
     async def archive_expired(self, *, now: datetime | None = None, limit: int = 500) -> int:
         """把保留期已到的记忆与情节归档（不物理删除）。
 
-        判定：``created_at + min(行值, 策略上限) < now``。
+        判定：``created_at + min(行值, 策略上限) <= now``。
         ``valid_until`` 到期只是"不再作事实使用"（recall 已过滤），
         与"保留期到期"是两件事——前者仍可能被审计，后者进入归档。
 
@@ -1276,32 +1276,33 @@ class MemoryService:
         """
 
         now = now or datetime.now(UTC)
-        archived = 0
-
-        rows = list(
-            (
-                await self._session.execute(
-                    select(MemoryRow).where(
-                        MemoryRow.archived_at.is_(None),
-                        MemoryRow.retracted.is_(False),
-                        MemoryRow.created_at.is_not(None),
-                    )
-                )
-            ).scalars()
-        )
+        # Taking the subject lock also serializes release of a summary's members
+        # with edits to one of those members. Retain archival of orphaned records.
+        owner = select(Subject.id).where(Subject.id == MemoryRow.subject_id)
+        rows = list(await self._session.scalars(
+            select(MemoryRow).where(
+                MemoryRow.archived_at.is_(None),
+                MemoryRow.retracted.is_(False),
+                ~self._retained_memory(now),
+                or_(~owner.exists(), owner.with_for_update(skip_locked=True).exists()),
+            ).limit(limit).with_for_update(skip_locked=True).execution_options(populate_existing=True)
+        ))
         for row in rows:
-            created = row.created_at
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=UTC)
-            days = self.effective_retention_days(row)
-            if created + timedelta(days=days) <= now:
-                row.archived_at = now
-                row.archive_reason = self._archive_reason(row, days)
-                archived += 1
-                if archived >= limit:
-                    break
+            row.archived_at = now
+            row.archive_reason = self._archive_reason(row, self.effective_retention_days(row))
         await self._session.flush()
-        return archived
+        # Only the oldest member's deadline led to this archive. Original rows
+        # must pass their own retention and source checks before becoming visible.
+        await restore_members(
+            self._session,
+            [row for row in rows if row.slot and row.value is None and not row.superseded_by],
+            self._retained_memory(now), active_source(MemoryRow),
+            MemoryRow.kind == "assertion", MemoryRow.fact_phase == "current",
+            MemoryRow.import_key.is_(None), MemoryRow.source_message_id.is_(None),
+            or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
+            or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
+        )
+        return len(rows)
 
     def _archive_reason(self, row: MemoryRow, days: int) -> str:
         """归档理由里写清"是行内的到期，还是被策略上限压下来的到期"。"""
