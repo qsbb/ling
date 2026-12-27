@@ -6,7 +6,7 @@ from typing import Any
 
 from connectors.onebot.business import invoke
 
-from ling.capabilities import qq_qzone, qq_qzone_observation, qq_snowluma
+from ling.capabilities import qq_expressions, qq_qzone, qq_qzone_observation, qq_snowluma
 from ling.capabilities.qq_catalog import (
     field_types,
     lock,
@@ -456,7 +456,12 @@ async def execute_onebot(
                     if k in {"join_requests", "invited_requests", "InvitedRequest"}
                 }
         async with session_scope() as db:
-            if zone:
+            observed: Any
+            if sl and action in qq_expressions.READS:
+                observed = await qq_expressions.observe(
+                    db, s, keybox(connector), action, args, p, data, source
+                )
+            elif zone:
                 observed = await qq_qzone_observation.observe(
                     db, s, keybox(connector), action, data, args, p, sl=sl
                 )
@@ -515,6 +520,7 @@ async def execute_onebot(
         "forward_group_single_msg",
         "forward_friend_single_msg",
         "send_group_ai_record",
+        "send_custom_face",
     }:
         if not isinstance(data, dict) or not MID.fullmatch(str(data.get("message_id", ""))):
             return result(

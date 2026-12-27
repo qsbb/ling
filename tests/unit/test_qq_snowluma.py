@@ -88,6 +88,25 @@ QUOTA = {"can_at_all": False, "remain_at_all_count_for_group": 0, "remain_at_all
 
 # Resolved Ling fields and the native data portion of a successful envelope.
 EXAMPLES = {
+    "fetch_sys_faces": ({}, {"packs": []}),
+    "search_sys_faces": ({"query": "太阳"}, {"faces": []}),
+    "fetch_face_entity": ({"face_id": 0}, {"q_sid": "0", "q_des": "惊讶", "is_super": False}),
+    "fetch_super_face_id": ({"face_id": 0}, {"is_super": False}),
+    "fetch_custom_face": ({"count": 3}, ["sample-id"]),
+    "fetch_custom_face_detail": ({"count": 3}, [{"emoji_id": "a", "resId": "a", "desc": "花"}]),
+    "modify_custom_face": ({"emoji_id": "a", "desc": "风景"}, None),
+    "move_custom_face_to_front": ({"emoji_id": "a"}, None),
+    "delete_custom_face": ({"emoji_id": "a"}, None),
+    "add_custom_face": (IMAGE, {"emoji_id": "a"}),
+    "send_custom_face": (USER | {"emoji_id": "a", "reply_to": "-15"}, SENT),
+    "get_msg_emoji_likes": (
+        MESSAGE,
+        [{"emoji_id": "1", "emoji_type": 1, "count": 1, "users": [{"user_id": 12345}]}],
+    ),
+    "fetch_emoji_like": (
+        MESSAGE | {"emojiId": "1", "count": 10},
+        {"result": 0, "emojiLikesList": [], "cookie": "", "isLastPage": True},
+    ),
     "set_qq_profile": ({"nickname": "小雨", "personal_note": "今天有雨", "sex": 0}, None),
     "set_self_longnick": ({"longNick": "散步中"}, {}),
     "set_qq_avatar": (IMAGE, None),
@@ -187,8 +206,11 @@ def test_exact_version_and_reviewed_subset():
 
 @pytest.mark.parametrize("action", EXAMPLES)
 def test_each_resolved_contract_and_ok_receipt(action):
-    info = lock()["actions"][action]
-    assert info["kind"] not in NON_BUSINESS and not info.get("upstream_stub")
+    if action in sl.EXCLUSIVE:
+        assert action not in lock()["actions"] and sl.EXCLUSIVE[action][0] not in NON_BUSINESS
+    else:
+        info = lock()["actions"][action]
+        assert info["kind"] not in NON_BUSINESS and not info.get("upstream_stub")
     p, receipt = EXAMPLES[action]
     before = deepcopy(p)
     prepared = sl.prepare(action, p)

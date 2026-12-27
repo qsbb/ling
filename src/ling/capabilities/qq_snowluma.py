@@ -12,6 +12,7 @@ import json
 from copy import deepcopy
 from typing import Any, TypeGuard
 
+from ling.capabilities import qq_expressions
 from ling.capabilities.qq_observation import MID, NUM, cdn_url
 from ling.capabilities.qq_params import native_schema, valid
 from ling.capabilities.qq_qzone import SL_TYPES
@@ -24,6 +25,7 @@ GROUP_ONLY = frozenset(
         "get_emoji_likes",
         "click_inline_keyboard_button",
         "get_group_msg_history",
+        *qq_expressions.REACTIONS,
     }
 )
 
@@ -75,6 +77,22 @@ _NODE = _segment("node", {"id": "string", "nickname?": '=""', "content?": "=[]"}
 # Omitted identifiers cannot silently select an unintended destination. In
 # particular, SL defaults a missing group card/name to an empty string.
 _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
+    "fetch_sys_faces": ({}, "expression"),
+    "search_sys_faces": ({"query": "string"}, "expression"),
+    "fetch_face_entity": ({"face_id": "integer"}, "expression"),
+    "fetch_super_face_id": ({"face_id": "integer"}, "expression"),
+    "fetch_custom_face": ({"count": "integer"}, "expression"),
+    "fetch_custom_face_detail": ({"count": "integer"}, "expression"),
+    "modify_custom_face": ({"emoji_id": "string", "desc": "string"}, "null"),
+    "move_custom_face_to_front": ({"emoji_id": "string"}, "null"),
+    "delete_custom_face": ({"emoji_id": "string"}, "null"),
+    "add_custom_face": ({"file": "string"}, "expression"),
+    "send_custom_face": (_DEST | {"emoji_id": "string", "reply_to?": "string"}, "sent"),
+    "get_msg_emoji_likes": (_MESSAGE, "expression"),
+    "fetch_emoji_like": (
+        _MESSAGE | {"emojiId": "string", "count": "integer", "cookie?": "string"},
+        "expression",
+    ),
     "set_qq_profile": (
         {"nickname?": "string", "personal_note?": "string", "sex?": "integer"},
         "null",
@@ -149,6 +167,18 @@ _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
 }
 # Actions absent from the NapCat lock need their own product and evidence labels.
 EXCLUSIVE = {
+    "fetch_sys_faces": ("R", "表情.按分组浏览系统表情", "使用 emoji_ref 发原生表情"),
+    "search_sys_faces": (
+        "R",
+        "表情.按名称、别名或编号搜索系统表情",
+        "可选结果用于原生表情发送或回应",
+    ),
+    "fetch_face_entity": ("R", "表情.按编号查询系统表情", "核对编号及超级表情标记"),
+    "fetch_super_face_id": ("R", "表情.判断是否为超级表情", "不据此推断播放效果"),
+    "modify_custom_face": ("W", "表情.修改收藏表情备注", "空字符串清空备注"),
+    "move_custom_face_to_front": ("W", "表情.将收藏表情移到首位", "仅限本人现有收藏"),
+    "send_custom_face": ("P", "表情.发送收藏表情，可回复原消息", "单独核验发送回执"),
+    "get_msg_emoji_likes": ("R", "表态.查看原群消息的所有表情回应", "返回每种表情与数量"),
     "get_qzone_home_feeds": ("R", "QQ 空间.浏览本人或好友的空间主页", "只读原主页及其分页"),
     "get_qzone_feed_detail": ("R", "QQ 空间.读取用于分享的完整动态", "按原说说编号核实动态"),
     "get_qzone_share_ark": (
@@ -165,7 +195,7 @@ def field_types(action: str) -> dict[str, Any]:
         return SL_TYPES[action]
     if action not in _CONTRACTS:
         raise ScopeError("unsupported_snowluma_action")
-    return {"fields": deepcopy(_CONTRACTS[action][0])}
+    return {"fields": deepcopy(_CONTRACTS[action][0]), "snowluma": True}
 
 
 def _message_id(value: Any) -> bool:
@@ -190,6 +220,13 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
     for key in ("group_id", "user_id", "message_id", "msg_seq", "bot_appid"):
         if key in p:
             wire[key] = _number(p[key], message=key == "message_id")
+    if action == "send_custom_face":
+        if ("group_id" in p) == ("user_id" in p):
+            raise ScopeError("missing_or_ambiguous_send_target")
+        if "reply_to" in p:
+            wire["reply_to"] = _number(p["reply_to"], message=True)
+    if action == "fetch_custom_face":
+        wire["return_type"] = "id"
     if action in {"get_friend_msg_history", "get_group_msg_history"}:
         wire.pop("disable_get_url", None)
     if action in {"send_msg", "send_forward_msg"}:
@@ -206,7 +243,9 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
             wire["message"] = [
                 {"type": "node", "data": {"id": node["data"]["id"]}} for node in p["message"]
             ]
-    if action in {"set_qq_avatar", "set_group_portrait"} and not cdn_url(p["file"]):
+    if action in {"set_qq_avatar", "set_group_portrait", "add_custom_face"} and not cdn_url(
+        p["file"]
+    ):
         raise ScopeError("unsupported_resource_origin")
     if action == "set_qq_profile" and (not p or p.get("sex", 0) not in (0, 1, 2)):
         raise ScopeError("invalid_snowluma_profile")
@@ -251,6 +290,8 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
     if action not in _CONTRACTS:
         return False
     shape = _CONTRACTS[action][1]
+    if shape == "expression":
+        return qq_expressions.valid_result(action, p, data)
     if shape == "null":
         return data is None
     if shape == "empty":

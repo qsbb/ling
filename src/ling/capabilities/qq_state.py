@@ -242,6 +242,8 @@ async def describe_review_refs(
                         + "，发起人："
                         + str(value["applicant"])
                     )
+                elif row.kind == "sl_favorite":
+                    result[label] = "本人收藏表情 · " + (value["label"] or "无备注")
                 elif row.kind == "sl_zone_card":
                     result[label] = "空间分享卡片 · " + value["label"] + " · " + value["notice"]
                 elif row.kind == "post" or row.kind.startswith(

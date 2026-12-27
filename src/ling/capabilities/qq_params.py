@@ -71,6 +71,9 @@ GLOBAL = {
     "_mark_all_as_read",
     "get_collection_list",
     "create_collection",
+    "modify_custom_face",
+    "move_custom_face_to_front",
+    "send_custom_face",
     "fetch_custom_face",
     "fetch_custom_face_detail",
     "delete_custom_face",
@@ -373,7 +376,11 @@ def field_plan(
 
 
 def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, Any]:
+    from ling.capabilities import qq_expressions
     from ling.capabilities.qq_qzone import ACTIONS, plan
+
+    if types.get("snowluma") and action in qq_expressions.READS | qq_expressions.FAVORITES:
+        return qq_expressions.schema(action)
 
     if action in ACTIONS:
         return plan(action, types)

@@ -80,6 +80,10 @@ async def parameters(
     types: dict[str, Any],
     op_id: str,
 ) -> tuple[dict[str, Any], str, str | None]:
+    from ling.capabilities import qq_expressions
+
+    if types.get("snowluma") and action in qq_expressions.READS | qq_expressions.FAVORITES:
+        return await qq_expressions.parameters(db, c, s, action, args)
     plan = field_plan(action, types)
     box = keybox(c)
     target = s.target
