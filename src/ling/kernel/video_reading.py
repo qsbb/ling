@@ -61,7 +61,7 @@ def available(item: VideoItem, start: int, *, replay: bool = False, progress: di
             seen = set(prior["seen_ms"])
             if any(t >= start * 1000 and t not in seen for t in prior["samples_ms"]):
                 unseen.append(mode)
-        elif prior["more"]:
+        elif prior["more"] and prior.get("last_unread_sec", start) >= start:
             unseen.append(mode)
     return unseen
 
@@ -75,7 +75,7 @@ def _check_version(previous: dict, digest: str) -> None:
         raise CannotRead("内容版本已变，上次进度仍保留。请核对后重新开始")
 
 
-async def _bili_text(item: VideoItem, start: int, mode: str, prior: dict) -> Material:
+async def _bili_text(item: VideoItem, start: float, mode: str, prior: dict) -> Material:
     ref = _ref(item)
     async with bili_watch._open_client() as client:
         target = VideoTarget.from_info(await client.view(ref.bvid), ref)
@@ -89,6 +89,8 @@ async def _bili_text(item: VideoItem, start: int, mode: str, prior: dict) -> Mat
         track = await client.subtitles(target.bvid, target.part.cid)
     if not track or not track.cues:
         raise CannotRead("没有取得可读字幕")
+    if any(a.start_sec > b.start_sec for a, b in zip(track.cues, track.cues[1:], strict=False)):
+        raise CannotRead("字幕时间顺序异常，无法核对进度")
     fingerprint = sha256()
     for cue in track.cues:
         fingerprint.update(f"{cue.start_sec}\0{cue.text}\0".encode())
@@ -112,15 +114,17 @@ async def _bili_text(item: VideoItem, start: int, mode: str, prior: dict) -> Mat
     if not selected:
         raise CannotRead("指定位置之后没有新的字幕")
     lines = [track.cues[i] for i in selected]
+    edges = {0, len(track.cues) - 1, selected[0] - 1, selected[-1] + 1}
     return Material({
         "kind": "subtitles", "digest": digest, "language": track.language,
         "ranges": [[selected[0], selected[-1] + 1]], "total": len(track.cues),
+        "adjacent": {str(i): track.cues[i].start_sec for i in edges if 0 <= i < len(track.cues)},
         "start_sec": lines[0].start_sec, "last_sec": lines[-1].start_sec, "count": len(lines),
         "more": len(seen) + len(lines) < len(track.cues),
     }, {"字幕": "\n".join(cue.text for cue in lines)})
 
 
-async def _visual(item: VideoItem, start: int, prior: dict) -> Material:
+async def _visual(item: VideoItem, start: float, prior: dict) -> Material:
     if item.details["kind"] == "bilibili":
         async with BiliVideoClient(max_body_bytes=MAX_VIDEO_BYTES) as client:
             part, data = await client.public_mp4(_ref(item))
@@ -152,7 +156,7 @@ async def _visual(item: VideoItem, start: int, prior: dict) -> Material:
             or (prior and prior["samples_ms"] != positions)):
         raise CannotRead("采样位置发生变化，无法继续")
     seen = set(prior.get("seen_ms", []))
-    batch = [i for i, t in enumerate(positions) if t >= start * 1000 and t not in seen][:FRAME_BATCH]
+    batch = [i for i, t in enumerate(positions) if t >= round(start * 1000) and t not in seen][:FRAME_BATCH]
     if not batch or not all(frames[i] for i in batch):
         raise CannotRead("这个起点之后没有可确认的新画面")
     times = [positions[i] for i in batch]
@@ -163,7 +167,7 @@ async def _visual(item: VideoItem, start: int, prior: dict) -> Material:
 
 
 async def read(
-    router, config, item: VideoItem, mode: str, start: int, *, replay: bool, check, progress: dict | None = None,
+    router, config, item: VideoItem, mode: str, start: float, *, replay: bool, check, progress: dict | None = None,
 ) -> dict:
     """Only the selected material reaches perception. A title or an invitation cannot prove understanding."""
     prior = {} if replay else (item.progress if progress is None else progress).get(mode, {})

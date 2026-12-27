@@ -125,6 +125,12 @@ async def candidates(
             picks = {p.start_sec: p for p in by_item.get(item.id, []) if p.state == "pending"}
             saved = library.saved_starts(item)
             starts = list(dict.fromkeys([*picks, *saved]))
+            resume = not picks and not (item is pinned and (start_sec is not None or replay)) and any(
+                "next_sec" in p or "earlier_sec" in p for p in item.progress.values()
+            )
+            if resume:
+                # Continue is separate from any optional bookmarks. Explicit points still win.
+                starts = list(dict.fromkeys([0, *starts]))
             if item is pinned and start_sec is not None:
                 if start_sec not in starts:
                     raise library.ShelfChanged("指定起点已撤回，请重新选择")
@@ -139,7 +145,8 @@ async def candidates(
                     restart = True
                 choices.append({
                     "item": item.id, "pick": pick.id if pick else None,
-                    "start": start, "restart": restart, "bookmark": not pick and start in saved,
+                    "start": start, "restart": restart, "resume": resume and start == 0,
+                    "bookmark": not pick and start in saved and not (resume and start == 0),
                 })
         if len(batch) < 8:
             break

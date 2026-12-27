@@ -37,6 +37,7 @@ PROMPT = (
     '只返回一个 JSON。要看用 {"action":"frames","number":1}，从该编号列出的动作中选一个。'
     "frames 看下一批采样画面，album 看下一张，subtitles 读下一段字幕，intro 只读简介。"
     "skip 略过，later 留在本地稍后看。看够了可换编号。"
+    "接着看会沿用上次的下一处，补看会回到较早的空缺。位置均以秒计。"
     '结束这一轮用 {"action":"finish"}，暂缓用 {"action":"pause"}。'
     "不必看完每条。采样画面不是连续播放，图片、字幕均不能证明听到了声音。"
 )
@@ -138,6 +139,19 @@ async def _impressions(db, items, persona, grant):
     return prior
 
 
+def _targets(entry: dict, item: VideoItem, modes: list[str]) -> tuple[dict, dict]:
+    after: dict = {}
+    before: dict = {}
+    if entry.get("resume"):
+        for mode in modes:
+            progress = item.progress.get(mode, {})
+            if "next_sec" in progress:
+                after[mode] = progress["next_sec"]
+            elif "earlier_sec" in progress:
+                before[mode] = progress["earlier_sec"]
+    return after, before
+
+
 async def _cards(db, row, *, lock=False, persona=None, grant=None):
     video = row.checkpoint[sessions.KEY]
     queue = video["queue"]
@@ -163,10 +177,14 @@ async def _cards(db, row, *, lock=False, persona=None, grant=None):
         if not modes:
             continue
         cards[number] = entry, item, pick
+        after, before = _targets(entry, item, modes)
         prompt.append({
             "编号": number, "标题": item.title, "作者": item.author, "类型": item.details["kind"],
             "分P": item.details.get("page"), "分集": item.details.get("part_title", ""),
-            "主题": item.details.get("tags", []), "从第几秒开始": entry["start"],
+            "主题": item.details.get("tags", []),
+            **({"接着看（秒）": after} if after else {}),
+            **({"可补看（秒）": before} if before else {}),
+            **({} if after or before else {"从第几秒开始": entry["start"]}),
             "收到的建议": pick.message if pick else None,
             "本次邀请": item.id == video["requested"], "当前一条": item.id == video["current"],
             "正在重看": bool(entry["restart"] or "pass" in entry),
@@ -418,8 +436,10 @@ async def step(settings, router, *, activity_id: str, revision: int, clock) -> N
             if media.reason:
                 raise Changed(media.reason)
             try:
+                after, before = _targets(entry, item, [action])
                 proof = await video_reading.read(
-                    router, turn.config, item, action, entry["start"], replay=entry["restart"], check=check,
+                    router, turn.config, item, action, after.get(action, before.get(action, entry["start"])),
+                    replay=entry["restart"], check=check,
                     progress=entry.get("pass"),
                 )
                 reason = ""

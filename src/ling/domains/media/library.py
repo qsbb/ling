@@ -143,10 +143,14 @@ def matches(term: str):
     ))
 
 
+def _display(evidence: dict) -> dict:
+    return {k: v for k, v in evidence.items() if k not in {"digest", "samples_ms", "adjacent", "last_unread_sec"}}
+
+
 def visible_evidence(row: VideoObservation) -> dict:
     return {
         "activity_id": row.activity_id, "at": row.created_at, "id": row.id, "can_review": bool(row.persona_id),
-        "evidence": {k: v for k, v in row.evidence.items() if k not in {"digest", "samples_ms"}},
+        "evidence": _display(row.evidence),
     }
 
 
@@ -255,10 +259,7 @@ def present(item: VideoItem, picks: list[VideoSuggestion]) -> dict:
         "origin": "owner" if item.subject_id else "autonomous",
         "saved": item.saved, "favorite": item.favorite, "hidden": item.hidden,
         "updated_at": item.updated_at, "last_seen_at": item.last_seen_at,
-        "progress": {
-            kind: {k: v for k, v in evidence.items() if k not in {"digest", "samples_ms"}}
-            for kind, evidence in item.progress.items()
-        },
+        "progress": {kind: _display(evidence) for kind, evidence in item.progress.items()},
         "suggestions": [
             {"id": p.id, "message": p.message, "start_sec": p.start_sec, "state": p.state}
             for p in picks
@@ -301,16 +302,47 @@ async def change(
     await db.flush()
 
 
+def _positions(summary: dict, available: dict[int, float], after: int) -> None:
+    # A deliberate seek leaves earlier holes. Show them separately from forward progress.
+    later = [i for i in available if i >= after]
+    earlier = [i for i in available if i < after]
+    if later:
+        summary["next_sec"] = available[min(later)]
+    if earlier:
+        summary["earlier_sec"] = available[min(earlier)]
+
+
+def _subtitle_positions(summary: dict, previous: dict, evidence: dict) -> None:
+    # Keep only the two neighbours of each gap. Replay and cumulative history can
+    # merge different ranges without retaining the text or a full subtitle track.
+    known = {**previous.get("adjacent", {}), **evidence.get("adjacent", {})}
+    edges: set[int] = set()
+    start = 0
+    for first, end in [*summary["ranges"], (summary["total"], summary["total"])]:
+        if start < first:
+            edges.update((start, first - 1))
+        start = end
+    adjacent = {str(i): known[str(i)] for i in edges if str(i) in known}
+    summary["adjacent"] = adjacent
+    if edges and len(edges) == len(adjacent):
+        summary["last_unread_sec"] = adjacent[str(max(edges))]
+        _positions(summary, {int(i): t for i, t in adjacent.items()}, evidence["ranges"][-1][1])
+
+
 def merge_progress(previous: dict, evidence: dict) -> dict:
     """Project the exact understood range. Never infer continuity between samples."""
     kind = evidence["kind"]
     summary = dict(evidence)
-    if kind == "frames" and previous.get("digest") == evidence.get("digest"):
+    if previous.get("digest") != evidence.get("digest"):
+        previous = {}
+    if kind == "frames":
         if previous and previous.get("samples_ms") != evidence["samples_ms"]:
             raise ShelfChanged("视频采样方案已变更")
         summary["seen_ms"] = sorted(set(previous.get("seen_ms", [])) | set(evidence["seen_ms"]))
         summary["more"] = any(t not in summary["seen_ms"] for t in summary["samples_ms"])
-    if kind == "subtitles" and previous.get("digest") == evidence.get("digest"):
+        unseen = {ms: ms / 1000 for ms in summary["samples_ms"] if ms not in summary["seen_ms"]}
+        _positions(summary, unseen, evidence["seen_ms"][-1] + 1)
+    if kind == "subtitles":
         ranges: list[list[int]] = []
         for start, end in sorted(previous.get("ranges", []) + evidence["ranges"]):
             if ranges and start <= ranges[-1][1]:
@@ -320,7 +352,8 @@ def merge_progress(previous: dict, evidence: dict) -> dict:
         summary["ranges"] = ranges
         summary["count"] = sum(b - a for a, b in ranges)
         summary["more"] = summary["count"] < evidence["total"]
-    if kind == "album" and previous.get("digest") == evidence.get("digest") and previous.get("page", 0) > evidence["page"]:
+        _subtitle_positions(summary, previous, evidence)
+    if kind == "album" and previous.get("page", 0) > evidence["page"]:
         summary = previous
     return summary
 
