@@ -318,6 +318,49 @@ async def test_reopen_a_real_bound_album_from_the_next_activity_decision(gallery
         assert (await db.get(ActivityRow, "a")).state == "cancelled"
 
 
+async def test_group_label_uses_the_bound_group_and_keeps_public_rename_separate(gallery):
+    from jsonschema import Draft202012Validator
+
+    f = gallery
+    remark = "qq_set_group_remark"
+    rename = "qq_set_group_name"
+    f.data["get_group_member_info"]["role"] = "admin"
+    f.data["set_group_remark"] = {}
+    f.data["get_group_info"] = {"group_id": GROUP, "group_remark": "周末"}
+    async with session_scope() as db:
+        await actions.set_grants(
+            db,
+            actor=f.settings.actor_id,
+            window_id="gallery",
+            revision=1,
+            tools=[remark, rename, "qq_set_group_card"],
+            target_window_id=None,
+        )
+    async with session_scope() as db:
+        source = await db.get_one(Window, "gallery")
+    items = await actions.project_tools(
+        settings=f.settings, source=source, subject="s", origin="turn:labels", resolve=f.resolve
+    )
+    menu = {spec.tool_id: (spec, handler) for spec, handler in items}
+    assert set(menu) == {remark, rename, "qq_set_group_card"}
+    for spec, _ in menu.values():
+        assert "group_ref" not in spec.input_schema["properties"]
+    schema = Draft202012Validator(menu[remark][0].input_schema)
+    assert schema.is_valid({"remark": "周末"})
+    invented = {"remark": "周末", "group_ref": "qr_" + "b" * 40}
+    assert not schema.is_valid(invented)
+    # A caller bypassing the presentation layer must not get a silent retarget.
+    assert json.loads(await menu[remark][1](invented))["status"] == "denied"
+    assert not any(n.startswith("set_") for n, _ in f.calls)
+    result = json.loads(await menu[remark][1]({"remark": "周末"}))
+    assert result["status"] == "succeeded"
+    pending = json.loads(await menu[rename][1]({"group_name": "新书会"}))
+    assert pending["status"] == "awaiting_confirmation"
+    assert [(n, a) for n, a in f.calls if n.startswith("set_")] == [
+        ("set_group_remark", {"group_id": GROUP, "remark": "周末"})
+    ]
+
+
 async def test_permission_to_list_albums_does_not_grant_permission_to_open_them(gallery):
     f = gallery
     async with session_scope() as db:

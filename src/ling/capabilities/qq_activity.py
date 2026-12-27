@@ -81,14 +81,21 @@ _LISTS = (
 _KIND = "activity_listing"
 
 
-def reader_spec(spec: ToolSpec, *, in_group: bool, activity: bool) -> ToolSpec:
-    """Reflect the selected group's real inputs, including native alternative fields."""
+def model_spec(spec: ToolSpec, *, in_group: bool, activity: bool) -> ToolSpec:
+    """Expose only choices that the current OneBot destination actually permits."""
     schema = spec.input_schema
-    fields = dict(schema.get("properties", {}))
+    fields = schema.get("properties", {})
     required = list(schema.get("required", []))
+    # A bound group cannot be redirected. Do not invite a model to invent
+    # another selector. Keep the original schema and submitted arguments intact.
+    if in_group and "group_ref" in fields and "group_ref" not in required:
+        fields = {k: v for k, v in fields.items() if k != "group_ref"}
+        schema = {**schema, "properties": fields}
+        spec = replace(spec, input_schema=schema)
+    if spec.tool_id not in LISTINGS:
+        return spec
+
     if in_group:
-        if "group_ref" not in required:
-            fields.pop("group_ref", None)
         location = "只看当前群。"
     else:
         if "group_ref" in fields and "group_ref" not in required:

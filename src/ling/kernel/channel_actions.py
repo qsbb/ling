@@ -611,8 +611,8 @@ async def project_tools(
     revision = digest([scope.revision, scope.source_binding, permit, getattr(connector, "_qq_observed_version", None)])
     for name, spec in specs.items():
         spec = replace(spec, binding_revision=revision)
-        if name in qq_activity.LISTINGS:
-            spec = qq_activity.reader_spec(
+        if target.channel == "onebot":
+            spec = qq_activity.model_spec(
                 spec, in_group=target.visibility == "group_scope", activity=origin.startswith("activity:")
             )
         same_window = bool(actions and name == actions.send and not spec.requires_confirmation

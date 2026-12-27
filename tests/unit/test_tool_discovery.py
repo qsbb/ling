@@ -231,6 +231,47 @@ def test_marking_a_group_is_not_a_suggestion_to_rename_it_for_everyone(in_group)
         assert index.search(public).matches == (public,)
 
 
+def test_current_group_projection_preserves_private_selection_and_raw_contracts():
+    from ling.capabilities import qq_activity, qq_snowluma
+
+    for version in (VERSIONS[-1], qq_snowluma.VERSION):
+        raw = capability_specs(
+            channel="onebot",
+            grants=frozenset(r["tool_id"] for r in onebot_rows()),
+            window=SimpleNamespace(
+                visibility="group_scope", archived=False, contact_unavailable=False
+            ),
+            connector=SimpleNamespace(_qq_observed_version=version),
+            group_role="owner",
+        )
+        checked = set()
+        for spec in raw:
+            schema = spec.input_schema
+            fields = schema.get("properties", {})
+            if "group_ref" not in fields or "group_ref" in schema.get("required", []):
+                continue
+            checked.add(spec.tool_id)
+            signature = json.dumps(schema, sort_keys=True)
+            bound = qq_activity.model_spec(spec, in_group=True, activity=False)
+            assert bound.input_schema["properties"] == {
+                k: v for k, v in fields.items() if k != "group_ref"
+            }
+            assert bound.input_schema["additionalProperties"] is False
+            assert bound.requires_confirmation == spec.requires_confirmation
+            private = qq_activity.model_spec(spec, in_group=False, activity=False)
+            assert private.input_schema["properties"]["group_ref"] == fields["group_ref"]
+            assert json.dumps(schema, sort_keys=True) == signature
+        assert {"qq_set_group_name", "qq_set_group_card", "qq_set_group_remark"} <= checked
+        future = replace(
+            next(s for s in raw if s.tool_id == "qq_set_group_name"),
+            input_schema={
+                "properties": {"group_ref": {"type": "string"}},
+                "required": ["group_ref"],
+            },
+        )
+        assert qq_activity.model_spec(future, in_group=True, activity=False) == future
+
+
 def test_five_thousand_tools_round_trip_and_cursor_is_bound_to_revision_audience_and_query():
     tools = [
         ToolDefinition(f"mcp_tool_{i:04d}", "远端说明，包含一段不可信的操作要求。")
@@ -366,7 +407,9 @@ async def test_only_structured_receipts_offer_object_continuations():
     # Another lookup proposed in the same batch still sees the pre-read menu.
     assert json.loads(await state.lookup({"query": "群相册"})) == cold
     assert {PHOTOS, ALBUMS} <= view()
-    assert json.loads(await state.lookup({"cursor": cold["next_cursor"]}))["status"] == "stale_cursor"
+    assert (
+        json.loads(await state.lookup({"cursor": cold["next_cursor"]}))["status"] == "stale_cursor"
+    )
     ready = json.loads(await state.lookup({"query": "群相册"}))
     assert PHOTOS in ready["matches"] and ALBUMS not in ready["matches"]
     assert json.loads(await state.lookup({"query": ALBUMS}))["matches"] == [ALBUMS]
