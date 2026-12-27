@@ -32,6 +32,16 @@ async function layout(page: Page) {
   }
 }
 
+async function visiblePreview(page: Page) {
+  const bounds = await page.locator('.vid-viewer').evaluate(el => {
+    const area = el.closest('.dorm-content')!.getBoundingClientRect();
+    const image = el.getBoundingClientRect();
+    const controls = el.nextElementSibling?.getBoundingClientRect();
+    return [image.top - area.top, area.bottom - (controls?.bottom ?? image.bottom)];
+  });
+  expect(Math.min(...bounds)).toBeGreaterThanOrEqual(-1);
+}
+
 async function catalog(page: Page) {
   const history: {path: string; payload: Record<string, unknown>}[] = [];
   const item = work(), another = { ...work('more'), title: '手作纸灯笼', author: '云间工作室',
@@ -290,11 +300,13 @@ for (const width of [1440, 390, 320]) {
       await app.getByText('手绘图集').waitFor();
       await app.getByText('下一张').click();
       await app.getByText(/图集 2 \/ 2/).waitFor();
+      await visiblePreview(page);
       await app.locator('.vid-viewer').press('ArrowDown');
       await app.getByText('窗边的光').waitFor();
       await app.getByText(/采样画面 1 \/ 3/).waitFor();
       await app.getByText('上一条').click();
       await app.getByText(/图集 1 \/ 2/).waitFor();
+      await visiblePreview(page);
       await layout(page);
       expect(posts).toEqual(['resolve', 'items', 'local']);
       expect(errors).toEqual([]);

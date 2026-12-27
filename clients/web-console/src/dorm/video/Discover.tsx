@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SearchIcon } from '../../components/Icons';
 import { failure, videoApi, type Discovery, type Hit, type Item, type Overview } from './api';
 import { ErrorNote, metadata, Original, Progress, usePages } from './shared';
@@ -95,17 +95,35 @@ export function SearchVideos({ enabled, read, add, related }: {
   </div>;
 }
 
-export function LocalViewer({ item, prev, next }: {item: Item; prev?: () => void; next?: () => void}) {
+export function LocalViewer({ item, prev, next, selected }: {
+  item: Item; prev?: () => void; next?: () => void; selected?: boolean;
+}) {
+  const strip = useRef<HTMLDivElement>(null);
   const [index, setIndex] = useState(1);
   const [failed, setFailed] = useState(false);
   const start = useRef<{x: number; y: number} | null>(null);
   const n = item.details.samples ?? 0;
   const album = item.details.kind === 'album';
+  function showPreview() {
+    const el = strip.current;
+    const area = el?.closest('.dorm-content');
+    if (!area || !el) return;
+    const rect = el.getBoundingClientRect(), bounds = area.getBoundingClientRect();
+    if (rect.top < bounds.top) area.scrollTop += rect.top - bounds.top;
+    else if (rect.bottom > bounds.bottom) area.scrollTop += rect.bottom - bounds.bottom;
+  }
+  useLayoutEffect(() => {
+    if (selected) {
+      strip.current?.querySelector<HTMLElement>('.vid-viewer')?.focus({preventScroll: true});
+      showPreview();
+    }
+  }, [selected, item.id]);
   const image = (step: number) => {
+    showPreview();
     setIndex(i => Math.max(1, Math.min(n, i + step)));
     setFailed(false);
   };
-  return <div className="vid-stack">
+  return <div className="vid-stack" ref={strip}>
     <div className="vid-viewer" tabIndex={0} role="group" aria-label="我的预览，左右换图，上下换作品"
       onKeyDown={event => {
         if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
@@ -160,7 +178,8 @@ export function ShortFeed({ revision, open, data }: {revision: string; open: (id
     <ErrorNote error={error} retry={reload} />
     {busy && <p role="status">正在载入片单…</p>}
     {item ? <div className="vid-grid">
-      <LocalViewer key={item.id} item={item} prev={prev && (() => setId(prev.id))} next={next && (() => setId(next.id))} />
+      <LocalViewer key={item.id} item={item} selected={item.id === id}
+        prev={prev && (() => setId(prev.id))} next={next && (() => setId(next.id))} />
       <div className="vid-stack">
         <h3>{item.title}</h3>
         <small>{metadata(item)}</small>
