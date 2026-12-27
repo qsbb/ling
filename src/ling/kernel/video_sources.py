@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
-from urllib.parse import parse_qs, urlsplit
 
 from ling.domains.media.library import Source
-from ling.domains.world import bili_watch
+from ling.domains.world import bili_watch, douyin_player
 from ling.domains.world.bili_video import VideoRef, VideoTarget, resolve_lines
 
 
@@ -42,30 +41,13 @@ def douyin_link(value: str) -> Source | None:
     if len(links) > 1:
         return None
     value = links[0] if links else value.strip()
-    if re.search(r"[\x00-\x20\x7f\\]", value):
+    ref = douyin_player.parse_url(value if "://" in value else "https://" + value)
+    if not ref:
         return None
-    try:
-        parsed = urlsplit(value if "://" in value else "https://" + value)
-    except ValueError:
-        return None
-    if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != parsed.hostname:
-        return None
-    if parsed.hostname == "v.douyin.com" and (short := re.fullmatch(r"/([-_A-Za-z0-9]{1,80})/?", parsed.path)):
-        code = short[1]
+    kind, code = ref
+    if kind == "short":
         return Source("douyin", "short:" + code, "抖音分享链接", "",
                       {"kind": "link", "url": f"https://v.douyin.com/{code}/"})
-    if parsed.hostname not in {"www.douyin.com", "douyin.com", "www.iesdouyin.com"}:
-        return None
-    match = re.fullmatch(r"/(?:share/)?(video|note)/([1-9][0-9]{0,23})/?", parsed.path)
-    modal = parse_qs(parsed.query).get("modal_id")
-    if match:
-        kind, code = match[1], match[2]
-    elif parsed.hostname != "www.iesdouyin.com" and modal and len(modal) == 1 and re.fullmatch(
-        r"[1-9][0-9]{0,23}", modal[0]
-    ):
-        kind, code = "video", modal[0]
-    else:
-        return None
     label = "抖音图文" if kind == "note" else "抖音视频"
     return Source("douyin", f"{kind}:{code}", f"{label} · {code}", "",
                   {"kind": "link", "url": f"https://www.douyin.com/{kind}/{code}", "type": kind, "id": code})

@@ -77,6 +77,13 @@
 .vid-line > p { white-space: pre-wrap; }
 .vid-start { width: 80px; }
 .vid-actions .vid-grow { flex: 1 1 160px; min-width: min(120px, 100%); }
+.vid-between .vid-filter { width: auto; max-width: 100%; }
+.vid-share { background: var(--video-wash); border-radius: 16px; padding: 18px; }
+.vid-douyin-player {
+  display: block; border: none; width: min(100%, 33dvh); aspect-ratio: 9/16; background: #101719;
+  margin-inline: auto; border-radius: 12px;
+}
+.vid-douyin-player[data-wide=true] { width: 100%; aspect-ratio: 16/9; max-height: 60dvh; }
 .vid-actions .vid-filter { max-width: 130px; }
 .vid-error { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; font-size: 13px; padding: 12px; border-radius: 10px; color: var(--call); background: var(--call-bg); }
 .vid-dialog {

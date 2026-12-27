@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { failure, videoApi, type Discovery, type Materials, type Mutation, type Overview } from './api';
 import { Dialog, ErrorNote, ItemButton, Original, Progress, dateLabel, evidenceLabel, filters, metadata, stamp, states, usePages } from './shared';
 import { LocalViewer } from './Discover';
+import { DouyinPlayer } from './DouyinPlayer';
 import { navigate } from '../../route';
 import { ReviewDialog } from './Review';
 
@@ -140,7 +141,7 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
           onClick={() => add(d.url!)}>另选分集或起点</button>}
         <Original url={d.url} />
       </div>
-      {d.kind === 'link' && <p>抖音原站链接仅供你打开。片库没有保存视频内容。</p>}
+      {d.kind === 'link' && <DouyinPlayer item={item} />}
       {d.intro && <p>{d.intro}</p>}
       {data.capabilities.search && d.bvid && <div className="vid-actions">
         <button className="button button--small" onClick={() => search({ source: 'related', bvid: d.bvid, page: 1 })}>找相关作品</button>

@@ -23,8 +23,9 @@ function Access({ data, close }: {data: Overview; close: () => void}) {
         {!c.read && <p>服务端已停用 B 站视频读取。恢复前仍可管理已有作品。</p>}
         <a href="/extensions?tab=capabilities">查看工具活动与搜索权限 →</a>
       </> : <>
-        <h3>抖音 · 原站链接</h3>
-        <p>保存分享链接不会抓取抖音内容。推荐流、搜索和互动在原站进行。</p>
+        <h3>抖音 · 官方预览</h3>
+        <p>保存分享链接不会访问抖音。点击预览后才向抖音核对视频编号、加载官方播放器，可能产生站内记录。
+          只有你能看预览，她不会接收播放内容。图文、推荐流、搜索和互动在原站进行。</p>
         <h3>自有短片与图集</h3>
         <p>{c.local_clips ? '可提取视频画面。' : '未找到视频解码工具，可先添加静态图片。'}
           {c.can_analyze_uploads ? '允许媒体分析。' : '媒体分析还需要授权。'}只保存采样画面或缩略图。</p>
@@ -92,7 +93,7 @@ function Now(props: Controls & {compact?: boolean}) {
           <h2>{data.platform === 'bilibili' ? '今天想给她看点什么？' : '从一段短片开始'}</h2>
           <p>{data.platform === 'bilibili' ?
             (canRead ? '递一条链接，或挑好分集和起点。她会按自己的兴趣决定看什么。' : 'B 站视频读取已关闭，已有片库仍可查看。') :
-            '抖音链接留在原站打开。可以递给她自己有权提供的短片或图集。'}</p>
+            '存一条抖音分享供自己预览，或递给她有权提供的短片和图集。'}</p>
         </div>}
         {s?.reason && <p role="status">{s.reason}</p>}
         {s?.not_before && <p>最早在 {dateLabel(s.not_before)} 重新考虑。</p>}
@@ -138,7 +139,7 @@ function Now(props: Controls & {compact?: boolean}) {
           <p>发现　{capabilities.search ? '搜索作品、浏览热门' : '公开搜索暂未开启'}</p>
           <p>片库　找回发过的建议、收藏和进度</p>
         </> : <>
-          <p>原站链接　保存和打开抖音分享</p>
+          <p>抖音分享　你可以预览公开作品</p>
           <p>本地片单　逐张看图，按采样点看短片</p>
         </>}
       </section>}
@@ -213,7 +214,7 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
   const add = () => edit('');
   const title = bili ? '推荐给她' : '添加到片库';
   const badge = bili ? (data?.capabilities.search ? '公开搜索' : '搜索已关') +
-    (data?.capabilities.read ? ' · 公开读取' : ' · 读取已关') : '原站链接 · 自有素材';
+    (data?.capabilities.read ? ' · 公开读取' : ' · 读取已关') : '官方预览 · 自有素材';
   const version = data ? revision + '/' + revisionKey([...data.pending, ...data.recent, ...(data.session?.items ?? [])]) : '';
   const browse = (page: number) => invite(undefined, false, undefined, page);
   const controls = { data: data!, busy, command, invite, open, add, browse };
@@ -242,7 +243,7 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
           <PageTabPanel tab="now" current={tab}><Now {...controls} /></PageTabPanel>
           <PageTabPanel tab="discover" current={tab} keepMounted={bili}>
             {bili ? <SearchVideos enabled={data.capabilities.search} read={data.capabilities.read} add={edit} related={search} /> :
-              <ShortFeed revision={version} open={open} data={data} />}
+              <ShortFeed revision={version} open={open} data={data} active={!item} />}
           </PageTabPanel>
           <PageTabPanel tab="library" current={tab}>
             <Library data={data} open={open} revision={version} />

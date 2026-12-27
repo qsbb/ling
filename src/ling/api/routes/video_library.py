@@ -14,13 +14,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ling.api.deps import ConfigDep, DbSession, SettingsDep
 from ling.api.errors import LingError, forbidden, invalid, not_found
-from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteUpload
+from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction, OwnerWriteUpload
 from ling.capabilities.web_search import search_sources
 from ling.contracts.v1 import ErrorCode
 from ling.domains.awareness.service import AwarenessService
 from ling.domains.media import library, local_clips
 from ling.domains.media.video import MAX_FRAMES, MAX_VIDEO_BYTES, VideoReadError, ffmpeg_available
-from ling.domains.world import bili_watch
+from ling.domains.world import bili_watch, douyin_player
 from ling.domains.world.bili_video import (
     BiliRateLimitedError,
     BiliVideoClient,
@@ -36,7 +36,7 @@ from ling.kernel.video_sources import resolve
 
 router = APIRouter(prefix="/media/videos", tags=["media"])
 Platform = Literal["bilibili", "douyin"]
-Filter = Literal["all", "pending", "continue", "saved", "favorite", "history", "hidden"]
+Filter = Literal["all", "pending", "continue", "saved", "favorite", "history", "hidden", "links", "local", "feed"]
 
 
 class Input(BaseModel):
@@ -220,6 +220,11 @@ async def list_items(
         query = query.where(VideoItem.last_seen_at.is_not(None))
     elif view == "continue":
         query = query.where(~VideoItem.hidden, library.unfinished())
+    elif view in {"links", "local", "feed"}:
+        if platform != "douyin":
+            raise invalid("预览片单仅用于抖音和自有素材")
+        kinds = {"links": ["link"], "local": ["clip", "album"], "feed": ["link", "clip", "album"]}
+        query = query.where(~VideoItem.hidden, VideoItem.details["kind"].as_string().in_(kinds[view]))
     if term := q.strip():
         query = query.where(sa.or_(
             VideoItem.title.icontains(term, autoescape=True),
@@ -403,6 +408,35 @@ async def discover(
         raise forbidden("B 站搜索权限已变更")
     unique = {hit["url"]: hit for hit in hits}
     return {"items": list(unique.values()), "next": body.page + 1 if more and unique else None}
+
+
+@router.post("/douyin/items/{item_id}/preview")
+async def douyin_preview(
+    item_id: str, auth: OwnerWriteAction, settings: SettingsDep, session: DbSession, response: Response,
+) -> dict:
+    """An explicit request for a browser-only player. No episode, model input or watch receipt."""
+    response.headers["Cache-Control"] = "private, no-store"
+    subject = auth.user.subject_id
+    lookup = sa.select(VideoItem.source_key).where(
+        VideoItem.id == item_id, VideoItem.actor_id == settings.actor_id, VideoItem.subject_id == subject,
+        VideoItem.platform == "douyin", VideoItem.details["kind"].as_string() == "link", ~VideoItem.hidden,
+    )
+    with shelf_errors():
+        generation = await library.generation(session, subject)
+        key = await session.scalar(lookup)
+        if not key:
+            raise not_found("这条抖音分享已不可用")
+        if key.startswith("note:"):
+            raise invalid("图文请直接去抖音查看")
+        await session.commit()
+        try:
+            player = await douyin_player.preview(key)
+        except douyin_player.Unavailable as exc:
+            raise LingError(ErrorCode.provider_unavailable, str(exc), status_code=503) from exc
+        await library.generation(session, subject, expected=generation)
+        if await session.scalar(lookup) != key or not await video_sessions.owner_current(session, subject):
+            raise not_found("这条抖音分享已不可用")
+        return asdict(player)
 
 
 @router.post("/bilibili/materials")

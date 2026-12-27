@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SearchIcon } from '../../components/Icons';
 import { failure, videoApi, type Discovery, type Hit, type Item, type Overview } from './api';
 import { ErrorNote, metadata, Original, Progress, usePages } from './shared';
+import { DouyinPlayer } from './DouyinPlayer';
 
 type ResultPage = { request: Discovery; items: Hit[]; next: number | null };
 
@@ -214,39 +215,57 @@ export function LocalViewer({ item, prev, next, selected }: {
   </div>;
 }
 
-export function ShortFeed({ revision, open, data }: {revision: string; open: (id: string) => void; data: Overview}) {
-  const { data: list, busy, error, more, reload } = usePages('shorts', revision, (before, signal) =>
-    videoApi.list('douyin', 'all', '', before, signal));
+export function ShortFeed({ revision, open, data, active }: {
+  revision: string; open: (id: string) => void; data: Overview; active: boolean;
+}) {
+  const [view, setView] = useState('feed');
+  const { data: list, busy, error, more, reload } = usePages('shorts-' + view, revision, (before, signal) =>
+    videoApi.list('douyin', view, '', before, signal));
   const [id, setId] = useState<string>();
-  const items = list?.items.filter(item => !item.hidden && item.details.samples) ?? [];
+  const items = list?.items.filter(item => !item.hidden && (item.details.samples || item.details.kind === 'link')) ?? [];
   const index = Math.max(0, items.findIndex(item => item.id === id));
   const item = items[index];
   const prev = items[index - 1], next = items[index + 1];
   return <div className="vid-stack">
     <div className="vid-between">
-      <h2>自有短片与图集</h2>
+      <select className="field__input vid-filter" aria-label="预览来源" value={view}
+        onChange={e => { setView(e.target.value); setId(undefined); }}>
+        <option value="feed">全部片单</option><option value="links">抖音分享</option><option value="local">自有短片与图集</option>
+      </select>
       <Original url="https://www.douyin.com/" label="打开抖音 ↗" />
     </div>
-    <p>这里按片库顺序展示本地素材。抖音推荐流需在原站浏览。你的翻页不会改变她的进度。</p>
+    <p>按片库顺序浏览。抖音推荐流在原站查看，你的预览不会改变她的进度。</p>
     <ErrorNote error={error} retry={reload} />
     {busy && <p role="status">正在载入片单…</p>}
     {item ? <div className="vid-grid">
-      <LocalViewer key={item.id} item={item} selected={item.id === id}
-        prev={prev && (() => setId(prev.id))} next={next && (() => setId(next.id))} />
-      <div className="vid-stack">
+      {item.details.kind === 'link' ? <div className="vid-stack vid-share">
         <h3>{item.title}</h3>
-        <small>{metadata(item)}</small>
-        <div className="vid-actions">
+        {item.details.type === 'note' ? <p>图文在抖音原站展示。</p> :
+          active && <DouyinPlayer item={item} next={next} advance={setId} />}
+        <div><Original url={item.details.url} /></div>
+      </div> : <LocalViewer key={item.id} item={item} selected={item.id === id}
+        prev={prev && (() => setId(prev.id))} next={next && (() => setId(next.id))} />}
+      <div className="vid-stack">
+        {item.details.kind !== 'link' && <h3>{item.title}</h3>}
+        <small>第 {index + 1} 条 · {metadata(item)}</small>
+        {items.length > 1 && <div className="vid-actions">
           <button className="button" disabled={!prev} onClick={() => setId(prev?.id)}>上一条</button>
           <button className="button" disabled={!next} onClick={() => setId(next?.id)}>下一条</button>
+        </div>}
+        {item.details.kind !== 'link' && <>
+          <strong>她的记录</strong>
+          {item.last_seen_at ? <Progress item={item} /> : <p>暂时没有确认过的画面。</p>}
+        </>}
+        <div className="vid-actions">
+          <button className="button" onClick={() => open(item.id)}>查看详情</button>
+          {data.session?.current && item.id !== data.session.current &&
+            <button className="button" onClick={() => open(data.session!.current!)}>回到她正在看的作品</button>}
         </div>
-        <strong>她的记录</strong>
-        {item.last_seen_at ? <Progress item={item} /> : <p>暂时没有确认过的画面。</p>}
-        <div><button className="button" onClick={() => open(item.id)}>查看详情</button></div>
       </div>
     </div> : !busy && !error && <div className="vid-empty">
-      <h3>这里还没有可预览的短片</h3>
-      <p>{data.capabilities.local_clips ? '添加有权提供的短片或图集。' : '可先添加图集。'}抖音链接保存在片库里。</p>
+      <h3>这里还没有可预览的作品</h3>
+      <p>{view !== 'local' && '可以添加抖音分享链接。'}{view !== 'links' &&
+        (data.capabilities.local_clips ? '也可以添加有权提供的短片或图集。' : '可以先添加图集。')}</p>
     </div>}
     {list?.next && <div><button className="button" disabled={busy} onClick={more}>载入更多</button></div>}
   </div>;

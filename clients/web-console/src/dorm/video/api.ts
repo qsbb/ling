@@ -9,6 +9,7 @@ export type Evidence = {
 };
 export type Description = {
   kind: 'bilibili' | 'link' | 'clip' | 'album'; url?: string; page?: number; parts?: number;
+  type?: 'note' | 'video'; id?: string;
   part_title?: string; bvid?: string; cid?: number; duration_sec?: number;
   tags?: string[]; category?: string; intro?: string; samples?: number; saved_starts?: number[]; popular_page?: number;
 };
@@ -42,6 +43,7 @@ export type Preview = {
   author?: string; details?: Description;
 };
 export type Hit = { url: string; title: string; author: string; snippet: string; published_at: string };
+export type Player = { video_id: string; title: string; width: number | null; height: number | null };
 export type Discovery = { source: 'search' | 'popular' | 'related'; query?: string; bvid?: string; page: number };
 export type Materials = {
   title: string; comments: string[]; danmaku: string; subtitles: {start_sec: number; text: string}[]; intro: string;
@@ -66,6 +68,8 @@ function post<T>(path: string, body: unknown, signal?: AbortSignal) {
   return request<T>(path, { ...jsonInit('POST', body), signal });
 }
 export const videoApi = {
+  player: (id: string, signal: AbortSignal) =>
+    request<Player>(itemPath('douyin', id) + '/preview', { method: 'POST', cache: 'no-store', signal }),
   overview: (platform: Platform, signal?: AbortSignal) => read<Overview>(home(platform), signal),
   list(platform: Platform, view: string, q: string, before?: string | null, signal?: AbortSignal) {
     const query = new URLSearchParams({ view, q });

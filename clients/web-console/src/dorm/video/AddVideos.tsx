@@ -163,7 +163,7 @@ export function AddVideos({ data, initial, close, changed, open, invite, busy, s
             placeholder={bili ? '粘贴视频链接，可以带分 P 和起点' : '粘贴视频、图文或分享链接'}
             onChange={e => { reset(); setSource(e.target.value); }} />
         </label>
-        {!bili && <p>只保存原站链接。打开原站使用你的浏览器，不会成为她的观看记录。</p>}
+        {!bili && <p>只保存链接。公开的视频可由你手动加载官方预览，图文请去原站。两种操作都不会计入她的进度。</p>}
         {bili && !data.capabilities.read && <p>服务端未开启 B 站视频读取，暂时不能解析作品。</p>}
         {lines.length > 8 && <p role="alert">请分批提交，每批不超过八条。</p>}
         {!entries.length && <button className="button button--primary" onClick={preview}

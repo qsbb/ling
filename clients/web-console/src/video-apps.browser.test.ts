@@ -283,7 +283,7 @@ for (const width of [1440, 390, 320]) {
       await dialog.getByText('抖音链接', {exact:true}).click();
       await dialog.locator('textarea').fill(link);
       await dialog.getByText('核对作品').click();
-      await dialog.getByText('保存链接').click();
+      await dialog.getByRole('button', { name: '保存链接' }).click();
       await dialog.getByText(/已保存到本地片库/).waitFor();
       expect(await dialog.getByText('请她现在看').count()).toBe(0);
       await dialog.getByText('关闭').click();
@@ -608,3 +608,84 @@ it('发现按核对上限多选，全重复的下一页停止，关闭读取权�
     expect(errors).toEqual([]);
   } finally { await page.close(); }
 }, 25_000);
+
+for (const width of [1440, 390, 320]) {
+  it(`抖音官方播放器逐次加载，切换、失败和关闭都不写观看记录 · ${width}`, async () => {
+    const page = await browser.newPage({viewport:{width,height:850}, reducedMotion:'reduce'});
+    try {
+      const errors = await fixture(page);
+      page.setDefaultTimeout(4900);
+      await page.addInitScript(mode => localStorage.setItem('ling.theme', mode), width === 390 ? 'dark' : 'light');
+      const items: Item[] = ['video', 'video', 'note'].map((type, i) => ({
+        ...work(String(i + 1)), platform:'douyin', saved:true, title: '抖音分享 ' + (i + 1), author: '',
+        suggestions: [], details: { kind:'link', id:'731234567890123456' + i, type: type as 'video'|'note',
+          url:'https://www.douyin.com/' + type + '/731234567890123456' + i },
+      }));
+      const frames: string[] = [];
+      const posts: string[] = [];
+      const filters: string[] = [];
+      await page.route('https://open.douyin.com/**', route => {
+        expect(route.request().headers().referer).toBeUndefined();
+        frames.push(route.request().url());
+        return route.fulfill({contentType: 'text/html; charset=utf-8', body:
+          '<body style="background:#1f2433;color:#d8dded;display:grid;place-items:center;font:14px system-ui">播放器测试页</body>'});
+      });
+      let fail = false;
+      await page.route('**/v1/media/videos/douyin/**', route => {
+        const req = route.request();
+        const link = new URL(req.url()), path = link.pathname;
+        if (req.method() === 'POST') posts.push(path);
+        if (path.endsWith('/items')) {
+          filters.push(link.searchParams.get('view')!);
+          return route.fulfill({json:{items:filters.at(-1)==='local'?[]:items, next:null}});
+        }
+        const row = items.find(i => path.includes('/items/' + i.id))!;
+        if (path.endsWith('/preview')) return fail ?
+          route.fulfill({status:503,json:{error:{message:'无法核对视频编号',code:'provider_unavailable'}}}) :
+          route.fulfill({json:{video_id: row.details.id,title:'试片 ' + row.id,width:720,height:1280}});
+        return route.fulfill({json:{item:row,history:[],next:null}});
+      });
+      await page.goto(origin + '/dashboard?view=apps&app=douyin&tab=discover');
+      const app = page.locator('.video-app');
+      const launch = app.getByRole('button', {name:'加载官方预览'});
+      await launch.waitFor();
+      await app.getByLabel('预览来源').selectOption('local');
+      await app.getByText('这里还没有可预览的作品').waitFor();
+      await app.getByLabel('预览来源').selectOption('links');
+      await launch.waitFor();
+      expect(filters).toEqual(['feed','local','links']);
+      expect([...posts,...frames]).toEqual([]);
+      await picture(page, 'video-links-' + width);
+      await launch.click();
+      const modal = app.getByRole('dialog');
+      await modal.getByText('试片 1').waitFor();
+      await modal.frameLocator('iframe').getByText('播放器测试页').waitFor();
+      expect(await modal.locator('iframe').getAttribute('sandbox')).not.toContain('allow-top-navigation');
+      await layout(page);
+      await picture(page, 'video-player-' + width);
+      await modal.getByText('预览下一条').click();
+      await modal.getByText('试片 2').waitFor();
+      await modal.frameLocator('iframe').getByText('播放器测试页').waitFor();
+      expect(await app.locator('iframe').count()).toBe(1);
+      expect(frames).toEqual(items.slice(0, 2).map(i =>
+        'https://open.douyin.com/player/video?vid=' + i.details.id + '&autoplay=0'));
+      await modal.getByText('关闭').click();
+      expect(await app.locator('iframe').count()).toBe(0);
+      await app.getByRole('button',{name:'下一条'}).click();
+      await app.getByText('图文在抖音原站展示。').waitFor();
+      expect(await launch.count()).toBe(0);
+      await app.getByText('上一条').click();
+      await app.getByText('查看详情').click();
+      await app.getByText('作品详情').waitFor();
+      expect(await app.getByRole('button',{ name: /请她现在看|邀她/ }).count()).toBe(0);
+      fail = true;
+      await launch.click();
+      await modal.getByText('无法核对视频编号').waitFor();
+      expect(await app.locator('iframe').count()).toBe(0);
+      expect(frames).toHaveLength(2);
+      await modal.getByText('关闭').click();
+      expect(posts).toEqual(['1','2','2'].map(i => '/v1/media/videos/douyin/items/' + i + '/preview'));
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  }, 25_000);
+}

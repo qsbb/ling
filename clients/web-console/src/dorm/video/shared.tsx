@@ -36,7 +36,7 @@ export function evidenceLabel(p: Evidence) {
 
 export function metadata(item: Item) {
   const d = item.details;
-  if (d.kind === 'link') return '抖音原站链接';
+  if (d.kind === 'link') return d.type === 'note' ? '抖音图文 · 去原站查看' : '抖音分享 · 仅供你预览';
   if (d.kind === 'album') return '自有图集 · ' + d.samples + ' 张';
   if (d.kind === 'clip') return '自有短片 · ' + d.samples + ' 个采样点';
   return [item.author, d.parts && d.parts > 1 ? 'P' + d.page + ' ' + (d.part_title ?? '') : '',
