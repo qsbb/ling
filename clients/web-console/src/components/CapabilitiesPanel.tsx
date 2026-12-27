@@ -3,7 +3,8 @@ import { api } from '../api';
 import { computerTaskPath, purposes } from '../computerUse';
 import { navigate } from '../route';
 import type { LegacyLimit, ToolActivity, ToolEvent, ToolScope, ToolStep } from '../toolActivity';
-import { ChevronIcon, RefreshIcon } from './Icons';
+import { EditorPane, SectionEditor } from './EditorControls';
+import { ChevronIcon, LiveIcon, LogsIcon, RefreshIcon, SlidersIcon } from './Icons';
 import { PersonaFeed } from './persona/PersonaFeed';
 import { ToolStatus } from './ToolStatus';
 import '../tool-activity.css';
@@ -112,7 +113,13 @@ function Recent({ item, busy, change, decide }: {
   );
 }
 
-export function CapabilitiesPanel() {
+type ToolSection = 'activity' | 'agents' | 'feed';
+
+export function CapabilitiesPanel({ agentDirty, onDirtyChange }: {
+  agentDirty: boolean;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const [section, setSection] = useState<ToolSection>('activity');
   const [data, setData] = useState<ToolActivity>();
   const [limited, setLimited] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -160,40 +167,48 @@ export function CapabilitiesPanel() {
   const decide: Decide = (id, choice, digest) => void load(() => api.mcpDecision(id, choice, digest));
   const total = data ? data.legacy.length + data.limits.length : 0;
   return (
-    <div className="tool-capabilities">
-      <section className="tool-activity" aria-label="工具活动" aria-busy={busy}>
-        <div className="tool-activity__nav">
-          <button type="button" aria-pressed={!limited} onClick={() => setLimited(false)}>最近活动</button>
-          <button type="button" aria-pressed={limited} onClick={() => setLimited(true)}>使用限制{total > 0 && <span> {total}</span>}</button>
-          <button type="button" disabled={busy} aria-label="刷新工具活动" title="刷新工具活动"
-            onClick={() => void load()}><RefreshIcon/></button>
-        </div>
-        {error && <p role="alert">{error}</p>}
-        {note && <p role="status">{note}</p>}
-        {!data && busy && <p role="status">正在读取…</p>}
-        {data && !limited && (data.events.length
-          ? data.events.map(item => <Recent key={item.id} item={item} busy={busy} change={change} decide={decide}/>)
-          : <p>还没有工具活动。Ling 使用工具后会在这里留下记录。</p>)}
-        {data && limited && <>
-          {!total && <p>没有额外限制。</p>}
-          {data.legacy.map(key => <div key={key} className="tool-limit">
-            <div><strong>{limits[key]}</strong><small>{key === 'group_reply_delivery_enabled' ? '全局已停发 · 恢复后仅限有权限的群'
-              : key === 'proactive_delivery_enabled' ? '全局已停发 · 保留勿扰与联系人限制' : '全局已关闭'}</small></div>
-            <button type="button" disabled={busy} onClick={() => void load(
-              () => api.restoreTool(key, data.revision), `已解除「${limits[key]}」的全局限制。`,
-            )}>解除限制</button>
-          </div>)}
-          {data.limits.map(scope => <div className="tool-limit" key={scope.window_id}>
-            <div><strong>{location(scope)} · {scope.window_id.slice(-6)}</strong><small>联网搜索和第三方插件已暂停</small></div>
-            <button type="button" disabled={busy} onClick={() => change(scope)}>恢复联网</button>
-          </div>)}
-        </>}
-      </section>
-      <div className="tool-capabilities__extras">
-        <AgentSettings />
+    <SectionEditor label="工具活动分区" current={section} onSelect={setSection} sections={[
+      { key: 'activity', label: '工具记录', detail: '运行状态与使用限制', icon: <LogsIcon /> },
+      { key: 'agents', label: '持续事项', detail: '助手、额度与探测', icon: <SlidersIcon />, pending: agentDirty },
+      { key: 'feed', label: '视频筛选', detail: '按当前人设选视频', icon: <LiveIcon /> },
+    ]}>
+      <EditorPane active={section === 'activity'}>
         <ToolStatus canGrant revision={data?.revision ?? 0} />
+        <section className="tool-activity" aria-label="工具活动" aria-busy={busy}>
+          <div className="tool-activity__nav">
+            <button type="button" aria-pressed={!limited} onClick={() => setLimited(false)}>最近活动</button>
+            <button type="button" aria-pressed={limited} onClick={() => setLimited(true)}>使用限制{total > 0 && <span> {total}</span>}</button>
+            <button type="button" disabled={busy} aria-label="刷新工具活动" title="刷新工具活动"
+              onClick={() => void load()}><RefreshIcon/></button>
+          </div>
+          {error && <p role="alert">{error}</p>}
+          {note && <p role="status">{note}</p>}
+          {!data && busy && <p role="status">正在读取…</p>}
+          {data && !limited && (data.events.length
+            ? data.events.map(item => <Recent key={item.id} item={item} busy={busy} change={change} decide={decide}/>)
+            : <p>还没有工具活动。Ling 使用工具后会在这里留下记录。</p>)}
+          {data && limited && <>
+            {!total && <p>没有额外限制。</p>}
+            {data.legacy.map(key => <div key={key} className="tool-limit">
+              <div><strong>{limits[key]}</strong><small>{key === 'group_reply_delivery_enabled' ? '全局已停发 · 恢复后仅限有权限的群'
+                : key === 'proactive_delivery_enabled' ? '全局已停发 · 保留勿扰与联系人限制' : '全局已关闭'}</small></div>
+              <button type="button" disabled={busy} onClick={() => void load(
+                () => api.restoreTool(key, data.revision), `已解除「${limits[key]}」的全局限制。`,
+              )}>解除限制</button>
+            </div>)}
+            {data.limits.map(scope => <div className="tool-limit" key={scope.window_id}>
+              <div><strong>{location(scope)} · {scope.window_id.slice(-6)}</strong><small>联网搜索和第三方插件已暂停</small></div>
+              <button type="button" disabled={busy} onClick={() => change(scope)}>恢复联网</button>
+            </div>)}
+          </>}
+        </section>
+      </EditorPane>
+      <EditorPane active={section === 'agents'}>
+        <AgentSettings onDirtyChange={onDirtyChange} />
+      </EditorPane>
+      <EditorPane active={section === 'feed'}>
         <PersonaFeed />
-      </div>
-    </div>
+      </EditorPane>
+    </SectionEditor>
   );
 }

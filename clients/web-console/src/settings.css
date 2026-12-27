@@ -74,7 +74,7 @@
 .settings-view .estop-bar[data-state="unavailable"] .estop-bar__dot { background: var(--warn); }
 
 /* 同一个发布动作可包含多组设置，标题、表单行和提示使用一致的层级。 */
-.tool-capabilities, .qq-capabilities {
+.qq-capabilities {
   display: grid;
   gap: 18px;
   align-items: start;
@@ -137,13 +137,8 @@
 .dialogue-settings .voice-form, .dialogue-settings .memory-form { max-width: none; }
 
 /* 主要设置和辅助检查分栏，窄窗口下按操作顺序排列。 */
-.tool-capabilities, .qq-capabilities { grid-template-columns: minmax(0, 1.68fr) minmax(300px, 1fr); }
-.tool-capabilities > .page {
-  padding: 0;
-  overflow: visible;
-  gap: 14px;
-}
-.tool-capabilities__extras, .qq-capabilities__activity {
+.qq-capabilities { grid-template-columns: minmax(0, 1.68fr) minmax(300px, 1fr); }
+.qq-capabilities__activity {
   display: grid;
   gap: 12px;
   min-width: 0;
@@ -243,7 +238,7 @@
 .qq-receipts__empty { padding-block: 14px; text-align: center; }
 .qq-capabilities__notice { background: var(--paper-sunken); padding: 10px; border-radius: 8px; }
 @media (max-width: 1020px) {
-  .tool-capabilities, .qq-capabilities { grid-template-columns: minmax(0, 1fr); }
+  .qq-capabilities { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 760px) {
   .page.settings-view { padding: 12px 14px 48px; gap: 14px; }
@@ -255,8 +250,7 @@
   .tool-disclosure, .qq-capabilities__grants, .qq-receipts, .qq-capabilities__activity > details {
     padding-inline: 14px;
   }
-  .tool-capabilities, .qq-capabilities { gap: 12px; }
-  .tool-capabilities { padding-bottom: 24px; }
+  .qq-capabilities { gap: 12px; }
   .qq-capabilities :is(button, select, input:not([type=checkbox])) { min-height: 44px; }
 }
 

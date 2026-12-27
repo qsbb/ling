@@ -1239,6 +1239,44 @@ for (const width of [375, 1440]) {
   }, TIMEOUT);
 }
 
+
+it('助手设置读取失败可以重试，跨分区保留草稿，放弃时不发送更改', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/extensions?tab=capabilities', { width: 320, height: 680 }, 'extensions-page');
+  page.setDefaultTimeout(5000);
+  let offline = true;
+  const calls: string[] = [];
+  await page.route('**/v1/agent-runners**', route => {
+    calls.push(route.request().method());
+    if (offline) return route.fulfill(json({ error: { code: 'offline', message: '读取失败' } }, 503));
+    return route.fulfill(json({ revision: 3, options: { enabled: true, internal: false, runners: [], budget: 32 }, bindings: {} }));
+  });
+  const agents = page.getByRole('button', { name: /^持续事项，/ });
+  await agents.click();
+  const retry = page.locator('.section-editor').getByRole('button', { name: '重试' });
+  await retry.waitFor();
+  offline = false;
+  await retry.click();
+  const budget = page.getByRole('spinbutton', { name: '每份新事项的调用额度' });
+  await budget.fill('513');
+  const reads = calls.length;
+  expect(await page.getByRole('button', { name: '保存设置' }).isDisabled()).toBe(true);
+  await budget.fill('120');
+  await page.getByRole('button', { name: /^视频筛选，/ }).click();
+  await page.getByRole('heading', { name: '按当前人设选视频' }).waitFor();
+  expect(await agents.getAttribute('data-pending')).toBe('true');
+  await page.getByTestId('ext-tab-qq').click();
+  await page.getByRole('tab', { name: '工具活动，有未保存修改' }).click();
+  await agents.click();
+  expect(await budget.inputValue()).toBe('120');
+  await page.getByRole('button', { name: '放弃修改' }).click();
+  expect(await budget.inputValue()).toBe('32');
+  await expect.poll(() => agents.getAttribute('data-pending')).toBe('false');
+  expect(calls).toHaveLength(reads);
+  expect(new Set(calls)).toEqual(new Set(['GET']));
+  await assertNoHorizontalOverflow(page, '工具设置 320', ['page']);
+}, TIMEOUT);
+
 it('通用能力页区分未绑定和可探测的助手，保存时带原设置版本', async ctx => {
   if (skip(ctx)) return;
   const page = await openRoute('/extensions?tab=capabilities', { width: 1024, height: 800 }, 'extensions-page');
@@ -1255,12 +1293,12 @@ it('通用能力页区分未绑定和可探测的助手，保存时带原设置�
     return route.fulfill(json({ revision: 3, options: { enabled: true, internal: false, runners: [], budget: 32 },
       bindings: { pi: { provider: 'demo', model: 'fixture', protocol: 'RPC', network: 'none', image: 'example' } } }));
   });
-  await page.getByText('持续事项与助手', { exact: true }).click();
+  await page.getByRole('button', { name: /^持续事项，/ }).click();
   expect(await page.getByLabel(/Codex · 未绑定/).isDisabled()).toBe(true);
   await page.getByRole('button', { name: '探测连接' }).click();
   await page.getByText(/握手成功/).waitFor();
-  await page.getByLabel('允许内部助手').check();
-  await page.getByText('允许申请调用外部工具').click();
+  await page.getByRole('radiogroup', { name: '内部助手' }).getByRole('radio', { name: '允许', exact: true }).check();
+  await page.getByRole('heading', { name: '允许申请调用外部工具' }).waitFor();
   expect(await page.locator('.work-settings').getByLabel('MCP 工具').isChecked()).toBe(false);
   await page.locator('.work-settings').getByLabel('HTTP 插件').check();
   await page.locator('.work-settings').getByLabel('记事本写入').check();
@@ -1620,7 +1658,7 @@ it('电脑事项使用独立设置，能力页只显示任务类型与结果', a
   await page.locator('.tool-event').getByText(/持续事项/).first().waitFor();
   await page.locator('.tool-event').getByText(/原本已满足/).first().waitFor();
   await page.locator('.tool-event').getByRole('button', { name: '查看电脑任务' }).waitFor();
-  await page.getByText('持续事项与助手', { exact: true }).click();
+  await page.getByRole('button', { name: /^持续事项，/ }).click();
   const settings = page.locator('.work-settings');
   expect(await settings.getByLabel('记事本写入').isChecked()).toBe(true);
   expect(await settings.getByLabel('固定编辑区写入').isChecked()).toBe(false);
@@ -2190,19 +2228,19 @@ it('按实际工作进程显示探测状态，等待期间保留编辑中的设�
       if (stage === 1) stage = 2;
       return route.fulfill(json({ revision: stage === 3 ? 4 : 3, options, bindings, binding_issues: { codex: 'invalid', pi: 'unbound' }, probes }));
     });
-    await page.getByText('持续事项与助手', { exact: true }).click();
+    await page.getByRole('button', { name: /^持续事项，/ }).click();
     const form = page.locator('.work-settings');
     expect(await form.getByLabel(/Codex · 配置无效/).isDisabled()).toBe(true);
     expect(await form.getByLabel(/Pi Coding Agent · 未绑定/).isDisabled()).toBe(true);
     const button = form.getByRole('button', { name: '探测连接' });
-    await form.getByLabel('允许内部助手').check();
+    await form.getByRole('radiogroup', { name: '内部助手' }).getByRole('radio', { name: '允许', exact: true }).check();
     await button.click();
     await form.getByText(/等待工作进程/).waitFor();
     expect(await button.isDisabled()).toBe(true);
     await form.getByText(/仅版本/).waitFor();
     expect(await form.textContent()).toContain('0.3.0-rc.2');
     expect(await form.textContent()).not.toContain('握手成功');
-    expect(await form.getByLabel('允许内部助手').isChecked()).toBe(true);
+    expect(await form.getByRole('radiogroup', { name: '内部助手' }).getByRole('radio', { name: '允许', exact: true }).isChecked()).toBe(true);
     expect(submissions).toEqual([{ via: 'worker', expected: 3 }]);
     await form.getByText('运行限制', { exact: true }).click();
     expect(await form.textContent()).toContain('/work/result.txt');
@@ -2226,7 +2264,7 @@ it('工作进程切换配置、缺运行时和缺凭据时不宣称可以执行'
     probes: { dsh: { ...failed, reason: 'binding_changed' }, codex: { ...failed, reason: badWorkspace ? 'workspace_unavailable' : 'engine_missing' },
       pi: { ...failed, reason: 'credentials_unavailable' } },
   })));
-  await page.getByText('持续事项与助手', { exact: true }).click();
+  await page.getByRole('button', { name: /^持续事项，/ }).click();
   const form = page.locator('.work-settings');
   await form.getByText(/工作进程与服务端的绑定不一致/).waitFor();
   expect(await form.textContent()).toContain('找不到容器运行时');
@@ -2621,7 +2659,7 @@ it('工作进程未确认当前配置时暂停新委派，重新通过后再开�
         ? { ...settings, revision: 2, probes: {}, binding_issues: { codex: 'probe_required' } }
         : { ...settings, probes: { codex: failed } }));
     });
-    await page.getByText('持续事项与助手', { exact: true }).click();
+    await page.getByRole('button', { name: /^持续事项，/ }).click();
     const form = page.locator('.work-settings');
     await form.getByText(/探测未通过/).waitFor();
     expect(await form.textContent()).toContain('新委派已暂停');

@@ -441,7 +441,7 @@ describe('对话工具设置', () => {
     await page.getByTestId('nav-system').click();
     await page.getByTestId('nav-tools').click();
     await page.getByRole('button', { name: '使用限制 1' }).waitFor();
-    expect(await page.getByText('按当前人设选视频').isVisible()).toBe(true);
+    expect(await page.getByRole('button', { name: /^视频筛选，/ }).isVisible()).toBe(true);
     expect(requests).toBe(0);
     await page.getByText('工具状态与自定义插件', { exact: true }).click();
     await page.getByText('/plugin catalog 输入', { exact: true }).waitFor();
@@ -450,7 +450,7 @@ describe('对话工具设置', () => {
     expect(await page.getByText('快速对话：已带工具收到响应（不等于已执行）', { exact: true }).isVisible()).toBe(true);
     expect(await page.getByText('深入对话：有协议编码，尚无工具请求证据', { exact: true }).isVisible()).toBe(true);
     expect(await page.getByText('旧插件：已停用', { exact: true }).isVisible()).toBe(true);
-    await page.getByRole('button', { name: /使用限制/ }).click();
+    await page.getByRole('button', { name: '使用限制 1', exact: true }).click();
     await page.getByText('解除限制', { exact: true }).click();
     await page.getByText('没有额外限制。').waitFor();
     await page.getByText(/网页浏览、B 站/).waitFor();

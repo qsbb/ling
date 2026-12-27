@@ -39,6 +39,8 @@ export function ExtensionsPage({ onBack, siteUrl = '' }: ExtensionsPageProps): R
   const href = useLocationHref();
   const tab = extensionsTabFromHref(href);
   const tools = isToolsTab(tab);
+  const [agentDirty, setAgentDirty] = React.useState(false);
+  React.useEffect(() => { if (!tools) setAgentDirty(false); }, [tools]);
   const access = tab === 'access';
   const openTab = (next: ExtensionsTab) => navigate(extensionsTabHref(next));
   if (tab === 'connectors') return <section className="page settings-view extensions-page" data-testid="extensions-page">
@@ -48,7 +50,8 @@ export function ExtensionsPage({ onBack, siteUrl = '' }: ExtensionsPageProps): R
   return (
     <section className="page settings-view extensions-page" data-testid="extensions-page">
       <SectionHeader backLabel="返回系统" title={access ? '访问权限' : tools ? '工具与插件' : '渠道与设备'} onBack={onBack}>
-        {!access && <PageTabs label="扩展分区" tabs={EXT_TABS.filter(({ key }) => isToolsTab(key) === tools)}
+        {!access && <PageTabs label="扩展分区" tabs={EXT_TABS.filter(({ key }) => isToolsTab(key) === tools)
+          .map(item => ({ ...item, pending: item.key === 'capabilities' && agentDirty }))}
           current={tab} onSelect={openTab} />}
       </SectionHeader>
       {tools && <EmergencyStopBar compact />}
@@ -62,8 +65,8 @@ export function ExtensionsPage({ onBack, siteUrl = '' }: ExtensionsPageProps): R
         <PageTabPanel tab="devices" current={tab}>
           <DesktopPage siteUrl={siteUrl} pairingOnly />
         </PageTabPanel>
-        <PageTabPanel tab="capabilities" current={tab}>
-          <CapabilitiesPanel />
+        <PageTabPanel tab="capabilities" current={tab} keepMounted={tools && agentDirty}>
+          <CapabilitiesPanel agentDirty={agentDirty} onDirtyChange={setAgentDirty} />
         </PageTabPanel>
         <PageTabPanel tab="qq" current={tab}>
           <QQCapabilityPanel />
