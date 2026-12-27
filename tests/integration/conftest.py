@@ -1,9 +1,6 @@
-"""W0 Web 测试夹具：真实 PostgreSQL 数据库 + 真实 HTTP 客户端。
+"""W0 Web 用例通过 HTTP 客户端访问应用，共用本机的 PostgreSQL 测试库。
 
-设计要点：
-- 每个测试模块用独立 schema（``test_<uuid>``），避免相互污染；结束时删除。
-- 测试库必须是 PostgreSQL（``LING_TEST_DATABASE_URL``），否则跳过——
-  W0 的验收要求真实数据库，不用 sqlite 冒充。
+每个用例在独立的 ``t_<uuid>`` schema 中运行，退出时清理。
 """
 
 from __future__ import annotations
@@ -20,10 +17,12 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
 from ling.app import create_app
 from ling.config import Settings, require_database_url
-from ling.infra.db import dispose_engine, init_engine
+from ling.infra.db import Base, dispose_engine, init_engine
+from ling.infra.orm_registry import import_all_models
 
 TEST_DB_URL = os.environ.get(
     "LING_TEST_DATABASE_URL", "postgresql+asyncpg://ling@127.0.0.1:55432/ling_test"
@@ -74,11 +73,6 @@ async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
     database_url = _local_test_database_url()
 
     schema = f"t_{uuid.uuid4().hex[:12]}"
-    admin_url = database_url
-    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
-    async with admin_engine.connect() as conn:
-        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-    await admin_engine.dispose()
 
     settings = Settings(
         env="test",
@@ -127,30 +121,40 @@ async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
     )
 
     await dispose_engine()
-    engine = init_engine(settings)
-    await engine.dispose()
-    init_engine(settings)
-    from ling.infra.db import create_all_for_dev
-
-    await create_all_for_dev(engine)
-
-    app = create_app(settings)
-    transport = ASGITransport(app=app)
-    async with (
-        # Simulate same-origin browser requests. Tests for non-browser or
-        # rejected origins explicitly remove or replace this header.
-        AsyncClient(
-            transport=transport, base_url=WEB_ORIGIN, headers={"Origin": WEB_ORIGIN}
-        ) as client,
-        app.router.lifespan_context(app),
-    ):
-        yield TestEnv(client=client, settings=settings, schema=schema, app=app)
-
-    await dispose_engine()
-    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
-    async with admin_engine.connect() as conn:
-        await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-    await admin_engine.dispose()
+    import_all_models()
+    admin = create_async_engine(database_url, poolclass=NullPool)
+    try:
+        # 只在刚创建的空 schema 里省略查表。用独立连接建表，避免应用的
+        # ORM 编译缓存连带保留整套表的类型信息。应用启动时仍会按原流程检查表。
+        async with admin.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await conn.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            await conn.run_sync(Base.metadata.create_all, checkfirst=False)
+        try:
+            init_engine(settings)
+            app = create_app(settings)
+            transport = ASGITransport(app=app)
+            async with (
+                # Simulate same-origin browser requests. Tests for non-browser or
+                # rejected origins explicitly remove or replace this header.
+                AsyncClient(
+                    transport=transport, base_url=WEB_ORIGIN, headers={"Origin": WEB_ORIGIN}
+                ) as client,
+                app.router.lifespan_context(app),
+            ):
+                yield TestEnv(client=client, settings=settings, schema=schema, app=app)
+        finally:
+            await dispose_engine()
+            # SQLAlchemy 2.0 的 ORM 写入缓存属于映射器，关闭引擎后仍会引用
+            # 各用例独有的方言对象。只清理本项目已产生的缓存，不触发新建。
+            for mapper in Base.registry.mappers:
+                cache = vars(mapper).get("_compiled_cache")
+                if cache is not None:
+                    cache.clear()
+            async with admin.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+    finally:
+        await admin.dispose()
 
 
 @pytest_asyncio.fixture
