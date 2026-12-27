@@ -73,10 +73,25 @@ function read<T>(path: string, signal?: AbortSignal) {
 function post<T>(path: string, body: unknown, signal?: AbortSignal) {
   return request<T>(path, { ...jsonInit('POST', body), signal });
 }
+
+// The app drawer shares the screen with unrelated apps. Reject incomplete or
+// mismatched summaries here so only the video pane needs a retry.
+async function overview(platform: Platform, signal?: AbortSignal): Promise<Overview> {
+  const summary = await read<Overview | null>(home(platform), signal);
+  const validItems = (items: Item[]) => Array.isArray(items) && items.every(item =>
+    item?.platform === platform && item.details && item.progress && Array.isArray(item.suggestions));
+  if (summary?.platform !== platform || !summary.capabilities ||
+      !validItems(summary.pending) || !validItems(summary.recent) ||
+      (summary.session && !validItems(summary.session.items))) {
+    throw new ApiError(0, 'invalid_response', '片库数据不完整，请重新载入', true);
+  }
+  return summary;
+}
+
 export const videoApi = {
   player: (id: string, signal: AbortSignal) =>
     request<Player>(itemPath('douyin', id) + '/preview', { method: 'POST', cache: 'no-store', signal }),
-  overview: (platform: Platform, signal?: AbortSignal) => read<Overview>(home(platform), signal),
+  overview,
   history(platform: Platform, filters: {q: string; kind: string; source: string; day: string},
           before: string | null, signal: AbortSignal) {
     const params = new URLSearchParams();

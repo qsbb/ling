@@ -849,3 +849,30 @@ for (const album of [true, false]) {
     } finally { await page.close(); }
   }, 25_000);
 }
+
+for (const [label, invalid] of [
+  ['空响应', {}],
+  ['平台不符', videoHome('douyin')],
+  ['缺少作品信息', { ...videoHome('bilibili'), recent: [{}] }],
+] as const) {
+  it(`视频摘要损坏时保留直播和桌面，局部重试可恢复 · ${label}`, async () => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+    try {
+      const errors = await fixture(page);
+      page.setDefaultTimeout(4200);
+      let broken = true;
+      await page.route('**/v1/media/videos/bilibili', route =>
+        route.fulfill({ json: broken ? invalid : videoHome('bilibili') }));
+      await page.goto(origin + '/dashboard?view=apps');
+      const alert = page.locator('.video-app [role=alert]');
+      await alert.filter({ hasText: '片库数据不完整，请重新载入' }).waitFor();
+      await page.locator('.dorm-drawer [data-app=live]').waitFor();
+      await page.locator('.dorm-drawer [data-app=desktop]').waitFor();
+      broken = false;
+      await alert.getByRole('button', { name: '重新载入' }).click();
+      await page.getByText('还没有观看记录').waitFor();
+      expect(await alert.count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  }, 20000);
+}
