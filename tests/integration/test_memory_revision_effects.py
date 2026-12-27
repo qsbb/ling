@@ -1,12 +1,17 @@
 """What a new conversation actually sees after changing an earlier memory."""
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from sqlalchemy import select
 
+from ling.contracts.v1 import TurnState
+from ling.domains.conversation.service import ConversationService
 from ling.domains.memory import graph
 from ling.domains.memory.core import CoreMemoryService
+from ling.domains.memory.service import MemoryService
 from ling.infra.db import session_scope
-from ling.infra.models import MemoryRow
+from ling.infra.models import MemoryEpisode, MemoryRow
 from ling.kernel.context import ContextCompiler
 from tests.integration.conftest import TestEnv
 from tests.integration.test_independent_onebot import _install, _qq
@@ -50,3 +55,157 @@ async def test_chat_correction_follows_an_existing_private_pin_and_event(logged_
         assert refreshed and refreshed["source_ids"] == [corrected.id]
     prompt = await _context(env, "早安")
     assert "白鹭月报" in prompt and "紫藤校刊" not in prompt
+
+
+async def _compact(env: TestEnv) -> str:
+    window = await _new_session(env.client)
+    async with session_scope() as db:
+        conversation = ConversationService(db)
+        turn = await conversation.create_turn(window, client_turn_id="original", config_revision=0)
+        msg = await conversation.add_message(window, role="user", text="我喜欢蓝莓塔", turn_id=turn.id)
+        await conversation.set_turn_state(turn.id, TurnState.completed)
+        await MemoryService(db).record_episode(
+            subject_id=env.subject_id, window_id=window, summary="关于甜点",
+            source_event_ids=[f"turn:{turn.id}"], source_message_id=msg.message_id, turn_id=turn.id,
+        )
+        # Older turn-based assertions can share a summary with independent statements.
+        for i, value in enumerate(("蓝莓塔", "香橙派", "银耳汤")):
+            source = turn.id if i == 0 else f"other-{i}"
+            db.add(MemoryRow(
+                id=f"dessert-{i}", subject_id=env.subject_id, kind="assertion",
+                text=f"用户喜欢{value}", origin="user_statement", visibility="subject_private",
+                source_window_id=window, turn_id=source, source_event_ids=[f"turn:{source}"],
+                slot="likes", value=value, confidence=0.25, created_at=datetime.now(UTC) - timedelta(days=90),
+            ))
+        await db.flush()
+        assert (await MemoryService(db).compact_low_value())["groups"] == 1
+        summary = await db.scalar(select(MemoryRow).where(MemoryRow.archived_at.is_(None)))
+        assert summary and "蓝莓塔" in summary.text
+        assert await CoreMemoryService(db).set_pin(env.subject_id, summary.id, True)
+        return summary.id
+
+
+@pytest.mark.parametrize("action", ["supersede", "retract", "forget"])
+async def test_changed_member_invalidates_summary_but_keeps_independent_sources(
+    logged_in: TestEnv, action: str,
+) -> None:
+    env = logged_in
+    summary = await _compact(env)
+    assert "蓝莓塔" in await _context(env, "你还记得我喜欢什么？")
+    if action == "forget":
+        async with session_scope() as db:
+            episode_id = await db.scalar(select(MemoryEpisode.id).where(MemoryEpisode.subject_id == env.subject_id))
+        result = await env.client.post(f"/v1/memory/{episode_id}/forget")
+    else:
+        data = {"text": "用户喜欢桂花糕"} if action == "supersede" else {"reason": "撤回偏好"}
+        result = await env.client.post(f"/v1/memory/dessert-0/{action}", json=data)
+    assert result.status_code == 200, result.text
+    prompt = await _context(env, "你还记得我喜欢什么？")
+    assert "蓝莓塔" not in prompt
+    assert "香橙派" in prompt and "银耳汤" in prompt
+    assert ("桂花糕" in prompt) == (action == "supersede")
+    async with session_scope() as db:
+        assert not await CoreMemoryService(db).list_active(env.subject_id)
+        rows = await MemoryService(db).list_memories(env.subject_id, include="active")
+        assert summary not in {item.id for item in rows}
+        assert {"dessert-1", "dessert-2"} <= {item.id for item in rows}
+
+
+async def test_withdrawing_summary_then_one_member_does_not_reactivate_the_others(logged_in: TestEnv) -> None:
+    summary = await _compact(logged_in)
+    for record in (summary, "dessert-0"):
+        result = await logged_in.client.post(f"/v1/memory/{record}/retract", json={"reason": "撤回"})
+        assert result.status_code == 200
+    async with session_scope() as db:
+        assert not await MemoryService(db).list_memories(logged_in.subject_id, include="active")
+
+
+async def test_compaction_keeps_separate_accounts_and_temporary_facts(logged_in: TestEnv) -> None:
+    now = datetime.now(UTC)
+    async with session_scope() as db:
+        for key, fields in [
+            ("甲", {}), ("乙", {}), ("丙", {}), ("丁", {"source_account": "test:b"}),
+            ("戊", {"source_visibility": "window_private"}),
+            ("己", {"valid_until": now + timedelta(days=2)}), ("庚", {"retention_days": 30}),
+        ]:
+            db.add(MemoryRow(
+                id=key, subject_id=logged_in.subject_id, kind="assertion", text=f"喜欢{key}",
+                origin="user_statement", visibility="subject_private", source_window_id="same",
+                source_event_ids=[f"event:{key}"], slot="likes", value=key,
+                confidence=0.25, created_at=now - timedelta(days=90),
+                **({"source_account": "test:a"} | fields),
+            ))
+        await db.flush()
+        assert await MemoryService(db).compact_low_value(now=now) == {"groups": 1, "archived": 3}
+        summary = await db.scalar(select(MemoryRow).where(MemoryRow.value.is_(None)))
+        assert summary and summary.source_account == "test:a"
+        assert set(summary.source_event_ids) == {"event:甲", "event:乙", "event:丙"}
+
+
+async def test_nightly_compaction_does_not_capture_a_source_under_edit(logged_in: TestEnv) -> None:
+    from tests.integration.test_memory_compaction import _seed
+
+    keys = [
+        await _seed(logged_in, slot="likes", value=v, days_old=90, confidence=0.25)
+        for v in ("薄荷", "松子", "绿茶")
+    ]
+    async with session_scope() as editing:
+        assert await MemoryService(editing).retract(keys[0], subject_id=logged_in.subject_id, reason="撤回")
+        async with session_scope() as other:
+            assert await MemoryService(other).compact_low_value() == {"groups": 0, "archived": 0}
+    async with session_scope() as db:
+        remaining = await MemoryService(db).list_memories(logged_in.subject_id, include="active")
+        assert {r.id for r in remaining} == set(keys[1:])
+
+
+async def test_nightly_compaction_preserves_a_manually_pinned_source(logged_in: TestEnv) -> None:
+    from tests.integration.test_memory_compaction import _seed
+
+    keys = [
+        await _seed(logged_in, slot="likes", value=v, days_old=90, confidence=0.25)
+        for v in ("绣球花", "蔷薇", "昙花", "橙花")
+    ]
+    async with session_scope() as db:
+        assert await CoreMemoryService(db).set_pin(logged_in.subject_id, keys[0], True)
+        await MemoryService(db).compact_low_value()
+    assert "绣球花" in await _context(logged_in, "早安")
+    async with session_scope() as db:
+        summary = await db.scalar(select(MemoryRow).where(MemoryRow.value.is_(None)))
+        assert summary and "绣球花" not in summary.text
+        assert all(name in summary.text for name in ("蔷薇", "昙花", "橙花"))
+        source = await db.get_one(MemoryRow, keys[1])
+        assert f"turn:{source.turn_id}" in summary.source_event_ids
+
+
+async def test_forgetting_a_legacy_turn_removes_its_corrected_derivatives(logged_in: TestEnv) -> None:
+    summary_id = await _compact(logged_in)
+    async with session_scope() as db:
+        episode_id = await db.scalar(select(MemoryEpisode.id).where(MemoryEpisode.subject_id == logged_in.subject_id))
+        for key in (summary_id, "dessert-0"):
+            row = await db.get(MemoryRow, key)
+            row.source_event_ids = ["legacy-event"]
+    corrected = await logged_in.client.post("/v1/memory/dessert-0/supersede", json={"text": "用户喜欢桂花糕"})
+    assert corrected.status_code == 200, corrected.text
+    assert "桂花糕" in await _context(logged_in, "还记得我喜欢什么？")
+    result = await logged_in.client.post(f"/v1/memory/{episode_id}/forget")
+    assert result.status_code == 200, result.text
+    async with session_scope() as db:
+        assert await db.get(MemoryRow, corrected.json()["memory_id"]) is None
+        assert await db.get(MemoryRow, summary_id) is None
+    prompt = await _context(logged_in, "还记得我喜欢什么？")
+    assert "桂花糕" not in prompt and "蓝莓塔" not in prompt
+    assert "香橙派" in prompt and "银耳汤" in prompt
+
+
+async def test_compacted_summary_does_not_restart_the_retention_clock(logged_in: TestEnv) -> None:
+    from tests.integration.test_memory_compaction import _seed
+
+    for name in ("雪莲", "玉兰", "绿萝"):
+        await _seed(logged_in, slot="likes", value=name, days_old=90, confidence=0.25)
+    now = datetime.now(UTC)
+    async with session_scope() as db:
+        service = MemoryService(db)
+        assert (await service.compact_low_value(now=now))["groups"] == 1
+        expiry = now + timedelta(days=service.write_retention_days() - 90)
+        assert await service.archive_expired(now=expiry) == 1
+        assert not await service.list_memories(logged_in.subject_id, include="active")

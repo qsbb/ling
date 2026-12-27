@@ -8,6 +8,7 @@ from sqlalchemy import Select, and_, case, cast, delete, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB, array, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.memory.compaction import dissolve_compactions
 from ling.domains.memory.gist_store import withdraw_shares
 from ling.domains.memory.graph import clear_memory_graph
 from ling.domains.memory.purge import PURGEABLE_TOPICS
@@ -139,7 +140,7 @@ async def collect_records(
             MemoryRow.source_message_id == message_id,
             cast(MemoryRow.source_event_ids, JSONB).has_any(array(refs)),
         ),
-    )))
+    ).with_for_update()))
     episode_ids = list(await session.scalars(select(MemoryEpisode.id).where(
         MemoryEpisode.subject_id == subject_id,
         or_(MemoryEpisode.turn_id == turn_id, MemoryEpisode.source_message_id == message_id),
@@ -176,6 +177,10 @@ async def erase_records(
         payload={"purged": True}, last_error="memory_source_forgotten",
     ))
 
+    # A legacy summary may have inherited event references without the
+    # original turn id. Its archived inputs still carry an explicit link.
+    summaries = await dissolve_compactions(session, subject_id=subject_id, changed=assertion_ids)
+    assertion_ids.extend(set(summaries).difference(assertion_ids))
     await _delete_memory_derivatives(session, assertion_ids, episode_ids)
     await session.execute(delete(MemoryRow).where(MemoryRow.id.in_(assertion_ids)))
     await session.execute(delete(MemoryEpisode).where(MemoryEpisode.id.in_(episode_ids)))
