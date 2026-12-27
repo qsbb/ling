@@ -13,6 +13,7 @@ from connectors.sdk.qq_contract import (
     CALL_WORK,
     DECLINE,
     HANG,
+    OPEN_MINIAPP,
     SEARCH,
     Candidate,
     Proof,
@@ -168,7 +169,30 @@ async def drive(task, surface, permit):
 
 def validate_extension(action, screens):
     """Reject profiles that could give a read-only search an outward button or share call controls."""
-    if action in SEARCH:
+    if action == OPEN_MINIAPP:
+        # The only outward control lives on a uniquely identified native entry.
+        # A search result click or an embedded webview can never be a receipt.
+        allowed = {
+            "home": {"open_lookup"},
+            "search": {"enter_target"},
+            "query_ready": {"search_exact"},
+            "ready": {"commit"},
+            "evidence": set(),
+        }
+        if not {"ready", "evidence"} <= {s.page for s in screens}:
+            raise ValueError("打开小程序必须分别核实入口和打开后的页面")
+        for s in screens:
+            if (
+                s.page not in allowed
+                or set(s.controls) != allowed[s.page]
+                or s.answer_needed
+                or (s.page in {"ready", "evidence", "query_ready"} and not s.target)
+                or (s.page == "evidence" and s.code != "miniapp_opened")
+                or (s.page == "ready" and s.target == s.controls["commit"])
+                or any(t is not s and t.marker == s.marker for t in screens)
+            ):
+                raise ValueError("小程序仅支持精确查找、确认打开和独立回读")
+    elif action in SEARCH:
         allowed = {
             "home": {"open_lookup"},
             "search": {"enter_target"},

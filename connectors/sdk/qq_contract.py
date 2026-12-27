@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 QQNumber = Annotated[str, Field(pattern=r"^[1-9][0-9]{3,14}$")]
 SmallID = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")]
@@ -71,6 +71,7 @@ CLIENT_ACTIONS = {k: (d, m.model_json_schema()) for k, (d, m) in ARGUMENTS.items
 READ_ACTIONS = frozenset((GROUP, CONTACT, READ))
 
 
+OPEN_MINIAPP = "qq.client.open_miniapp"
 GROUP_NAMES = "qq.client.find_groups_by_name"
 CONTACT_NAMES = "qq.client.find_contacts_by_name"
 CALL_INSPECT = "qq.call.inspect"
@@ -78,9 +79,23 @@ ANSWER, DECLINE, HANG = "qq.call.answer", "qq.call.decline", "qq.call.hang_up"
 SEARCH = frozenset((GROUP_NAMES, CONTACT_NAMES))
 CALL_WRITE = frozenset((ANSWER, DECLINE, HANG))
 CALL_WORK = CALL_WRITE | {CALL_INSPECT}
+PRIVATE_CLIENT = CALL_WORK | SEARCH | {OPEN_MINIAPP}
 Name = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\x00-\x1F\x7F]+$")]
 CallState = Literal["incoming", "connected", "declined", "ended"]
 CallMedia = Literal["voice", "video"]
+
+
+def _miniapp_name(name: str) -> str:
+    if name.strip() != name or not name.isprintable() or re.search(r"[\\/:?#]", name):
+        raise ValueError("请输入 QQ 内显示的小程序全名，不能使用启动地址")
+    return name
+
+
+MiniAppName = Annotated[Name, AfterValidator(_miniapp_name)]
+
+
+class OpenMiniApp(Strict):
+    miniapp_name: MiniAppName
 
 
 class NameSearch(Strict):
@@ -100,6 +115,10 @@ class Candidate(Strict):
 # added to old grants. Only the expanded catalogue is used for new approvals.
 ARGUMENTS.update(
     {
+        OPEN_MINIAPP: (
+            "在 QQ 内打开设备已授权的确切小程序名称。仅打开入口，不代为操作小程序内容。",
+            OpenMiniApp,
+        ),
         GROUP_NAMES: ("按获准名称在 QQ 客户端只读找群，返回有限候选，不选择或申请。", NameSearch),
         CONTACT_NAMES: ("在已授权客户端只读按名称找联系人，返回候选，不加好友。", NameSearch),
         CALL_INSPECT: ("只看指定联系人的当前来电或通话，返回短期会话句柄；不会接听。", FindContact),
@@ -116,11 +135,18 @@ READ_ACTIONS = READ_ACTIONS | SEARCH | {CALL_INSPECT}
 
 def target_of(args: dict) -> str | None:
     return next(
-        (args[k] for k in ("group_number", "contact_number", "setting", "query") if k in args), None
+        (
+            args[k]
+            for k in ("group_number", "contact_number", "setting", "query", "miniapp_name")
+            if k in args
+        ),
+        None,
     )
 
 
 def target_granted(g, capability, target):
+    if capability == OPEN_MINIAPP:
+        return target in g.get("miniapp_names", [])
     return target in (g.get("search_names", []) if capability in SEARCH else g.get("targets", []))
 
 
@@ -149,12 +175,13 @@ class HostScope(Strict):
 
 
 class Grant(HostScope):
+    miniapp_names: list[MiniAppName] = Field(default_factory=list, max_length=32)
     search_names: list[Name] = Field(default_factory=list, max_length=32)
     instance_id: SmallID
     receiver: QQNumber
     window_id: SmallID
     subject_id: Annotated[str, Field(min_length=1, max_length=128)]
-    actions: list[str] = Field(min_length=1, max_length=14)
+    actions: list[str] = Field(min_length=1, max_length=len(ARGUMENTS))
     targets: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
         default_factory=list, max_length=256
     )
@@ -162,7 +189,7 @@ class Grant(HostScope):
 
 class Heartbeat(HostScope):
     receiver: QQNumber | None = None
-    capabilities: list[str] = Field(default_factory=list, max_length=14)
+    capabilities: list[str] = Field(default_factory=list, max_length=len(ARGUMENTS))
 
 
 class Ticket(Strict):
@@ -198,6 +225,12 @@ class Outcome:
 
 _ALL = frozenset(ARGUMENTS)
 OUTCOMES = {
+    "miniapp_opened": Outcome(
+        "succeeded", "已在原账号的 QQ 窗口回读指定小程序的打开页面。", frozenset((OPEN_MINIAPP,))
+    ),
+    "miniapp_visible": Outcome(
+        "observed", "该小程序已经打开，没有再次启动。", frozenset((OPEN_MINIAPP,))
+    ),
     "matching_names": Outcome("observed", "仅查看与查询匹配的候选，未打开、添加或申请。", SEARCH),
     "live_call": Outcome(
         "observed", "已核对指定联系人的当前通话记录；未执行通话动作。", frozenset((CALL_INSPECT,))
@@ -275,7 +308,7 @@ POST = frozenset(
     )
 )
 NON_PROOFS = frozenset(("scope_changed", "personal_check", "no_control", "unresolved"))
-POST = POST | {"call_answered", "call_declined", "call_ended"}
+POST = POST | {"miniapp_opened", "call_answered", "call_declined", "call_ended"}
 POST_SAFE = POST | {
     "group_pending",
     "contact_pending",
@@ -313,6 +346,10 @@ def decode(task: Assignment, proof: Proof, *, crossed: bool) -> dict:
         or task.capability_id not in entry.actions
         or task.operation_id != proof.operation_id
         or task.ticket != proof.ticket
+        or (
+            task.capability_id == OPEN_MINIAPP
+            and (task.mode != "execute" or task.args != {"miniapp_name": task.target})
+        )
         or (proof.code in POST and not crossed)
         or (crossed and proof.code not in POST_SAFE)
     ):

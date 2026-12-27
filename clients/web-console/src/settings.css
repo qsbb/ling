@@ -220,7 +220,16 @@
   margin: 12px 0;
 }
 .qq-device-grants :is(textarea, select) { display: block; margin-top: 6px; width: 100%; }
-.qq-device-grants fieldset label { display: block; padding-block: 4px; }
+.qq-device-grants__choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
+  column-gap: 8px;
+}
+.qq-device-grants fieldset label { display: flex; align-items: center; gap: 8px; min-height: var(--control-height); }
+.qq-device-grants__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.qq-device-grants :is(input:not([type=checkbox]), textarea, select) { max-width: 100%; }
+.qq-device-grants #qq-miniapp-hint { margin: 6px 0 12px; }
+.qq-device-grants [role=alert] { color: var(--danger); }
 .qq-capabilities__activity button:not(.button) {
   border: 1px solid var(--line);
   background: var(--paper-raised);

@@ -20,10 +20,11 @@ from connectors.desktop.qq_actions import (
 from connectors.sdk.qq_contract import (
     APPLY,
     ARGUMENTS,
-    CALL_WORK,
     CALL_WRITE,
     GROUP_NAMES,
     HANG,
+    OPEN_MINIAPP,
+    PRIVATE_CLIENT,
     READ_ACTIONS,
     SEARCH,
     Assignment,
@@ -82,9 +83,10 @@ async def grant(body: Grant, _auth: OwnerWrite, session: DbSession, settings: Se
         or win.visibility not in {"subject_private", "group_scope"}
         or not set(body.actions) <= ARGUMENTS.keys()
         or not all(_ALLOWED.fullmatch(t) for t in body.targets)
-        or (set(body.actions) & (CALL_WORK | SEARCH) and win.visibility != "subject_private")
+        or (set(body.actions) & PRIVATE_CLIENT and win.visibility != "subject_private")
         or (set(body.actions) & SEARCH and not body.search_names)
-        or (set(body.actions) - SEARCH and not body.targets)
+        or (OPEN_MINIAPP in body.actions and not body.miniapp_names)
+        or (set(body.actions) - SEARCH - {OPEN_MINIAPP} and not body.targets)
         or any(not q.strip() or q != q.strip() for q in body.search_names)
     ):
         raise HTTPException(422, "QQ 授权的窗口、账号、动作或目标无效")
@@ -113,7 +115,7 @@ async def _identity(db, settings, task, g, *, pickup=False):
         window_id=g["window_id"],
         subject_id=g["subject_id"],
         tool_id=task.capability_id.replace(".", "_"),
-        same_window=task.capability_id in SEARCH | CALL_WORK,
+        same_window=task.capability_id in PRIVATE_CLIENT,
         arguments=task.args if pickup and task.mode == "execute" else None,
         application=(task.receiver, task.target) if task.mode == "observe_only" else None,
     )

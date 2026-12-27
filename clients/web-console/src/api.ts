@@ -3113,7 +3113,7 @@ export const api = {
 
 export type { UserInfo };
 
-export type QQDeviceGrant = {search_names?:string[]; client_kind?:"windows_uia"|"android_uiautomator2"; host_binding?:string; instance_id:string; receiver:string; window_id:string; subject_id:string; actions:string[]; targets:string[]};
+export type QQDeviceGrant = {miniapp_names?:string[]; search_names?:string[]; client_kind?:"windows_uia"|"android_uiautomator2"; host_binding?:string; instance_id:string; receiver:string; window_id:string; subject_id:string; actions:string[]; targets:string[]};
 export type QQWindow = {instance_id?:string; receiver?:string; id:string; title:string; channel:string; visibility:string; subject_id:string; bound:boolean; grant_revision:number};
 export type QQCapability = {tool_id:string; capability_id:string; channel:string; grant_key:string; label:string; category:string;
   action:string|null; versions?:string[]; model_callable:boolean; requires_confirmation:boolean; effect:string; route:string; evidence:string; live_verified?:boolean};

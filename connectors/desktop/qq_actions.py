@@ -19,9 +19,8 @@ from sqlalchemy import select
 from connectors.sdk.qq_contract import (
     APPLY,
     ARGUMENTS,
-    CALL_WORK,
     CALL_WRITE,
-    SEARCH,
+    PRIVATE_CLIENT,
     Assignment,
     result,
     target_granted,
@@ -131,7 +130,7 @@ async def available_client_actions(*, connector, window, receiver, subject_id, d
     g = grant_of(device)
     if device is None or device.paused or not _permits(g, window, receiver, subject_id, connector):
         return set()
-    return live(g) if window.visibility == "subject_private" else live(g) - CALL_WORK - SEARCH
+    return live(g) if window.visibility == "subject_private" else live(g) - PRIVATE_CLIENT
 
 
 async def other_input_busy(db, actor_id) -> bool:
@@ -222,7 +221,7 @@ async def execute_client_action(
             or not _permits(g, window, receiver, subject_id, connector)
             or capability_id not in g["actions"]
             or not target_granted(g, capability_id, target)
-            or (capability_id in CALL_WORK | SEARCH and window.visibility != "subject_private")
+            or (capability_id in PRIVATE_CLIENT and window.visibility != "subject_private")
         ):
             return result(
                 op, "denied", "scope_changed", "设备已暂停，或账号、窗口、动作或目标未获授权。"

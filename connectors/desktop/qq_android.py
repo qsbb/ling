@@ -29,6 +29,7 @@ from connectors.desktop.qq_windows import Command, Page
 from connectors.sdk.qq_contract import (
     ARGUMENTS,
     CALL_WORK,
+    OPEN_MINIAPP,
     OUTCOMES,
     SET,
     Assignment,
@@ -110,8 +111,8 @@ class AndroidProfile(Strict):
     account: Element
     account_prefix: str = Field(default="", max_length=24)
     human_only: list[Element] = Field(min_length=1, max_length=24)
-    availability: dict[str, Element] = Field(min_length=1, max_length=14)
-    screens: dict[str, list[Screen]] = Field(min_length=1, max_length=14)
+    availability: dict[str, Element] = Field(min_length=1, max_length=len(ARGUMENTS))
+    screens: dict[str, list[Screen]] = Field(min_length=1, max_length=len(ARGUMENTS))
     setting_labels: dict[Literal["notification_sound", "message_preview"], str] = Field(
         default_factory=dict
     )
@@ -467,7 +468,7 @@ class AndroidQQ:
             many=lambda page, loc: self.n.find_many(loc, page),
         )
         if (
-            s.page in {"results", "call_record"}
+            (s.page in {"results", "call_record"} or task.capability_id == OPEN_MINIAPP)
             and target == task.target
             and (
                 not self._root()

@@ -1042,3 +1042,62 @@ describe('MCP 工具活动', () => {
     expect(decisions).toEqual([{digest}]);
   }, TIMEOUT);
 });
+
+it('QQ 设备按小程序名称独立授权，窄屏和深浅主题可核对名单并保存', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openDialogue();
+  const win = { id: 'q', title: '示例私窗', channel: 'onebot', visibility: 'subject_private',
+    instance_id: 'demo', receiver: '800001', subject_id: 's', bound: true };
+  let saved: unknown = null;
+  await page.route('**/v1/settings/qq-capabilities', r => r.fulfill({ json: {
+    catalog: [], operations: [], windows: [win],
+  } }));
+  await page.route('**/v1/desktop/qq/grant', r => {
+    if (r.request().method() === 'PUT') {
+      saved = r.request().postDataJSON();
+      return r.fulfill({ json: { granted: true } });
+    }
+    return r.fulfill({ json: { grant: saved, available: [] } });
+  });
+  await page.getByTestId('nav-system').click();
+  await page.getByTestId('nav-tools').click();
+  await page.getByTestId('ext-tab-qq').click();
+  const panel = page.locator('.qq-device-grants');
+  const loaded = page.waitForResponse(r => r.url().endsWith('/v1/desktop/qq/grant'));
+  await panel.locator('summary').click();
+  await loaded;
+  await panel.getByLabel('设备要操作的原账号/窗口').selectOption('q');
+  await panel.getByLabel('打开指定小程序').press('Space');
+  const field = panel.getByLabel(/允许打开的小程序全名/);
+  const save = panel.getByRole('button', { name: '保存设备授权' });
+  await page.keyboard.press('Tab');
+  expect(await field.evaluate(el => el === document.activeElement)).toBe(true);
+  await field.fill('https://example.invalid');
+  expect(await save.isDisabled()).toBe(true);
+  await field.fill('示例日历');
+  expect(await save.isEnabled()).toBe(true);
+  for (const theme of ['light','dark']) {
+    if (theme === 'dark') {
+      await page.getByTestId('nav-open').click();
+      await page.getByTestId('nav-drawer').getByTestId('theme-toggle').click();
+      await page.getByRole('radio', { name: '夜间' }).check();
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Escape');
+      expect(await page.locator('html').getAttribute('data-theme')).toBe('dark');
+    }
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 880 });
+      await field.scrollIntoViewIfNeeded();
+      expect(await field.inputValue()).toBe('示例日历');
+      const overflowing = await panel.evaluate(el => Array.from(el.querySelectorAll('input,button,select,textarea'))
+        .filter(n => n.getBoundingClientRect().left < 0 || n.getBoundingClientRect().right > window.innerWidth + 1)
+        .map(n => n.tagName));
+      expect(overflowing).toEqual([]);
+    }
+  }
+  expect(saved).toBeNull();
+  await save.click();
+  await expect.poll(()=>saved).toMatchObject({window_id:'q', actions:['qq.client.open_miniapp'],
+    targets:[], miniapp_names:['示例日历']});
+  await panel.getByText(/已授权给此设备范围/).waitFor();
+}, TIMEOUT);

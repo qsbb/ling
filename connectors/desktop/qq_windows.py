@@ -26,6 +26,7 @@ from pydantic import Field, model_validator
 from connectors.sdk.qq_contract import (
     ARGUMENTS,
     CALL_WORK,
+    OPEN_MINIAPP,
     OUTCOMES,
     Assignment,
     CallMedia,
@@ -122,8 +123,8 @@ class Profile(Strict):
     setting_labels: dict[str, str] = Field(default_factory=dict)
     # Markers only; the companion never reads the contents of these surfaces.
     human_only: list[Locator] = Field(min_length=1, max_length=32)
-    availability: dict[str, Locator] = Field(min_length=1, max_length=14)
-    screens: dict[str, list[Screen]] = Field(min_length=1, max_length=14)
+    availability: dict[str, Locator] = Field(min_length=1, max_length=len(ARGUMENTS))
+    screens: dict[str, list[Screen]] = Field(min_length=1, max_length=len(ARGUMENTS))
 
     @model_validator(mode="after")
     def valid(self) -> Profile:
@@ -334,7 +335,9 @@ class WindowsQQ:
             locate=self._control,
             many=self._many_rows,
         )
-        if page.page in {"results", "call_record"} and target == task.target:
+        if (
+            page.page in {"results", "call_record"} or task.capability_id == OPEN_MINIAPP
+        ) and target == task.target:
             now = self._root()
             if (
                 now is None

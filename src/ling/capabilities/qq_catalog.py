@@ -360,6 +360,8 @@ def row_for(capability: str) -> dict[str, Any] | None:
 
 
 def window_scope_allowed(row: dict[str, Any], window: Any) -> bool:
+    from connectors.sdk.qq_contract import PRIVATE_CLIENT
+
     if window is None:
         return False
     if getattr(window, "archived", True) or getattr(window, "contact_unavailable", False):
@@ -370,7 +372,8 @@ def window_scope_allowed(row: dict[str, Any], window: Any) -> bool:
     return not (
         vis == "group_scope"
         and (
-            row["action"] in GLOBAL
+            row.get("capability_id") in PRIVATE_CLIENT
+            or row["action"] in GLOBAL
             or row["action"] in qq_qzone.ACTIONS
             or row["tool_id"] in {*REQUESTS, "qq_membership_apply", "qq_resources_list_published"}
             or row["action"]

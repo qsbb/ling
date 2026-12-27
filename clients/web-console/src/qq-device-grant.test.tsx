@@ -47,3 +47,33 @@ describe('owner device grant & read-only reconciliation',()=>{
   }));
  });
 });
+
+it('小程序授权只保存全名，切换设备或私窗时清空原名单',async()=>{
+  vi.spyOn(api,'qqDevice').mockResolvedValue({grant:null,available:[]});
+  const save=vi.spyOn(api,'saveQQDevice').mockResolvedValue({granted:true});
+  const win={id:'w',title:'示例私窗',subject_id:'s',instance_id:'main',receiver:'800001',channel:'onebot',visibility:'subject_private',bound:true,grant_revision:0};
+  render(<QQDeviceGrantPanel windows={[win,{...win,id:'w2',receiver:'800002'}]} operation={null} onRefresh={()=>{}}/>);
+  fireEvent.click(screen.getByText('授权 QQ 客户端设备或只读核对申请'));
+  await waitFor(()=>expect(api.qqDevice).toHaveBeenCalled());
+  const choose=(id:string)=>fireEvent.change(screen.getByLabelText('设备要操作的原账号/窗口'),{target:{value:id}});
+  const toggle=()=>fireEvent.click(screen.getByLabelText('打开指定小程序'));
+  const edit=()=>screen.getByLabelText(/允许打开的小程序全名/) as HTMLTextAreaElement;
+  const button=screen.getByText('保存设备授权') as HTMLButtonElement;
+  choose('w');
+  toggle();
+  expect(button.disabled).toBe(true);
+  expect(screen.queryByLabelText(/确切目标/)).toBeNull();
+  fireEvent.change(edit(),{target:{value:'mqqapi://example'}});
+  expect(button.disabled).toBe(true);
+  expect(screen.getByRole('alert').textContent).toContain('去掉链接');
+  fireEvent.change(edit(),{target:{value:'示例日历'}});
+  choose('w2');
+  toggle();
+  expect(edit().value).toBe('');
+  fireEvent.change(edit(),{target:{value:'示例日历\n 记事本 '}});
+  fireEvent.click(button);
+  await waitFor(()=>expect(save).toHaveBeenCalledWith({
+    window_id:'w2',subject_id:'s',instance_id:'main',receiver:'800002',
+    actions:['qq.client.open_miniapp'],targets:[],miniapp_names:['示例日历','记事本'],
+  }));
+});

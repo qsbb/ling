@@ -25,6 +25,7 @@ from connectors.sdk.qq_contract import (
     CONTACT,
     GROUP,
     NON_PROOFS,
+    OPEN_MINIAPP,
     OUTCOMES,
     POST,
     READ,
@@ -139,6 +140,11 @@ async def perform(
                 return stop("no_control")
             if frame.account != task.receiver:
                 return stop("scope_changed")
+            if task.capability_id == OPEN_MINIAPP:
+                if frame.page not in {"home", "search", "query_ready", "ready", "evidence"}:
+                    return stop("no_control")
+                if frame.page == "query_ready" and frame.target != task.target:
+                    return stop("scope_changed")
             if frame.page in _REQUIRED_TARGET and frame.target != task.target:
                 return stop("scope_changed")
             if frame.question and protected_question(frame.question):
@@ -157,6 +163,11 @@ async def perform(
                     and frame.value is not arguments["enabled"]
                 ):
                     return stop("no_control")  # a read-only page has no edit route
+                if task.capability_id == OPEN_MINIAPP:
+                    if code != "miniapp_opened":
+                        return stop("no_control")
+                    if not crossed:
+                        return receipt("miniapp_visible", frame)
                 if code in POST and not crossed:
                     return stop("no_control")
                 return receipt(code, frame)
@@ -229,7 +240,9 @@ class QQCompanion:
         self.client, self.surface = client, surface
 
     async def _post(self, endpoint: str, body: dict) -> dict:
-        r = await self.client.post("/v1/desktop/qq/companion/" + endpoint, json=body, timeout=3, headers=HEADERS)
+        r = await self.client.post(
+            "/v1/desktop/qq/companion/" + endpoint, json=body, timeout=3, headers=HEADERS
+        )
         r.raise_for_status()
         return r.json()
 
