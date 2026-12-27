@@ -46,10 +46,16 @@ async def observed_drafts(db, w, events):
 
 
 def observe(w, obs, *, progress=True, basis=None):
+    update_progress(w, observation=obs)
+    track_progress(w, obs if basis is None else basis, progress=progress)
+
+
+def track_progress(w, basis, *, progress=True):
+    """The same stall policy also applies to navigation that generates no business receipt."""
     seen = w.progress.get("seen", [])
-    fp = digest(obs if basis is None else basis)
+    fp = digest(basis)
     stalled = 0 if progress and fp not in seen else w.progress.get("stalled", 0) + 1
-    update_progress(w, observation=obs, seen=[*seen[-15:], fp], stalled=stalled)
+    update_progress(w, seen=[*seen[-15:], fp], stalled=stalled)
     if stalled >= 2:
         w.state = "review"
         w.wake_at = None

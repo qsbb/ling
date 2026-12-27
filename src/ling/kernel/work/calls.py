@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from ling.capabilities.tools import ToolRisk, ToolSpec, build_default_registry
 from ling.domains.memory.service import remember_completed_activity
-from ling.domains.work.observations import material, observe, record_tool_result
+from ling.domains.work.observations import material, observe, record_tool_result, track_progress
 from ling.domains.work.service import (
     artifact,
     current,
@@ -23,7 +23,8 @@ from ling.domains.work.service import (
 )
 from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkRow, utcnow
-from ling.infra.security import new_id
+from ling.infra.security import SecretBox, new_id
+from ling.kernel.tool_discovery import DISCOVER
 from ling.kernel.work import boundaries, domain_tools, remote_tools
 from ling.ports.tool_ids import CLOCK_NOW_TOOL_ID
 from ling.settings.service import published_dialogue_policy
@@ -93,12 +94,22 @@ async def menu(db, w, settings):
     ]
     if assigned := await domain_tools.offer(db, w, settings):
         local.append(assigned)
-    return local + [offer.card for offer in await remote_tools.offers(db, w, settings)]
+    remote, _ = await remote_tools.menu(db, w, settings)
+    return local + remote
 
 
-async def prepare(db, w, a, d, now, offered):
+async def prepare(db, w, a, d, now, offered, settings):
     item = next((x for x in offered if x["id"] == d.tool), None)
     ensure(item and Draft202012Validator(item["schema"]).is_valid(d.args), "工具或参数不可用")
+    if d.tool == DISCOVER:
+        # The current decision already used its own budget. There is no remote attempt to approve.
+        _, index = await remote_tools.menu(db, w, settings)
+        ensure(index and index.revision == item["version"], "工具目录已变化，请重新查看")
+        page = index.checkpoint(d.args, w.progress.get("tool_page"), SecretBox(settings))
+        update_progress(w, tool_page=page)
+        track_progress(w, {"catalog": index.revision, "matches": page["matches"], "status": page["status"]})
+        record(db, w, "tool_discovery", {"status": page["status"], "count": len(page["matches"])})
+        return
     refs = (
         [d.args[k] for k in ("ref", "compare") if k in d.args]
         if d.tool in {INSPECT, domain_tools.WRITE, domain_tools.FIELD}
@@ -140,6 +151,9 @@ async def prepare(db, w, a, d, now, offered):
     w.state = "tool"
     w.wake_at = now + timedelta(seconds=30) if call.state == "approval" else now
     update_progress(w, tool_attempt=call.id)
+    if w.progress.get("tool_page"):
+        # Navigation is for selecting the call. A later decision will see its real receipt.
+        w.progress = {k: v for k, v in w.progress.items() if k != "tool_page"}
     record(db, w, "tool_registered", {"target": call.id, "tool": d.tool})
 
 
@@ -167,16 +181,18 @@ async def available(db, w, a, settings, now):
         or not await current(db, w)
     ):
         return None
-    offered = await menu(db, w, settings)
-    if not any(digest(item) == p["definition"] and item["id"] == p["tool"] for item in offered):
-        return None
     if p.get("effect"):
         if a.state != "approval" and p.get("approved") != remote_tools.signature(a):
             return None
         if not p.get("domain"):
+            # Registration already required a visible card. Rebind the exact grant at review
+            # and dispatch even if an unrelated installation has since changed the page.
             return await remote_tools.binding(db, w, a, settings)
         if p["request"] != remote_tools.signature(a):
             return None
+    offered = await menu(db, w, settings)
+    if not any(digest(item) == p["definition"] and item["id"] == p["tool"] for item in offered):
+        return None
     drafts = await material(db, w, p["refs"])
     return drafts if drafts is not None and digest(drafts) == p["input_digest"] else None
 
