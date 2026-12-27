@@ -168,3 +168,24 @@ def test_piece_boundaries_preserve_text_for_very_long_single_lines():
         assert part.text and len(part.text) <= 2000 and remaining.startswith(part.text)
         remaining = remaining[len(part.text):]
         assert part.final == (not remaining)
+
+
+async def test_explicit_cue_can_find_only_the_cited_span_of_an_unedited_summary(logged_in, monkeypatch):
+    env = logged_in
+    w, router = await _setup(env, monkeypatch, "🐾小日记。" + LONG + TAIL)
+    router.result = {"events": [EVENT, SECOND]}
+    await _run_sweep(env, await _request(env, w))
+    await worker.handle_memory_gist(await latest())
+    # The model kept the painting but did not include the name of the bookshop.
+    question = "你还记得旧书店外的事吗？"
+    text, _ = await _compile(env, w, question)
+    assert EVENT["gist"] in text and SECOND["gist"] not in text and QUOTE not in text, text
+    text, _ = await _compile(env, w, "你还记得朋友聊的天气吗？")
+    assert EVENT["gist"] not in text and SECOND["gist"] not in text and FILLER not in text
+    [item] = [i for i in await _index(env) if i["title"] == EVENT["title"]]
+    r = await env.client.post("/v1/memory/gists/" + item["id"], json={
+        "action": "correct", "revision": item["revision"], "title": "银杏画",
+        "gist": "银杏画参加了征集，结果还不清楚。",
+    })
+    assert r.status_code == 200, r.text
+    assert "银杏画参加" not in (await _compile(env, w, question))[0]

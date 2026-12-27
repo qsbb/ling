@@ -2,11 +2,42 @@
 
 from __future__ import annotations
 
-from sqlalchemy import CTE, ColumnElement, case, func, literal, or_, select, true
+from sqlalchemy import CTE, ColumnElement, case, func, literal, or_, select, true, tuple_
 
 from ling.infra.gist_privacy import PRIVATE
 from ling.infra.models import MemoryGist as Gist
-from ling.infra.models import Message
+from ling.infra.models import MemoryRow, Message
+
+
+def _archive_spans(window_id: str, readable: CTE, event_filters: tuple[ColumnElement[bool], ...]):
+    # A document may describe many unrelated occasions. Use only the verified
+    # quotation behind this unedited event, never the whole document or a sibling.
+    positions = Gist.evidence["span"]
+    start, end = positions[0].as_integer(), positions[1].as_integer()
+    source = Gist.evidence["gist"][0][0].as_string()
+    pairs = select(readable.c.id, readable.c.import_ids[1]).where(
+        readable.c.kind == "archive", readable.c.window_id == window_id,
+        readable.c.visibility == "subject_private", func.cardinality(readable.c.import_ids) == 1,
+    )
+    # Filter spans before reading any source text. Avoid a nested scan across
+    # every combination of archive rows and events in a large short-only import.
+    excerpts = select(
+        Gist.id, func.lower(func.concat_ws(" ", Gist.title, Gist.gist)).label("summary"),
+        source.label("source"), start.label("start"), end.label("end"),
+    ).where(
+        *event_filters, Gist.edited.is_(False), Gist.evidence.has_key("span"),
+        tuple_(Gist.batch_id, source).in_(pairs).is_(True),
+    ).cte("gist_archive_spans").prefix_with("MATERIALIZED")
+    spans = excerpts.c
+    return (
+        select(
+            spans.id, spans.summary,
+            func.lower(func.substr(MemoryRow.text, spans.start + 1, spans.end - spans.start)).label("evidence"),
+        )
+        .select_from(excerpts)
+        .join(MemoryRow, MemoryRow.id == spans.source)
+        .where(spans.start >= 0, spans.end > spans.start, spans.end <= func.length(MemoryRow.text))
+    )
 
 
 def citation_matches(
@@ -50,7 +81,9 @@ def citation_matches(
     cited = (
         select(links.c.id, links.c.summary, func.string_agg(matching.c.body, " ").label("evidence"))
         .select_from(links).join(matching, matching.c.mid == links.c.mid)
-        .group_by(links.c.id, links.c.summary).subquery()
+        .group_by(links.c.id, links.c.summary)
+        .union_all(_archive_spans(window_id, readable, event_filters))
+        .cte("gist_cited_fragments").prefix_with("MATERIALIZED")
     )
     # A citation can cover multiple stories. Check for two distinct anchors
     # shared with this particular summary as well as two independent cue hits.
