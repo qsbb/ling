@@ -26,6 +26,7 @@ from ling.settings.connector_overrides import current_access_snapshot
 _KIND = "qq_notice"
 # Match the existing short-lived QQ object retention ceiling, measured from the event.
 _LIFETIME = 86400
+_NOTICE_BATCH = 16
 _PRIVATE = ("profile_like", "friend_add", "input_status", "online_file_send", "online_file_receive")
 
 
@@ -450,65 +451,73 @@ async def current_notices(
     # Keep selection and inclusion in the same transaction. A concurrent turn
     # must not see these rows, and a dropped contribution must remain unread.
     ref = QQBoundReference
-    rows = (
-        await db.scalars(
-            select(ref)
-            .join(Message, Message.id == ref.source_message)
-            .where(
-                Message.window_id == window.id,
-                Message.retracted_at.is_(None),
-                Message.recalled_at.is_(None),
-                Message.memory_hidden_at.is_(None),
-                ref.actor == scope.actor,
-                ref.instance == scope.db_instance,
-                ref.receiver == scope.receiver,
-                ref.kind == _KIND,
-                ref.window_id == scope.window_id,
-                ref.subject == scope.subject,
-                ref.target == scope.target,
-                ref.expires > now,
-                ref.claimed_by.is_(None),
-            )
-            .order_by(ref.expires.desc())
-            .limit(16)
-            .with_for_update(of=ref, skip_locked=True)
+    rows = await db.stream_scalars(
+        select(ref)
+        .join(Message, Message.id == ref.source_message)
+        .where(
+            Message.window_id == window.id,
+            Message.retracted_at.is_(None),
+            Message.recalled_at.is_(None),
+            Message.memory_hidden_at.is_(None),
+            ref.actor == scope.actor,
+            ref.instance == scope.db_instance,
+            ref.receiver == scope.receiver,
+            ref.kind == _KIND,
+            ref.window_id == scope.window_id,
+            ref.subject == scope.subject,
+            ref.target == scope.target,
+            ref.expires > now,
+            ref.claimed_by.is_(None),
         )
-    ).all()
-    if not rows:
-        return "", []
-    if (
-        not scope.group
-        and await IdentityService(db).resolve_account(scope.instance, scope.target) != subject
-    ):
-        return "", []
-    access = await current_access_snapshot(db, settings=get_settings())
+        .order_by(ref.expires.desc(), ref.id.desc())
+        .execution_options(yield_per=_NOTICE_BATCH)
+        .with_for_update(of=ref, skip_locked=True)
+    )
+    access = None
     header = "QQ 平台通知（按时间排列）"
     lines: list[str] = []
     included: list[QQBoundReference] = []
     remaining = max_chars - len(header)
-    for row in rows:
-        try:
-            data, _ = await get_ref(db, scope, box, row.id, {_KIND}, target=scope.target)
-            if not _observable(access, data["actor"], scope):
-                continue
-            if data["mid"]:
-                source, _ = await _reaction_target(
-                    db, window, scope, data["mid"], data.get("sender")
-                )
-                if source != row.source_message:
+    try:
+        # Count *visible* facts, not raw candidates. A full page of blocked or
+        # withdrawn observations must not hide older visible activity until expiry.
+        async for row in rows:
+            if access is None:
+                if (
+                    not scope.group
+                    and await IdentityService(db).resolve_account(scope.instance, scope.target)
+                    != subject
+                ):
+                    return "", []
+                access = await current_access_snapshot(db, settings=get_settings())
+            try:
+                data, _ = await get_ref(db, scope, box, row.id, {_KIND}, target=scope.target)
+                if not _observable(access, data["actor"], scope):
                     continue
-            stamp = datetime.fromtimestamp(data["stamp"], tz=now.tzinfo)
-            line = f"{stamp:%m-%d %H:%M:%S} {data['text']}"
-            operator = data.get("operator")
-            if operator and scope.group and _observable(access, operator, scope):
-                line += (
-                    " 操作者为你。" if operator == scope.receiver else f" 操作者 QQ 号 {operator}。"
-                )
-            if len(line) + 1 > remaining:
+                if data["mid"]:
+                    source, _ = await _reaction_target(
+                        db, window, scope, data["mid"], data.get("sender")
+                    )
+                    if source != row.source_message:
+                        continue
+                stamp = datetime.fromtimestamp(data["stamp"], tz=now.tzinfo)
+                line = f"{stamp:%m-%d %H:%M:%S} {data['text']}"
+                operator = data.get("operator")
+                if operator and scope.group and _observable(access, operator, scope):
+                    line += (
+                        " 操作者为你。"
+                        if operator == scope.receiver
+                        else f" 操作者 QQ 号 {operator}。"
+                    )
+                if len(line) + 1 > remaining:
+                    continue
+                lines.append(line)
+                included.append(row)
+                remaining -= len(line) + 1
+            except ScopeError:
                 continue
-            lines.append(line)
-            included.append(row)
-            remaining -= len(line) + 1
-        except ScopeError:
-            continue
+            if len(included) >= _NOTICE_BATCH or remaining <= 0:
+                break
+    finally:
+        await rows.close()
     return ("\n".join([header, *reversed(lines)]) if lines else ""), included

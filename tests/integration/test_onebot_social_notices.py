@@ -181,7 +181,21 @@ async def test_visible_group_facts_do_not_reveal_later_hidden_operator(logged_in
     await _bind(env)
     await _talk(env, 731, GROUP)
     group = {"group_id": int(GROUP), "user_id": int(QQ_USER), "operator_id": 30003}
-    assert await receive(env, notice("group_ban", sub_type="ban", duration=60, **group))
+    assert await receive(
+        env, notice("group_ban", time=int(time.time()) - 60, sub_type="ban", duration=60, **group)
+    )
+    # A burst from a member who is later hidden must not crowd the earlier
+    # visible event out of every subsequent turn.
+    for i in range(18):
+        assert await receive(
+            env,
+            notice(
+                "group_upload",
+                group_id=int(GROUP),
+                user_id=30003,
+                file={"id": f"synthetic-{i}", "size": 300, "name": "private_name"},
+            ),
+        )
     reaction = notice(
         "group_msg_emoji_like",
         group_id=int(GROUP),
@@ -207,3 +221,6 @@ async def test_visible_group_facts_do_not_reveal_later_hidden_operator(logged_in
     facts = str([m["content"] for m in messages if "QQ 平台通知" in m["content"]])
     assert f"群成员（QQ 号 {QQ_USER}）被禁言了 60 秒" in facts
     assert "操作者" not in facts and "30003" not in facts and "表情回应" not in facts
+    assert "上传" not in facts and "private_name" not in facts
+    again = await _talk(env, 733, GROUP)
+    assert "被禁言了 60 秒" not in str(again)
