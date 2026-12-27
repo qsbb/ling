@@ -111,14 +111,15 @@ async def test_free_slot_can_reach_an_album_then_finish_without_sending(free_slo
     aid = await begin(f)
     assert await choose(f, BROWSE, ENTER) == []
     [(m, shown)] = await decide(f, 0, ALBUMS, activity_id=aid)
-    assert shown == {ALBUMS, PHOTOS, "activity_stop"}
+    assert shown == {ALBUMS, "activity_stop"}
     assert "私人的傍晚练习" not in str(m)
     await dispatch(f, activity_id=aid)
     [(m, shown)] = await decide(f, 1, PHOTOS, {"album_ref": "album_2"}, activity_id=aid)
-    assert "纸船" in str(m) and SECRET not in str(m)
+    assert "纸船" in str(m) and SECRET not in str(m) and PHOTOS in shown
     await dispatch(f, activity_id=aid)
     [(m, shown)] = await decide(f, 2, "activity_finish", activity_id=aid)
     assert "雨后" in str(m) and "activity_finish" in shown
+    assert PHOTOS not in shown and ALBUMS in shown
     async with session_scope() as db:
         row = await db.get_one(ActivityRow, aid)
         assert row.state == "completed"
@@ -128,6 +129,52 @@ async def test_free_slot_can_reach_an_album_then_finish_without_sending(free_slo
         for name, _ in f.calls
         if name not in {"get_login_info", "get_version_info", "get_group_member_info"}
     ] == ["get_qun_album_list", "get_group_album_media_list"]
+
+
+async def test_visit_can_return_to_the_list_and_choose_a_different_album(free_slot):
+    f = free_slot
+    aid = await begin(f)
+    for i, album in enumerate(("album_1", "album_2")):
+        [(m, shown)] = await decide(f, i * 2, ALBUMS, activity_id=aid)
+        assert ALBUMS in shown and PHOTOS not in shown
+        if i:
+            assert "activity_finish" in shown and "雨后" in str(m)
+        await dispatch(f, activity_id=aid)
+        [(_, shown)] = await decide(f, i * 2 + 1, PHOTOS, {"album_ref": album}, activity_id=aid)
+        assert PHOTOS in shown
+        await dispatch(f, activity_id=aid)
+    assert [p["album_id"] for k, p in f.calls if k == "get_group_album_media_list"] == [
+        "first",
+        SECRET,
+    ]
+
+
+async def test_visit_offers_folder_reads_only_with_a_current_folder(free_slot):
+    from tests.integration.test_activity_tool_discovery import FILES_ROOT
+
+    f = free_slot
+    folder = "qq_get_group_files_by_folder"
+    await save(f.env, tools=[*TOOLS, FILES_ROOT, folder])
+    await choose(f, BROWSE, ENTER)
+    aid = (await accepted()).handoff_ref.removeprefix("activity:")
+    f.data["get_group_files_by_folder"] = {
+        "files": [{"file_id": "mock-old", "file_name": "海风.txt"}],
+        "folders": [],
+    }
+    [(_, shown)] = await decide(f, 0, FILES_ROOT, {"file_count": 10}, activity_id=aid)
+    assert shown == {"activity_stop", ALBUMS, FILES_ROOT}
+    await dispatch(f, activity_id=aid)
+    [(_, shown)] = await decide(
+        f, 1, folder, {"folder_ref": "folder_2", "file_count": 10}, activity_id=aid
+    )
+    assert shown == {"activity_stop", "activity_finish", ALBUMS, FILES_ROOT, folder}
+    await dispatch(f, activity_id=aid)
+    [(m, shown)] = await decide(f, 2, "activity_stop", activity_id=aid)
+    assert "海风.txt" in str(m) and "mock-old" not in str(m)
+    assert shown == {"activity_stop", "activity_finish", ALBUMS, FILES_ROOT}
+    assert [p["folder_id"] for k, p in f.calls if k == "get_group_files_by_folder"] == [
+        "raw-folder"
+    ]
 
 
 @pytest.mark.parametrize(

@@ -181,6 +181,7 @@ async def _decision(
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
     discovery_scope: str = "", previous_page: dict | None = None,
     listing_view: tool_discovery.ListingView | None = None,
+    visiting: bool = False,
 ) -> dict:
     if router is None:
         return {}
@@ -283,7 +284,9 @@ async def _decision(
             endings.append("finish")
         local_choices += action_choice.definitions(endings)
         context["工具"] = [*context["工具"], *endings]
-    if endings:
+    if visiting and listing_view and listing_view.data.get("parent") and "finish" in endings:
+        context["此刻"] = "这次想看的内容已经看到了吗？结束浏览用 activity_finish，放弃用 activity_stop。"
+    elif endings:
         context["此刻"] = (
             "对照已有进展和最初目的，选择下一步。"
             + ("若已得到所需结果，可选 activity_finish。" if "finish" in endings else "")
@@ -714,7 +717,8 @@ async def consider(
             choice = {"action": "rest"}
         else:
             visit = destination
-            choice = {"action": "act", "goal": "想看看选中的群里有哪些可浏览的清单"}
+            kinds = "、".join(visit.kinds())
+            choice = {"action": "act", "goal": f"浏览这个群的{kinds}清单，看看感兴趣的条目。"}
     elif creative_options and choice == {"action": "independent"}:
         # A separate, stateless request. Do not copy the mixed packet, its
         # reflection menu, titles, notes or any words returned by that decision.
@@ -1402,6 +1406,16 @@ async def step(
                 "tool": receipt.get("tool"), "status": "observed", "可重看": False,
                 "内容": "仅有读取回执，当前无法重看内容。",
             }
+    if visiting:
+        # A visit starts without a chat history. Only a verified listing can
+        # supply an album, a folder or a continuation for this visit.
+        usable = {key for _, key in listing_view.next_fields()} if listing_view else set()
+        action_tools = [
+            (spec, handler) for spec, handler in action_tools
+            if spec.tool_id in qq_activity.VISIT_ROOTS or qq_activity.PARENTS.get(spec.tool_id) in usable
+        ]
+        if listing_view and listing_view.data.get("parent"):
+            context["进展"] += "已看过目录和所选条目列表。"
     if selected is not None:
         if (intent.subject_id or intent.window_id or row.visibility != "actor_private"
                 or selected.action not in context["工具"]):
@@ -1429,7 +1443,7 @@ async def step(
                 receipt.get("operation_id"), receipt.get("evidence_ref"),
                 sorted((spec.tool_id, spec.binding_revision) for spec, _ in action_tools)]),
             previous_page=row.checkpoint.get("tool_page"),
-            listing_view=listing_view,
+            listing_view=listing_view, visiting=visiting,
             recheck_authorization=recheck_listing if visiting or listing is not None else None,
         )
     elif intent.subject_id or intent.window_id:

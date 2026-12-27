@@ -258,6 +258,12 @@ def test_current_group_projection_preserves_private_selection_and_raw_contracts(
             }
             assert bound.input_schema["additionalProperties"] is False
             assert bound.requires_confirmation == spec.requires_confirmation
+            if spec.tool_id in qq_activity.LISTINGS and "file_count" in schema.get("required", []):
+                visit = qq_activity.model_spec(spec, in_group=True, activity=True)
+                count = visit.input_schema["properties"]["file_count"]
+                assert count["description"]
+                assert all(count[k] == v for k, v in fields["file_count"].items())
+                assert "file_count" in visit.input_schema["required"]
             private = qq_activity.model_spec(spec, in_group=False, activity=False)
             assert private.input_schema["properties"]["group_ref"] == fields["group_ref"]
             assert json.dumps(schema, sort_keys=True) == signature

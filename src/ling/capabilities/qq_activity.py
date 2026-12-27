@@ -134,6 +134,11 @@ def model_spec(spec: ToolSpec, *, in_group: bool, activity: bool) -> ToolSpec:
         description += "列出本群有哪些相册，首页参数为 {}。"
     if "attach_info_ref" in fields and not activity:
         description += "仅翻页才填 attach_info_ref。"
+    if activity and in_group and "file_count" in required and "file_count" in fields:
+        fields = {
+            **fields,
+            "file_count": {"description": "这次希望列出的条数，首页也要填。", **fields["file_count"]},
+        }
     return replace(
         spec,
         description=description,
