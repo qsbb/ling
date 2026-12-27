@@ -1022,13 +1022,65 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
 
 使用 `GET /v1/memory?view=library&q=杭州%20散步&limit=50&offset=0`，服务端会在当前自然人的可见范围内查询记忆正文和经历摘要。搜索词按空白分隔，每个词都需出现。搜索忽略大小写和全半角差异，`%` 与 `_` 作为普通字符匹配。`q` 最长 200 字符，空白按普通列表处理。
 
-`source=astrbot_memory_companion` 仅返回相应的导入条目。来源、对象、会话范围、类型和搜索词可叠加。非零 `offset` 需要至少一项筛选条件。分页使用 `created_at DESC, memory_id DESC` 顺序。
+可按来源筛选，`source=astrbot` 同时查两种插件，`astrbot_memory_companion` 和 `astrbot_livingmemory` 分别查询。已核实的同源副本只保留一条，按最初保存的来源显示。来源、对象、会话范围、类型和搜索词可叠加。非零 `offset` 需要至少一项筛选条件。分页使用 `created_at DESC, memory_id DESC` 顺序。
 
 `GET /v1/memory/{memory_id}/source` 在每次访问时重验来源。适用记录可读取原发言或获准的素材描述。
 保留外部资料出处的做法通过 `POST /v1/memory` 引用一条 `knowledge:<id>`，并使用资料中的原文。
 记录为私人范围，资料过期或失效后退出召回。
 
 搜索与按来源浏览响应仍包含 `memories`、`total`、`limit`、`has_more`、`include`、`extraction`，并回传 `offset`。指定来源时回传 `source`。`total` 是当前过滤下的完整命中数，`has_more` 依据该数和当前页位置。清理进行中返回空列表。改查询或筛选时，客户端从 `offset=0` 开始。
+
+#### 旧记忆导入与经历整理
+
+操作路径和导出范围见[从 AstrBot 导入旧记忆](ASTRBOT-MEMORY-IMPORT.md)。上传接口使用所有者会话，Cookie 请求沿用控制台同源要求。预览不写入记忆，不调用模型。
+
+| 请求 | 说明 |
+| --- | --- |
+| `POST /v1/memory/import/preview` | 选择来源时返回 `sources`。正常预览返回 `destination`、`accepted`、`sample`、`windows`、`window_id`、`gist_mode`、`can_consolidate`、`confirmation_token`、`expires_at` 和计数 |
+| `POST /v1/memory/import/commit` | 携带 `X-Ling-Import-Token`，提交相同文件和范围。返回 `destination`、`imported`、`queued` 和计数。后两项分别是实际入库数和已排队的短摘要数 |
+
+两次请求都使用 `Content-Type: application/x-ndjson`，单个 JSONL、JSON 或 CSV 直接发送原始字节。多文件请求以一行 UTF-8 JSON 清单和一个 LF 开始，随后按顺序紧接各文件的原始字节，不加分隔符。文件名不参与判断。以下函数生成两次请求共用的请求体。
+
+```ts
+function importBody(files: File[]) {
+  if (!files.length) throw new Error('请选择导出文件')
+  if (files.length === 1) return files[0]
+  const manifest = { format: 'ling-astrbot-files', version: 1, sizes: files.map(file => file.size) }
+  return new Blob([JSON.stringify(manifest) + '\n', ...files], { type: 'application/x-ndjson' })
+}
+```
+
+- 第一次预览可省略账号。若返回多组 `sources`，选中一组后通过 `X-Ling-Import-Owner-QQ`、`X-Ling-Import-Bot-QQ` 和 `X-Ling-Import-Persona` 重新预览。原生文件确认时分别采用 `destination.qq`、`destination.bot_qq` 和 `source_persona`。LivingMemory 导出未提供旧 Bot 时，旧 Bot 值可为空。单份 Ling 迁移 JSONL 使用文件头指定的账号。
+- 可选的 `X-Ling-Import-Library` 标识旧库，同一库保持一致。库名最长 64 个可见字符，库名与旧人格请求头都按 `encodeURIComponent` 编码。不指定库名时使用空字符串。
+- `include_group=true` 另选合格的群聊记录。`window_id` 指定接续私聊，使用预览返回的 `windows[].id`。两个参数都放在查询串。只有一个符合条件的窗口时可自动选中。改选后重新预览，确认以最新预览为准。
+- `total = accepted + duplicates + skipped`，确认后用 `imported` 替代 `accepted`。`formats` 按格式统计文件数，`incomplete` 提示数量不符的类别。`scope_counts` 和 `scope_skip_reasons` 分范围统计，`skip_reasons` 只列非零项。`sample` 最多 12 条，每条最多 400 字符。
+- `experiences` 和 `needs_model` 分别表示可直接整理的短摘要和需要另行确认的长摘要。`changed` 提示同源正文差异，`speaker_links` 和 `linked_sources` 分别表示人物关联和同源编号，`withdrawn` 表示明确受限或已替换、需要停用的旧记录。不得把这些计数与新增条数相加。
+- 无需写入时，确认凭据和过期时间均为 `null`。即使没有新增，仍可确认补充关联或停用旧记录。凭据有效期为 15 分钟，绑定文件内容和顺序、会话用户、账号绑定、目标、范围、受影响的旧记录、遗忘代次和保留策略。重复提交不会再新增同一来源。若收到 `409 preview_invalid`，先重新预览。
+
+| 跳过原因 | 含义 |
+| --- | --- |
+| `invalid_record`、`unsupported_memory` | 记录不完整、超出单条限制或类型不支持 |
+| `outside_private_pair`、`group_not_selected` | 身份、会话或人格不匹配，或未选群聊 |
+| `inactive`、`not_reviewed`、`restricted`、`forgotten` | 已失效、待审核、受来源权限限制或已遗忘 |
+| `not_yet_valid`、`expired`、`retention_expired` | 尚未生效、超过原有效期或超过 Ling 保留期 |
+
+错误沿用统一响应。身份未确认、清理中等冲突返回 409。编码、文件格式、长度或数量校验失败，或找不到匹配的私聊来源时返回 422。反代拒绝过大的上传时可能收到 413。
+
+**整理与核对**使用当前登录账号的可见范围。下表的路径前缀均为 `/v1/memory`。整理任务和修改请求使用同源写入规则。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /gists/history?window_id=…` | 读取批次状态、`messages` 与 `imports`。后者含候选私聊、`eligible`、`covered`、`needs_window`、`needs_model`、`model_characters`、`section_length`、`model`、`scope_ref` |
+| `POST /gists/history` | `{"action":"start","scope":"imports","window_id":"…"}` 仅补齐可直接整理的导入记录。`scope` 还可取 `messages` 或默认值 `all`。暂停、继续或停止后续批次时传 `action=pause\|resume\|cancel` 和原 `run`。`projected` 计已直接整理数，`queued` 计已排队数 |
+| `GET /gists/imports/{memory_id}?window_id=…` | 查看单条摘要的状态、可选私聊、处理范围和已有经历 `items`。多窗口时可按提示选择后重查 |
+| `POST /gists/imports/{memory_id}` | 传 `window_id` 和单条预览的 `scope_ref`。长摘要另传模型确认字段 |
+| `GET /gists/{id}?revision=…` | 查看大意和 `related`，从 `via` 和 `label` 判断关联依据。可用 `GET /gists/{id}/source/{position}?revision=…` 核对来源。位置从 0 开始，旧摘要角色为 `archive`。可选的 `span` 是按 Unicode 码点计数、左闭右开的原文区间 |
+| `GET /gists/{id}/review?revision=…&q=…` | 从一段导入经历查找同私聊的独立经历，返回候选和接收模型 |
+| `POST /gists/{id}/review` | 传 `revision`、`other_id`、`other_revision` 和模型确认字段。返回 `state=pending` 或 `reviewed` |
+| `GET /recall-debug/windows` | 返回可模拟的本人私聊、`gist_mode` 与注入条数上限 `budget` |
+| `POST /recall-debug` | `{"scope":"private","window_id":"…","query":"还记得那家旧书店吗？"}` 按所选私聊模拟召回，返回 `hits` 和 `rendered_evidence`。群聊模拟不接受私聊窗口 |
+
+长摘要和两段经历比较均需明确确认目标模型，传入预览中的 `model.model_ref` 作为 `model_ref`，并传 `allow_model_transfer: true`。批量处理长摘要还必须传对应窗口的 `imports.scope_ref`。默认不发送长摘要。未确认返回 403，接收方、来源版本或范围已经变化时重新预览。短摘要可直接整理，不传模型确认字段。
 
 ### 10.2 记忆写端点
 

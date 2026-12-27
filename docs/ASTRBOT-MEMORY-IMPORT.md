@@ -1,99 +1,76 @@
 # 从 AstrBot 导入旧记忆
 
-Ling 接收 AstrBot Memory Companion 中本人和指定旧 Bot 的 QQ 私聊长期记忆。迁移保留旧摘要、手工记忆、明确记忆和用户陈述型资料。Ling 按已确认的 OneBot QQ 绑定找到当前账号的记忆库。
+Ling 可以接续「我会牢牢记住你」（Memory Companion）和 LivingMemory 导出的 QQ 私聊摘要。原文件留在你手里，Ling 保存合格记录及其出处。旧摘要会标成历史材料，不会在聊天记录里凭空多出发言。
 
-## 直接导入插件的 JSONL
+## 已经导入过，怎样让角色想起来
 
-在「记忆 → 导入旧记忆」选择 `/mcomp data export` 生成的 `memory-companion-日期-时间.jsonl`。Ling 用当前自然人的已确认 QQ 绑定匹配文件中的私聊账号，从记录的 Bot ID 或 `metadata.owner_bot_id` 识别旧 Bot。匹配到一组来源时直接显示预览，匹配到多组时先选择一组。确认目标和样本后即可导入。
+**不用重传。** 先选一条记得内容的私聊摘要试一下。
 
-原生导出包含记忆、身份、关系、时间线和权限配置。预览统计记忆记录，筛选本人 QQ 私聊长期记忆。记录中保留的审核状态、可见范围和有效期会参与筛选。缺失的有效期沿用 Ling 的保留期，原插件未导出的字段无法还原。
+1. 在「记忆 → 设置与隐私 → 学习设置 → 经历记忆」中选择「在星图和对话中使用」。保持后台整理开启，保存设置。切换到这种使用方式后，即使改成「仅按需查阅记录」，也不会恢复自动展示原句。想先查看处理效果时可先选「仅后台整理」，这时生成的经历大意还不会用于对话和星图。
+2. 在「记忆库 → 列表」搜索旧摘要，打开详情，查看「经历整理」。如果有多个可选私聊，选一个希望接着聊的窗口。短摘要点「只整理这一条」。长摘要先核对接收模型和发送范围，再决定是否继续。已有结果时点「查看经历与关联」或选择其中一段经历。
+3. **批量补齐**可到「记忆库 → 星图 → 整理旧记录」，把「整理范围」改为「仅导入记录」，选好私聊，核对数量后点「开始整理」。默认只直接整理短摘要，长摘要需要另行勾选。扫描完成后，已经排队的模型任务还可能在运行。可更新进度、暂停或停止后续批次，已交给模型的内容无法撤回。
+4. 在「召回透视」选择同一「模拟私聊窗口」，输入带有具体线索的问题，查看实际选中的经历。这个操作不会向聊天窗口发送消息。召回会受私聊授权、当前模式、有效期和可注入条数等设置影响。
+
+比如旧摘要写着「在旧书店外的银杏树下画街景」，后来在 Ling 聊过「下班绕路去旧书店看雨后路灯」。整理后，可从一段的「相关经历」打开另一段，也可以试问「还记得银杏树下画的那张画吗？」。相同话题能帮助找回往事，不能证明两次说的是同一件事。
+
+- **联系明确**时，可在记录详情标记同一个对象。仅凭名字相同不会合并人物。
+- **需要判断前因后续、重复或更正**时，在导入经历中展开「和另一段经历一起整理」。查找并选中同一私聊的另一段独立经历，核对两段大意和模型接收方后点「确认发送并整理」。有充分依据时，重复或更新可合并展示，前因和后续可分别保留。也可能没有变化。
+- **核对或纠正**时，点「核对旧摘要」查看出处。长摘要会标出支持这段大意的原文。误读可以纠正，也可以设为不主动提起。撤回或遗忘原记录会使依赖它的经历和关联退出使用。遗忘前请核对影响范围。
+
+## 第一次导入
+
+使用所有者账号，先确认本人的 QQ 已在 Ling 绑定。直接绑定和已归入本人自然人、没有单独 Web 登录的已核实 QQ 身份均可。准备一个与目标角色的本人私聊，之后可以将旧事接到这个窗口。
+
+| 来源 | 建议文件 | 注意事项 |
+| --- | --- | --- |
+| 我会牢牢记住你 | [完整导出](https://github.com/menglimi/astrbot_plugin_memory_companion/blob/7a595c429d24fe6ba1910f1a84a9bbddfa34f473/core/operations.py#L552-L603)用 `/mcomp data export` 生成 `memory-companion-*.jsonl` | 包含时间线及访问规则，适合迁移整库。也接受面板选中导出的 `memories-selected-*.json` |
+| LivingMemory | 从「记忆管理 → 导入导出」下载 `livingmemory-export-*.json` | 也接受原生 CSV。推荐 JSON，CSV 可能缺少存储时间，尽量避免用表格软件另存 |
+| Ling 迁移文件 | 从 Memory Companion 的 SQLite 备份转换的 JSONL | 已有这种文件可以继续使用，转换方法见下文 |
+
+LivingMemory 2.18.1 的[导出实现](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/page_api_modules/memory_handler_io.py#L25-L132)会按条数和内容长度截断，单次最多 5,000 条。[下载文件](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/pages/dashboard/modules/memory-page.js#L490-L523)可能没有截断提示。请核对原库总数，需要分批时明确勾选要导出的条目。只设置列表筛选可能仍导出全部。
+
+1. 在「记忆 → 导入旧记忆」多选或拖入文件。同一个旧库的分批文件和迁到另一个插件的副本可以一起上传。不同库请分开，展开「区分不同的来源库」分别命名。以后补传同一库时沿用原名，之前留空就继续留空。
+2. 预览按已绑定的本人 QQ 匹配。遇到多个旧 Bot 或人格时选择一组，其余组以后可分别导入。LivingMemory 可能没有记录旧 Bot。核对目标、样本、重复和跳过原因。群聊默认排除，只有符合条件的群摘要才能通过「将群聊加入预览」另行确认，仍然留在群范围内。
+3. 如有接续窗口可选，选中后再次核对预览。确认后，导入回执会分开显示新增、已排队和需要模型整理的数量。只有一个合适的本人私聊时会自动选中。尚未开启整理、没有合适私聊或多个私聊未选定时，可以先保存记录，稍后按上面的步骤补整理。
+
+## 哪些内容会进入对话
+
+| 材料 | Ling 如何处理 |
+| --- | --- |
+| 合格的私聊摘要，最多 240 个字符 | 沿用摘要建立经历，在已启用整理且目标明确时自动排队。这个步骤不调用模型 |
+| 更长的私聊摘要 | 先保存原记录。经确认后，将角色信息与选中的摘要发给指定的记忆整理模型，优先在段落或句末分开，每段最多 2,000 个字符。逐段核验引用，全部完成后才展示。中断可重试 |
+| Memory Companion 中明确由用户陈述的资料、偏好、手工或明确记忆 | 保持为可纠正、可撤回的陈述，不重复生成经历 |
+| 群聊摘要 | 单独预览，保留群范围。不会作为本人的私聊历史交给上述整理流程 |
+| 无法确认归属、混入其他会话、未通过审核、禁止使用、已替换、过期或已遗忘的记录 | 跳过。LivingMemory 标为私密且未告知的正文也不会进入样本 |
+
+文件解析和预览在 Ling 服务端完成，不调用模型。整理授权只针对所示操作。**在对话中使用**时被召回的内容仍会进入配置的对话模型。选择接续私聊不会改变其他账号、群聊的可见权限，也不会把历史约定变成待办。
+
+保留期以原记录创建时间计算，另遵守已知有效期。谈起一件事的日期与实际发生日期可以不同。无法从导出文件还原缺失的事实状态、修改历史和访问规则。保留原档，必要时回原插件核对。
+
+### 重复、冲突和停用
+
+- 同一来源重复导入会跳过。只有库、会话、人格和原始文档编号等证据能对上时，才合并两种插件的同源编号。仅仅文字相同的两条记录仍可分别存在。
+- 已保存记录的正文与再次导入的同源正文不同时，预览会提示差异，保留库中已有内容。显式替换关系和权限收紧会单列受影响的旧记录数，确认后停用这些旧记录及其派生经历。只有停用或补充关联、没有新增时也可能需要确认。
+- 来源已遗忘时，已知的同源编号不能用来重新导入。旧导出缺少原始编号或来自不同的库，无法可靠判断是否为同一条。不要通过改库名重试。
+- 预览和确认都上传同一份文件。文件较大时请保留页面，确保 Ling 数据目录有足够的临时空间。遇到 HTTP 413 时检查反向代理的上传大小设置，仓库 nginx 模板已为两个导入接口放开限制。
 
 ## 从 SQLite 备份生成迁移文件
 
-在 AstrBot 的 Memory Companion 插件数据目录找到 `memory_companion.db`，为独立备份选一个新文件名，然后用 SQLite 生成快照。
+在 Memory Companion 数据目录中给备份使用一个新的文件名。
 
 ```bash
 sqlite3 /path/to/memory_companion.db ".backup 'memory-companion-backup.db'"
 ```
 
-在 Ling 仓库根目录运行转换命令。把备份路径、旧 Bot 的 QQ 和本人的 QQ 换成实际值。
+在 Ling 仓库根目录运行下列命令，换成备份路径、旧 Bot 的 QQ 和本人的 QQ。默认导出所有匹配记录，也可以用 `--limit` 与 `--offset` 分批。
 
 ```bash
 python3 scripts/export_astrbot_memories.py /path/to/memory-companion-backup.db ling-memories.jsonl \
   --bot-qq 200300400 --owner-qq 100200300
 ```
 
-在「记忆 → 导入旧记忆」选择生成的 `ling-memories.jsonl`，核对预览里的目标自然人和记忆样本后确认。转换脚本默认导出所有匹配记录。`--limit` 和 `--offset` 可选。
+## 升级与接口
 
-## 大文件
+升级前备份数据库，按[升级指南](UPDATES.md)应用迁移。已有数据会保留，旧摘要可手动补整理。回退前先停止写入。旧版本无法核验导入经历、跨插件同源编号、受限来源和未完成的导入任务，存在这些数据时迁移会阻止直接降级。需要回退时使用升级前的备份和对应版本，并先保留升级后的新数据。
 
-导入接口按批读取和写入，临时文件使用 Ling 数据目录所在的磁盘。预览与确认均上传同一份文件，界面可以沿用已选的文件，不会为第二次请求再次读盘或转成文本。超大文件在预览/确认期间显示的是「正在上传并读取」这类明确状态：浏览器拿不到分块进度，服务端也要收完才开始逐行解析，所以界面不显示百分比。若自行配置了反代，确保它允许这两条导入路径传输大文件；仓库的 nginx 模板已对这两条路径放开 `client_max_body_size`。遇到 413 时先检查反代的上传设置，界面会保留已选文件以便重试。
-
-## API
-
-使用所有者会话。Cookie 请求沿用控制台的同源要求。两个接口的请求体都是同一份文件的原始字节，`Content-Type` 使用 `application/x-ndjson`。浏览器可以把 `File` 直接作为请求体发送。
-
-| 请求 | 成功响应 |
-| --- | --- |
-| `POST /v1/memory/import/preview` | `destination`、`total`、`accepted`、`duplicates`、`skipped`、`skip_reasons`、`sample`、`confirmation_token`、`expires_at`。原生导出匹配到多组来源时返回 `sources` |
-| `POST /v1/memory/import/commit` | `destination`、`total`、`imported`、`duplicates`、`skipped`、`skip_reasons`。另传 `X-Ling-Import-Token` 请求头 |
-
-`destination` 包含 `subject_id`、`display_name`、`qq` 和 `bot_qq`。其中 `qq` 是本人的 QQ，`bot_qq` 是导出的旧 Bot。目标由服务端确定。直接绑定的本人 QQ，以及已归入本人自然人且没有独立 Web 登录的 QQ 身份，都可以通过核对。
-
-每个 `sources` 条目包含 `owner_qq` 和 `bot_qq`。选中一组后重新预览，通过 `X-Ling-Import-Owner-QQ` 和 `X-Ling-Import-Bot-QQ` 指定来源。确认原生导出时从预览的 `destination` 取这两个值。Ling 迁移文件直接使用文件首行的 QQ。
-
-`sample` 最多 12 条，每条有 `source_id`、`kind`、`text`、`occurred_at`、`created_at` 和 `valid_until`。样本文本最多 400 个字符，完整原文在导入后可在记忆库查看。有效期与发生时间可以为空。
-
-预览只读。没有可导入条目时，两项确认字段都是 `null`。确认凭据 15 分钟内有效。它对应原文件的准确字节、当前用户、目标自然人、QQ 绑定、遗忘代次和保留策略。确认时会跳过新近到期和已导入的记录。原先还未生效的记忆，等下一次预览才会纳入。实际导入条数以 `imported` 为准。重复点击或网络中断后重试同一份文件会跳过已导入的记录。
-
-```ts
-const preview = await fetch('/v1/memory/import/preview', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/x-ndjson' },
-  body: file,
-});
-
-// Read destination and confirmation_token from a successful preview.
-const result = await fetch('/v1/memory/import/commit', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/x-ndjson',
-    'X-Ling-Import-Token': confirmationToken,
-    'X-Ling-Import-Owner-QQ': destination.qq,
-    'X-Ling-Import-Bot-QQ': destination.bot_qq,
-  },
-  body: file,
-});
-```
-
-## 结果和错误
-
-`total = accepted + duplicates + skipped`，确认后的公式用 `imported` 替换 `accepted`。每条被跳过的记录只计一个原因，`skip_reasons` 只列非零项。文件本身不限制总字节或总条数；单条记录超出校验范围（字段不合法、单行过长）时计入 `invalid_record`，而不是让整份文件失败。
-
-| 跳过原因 | 页面文案 |
-| --- | --- |
-| `invalid_record` | 记录格式不完整 |
-| `outside_private_pair` | 不属于所选 QQ 私聊 |
-| `unsupported_memory` | 此类旧记忆暂不支持 |
-| `inactive` | 原记忆已失效 |
-| `not_reviewed` | 原记忆待审核 |
-| `restricted` | 原记忆受来源权限限制 |
-| `not_yet_valid` | 尚未到生效时间 |
-| `expired` | 已超过原有效期 |
-| `retention_expired` | 已超过 Ling 的保留期 |
-
-失败沿用 `{ error: { code, message, detail, retriable, trace_id } }`。
-
-| HTTP | `error.detail` | 页面处理 |
-| --- | --- | --- |
-| 401 / 403 | 常规登录、同源或权限错误 | 复用控制台现有处理 |
-| 409 | `preview_invalid` | 保留文件，重新预览 |
-| 409 | `qq_binding_required` | 引导核对自然人设置里的本人 QQ 绑定 |
-| 409 | `destination_unavailable`、`memory_purge_in_progress` | 显示服务端说明，恢复后重新预览 |
-| 422 | `astrbot_source_unmatched` | 核对文件里的私聊账号与 Ling 中的本人 QQ 绑定 |
-| 422 | `invalid_encoding`、`unsupported_archive`、`invalid_source_pair` | 保留错误反馈，允许换文件 |
-| 413 | 入口反代限制上传大小 | 确认反代的上传配置，保留文件以便重试 |
-
-成功后刷新 `GET /v1/memory?view=library`。导入条目附带 `import_source`。其中 `source` 为 `astrbot_memory_companion`，其余字段有原记录 ID、原类型、平台、会话、QQ、发生时间、原创建和更新时间以及原有效期。详情可显示「来自 AstrBot」及原时间。摘要以旧经历保存，按模型总结处理。断言仍沿用 Ling 正常的纠正和撤回操作。私聊记忆受 Ling 现有的可见范围和保留策略约束。
-
-「查看 AstrBot 记忆」可请求 `GET /v1/memory?view=library&source=astrbot_memory_companion&limit=50&offset=0`。响应沿用记忆库字段，并回传 `source` 和 `offset`。根据 `has_more` 继续请求下一页，`offset` 每次加上 `limit`。列表默认按原创建时间从新到旧显示，翻页可以查看更早的记忆。现有 `include` 参数也适用于来源筛选。
+HTTP 调用、预览凭据、批量文件格式以及整理接口见 [Web API 的旧记忆导入与经历整理](API-WEB-V1.md#旧记忆导入与经历整理)。

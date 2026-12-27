@@ -55,6 +55,7 @@ bash deploy/install.sh --logs api
 - 在 **总览** 点「查看今天」，看她正在做什么、接下来有什么安排。到「世界 → 此刻与日程」调整计划。
 - 将文档导入[人设档案](docs/FEATURES.md#对话与角色)，对照原文修改草稿，选择哪些设定用于对话、哪些可以告诉别人。
 - 在[记忆库](docs/FEATURES.md#记忆与可见性)核对来源，纠正或撤回从自己对话中提炼的记忆。原始经历只读。
+- [从 AstrBot 导入旧记忆](docs/ASTRBOT-MEMORY-IMPORT.md)，把「我会牢牢记住你」和 LivingMemory 里的旧摘要接到当前私聊。已导入的记录可直接补整理。
 - 打开[关系 → Ling 的看法](docs/NATURAL-PERSON-PROFILE.md)，查看她怎样理解一段交流，展开依据回到原话。你填写的关系和印象单独保存。
 
 ### 试试让她写完一个故事
