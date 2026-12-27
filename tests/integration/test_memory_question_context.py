@@ -1,0 +1,216 @@
+"""Exercise memory routing at the boundary actually consumed by dialogue."""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from ling.contracts.v1 import Visibility
+from ling.domains.memory import providers
+from ling.infra.db import session_scope
+from ling.kernel.context import ContextCompiler
+from ling.ports.config import MemoryPolicy
+from tests.integration.test_memory_recall_quality import _fact, _window
+
+
+@pytest.fixture(autouse=True)
+def local_only(monkeypatch):
+    monkeypatch.setattr(providers, "build_embedding", lambda *a, **k: None)
+    monkeypatch.setattr(providers, "build_reranker", lambda *a, **k: None)
+
+
+async def _ask(env, window, question, *, group=False, policy=None):
+    async with session_scope() as db:
+        result = await ContextCompiler(
+            db, data_dir=env.settings.data_dir, memory_policy=policy or MemoryPolicy(), recall_timeout_seconds=30,
+        ).compile(subject_id=env.subject_id, window_id=window, user_text=question, is_group=group)
+    assert not result.meta.get("recall_budget_tripped") and not result.meta.get("recall_error")
+    return "\n".join(m.content for m in result.messages if m.role == "system")
+
+
+async def test_conversation_distinguishes_other_people_from_the_speaker(logged_in):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "date", "我的生日是六月十一日", slot="birthday", value="六月十一日"),
+            _fact(env, "another", "同学小陶的生日是八月十三日"),
+            _fact(env, "book", "我和表姐常去的那家书店在青山路"),
+        ])
+    for question in ("你的生日是哪天呀？", "她生日是哪天？", "你还记得我同事小黎的生日吗？"):
+        prompt = await _ask(env, window, question)
+        assert "六月十一日" not in prompt and "八月十三日" not in prompt, question
+    response = await _ask(env, window, "还记得同学小陶的生日是哪天吗？")
+    assert "八月十三日" in response and "六月十一日" not in response
+    own = await _ask(env, window, "对了，我是哪天出生的呀？")
+    assert "六月十一日" in own and "八月十三日" not in own
+    assert "青山路" not in await _ask(env, window, "你上次说的那本杂志，多少钱一本？")
+    assert "青山路" in await _ask(env, window, "我和表姐常去的那家书店在哪？")
+
+
+async def test_older_facts_are_findable_but_not_a_substitute_for_current_ones(logged_in):
+    env = logged_in
+    window = await _window(env)
+    cutoff = datetime.now(UTC) - timedelta(days=3)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "then", "用户在听潮馆工作", slot="works_at", value="听潮馆", valid_until=cutoff),
+            _fact(env, "now", "我在明溪工坊工作", slot="works_at", value="明溪工坊", valid_from=cutoff),
+            _fact(env, "wrong", "用户在翠山茶馆工作", slot="works_at", value="翠山茶馆",
+                  valid_until=cutoff, retracted=True),
+            _fact(env, "future", "用户在银叶社工作", slot="works_at", value="银叶社",
+                  valid_from=cutoff + timedelta(days=20)),
+        ])
+    for q in ("请问，我如今在哪儿上班啊？", "你还记得我的工作单位吗？", "我在哪上班？"):
+        current = await _ask(env, window, q)
+        assert "明溪工坊" in current and all(n not in current for n in ("听潮馆", "翠山茶馆", "银叶社")), q
+    for q in ("我当年在哪上班？", "以前我在哪儿工作呀？", "换工作之前，我的单位叫什么？"):
+        earlier = await _ask(env, window, q)
+        assert "听潮馆" in earlier and "以前的情况" in earlier, q
+        assert all(n not in earlier for n in ("明溪工坊", "翠山茶馆", "银叶社")), q
+    group = await _window(env, visibility=Visibility.group_scope)
+    for q in ("我之前在哪儿工作啊？", "我的工作单位叫什么？"):
+        for prompt in (
+            await _ask(env, group, q, group=True),
+            await _ask(env, window, q, policy=MemoryPolicy(max_injected_memories=0)),
+        ):
+            assert "明溪工坊" not in prompt and "听潮馆" not in prompt
+
+
+async def test_unstructured_questions_keep_their_original_evidence(logged_in):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add(_fact(env, "object", "我把雨具放在北边书柜下层"))
+    for question in ("我的雨具放哪儿了？", "我的雨具放哪儿了呀？"):
+        assert "北边书柜" in await _ask(env, window, question)
+
+
+async def test_other_person_alias_keeps_its_own_evidence_and_not_the_speakers(logged_in):
+    from ling.domains.memory.entities import EntityService
+
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "self", "我的生日是六月十一日", slot="birthday", value="六月十一日"),
+            _fact(env, "colleague", "美术编辑林珊庆生在八月十三日"),
+        ])
+        await db.flush()
+        entities = EntityService(db)
+        person = await entities.upsert(subject_id=env.subject_id, name="林珊", kind="person", aliases=["阿珊"])
+        await entities.link(memory_id="colleague", entity_id=person.id)
+    reply = await _ask(env, window, "你还记得同事阿珊的生日是哪天吗？")
+    assert "八月十三日" in reply and "六月十一日" not in reply
+
+
+async def test_multiple_projects_do_not_cancel_or_replace_each_other(logged_in):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        for tag, title in (("essay", "风铃志"), ("music", "小雨曲")):
+            db.add(_fact(env, tag, f"我正在做{title}", slot="ongoing_project", value=title))
+    prompt = await _ask(env, window, "我现在在做什么项目？")
+    assert "风铃志" in prompt and "小雨曲" in prompt
+    assert "第一人称指用户" in prompt
+
+
+async def test_name_only_and_mixed_questions_keep_the_right_candidates(logged_in):
+    from ling.domains.memory.entities import EntityService
+
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "mine", "用户的生日是十一月初七", slot="birthday", value="十一月初七"),
+            _fact(env, "theirs", "方晴的生日在一月六日"),
+            _fact(env, "journal", "我在给晨风校刊改稿"),
+        ])
+        await db.flush()
+        person = await EntityService(db).upsert(subject_id=env.subject_id, name="方晴", kind="person")
+        await EntityService(db).link(memory_id="theirs", entity_id=person.id)
+    prompt = await _ask(env, window, "还记得方晴的生日吗？")
+    assert "一月六日" in prompt and "十一月初七" not in prompt
+    both = await _ask(env, window, "你还记得方晴和我的生日吗？")
+    assert "十一月初七" in both and "一月六日" in both
+    assert "晨风校刊" in await _ask(env, window, "还记得我正在给哪本校刊改稿吗？")
+
+
+async def test_last_question_does_not_disappear_after_conversational_filler(logged_in):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "book", "旧书店在花苑路"),
+            _fact(env, "kite", "风筝还在花架上"),
+            _fact(env, "hat", "帽子在抽屉里"),
+        ])
+    prompt = await _ask(env, window, "旧书店那件事已经解决了。风筝还在吗？")
+    assert "花架" in prompt and "花苑路" not in prompt
+    prompt = await _ask(env, window, "风筝呢？帽子呢？")
+    assert "花架" in prompt and "抽屉" in prompt
+
+
+async def test_confirmations_keep_concrete_details_and_ignore_unrelated_negation(logged_in):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "links", "我的堂妹叫沈欣"),
+            _fact(env, "tunnel", "我住在集贤巷口"),
+            _fact(env, "limit", "我不能吃生冷食物"),
+            _fact(env, "hobby", "我每天清晨做木工"),
+        ])
+    for question, match in (
+        ("沈欣跟我是亲戚吗", "堂妹"),
+        ("集贤巷那边是不是我住的地方", "巷口"),
+        ("我是不是起得早，常在清晨做手工", "木工"),
+    ):
+        prompt = await _ask(env, window, question)
+        assert match in prompt, question
+    assert "生冷食物" not in await _ask(env, window, "车库的遥控器我是不是不能碰？")
+
+
+async def test_kinship_aliases_resolve_in_queries_as_well_as_on_write(logged_in):
+    from ling.domains.memory.entities import EntityService
+
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "mother", "妈妈过生日在立秋当天"),
+            _fact(env, "self", "我的生日是元旦", slot="birthday", value="元旦"),
+        ])
+        await db.flush()
+        person = await EntityService(db).upsert(subject_id=env.subject_id, name="妈", kind="person")
+        await EntityService(db).link(memory_id="mother", entity_id=person.id)
+    for q in ("母亲的生日是哪一天？", "我母亲的生日是哪一天？"):
+        prompt = await _ask(env, window, q)
+        assert "立秋" in prompt and "元旦" not in prompt, q
+
+
+async def test_person_match_applies_to_episodes_and_preserves_linked_names(logged_in):
+    from ling.domains.memory.entities import EntityService
+    from ling.domains.memory.service import MemoryService
+
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        memory = MemoryService(db)
+        for tag, phrase in (
+            ("mine", "用户：我养了一只秋田犬。"),
+            ("roommate", "用户：我的室友养了一只橘猫。"),
+            ("friend", "用户：同学简珊领养了一只流浪狗。"),
+        ):
+            episode = await memory.record_episode(
+                subject_id=env.subject_id, window_id=window, summary=phrase, source_event_ids=[tag],
+            )
+            if tag == "friend":
+                service = EntityService(db)
+                friend = await service.upsert(
+                    subject_id=env.subject_id, name="简珊", aliases=["小珊"], kind="person",
+                )
+                await service.link(memory_id=episode, entity_id=friend.id, record_type="experience")
+    response = await _ask(env, window, "还记得室友养了什么宠物吗？")
+    assert "橘猫" in response and "秋田犬" not in response and "流浪狗" not in response
+    response = await _ask(env, window, "还记得小珊养了什么宠物吗？")
+    assert "流浪狗" in response and "秋田犬" not in response and "橘猫" not in response

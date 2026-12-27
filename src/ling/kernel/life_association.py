@@ -8,12 +8,13 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, case, func, literal, select
 
 from ling.domains.activity_sources import source_current, unbound
 from ling.domains.agenda.observation import Observation, ObserveRequest
 from ling.domains.agenda.observation_sources import observation_dependencies, read_observation
 from ling.domains.evidence import EvidenceKind, activity_evidence_kind
+from ling.domains.memory.recall import _KEYWORD_QUERY_TERMS, _topic_tokens
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
@@ -25,6 +26,8 @@ from ling.infra.models import (
     Window,
 )
 from ling.kernel import solitude_sources as originals
+
+SEEN_EXCERPT = 220
 
 PROMPT = (
     "你可以注意到当下的小事，也可以想起获准回看的旧事、没弄明白的问题，或想象一种将来。"
@@ -79,7 +82,7 @@ def _receipt(experience, action) -> Card | None:
                 {"依据": "有独立回执的完成", "活动类型": kind, "时间": ended.isoformat()})
 
 
-def _public_seen(db, actor: str, now: datetime):
+def _public_seen(actor: str, now: datetime):
     # Seen is necessary, but not sufficient: non-public windows never expand
     # here. They remain in the separately authorized same-window reread path.
     return (
@@ -92,6 +95,15 @@ def _public_seen(db, actor: str, now: datetime):
             Subject.trust_level == "owner", Subject.merged_into.is_(None), ~open_purge_exists(Subject.id),
             SessionPolicyRow.mode == "continuous",
             Window.recovery_owner_subject_id.is_(None), Message.role == "user",
+            # Only direct statements can occupy a place in the candidate pool.
+            Message.origin == "user_statement", Message.sender_subject_id == Window.subject_id,
+            Message.reply_to_message_id.is_(None), func.coalesce(func.cardinality(Message.context_sources), 0) == 0,
+            func.coalesce(Message.attachment_display, "") == "",
+            # Inspect the array structure without decoding attachment metadata.
+            case(
+                (func.json_typeof(Message.attachments_json) == "array", func.json_array_length(Message.attachments_json) == 0),
+                else_=Message.attachments_json.is_(None),
+            ),
             Message.attention_state == "seen", Message.seen_at.is_not(None), Message.seen_at <= now,
             Message.created_at <= now, Message.recovery_record_only.is_(False), active_message(),
             ~select(MemorySourceForgetMarker.message_id).where(MemorySourceForgetMarker.message_id == Message.id).exists(),
@@ -99,15 +111,33 @@ def _public_seen(db, actor: str, now: datetime):
     )
 
 
-def _seen(message, window, forget_generation, policy_revision) -> Card | None:
-    # No attachments, forwarded bodies, synthesized summaries, or quote chains.
-    if (message.context_sources or message.attachments_json or message.attachment_display
-            or message.reply_to_message_id or message.sender_subject_id != window.subject_id):
-        return None
+def _seen(message, window, forget_generation, policy_revision) -> Card:
     return Card("seen", message.id, "message:" + message.id,
                 _digest(window.id, window.persona_id, window.subject_id, forget_generation, policy_revision,
                         message.text, message.seen_at),
-                {"依据": "当时确实读过的公开原话，内容只是说法", "摘录": message.text[:220]})
+                {"依据": "对方曾在公开会话中这样说过，内容只是说法",
+                 "看到时间": message.seen_at.isoformat(), "摘录": message.text[:SEEN_EXCERPT]})
+
+
+async def _seen_candidates(
+    db, actor: str, request: ObserveRequest, floor: datetime,
+) -> tuple[list[Card], bool]:
+    # Match only the excerpt available to the role. The rest of the message
+    # cannot silently decide which unrelated excerpt she gets to see.
+    terms = sorted(_topic_tokens(request.target or ""), key=lambda term: (-len(term), term))
+    excerpt = func.left(Message.text, SEEN_EXCERPT)
+    overlap: ColumnElement[int] = literal(0)
+    for term in terms[:_KEYWORD_QUERY_TERMS]:
+        overlap += case((excerpt.icontains(term, autoescape=True), 1), else_=0)
+    results = await db.execute(
+        _public_seen(actor, request.now)
+        .where(Message.created_at >= floor)
+        .add_columns(overlap.label("overlap"))
+        .order_by(overlap.desc(), Message.seen_at.desc(), Message.id)
+        .limit(8)
+    )
+    rows = results.all()
+    return [_seen(*row[:-1]) for row in rows], bool(rows and rows[0].overlap)
 
 
 async def _stopped(db, activity, *, now: datetime) -> Card | None:
@@ -181,13 +211,7 @@ async def read(
     ).order_by(ActivityRow.ended_at.desc(), ActivityRow.id).limit(5)):
         if action.id != exclude_activity and (card := await _stopped(db, action, now=request.now)):
             stops.append(card)
-    seen = []
-    results = await db.execute(_public_seen(db, settings.actor_id, request.now).where(
-        Message.created_at >= floor,
-    ).order_by(Message.seen_at.desc(), Message.id).limit(8))
-    for result in results:
-        if card := _seen(*result):
-            seen.append(card)
+    seen, topical = await _seen_candidates(db, settings.actor_id, request, floor)
     candidates = []
     roots = set()
     # One timely confirmed result and one directly relevant work can coexist.
@@ -207,7 +231,10 @@ async def read(
             candidates.append(card)
     remaining = list({card.root: card for card in remaining if card.root not in roots}.values())
     remaining.sort(key=lambda card: (card.source, card.root))
-    if remaining:
+    if topical and seen[0].root not in roots:
+        # Fill the existing extra place, alongside a receipt or workshop piece.
+        candidates.append(seen[0])
+    elif remaining:
         day = request.now.astimezone(ZoneInfo(request.timezone)).toordinal()
         # The date moves the rotation deterministically without timers or exposure writes.
         bias = int(_digest(option_key.split(":", 1)[0])[:4], 16)
@@ -238,7 +265,7 @@ async def original_card(db, settings, key: str, *, now: datetime, floor: datetim
         if row and row.actor_id == settings.actor_id and row.ended_at and row.ended_at >= floor:
             card = await _stopped(db, row, now=now)
     elif origin == "seen":
-        query = _public_seen(db, settings.actor_id, now).where(Message.id == ident, Message.created_at >= floor)
+        query = _public_seen(settings.actor_id, now).where(Message.id == ident, Message.created_at >= floor)
         row = (await db.execute(query.with_for_update(of=Message) if lock else query)).one_or_none()
         if row:
             card = _seen(*row)

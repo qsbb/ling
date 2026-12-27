@@ -149,6 +149,7 @@ async def test_only_one_simulation_even_when_a_step_is_added_after_start(logged_
 @pytest.mark.parametrize(("choice", "expected"), [
     ({"action": "rest"}, "skipped"), ({}, "elapsed"),
     ({"action": "simulate", "result": "写完了"}, "elapsed"),
+    ({"action": "simulate", "note": "想把这场雨写成诗"}, "elapsed"),
 ])
 async def test_declined_and_unclaimed_opportunities_never_become_a_scene(logged_in, choice, expected):
     key = await outline()

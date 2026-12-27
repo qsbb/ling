@@ -4977,7 +4977,10 @@ class TurnCoordinator:
             registry = build_default_registry(
                 knowledge_audience=audience,
                 current_fact_lookup=(
-                    partial(recall_current_fact, audience=audience, context_sources=context_sources)
+                    partial(
+                        recall_current_fact, audience=audience, context_sources=context_sources,
+                        requested_text=user_text,
+                    )
                     if audience is not None and config.memory.max_injected_memories > 0 else None
                 ),
                 shared_arrangement_lookup=(

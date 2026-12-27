@@ -56,6 +56,15 @@ def canonical_name(name: str) -> str:
     return KINSHIP_ALIASES.get(key, key)
 
 
+def query_names(entity: EntityRow) -> set[str]:
+    """Recognize existing kinship aliases after storage has normalized their spelling."""
+    names = {canonical_name(entity.name), *(canonical_name(a) for a in entity.aliases or ())}
+    if entity.kind == "person":
+        # The write-side "孩子" bucket cannot distinguish a son from a daughter.
+        names |= {alias for alias, key in KINSHIP_ALIASES.items() if key in names and key != "孩子"}
+    return names
+
+
 class EntityService:
     """实体的唯一写入方。"""
 
@@ -276,10 +285,7 @@ class EntityService:
         )
         out: list[EntityRow] = []
         for row in rows:
-            names = {canonical_name(row.name)} | {
-                canonical_name(a) for a in (row.aliases or [])
-            }
-            if any(n and n in lowered for n in names):
+            if any(n and n in lowered for n in query_names(row)):
                 out.append(row)
         return out
 

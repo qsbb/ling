@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from graphlib import CycleError, TopologicalSorter
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import func, select, tuple_
 
 from ling.domains.work.observations import life_summary
 from ling.domains.work.service import (
@@ -531,6 +531,39 @@ async def wake_conditions(db, actor, now, *, on_completed):
             release_wait(db, w, now, "knowledge_updated", {"knowledge_changed": True, **query})
 
 
+async def _life_goals(db, actor, linked, now, *, lock):
+    """Keep actual work links, then offer both horizons within the existing budget."""
+    active = (GoalRow.actor_id == actor, GoalRow.state == "active")
+    recent = (GoalRow.updated_at.desc(), GoalRow.id)
+    ranks = (
+        select(
+            GoalRow.id,
+            func.row_number().over(partition_by=GoalRow.horizon, order_by=recent).label("position"),
+            func.count().over(partition_by=GoalRow.horizon).label("size"),
+        )
+        .where(*active)
+        .subquery()
+    )
+    # Each horizon keeps its newest option and cycles through older ones
+    # without changing their timestamps or recording a fictitious activity.
+    rotating = ranks.c.position == now.date().toordinal() % ranks.c.size + 1
+    query = (
+        select(GoalRow)
+        .join(ranks, GoalRow.id == ranks.c.id)
+        .where(*active)
+        .order_by(
+            GoalRow.id.in_(linked).desc(),
+            (ranks.c.position == 1).desc(),
+            rotating.desc(),
+            *recent,
+        )
+        .limit(LIFE_WORK_LIMIT)
+    )
+    if lock:
+        query = query.with_for_update(of=GoalRow).execution_options(populate_existing=True)
+    return list(await db.scalars(query))
+
+
 async def life_view(db, actor, now, *, lock=False, private_current=None, original_choice=None):
     from ling.domains.work.service import (
         TERMINAL,
@@ -540,26 +573,21 @@ async def life_view(db, actor, now, *, lock=False, private_current=None, origina
         reviews_current,
     )
 
-    goal_query = (
-        select(GoalRow)
-        .where(GoalRow.actor_id == actor, GoalRow.state == "active")
-        .order_by(GoalRow.updated_at.desc(), GoalRow.id)
-        .limit(8)
-    )
     work_query = (
         select(WorkRow)
         .where(
             WorkRow.actor_id == actor, WorkRow.subject_id.is_(None), WorkRow.state != "forgotten"
         )
-        .order_by(WorkRow.updated_at.desc())
+        .order_by(WorkRow.updated_at.desc(), WorkRow.id)
         .limit(LIFE_WORK_LIMIT)
     )
     if lock:
-        goal_query = goal_query.with_for_update()
-        work_query = work_query.with_for_update(read=True)
-    goals = await db.scalars(goal_query)
+        # A row lock alone does not refresh an instance retained by this session.
+        # Re-read both work and direction state for the final handoff.
+        work_query = work_query.with_for_update(read=True).execution_options(populate_existing=True)
     rows = await db.scalars(work_query)
     own = []
+    linked = {}
     for w in rows:
         if "inspiration" in w.source and (not private_current or not await private_current(w)):
             continue
@@ -581,6 +609,8 @@ async def life_view(db, actor, now, *, lock=False, private_current=None, origina
             summary.update(objective="私人创作", 便笺=None, 上次观察={})
             if intact and original_choice and (ref := original_choice(w.source["inspiration"])):
                 summary["当时选用的灵感"] = ref
+        elif w.source.get("goal"):
+            linked[w.id] = w.source["goal"]
         own.append(
             {
                 **summary,
@@ -588,11 +618,19 @@ async def life_view(db, actor, now, *, lock=False, private_current=None, origina
                 "可继续": intact and w.source["kind"] == "life" and await eligible(db, w, now),
             }
         )
+    # Follow real links only after each work and its sources have passed the
+    # checks above. A missing, forgotten or retired direction is not a choice.
+    goals = await _life_goals(db, actor, set(linked.values()), now, lock=lock)
+    available = {g.id for g in goals}
+    for item in own:
+        if (key := linked.get(item["id"])) in available:
+            item["goal_id"] = key
     return {
         "长期方向": [
             {
                 "id": g.id,
                 "title": g.title,
+                "horizon": g.horizon,
                 "note": (g.note or "")[:800],
                 "revision": g.updated_at.astimezone(UTC).isoformat(),
             }

@@ -2,8 +2,12 @@
 
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.domains.memory.entities import EntityService, query_names
 from ling.domains.memory.experience import CURRENT_FACT_PREFIX, current_fact_evidence
 from ling.domains.memory.extract import ALLOWED_SLOTS
+from ling.domains.memory.recall_query import other_person_anchor, personal_fact_question
 from ling.domains.memory.service import MemoryService, render_evidence
 from ling.infra.db import session_scope
 from ling.infra.models import Window
@@ -11,8 +15,25 @@ from ling.kernel.audience import AudienceSnapshot, visibility_set
 from ling.settings.service import published_memory_policy
 
 
+async def _fact_mismatch(
+    session: AsyncSession, subject_id: str, text: str | None, mode: str, slot: str,
+) -> bool:
+    """Check explicit choices in the turn. The model may still resolve indirect questions."""
+    if not text:
+        return False
+    question = personal_fact_question(text)
+    if question:
+        return question.slot != slot or question.past != (mode == "past")
+    if other_person_anchor(text):
+        return True
+    entities = await EntityService(session).resolve(subject_id=subject_id, text=text)
+    names = {name for e in entities if e.kind == "person" for name in query_names(e)}
+    return other_person_anchor(text, known_people=names) is not None
+
+
 async def recall_current_fact(
     args: dict[str, Any], *, audience: AudienceSnapshot, context_sources: set[str] | None = None,
+    requested_text: str | None = None,
 ) -> str:
     slot = args.get("slot")
     if not isinstance(slot, str) or slot not in ALLOWED_SLOTS:
@@ -33,6 +54,8 @@ async def recall_current_fact(
         )
         policy = await published_memory_policy(session)
         if not current.allows_long_term_memory() or policy.max_injected_memories <= 0:
+            return empty
+        if await _fact_mismatch(session, audience.subject_id, requested_text, "current", slot):
             return empty
         result = await current_fact_evidence(
             session, memory=MemoryService(session, policy=policy), window=window, slot=slot,
@@ -152,12 +175,15 @@ async def recall_experience(
             slot = args.get("slot")
             if not isinstance(slot, str) or slot not in ALLOWED_SLOTS:
                 raise ValueError("请指定要回查的事实类型。")
+            if await _fact_mismatch(session, audience.subject_id, requested_text, mode, slot):
+                return "本人的这类记录与所问人物、事项或时段不符。"
             result = await search_facts(
                 session, window=window, subject_id=audience.subject_id, slot=slot, mode=mode,
                 retention_days=policy.max_retention_days, group_source_ids=current.whole_group_source_ids,
                 at=at, audience=audience, policy=policy,
             )
     if context_sources is not None:
+        context_sources.update(result.additional_fact_sources)
         if result.fact_source:
             context_sources.add(result.fact_source)
         if result.projection:

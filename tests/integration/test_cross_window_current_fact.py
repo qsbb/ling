@@ -12,14 +12,16 @@ from ling.domains.identity.service import IdentityService
 from ling.domains.memory.experience import search_facts
 from ling.domains.memory.service import MemoryService
 from ling.infra.db import independent_session_scope
-from ling.infra.models import MemoryRow, Message, Subject, Window
+from ling.infra.models import MemoryRow, Message, Subject, Window, utcnow
 from ling.kernel.memory_tools import recall_current_fact, recall_experience
+from ling.kernel.pending_reply import pending_sources_current, projections_current
 from ling.ports.config import MemoryPolicy
 from ling.ports.model import ModelChunk
 from tests.integration import test_independent_onebot as qq
 from tests.integration.conftest import WEB_ORIGIN
 from tests.integration.test_audience_snapshot import _snapshot, _window
 from tests.integration.test_identity_binding import _other_subject
+from tests.integration.test_memory_policy import _publish
 from tests.integration.test_tools_turn_wiring import _bind_model, _web_reply
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 from tests.regression.chat_fixture import ScriptedProvider, install_provider, new_window
@@ -118,22 +120,23 @@ async def test_qq_correction_in_authorized_web_lookups_without_a_quote_handle(lo
     assert all("枫灯巷" not in text for text in await _lookups(audience))
 
 
-async def _store(env, window, value):
+async def _store(env, window, value, *, slot="likes"):
+    verb = {"likes": "喜欢", "has_pet": "养了", "ongoing_project": "正在做"}[slot]
     async with independent_session_scope() as session:
         message = Message(
             id="msg_" + window, window_id=window, sender_subject_id=env.subject_id,
-            role="user", text=f"我喜欢{value}，私聊票号是晚钟。",
+            role="user", text=f"我{verb}{value}，私聊票号是晚钟。",
         )
         session.add(message)
         await session.flush()
         fact = await MemoryService(session).propose(
             MemoryProposal(
-                proposal_id=window, kind="assertion", text=f"用户喜欢{value}，补记晚钟。",
+                proposal_id=window, kind="assertion", text=f"用户{verb}{value}，补记晚钟。",
                 origin=Origin.user_statement, visibility=Visibility.subject_private,
                 source_event_ids=[f"message:{message.id}"],
             ),
             subject_id=env.subject_id, source_window_id=window, source_message_id=message.id,
-            slot="likes", value=value, fact_operation="assert",
+            slot=slot, value=value, fact_operation="assert",
         )
         assert fact
         return fact, message.id
@@ -273,3 +276,110 @@ async def test_explicit_lookup_needs_the_turn_snapshot_and_only_projects_the_val
             assert not (await read(scope)).items
         for policy in (None, MemoryPolicy(max_injected_memories=0), MemoryPolicy(gist_mode="records")):
             assert not (await read(granted, policy)).items
+
+
+@pytest.mark.parametrize(("slot", "first", "second"), [
+    ("has_pet", "花猫阿饼", "小狗豆卷"),
+    ("ongoing_project", "车站随笔", "雨夜插画"),
+])
+async def test_each_borrowed_value_has_its_own_delivery_check(logged_in, slot, first, second):
+    env = logged_in
+    await qq._consent(env, "memory.cross_device")
+    source, other, dest = await new_window(env), await new_window(env), await new_window(env)
+    fid, mid = await _store(env, source, first, slot=slot)
+    fid2, mid2 = await _store(env, other, second, slot=slot)
+    audience = await _snapshot(env, dest)
+
+    async def valid(refs):
+        async with independent_session_scope() as db:
+            return await projections_current(db, sources=refs, subject_id=env.subject_id, window_id=dest)
+
+    refs = set()
+    tool = await recall_current_fact({"slot": slot}, audience=audience, context_sources=refs)
+    assert first in tool and second in tool
+    assert len(refs) == 4 and {f"message:{mid}", f"message:{mid2}"} <= refs
+    lookup_refs = set()
+    answer = await recall_experience(
+        {"query": "我的近况", "mode": "current", "slot": slot}, audience=audience, context_sources=lookup_refs,
+    )
+    assert first in answer and second in answer and lookup_refs == refs
+    assert await valid(refs)
+    async with independent_session_scope() as db:
+        db.add(Message(id="draft", window_id=dest, role="actor", text="两件都记得。", context_sources=sorted(refs)))
+        await db.flush()
+        assert await pending_sources_current(db, dest, "draft", env.subject_id, tuple(refs), None)
+    for missing in (mid, mid2):
+        assert not await valid(refs - {f"message:{missing}"})
+    async with independent_session_scope() as db:
+        explicit = await search_facts(
+            db, window=await db.get_one(Window, dest), subject_id=env.subject_id, slot=slot, mode="current",
+            retention_days=365, audience=audience, policy=MemoryPolicy(),
+        )
+    assert len(explicit.items) == 2 and all(set(item) == {"role", "text"} for item in explicit.items)
+    assert {explicit.fact_source, explicit.projection, *explicit.additional_fact_sources} == refs
+    for hidden in (*refs, source, other, mid, mid2, fid, fid2, "晚钟", "私聊票号"):
+        assert hidden not in tool + str(explicit.items)
+    async with independent_session_scope() as db:
+        (await db.get_one(Message, mid)).retracted_at = utcnow()
+    assert not await valid(refs)
+    async with independent_session_scope() as db:
+        assert not await pending_sources_current(db, dest, "draft", env.subject_id, tuple(refs), None)
+    fresh = set()
+    tool = await recall_current_fact({"slot": slot}, audience=audience, context_sources=fresh)
+    assert second in tool and first not in tool
+    assert len(fresh) == 2 and fresh < refs and await valid(fresh)
+    await qq._consent(env, "memory.cross_device", granted=False)
+    assert not await valid(fresh)
+
+
+async def test_borrowed_projects_obey_budget_and_skip_a_different_persona(logged_in):
+    env = logged_in
+    await qq._consent(env, "memory.cross_device")
+    audience = await _snapshot(env, await new_window(env))
+    slot = "ongoing_project"
+    foreign = await new_window(env)
+    await _store(env, foreign, "另一位角色的项目", slot=slot)
+    async with independent_session_scope() as db:
+        (await db.get_one(Window, foreign)).persona_id = "other_persona"
+    await _store(env, await new_window(env), "下雨", slot=slot)
+    await _store(env, await new_window(env), "放晴", slot=slot)
+    previous = set()
+    for limit in (3, 1, 0):
+        await _publish(env, {"memory": {"max_injected_memories": limit}})
+        refs = set()
+        text = await recall_current_fact({"slot": slot}, audience=audience, context_sources=refs)
+        assert "另一位角色的项目" not in text and "晚钟" not in text
+        assert ("下雨" in text) == (limit >= 2) and ("放晴" in text) == (limit >= 1)
+        assert len(refs) == 2 * min(limit, 2)
+        async with independent_session_scope() as db:
+            if previous:
+                assert not await projections_current(
+                    db, sources=previous, subject_id=env.subject_id, window_id=audience.window_id,
+                )
+        previous = refs
+
+
+async def test_local_and_projected_pets_keep_their_own_source_rules(logged_in):
+    env = logged_in
+    await qq._consent(env, "memory.cross_device")
+    source, dest = await new_window(env), await new_window(env)
+    _, borrowed = await _store(env, source, "异窗花猫", slot="has_pet")
+    _, direct = await _store(env, dest, "本窗小狗", slot="has_pet")
+    audience = await _snapshot(env, dest)
+    refs = set()
+    text = await recall_current_fact({"slot": "has_pet"}, audience=audience, context_sources=refs)
+    assert "本窗小狗" in text and "异窗花猫" in text
+    assert text.count("晚钟") == 1
+    assert len(refs) == 3 and {f"message:{borrowed}", f"message:{direct}"} <= refs
+    async with independent_session_scope() as db:
+        assert await projections_current(db, sources=refs, subject_id=env.subject_id, window_id=dest)
+    # The experience lookup prefers a local original whenever it has one.
+    local = await recall_experience(
+        {"slot": "has_pet", "mode": "current", "query": "宠物"}, audience=audience,
+    )
+    assert "异窗花猫" not in local and "本窗小狗" in local
+    await qq._consent(env, "memory.cross_device", granted=False)
+    new = set()
+    text = await recall_current_fact({"slot": "has_pet"}, audience=audience, context_sources=new)
+    assert "异窗花猫" not in text and "本窗小狗" in text
+    assert new == {f"message:{direct}"}

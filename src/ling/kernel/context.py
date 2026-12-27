@@ -61,9 +61,9 @@ from ling.domains.memory.mention_policy import (
 )
 from ling.domains.memory.recall_query import (
     asks_for_earlier_conversation,
-    current_fact_slot,
     needs_recent_topic,
     opens_new_topic,
+    personal_fact_question,
     should_skip_automatic_recall,
 )
 from ling.domains.memory.service import (
@@ -1111,13 +1111,14 @@ class ContextCompiler:
             )
         quoted = reply_reference.message if reply_reference is not None else None
         low_information = not initiative and should_skip_automatic_recall(user_text)
+        fact_request = personal_fact_question(user_text) if not initiative else None
         explicit_facts = fact_query(user_text)
         records_on_request = self._memory_policy.records_on_request
         explicit_originals = requests_wording(user_text) if records_on_request else asks_for_originals(user_text)
         earlier_conversation = asks_for_earlier_conversation(user_text)
         light_turn = low_information and not (
             earlier_conversation or explicit_originals or explicit_facts
-            or wants_history(user_text) or current_fact_slot(user_text)
+            or wants_history(user_text) or fact_request
             or reply_reference is not None
         )
         compiled_meta["light_turn"] = light_turn
@@ -2567,8 +2568,9 @@ class ContextCompiler:
                 session: AsyncSession, memory: MemoryService,
             ) -> tuple[RecallResult, dict[str, datetime], dict[str, list[str]]]:
                 result = await memory.recall(
-                    subject_id=subject_id, query=query, include_history=wants_history(user_text),
-                    fact_slot=current_fact_slot(user_text), visibility_allow=allowed,
+                    subject_id=subject_id, query=query,
+                    include_history=fact_request.past if fact_request else wants_history(user_text),
+                    fact_slot=fact_request.slot if fact_request else None, visibility_allow=allowed,
                     limit=_MEMORY_SHORTLIST, trace_window_id=window_id, audience=snapshot,
                 )
                 candidate_ids = {}
@@ -2579,7 +2581,7 @@ class ContextCompiler:
                         session, result.hits, subject=subject_id, window=window_id,
                         question=user_text, retention_days=self._memory_policy.max_retention_days,
                     )
-                if not snapshot.is_group and result.strategy not in {"current_fact", "fact_conflict", "purge_pending"}:
+                if not snapshot.is_group and result.strategy not in {"current_fact", "past_fact", "fact_conflict", "purge_pending"}:
                     try:
                         async with session.begin_nested():
                             plans = await memory.recall_plans(
@@ -2699,7 +2701,7 @@ class ContextCompiler:
             except (OSError, ValueError) as exc:
                 logger.debug("记忆提及策略不可用 type=%s", type(exc).__name__)
                 overrides = {}
-            explicit_history = earlier_conversation or explicit_originals or (
+            explicit_history = earlier_conversation or explicit_originals or bool(fact_request and fact_request.past) or (
                 wants_history(user_text)
                 and (explicit_facts is not None or bool(re.search(r"[？?]|什么|哪里|哪儿|怎么|几时|记得|告诉我", user_text)))
             )

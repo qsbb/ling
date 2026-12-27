@@ -1,6 +1,8 @@
 """对话上下文的自动召回准入。"""
 
 import re
+from collections.abc import Collection
+from typing import NamedTuple
 from unicodedata import normalize
 
 _GREETINGS = frozenset({
@@ -28,7 +30,9 @@ _EARLIER_CONVERSATION = re.compile(
     r"(?:还记得|记不记得|接着[聊说]).{0,12}(?:昨天|前天|上次|那天|上[周回]|以前|之前)|"
     r"(?:还记得|记不记得).{0,24}(?:聊过|说过|告诉过)|"
     r"(?:昨天|前天|上次|那天|上[周回]|以前|之前)(?:我们|你|我)?"
-    r"(?:聊|说|提|谈|讨论|那个)|(?:最早|一开始)(?:我们)?(?:聊|说|谈)"
+    r"(?:聊|说|提|谈|讨论|那个)|(?:最早|一开始)(?:我们)?(?:聊|说|谈)|"
+    r"(?:那次|那回|那件事|上次|上回|那天|当时)[^。.!?\n]{0,24}"
+    r"(?:我们?|你)(?:当时|后来|那时)?是?怎么(?:解释|说|回应|澄清|答复|回复)(?:的|过|来着)"
 )
 
 def _plain(text: str) -> str:
@@ -95,17 +99,104 @@ def has_progress_topic(text: str, *, title: str = "") -> bool:
     )
 
 
+# Resolve only a single, direct question. Free-form and multi-person turns
+# retain the user's original wording for entity, vector and model lookup.
+_PRELUDE = re.compile(
+    r"^(?:(?:对了|话说|请问|那(?=我)|问一下)[, ]*)?(?:(?:你)?(?:还记得|记不记得|记得|知道)[, ]*)?"
+)
+_PAST = r"以前|当年|从前|之前|原先|原来|过去|曾经|搬家前|搬家之前|换工作前|换工作之前"
+_TIME = re.compile(rf"^(?:({_PAST})|(现在|如今|目前))[, ]*")
+_ASK = r"(?:(?:叫|是)(?:什么|啥)(?:名字)?|在哪(?:儿|里)?|是哪(?:儿|里|一家|个|家)?)?"
+_PERSONAL = {
+    "lives_in": re.compile(
+        rf"住(?:在)?哪(?:儿|里|个城市)?|的?(?:住址|居住地|住所|落脚处|家庭地址){_ASK}"
+    ),
+    "works_at": re.compile(
+        rf"(?:在)?哪(?:儿|里|家公司|个单位)?(?:上班|工作)|的?(?:工作单位|工作地点|单位|任职单位){_ASK}"
+    ),
+    "name": re.compile(r"叫什么(?:名字)?|的?(?:姓名|名字|全名)(?:是|叫)?(?:什么)?"),
+    "birthday": re.compile(
+        r"的?生日(?:是)?(?:哪(?:一)?天|什么时候|几月几(?:号|日)|几号)?|"
+        r"是?(?:哪天|几月几(?:号|日)|什么时候)(?:出生的?|过生日|吹蜡烛)"
+    ),
+    "has_pet": re.compile(
+        r"(?:家里?)?养了?(?:什么|啥|一只什么)?(?:宠物|小动物)|养的(?:宠物|小动物)是(?:什么|啥)|"
+        r"家那只(?:宠物|毛孩子)(?:是什么|是什么动物)?"
+    ),
+    "ongoing_project": re.compile(
+        r"(?:正在|在|手头在|最近在)(?:做|忙|跟进)(?:的)?(?:什么|哪[个项份])(?:项目|工程)"
+    ),
+}
+
+
+def question_body(text: str) -> str:
+    """Drop conversational framing for lexical matching only."""
+    return _PRELUDE.sub("", _plain(text)).rstrip("呀啊呢嘛吗吧 ").removesuffix("来着")
+
+
+class PersonalFact(NamedTuple):
+    slot: str
+    past: bool
+
+
+def personal_fact_question(text: str) -> PersonalFact | None:
+    """Return the speaker's requested field and whether it has ended."""
+    body = question_body(text)
+    before = _TIME.match(body)
+    if before:
+        body = body[before.end():]
+    if not body.startswith("我"):
+        return None
+    body = body[1:]
+    after = _TIME.match(body)
+    if after:
+        if before:
+            return None
+        body = body[after.end():]
+    # "我的生日" could be the start of a statement. Require a question cue
+    # for noun-only forms. The time of a different event is not a fact date.
+    if not re.search(r"[?？]|哪|什么|几号|几月|啥|记得|知道|吗|呢", text):
+        return None
+    for slot, pattern in _PERSONAL.items():
+        if pattern.fullmatch(body):
+            when = before or after
+            return PersonalFact(slot, bool(when and when[1]))
+    return None
+
+
 def current_fact_slot(text: str) -> str | None:
-    """Recognize direct questions about the speaker's current state."""
-    text = _plain(text)
-    if re.fullmatch(r"(?:你还记得)?我(?:现在|目前)?住(?:在)?哪(?:儿|里|个城市)?吗?", text):
-        return "lives_in"
-    if re.fullmatch(r"(?:你还记得)?我(?:现在|目前)?(?:在)?哪(?:儿|里|家公司)?(?:上班|工作)吗?", text):
-        return "works_at"
-    if re.fullmatch(r"(?:你还记得)?(?:我叫什么(?:名字)?|我的名字(?:是|叫)什么)吗?", text):
-        return "name"
-    if re.fullmatch(r"(?:你还记得)?我(?:的)?生日(?:是)?(?:哪(?:一)?天|什么时候|几月几号|几号)吗?", text):
-        return "birthday"
-    if re.fullmatch(r"(?:你还记得)?我(?:现在|目前)?养了?(?:什么|啥|一只什么)?宠物吗?", text):
-        return "has_pet"
+    question = personal_fact_question(text)
+    return question.slot if question and not question.past else None
+
+
+_OTHER_QUESTION = re.compile(
+    r"(?P<who>(?:(?:我们?|你)的)?[^,。！？?\s的]+?)(?:现在|正在|目前|最近|以前|当年|之前)?"
+    r"(?:的(?!话|意思)|生日|住哪|住在哪|叫什么|养了?什么|养的|哪(?:儿|里)工作|"
+    r"在哪|给哪|做哪|和[^,。！？?\s和]+常去).*"
+)
+_RELATION = re.compile(r"^(?:我们?的?|你(?:的)?)?(?:同事|同学|朋友|室友|邻居|老师|表姐|哥哥|妹妹|弟弟|姐姐)")
+
+
+def other_person_anchor(text: str, *, known_people: Collection[str] = ()) -> str | None:
+    """Identify a single non-speaker question, never an identity or a grant."""
+    if not re.search(r"[?？]|哪|什么|几号|几月|啥|记得|吗", text):
+        return None
+    body = _TIME.sub("", question_body(text))
+    if re.search(r"[,。！？?\n]", body) or "和我" in body or "跟我" in body:
+        return None
+    match = _OTHER_QUESTION.fullmatch(body)
+    if not match:
+        return None
+    who = match["who"]
+    if who not in {"我", "我们", "本人"}:
+        for name in (who, re.sub(r"^我们?的?", "", who)):
+            if name and name in known_people:
+                return name
+    relation = _RELATION.match(who)
+    if relation:
+        return who[relation.end():] or re.sub(r"^(?:我们?|你)的?", "", who)
+    if who in {"她", "他", "你", "对方"}:
+        return who
+    if who.startswith(("小", "老", "阿")) and len(who) in (2, 3):
+        return who
     return None

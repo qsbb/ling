@@ -19,7 +19,7 @@ from ling.domains.conversation.service import context_sources_available, deliver
 from ling.domains.goals.service import readable_commitment
 from ling.domains.memory.extract import ALLOWED_SLOTS, Candidate
 from ling.domains.memory.purge import has_open_purge
-from ling.domains.memory.recall import RecallResult, platform_proof
+from ling.domains.memory.recall import MemoryHit, RecallResult, platform_proof
 from ling.domains.memory.recall_query import (
     needs_recent_topic,
     opens_new_topic,
@@ -44,6 +44,7 @@ from ling.ports.config import MemoryPolicy
 
 PINNED_SLOT = "pinned_message"
 CURRENT_FACT_PREFIX = "current_fact:"
+_MULTI_FACT_SLOTS = {"has_pet", "ongoing_project"}
 EXTERNAL_READ_LABELS = {
     "forward": "合并转发", "link": "网页", "file": "文件",
     "audio": "语音转写", "image": "图像描述", "emoji": "表情描述", "video": "视频预览",
@@ -365,6 +366,7 @@ class OriginalSearch:
     projection: str | None = None
     # Internal withdrawal dependency only. Never a handle for quoting the source.
     fact_source: str | None = None
+    additional_fact_sources: tuple[str, ...] = ()
 
 
 def needs_direct_original(result: OriginalSearch, question: str) -> bool:
@@ -432,27 +434,56 @@ async def current_fact_evidence(
             and row.origin == Origin.user_statement.value and row.slot == slot and bool(row.value)
         )
 
+    limit = memory.policy.max_injected_memories
+    if limit <= 0:
+        return RecallResult()
     result = await memory.recall(
-        subject_id=audience.subject_id, query=slot, fact_slot=slot, limit=1,
+        subject_id=audience.subject_id, query=slot, fact_slot=slot,
+        limit=limit if slot in _MULTI_FACT_SLOTS else 1,
         visibility_allow=visibility_set(audience) & visibility_set(current),
-        trace_window_id=window.id, audience=current, source_filter=eligible, record_log=record_log,
+        trace_window_id=window.id, audience=current, source_filter=eligible, record_log=False,
     )
-    if not result.hits:
-        return result
-    hit = result.hits[0]
-    if not hit.fact_slot or not hit.source_window_id or hit.source_window_id == window.id:
-        return result
+    borrowed = {
+        hit.memory_id: hit for hit in result.hits
+        if hit.fact_slot and hit.source_window_id and hit.source_window_id != window.id
+    }
+    if borrowed:
+        projections = await _project_facts(
+            session, memory=memory, window=window, slot=slot, audience=audience, current=current, hits=borrowed,
+        )
+        # Preserve rank, but never fall back to a rejected source's original text.
+        result.hits = [
+            projections[hit.memory_id] if hit.memory_id in borrowed else hit
+            for hit in result.hits if hit.memory_id not in borrowed or hit.memory_id in projections
+        ]
+    # The trace must describe the values actually shown after source verification.
+    return await memory._finish_recall(result, slot, window.id) if record_log else result
 
-    # A private statement may supply its extracted value, never the source text or a quote handle.
-    found = (await session.execute(
-        select(Window, Message.id, Message.text, MemoryRow.value, MemoryRow.consent_revision, ConsentRule)
+
+async def _project_facts(
+    session: AsyncSession, *, memory: MemoryService, window: Window, slot: str,
+    audience: AudienceSnapshot, current: AudienceSnapshot, hits: dict[str, MemoryHit],
+) -> dict[str, MemoryHit]:
+    """Project each borrowed value against its own source and the original permission."""
+    if window.recovery_owner_subject_id or window.contact_unavailable:
+        return {}
+    now = utcnow()
+    rows = await session.execute(
+        select(MemoryRow.id, Window, Message.id, Message.text, MemoryRow.value, MemoryRow.consent_revision, ConsentRule)
+        .select_from(Window)
         .join(Message, Message.window_id == Window.id)
         .join(MemoryRow, MemoryRow.source_message_id == Message.id)
         .join(ConsentRule, ConsentRule.subject_id == Window.subject_id)
         .join(Subject, Subject.id == Window.subject_id)
         .outerjoin(SessionPolicyRow, SessionPolicyRow.subject_id == Window.subject_id)
         .where(
-            MemoryRow.id == hit.memory_id, MemoryRow.source_window_id == Window.id,
+            MemoryRow.id.in_(hits.keys()), MemoryRow.source_window_id == Window.id,
+            MemoryRow.subject_id == audience.subject_id, MemoryRow.kind == "assertion", MemoryRow.slot == slot,
+            MemoryRow.visibility == "subject_private", MemoryRow.source_visibility == "subject_private",
+            MemoryRow.origin == Origin.user_statement.value, MemoryRow.retracted.is_(False),
+            MemoryRow.archived_at.is_(None), memory._retained_memory(now),
+            or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
+            or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
             Subject.merged_into.is_(None), ConsentRule.scope == "memory.cross_device", ConsentRule.granted.is_(True),
             ConsentRule.updated_at <= audience.frozen_at,
             or_(ConsentRule.valid_until.is_(None), ConsentRule.valid_until > utcnow()),
@@ -465,30 +496,36 @@ async def current_fact_evidence(
             Message.origin == Origin.user_statement.value, Message.recovery_record_only.is_(False),
             active_message(),
         ).execution_options(populate_existing=True)
-    )).one_or_none()
-    if not found:
-        return RecallResult()
-    source, message_id, text, value, revision, grant = found
-    if not value or window.recovery_owner_subject_id or window.contact_unavailable or source.contact_unavailable:
-        return RecallResult()
-    bindings = []
-    for endpoint in (window, source):
-        proof = await platform_proof(session, endpoint, audience.subject_id)
-        if proof is None:
-            return RecallResult()
-        bindings.append((
-            endpoint.id, endpoint.actor_id, endpoint.persona_id, endpoint.channel,
-            endpoint.platform_account_ref, endpoint.platform_identity, proof,
-        ))
-    # A new permission or a revised statement cannot revive a previously generated answer.
-    basis = (
-        audience.subject_id, current.revision, grant.id, grant.revision, bindings,
-        message_id, text, hit.memory_id, revision, slot, value,
     )
-    projection = f"{CURRENT_FACT_PREFIX}{slot}:{hashlib.sha256(repr(basis).encode()).hexdigest()}"
-    return replace(result, hits=[replace(
-        hit, text=Candidate(slot, value).text(), source_event_ids=[f"message:{message_id}", projection],
-    )])
+    proofs = {}
+    projected = {}
+    for ident, source, message_id, text, value, revision, grant in rows:
+        hit = hits[ident]
+        if not value or source.contact_unavailable or source.id != hit.source_window_id:
+            continue
+        bindings = []
+        for endpoint in (window, source):
+            if endpoint.id not in proofs:
+                proofs[endpoint.id] = await platform_proof(session, endpoint, audience.subject_id)
+            proof = proofs[endpoint.id]
+            if proof is None:
+                break
+            bindings.append((
+                endpoint.id, endpoint.actor_id, endpoint.persona_id, endpoint.channel,
+                endpoint.platform_account_ref, endpoint.platform_identity, proof,
+            ))
+        if len(bindings) != 2:
+            continue
+        # Keep previous one-item receipts valid while binding each value separately.
+        basis = (
+            audience.subject_id, current.revision, grant.id, grant.revision, bindings,
+            message_id, text, ident, revision, slot, value,
+        )
+        projection = f"{CURRENT_FACT_PREFIX}{slot}:{hashlib.sha256(repr(basis).encode()).hexdigest()}"
+        projected[ident] = replace(
+            hit, text=Candidate(slot, value).text(), source_event_ids=[f"message:{message_id}", projection],
+        )
+    return projected
 
 
 async def fact_projections_current(
@@ -508,22 +545,21 @@ async def fact_projections_current(
         return False
     memory = MemoryService(session, policy=policy)
     facts = {ref for ref in sources if ref.startswith(CURRENT_FACT_PREFIX)}
-    for ref in facts:
-        slot = ref.removeprefix(CURRENT_FACT_PREFIX).partition(":")[0]
-        if slot not in ALLOWED_SLOTS:
-            return False
+    slots = {ref.removeprefix(CURRENT_FACT_PREFIX).partition(":")[0] for ref in facts}
+    if not slots or not slots.issubset(ALLOWED_SLOTS):
+        return False
+    verified = set()
+    for slot in slots:
         result = await current_fact_evidence(
             session, memory=memory, window=window, slot=slot, audience=current, current=current,
         )
-        if not result.hits:
-            return False
-        hit = result.hits[0]
-        if (
-            hit.fact_slot != slot or not hit.source_window_id or hit.source_window_id == window_id
-            or ref not in hit.source_event_ids or not set(hit.source_event_ids).issubset(sources)
-        ):
-            return False
-    return bool(facts)
+        for hit in result.hits:
+            if (
+                hit.fact_slot == slot and hit.source_window_id and hit.source_window_id != window_id
+                and set(hit.source_event_ids).issubset(sources)
+            ):
+                verified.update(hit.source_event_ids)
+    return facts.issubset(verified)
 
 
 async def search_facts(
@@ -560,12 +596,17 @@ async def search_facts(
             MemoryRow.valid_from <= when,
             or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > when),
         )
+    limit = MAX_SOURCE_TURNS
+    if policy and slot in _MULTI_FACT_SLOTS:
+        limit = min(limit, policy.max_injected_memories)
+        if limit <= 0:
+            return OriginalSearch("not_visible", [])
     items = [{
         "memory_id": row.id, "message_id": source.id, "window_id": window.id,
         "role": "past_fact" if mode == "past" else "current_fact",
         "text": row.text[:200], "value": row.value or "", "created_at": source.created_at.isoformat(),
     } for row, source in await session.execute(
-        query.order_by(Message.created_at.desc(), Message.id).limit(MAX_SOURCE_TURNS)
+        query.order_by(Message.created_at.desc(), Message.id).limit(limit)
     )]
     local = OriginalSearch("hit" if items else "no_match", items)
     # The turn must have authorized a current fact. A fresh grant alone cannot widen it.
@@ -586,13 +627,18 @@ async def search_facts(
     result = await current_fact_evidence(
         session, memory=memory, window=window, slot=slot, audience=audience, current=current,
     )
-    for hit in result.hits:
-        if hit.fact_slot == slot and hit.source_window_id and hit.source_window_id != window.id:
-            message, projection = hit.source_event_ids
-            return OriginalSearch(
-                "hit", [{"role": "current_fact", "text": hit.text}], fact_source=message, projection=projection,
-            )
-    return local
+    borrowed = [
+        hit for hit in result.hits
+        if hit.fact_slot == slot and hit.source_window_id and hit.source_window_id != window.id
+    ][:limit]
+    if not borrowed:
+        return local
+    message, projection = borrowed[0].source_event_ids
+    return OriginalSearch(
+        "hit", [{"role": "current_fact", "text": hit.text} for hit in borrowed],
+        fact_source=message, projection=projection,
+        additional_fact_sources=tuple(ref for hit in borrowed[1:] for ref in hit.source_event_ids),
+    )
 
 
 def single_preference_answer(result: OriginalSearch, question: str) -> str | None:

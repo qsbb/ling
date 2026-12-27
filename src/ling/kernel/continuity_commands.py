@@ -179,7 +179,7 @@ async def execute_command(
     if await has_open_purge(session, subject_id=subject_id):
         return "正在清理记忆，暂时无法更正。"
     updated = await MemoryService(session, policy=config.memory).supersede(
-        row.id, replacement.strip()[:4000], reason="用户在聊天中更正",
+        row.id, replacement.strip()[:4000], reason="用户在聊天中更正", subject_id=subject_id,
         correction_message_id=source.id if source.window_id == row.source_window_id else None,
     )
     return f"已更正这条记忆（{updated}）。" if updated else "现在无法更正这条记忆。"

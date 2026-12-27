@@ -97,7 +97,11 @@ async def test_p3_c1_recall_current_fact_accepts_all_13_slots(
 
     class FakeMemoryService:
         def __init__(self, session, *, policy=None):  # noqa: ANN001
-            pass
+            self.policy = policy
+
+        async def _finish_recall(self, result, query, window_id):
+            assert query == slot and window_id == window.id
+            return result
 
         async def recall(self, **kwargs):  # noqa: ANN003
             recorded.update(kwargs)
@@ -129,6 +133,7 @@ async def test_p3_c1_recall_current_fact_accepts_all_13_slots(
         {"slot": slot}, audience=audience, context_sources=sources
     )
     assert recorded["fact_slot"] == slot
+    assert recorded["limit"] == (MemoryPolicy().max_injected_memories if slot in {"has_pet", "ongoing_project"} else 1)
     assert f"slot={slot}" in out
     assert sources == {"message:msg_1"}
 

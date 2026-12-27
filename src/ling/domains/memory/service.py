@@ -35,6 +35,7 @@ from ling.domains.goals.service import (
 )
 from ling.domains.knowledge.service import PROCEDURE_SOURCE_SLOT
 from ling.domains.memory import recall as recall_engine
+from ling.domains.memory.compaction import COMPACTION_PREFIX, dissolve_compactions, restore_members
 from ling.domains.memory.evidence import (
     HISTORY_QUERY_MARKERS,
     classify_usage,
@@ -96,6 +97,7 @@ from ling.infra.models import (
     MEMORY_PREFERENCE_VALUE_SLOTS,
     CommitmentRow,
     ConsentRule,
+    CoreMemoryRow,
     MemoryEmbeddingRow,
     MemoryEpisode,
     MemoryRetrievalLog,
@@ -231,6 +233,14 @@ SINGLE_VALUE_SLOTS = {
 
 def is_single_value(slot: str | None) -> bool:
     return str(slot or "") in SINGLE_VALUE_SLOTS
+
+
+def _derivation_refs(row: MemoryRow) -> list[str]:
+    """Keep older turn-only sources traceable when a derived row has no turn."""
+    refs = list(row.source_event_ids or [])
+    if row.turn_id and not row.source_message_id and f"turn:{row.turn_id}" not in refs:
+        refs.append(f"turn:{row.turn_id}")
+    return refs
 
 
 def _fact_requires_window(visibility: str, source_visibility: str) -> bool:
@@ -620,7 +630,7 @@ class MemoryService:
                    code="" if result.hits else "no_hits", count=len(result.hits))
             return result
 
-    async def _current_facts(
+    async def _slot_facts(
         self,
         slot: str,
         *,
@@ -629,8 +639,9 @@ class MemoryService:
         now: datetime,
         audience: MemoryAudience | None,
         source_filter: Callable[[MemoryRow | MemoryEpisode], bool] | None,
+        past: bool,
     ) -> list[MemoryRow]:
-        """Find one current, sourced fact without the recency or lexical cutoffs."""
+        """Find sourced facts without letting current and closed intervals compete."""
         if audience is not None and not audience.allows_long_term_memory():
             return []
         scoped = select(MemoryRow).where(
@@ -644,6 +655,11 @@ class MemoryService:
                 MemoryRow.source_message_id.is_(None), MemoryRow.source_window_id == audience.window_id,
             ))
 
+        if past and audience is not None:
+            # A cross-device grant for current facts does not expose old messages.
+            scoped = scoped.where(or_(
+                MemoryRow.source_window_id.is_(None), MemoryRow.source_window_id == audience.window_id,
+            ))
         # Older corrections did not copy the slot. Follow reciprocal correction
         # links within the same subject and audience, including multiple edits.
         links = scoped.with_only_columns(MemoryRow.id, MemoryRow.subject_id, MemoryRow.superseded_by)
@@ -664,10 +680,13 @@ class MemoryService:
                 MemoryRow.source_event_ids[0].as_string().is_not(None),
                 active_source(MemoryRow),
                 or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
-                or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
+                MemoryRow.valid_until <= now if past else or_(
+                    MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now,
+                ),
                 self._retained_memory(now),
             ).order_by(
                 MemoryRow.origin == Origin.model_inference.value,
+                *([MemoryRow.valid_until.desc()] if past else []),
                 func.coalesce(MemoryRow.valid_from, MemoryRow.created_at).desc(),
                 MemoryRow.created_at.desc(),
                 MemoryRow.id.asc(),
@@ -678,6 +697,8 @@ class MemoryService:
             if recall_engine.visible_to_audience(row, audience)
             and (source_filter is None or source_filter(row))
         ]
+        if past or slot in {"has_pet", "ongoing_project"}:
+            return eligible
         if not eligible or not eligible[0].source_message_id:
             return eligible[:1]
         distinct = {
@@ -843,7 +864,7 @@ class MemoryService:
     ) -> bool:
         """撤回一条记忆。立即失效（检索会跳过），保留证据链。"""
         if subject_id is None:
-            row = await self._session.get(MemoryRow, memory_id)
+            row = await self._session.get(MemoryRow, memory_id, with_for_update=True, populate_existing=True)
         else:
             await self._session.execute(select(Subject.id).where(Subject.id == subject_id).with_for_update())
             row = await self._session.scalar(select(MemoryRow).where(
@@ -852,6 +873,8 @@ class MemoryService:
             ).with_for_update().execution_options(populate_existing=True))
         if row is None:
             return False
+        if row.archived_at and row.superseded_by:
+            await dissolve_compactions(self._session, subject_id=row.subject_id, changed=[row.id])
         row.retracted = True
         row.retract_reason = reason[:500]
         row.superseded_by = superseded_by
@@ -869,6 +892,8 @@ class MemoryService:
     ) -> str | None:
         """用户纠正：旧记忆失效，新记忆建立 supersede 链。"""
         from ling.domains.memory.astrbot_import import lock_archive_account
+        from ling.domains.memory.core import CoreMemoryService
+        from ling.domains.memory.graph import project_correction
 
         anchor = (await self._session.execute(select(
             MemoryRow.subject_id, MemoryRow.import_key, MemoryRow.import_source,
@@ -876,6 +901,8 @@ class MemoryService:
         if anchor is None or (subject_id is not None and anchor.subject_id != subject_id):
             return None
         await self._session.execute(select(Subject.id).where(Subject.id == anchor.subject_id).with_for_update())
+        if await has_open_purge(self._session, subject_id=anchor.subject_id):
+            return None
         if anchor.import_key and anchor.import_source:
             await lock_archive_account(self._session, anchor.import_source["owner_qq"])
         old = await self._session.scalar(select(MemoryRow).where(
@@ -884,7 +911,7 @@ class MemoryService:
         if old is None or old.retracted or old.slot in {PROCEDURE_SOURCE_SLOT, ACTOR_IMPRESSION_SLOT}:
             return None
         new_id_value = new_id("mem")
-        source_ids = list(old.source_event_ids or [])
+        source_ids = _derivation_refs(old)
         if correction_message_id:
             source_ids.append(f"message:{correction_message_id}")
         new_row = MemoryRow(
@@ -939,6 +966,14 @@ class MemoryService:
                         self._session, old.subject_id, window_id, dest.stamp, [new_id_value],
                     )
         await self.retract(old.id, reason=reason, superseded_by=new_id_value)
+        # A correction from chat and one from the library must reach the same
+        # projections before the subject lock is released.
+        await project_correction(
+            self._session, subject_id=old.subject_id, old_id=old.id, new_id=new_id_value,
+        )
+        await CoreMemoryService(self._session, policy=self.policy).follow_correction(
+            old.subject_id, old.id, new_id_value,
+        )
         return new_id_value
 
     async def _preference_neighbors(
@@ -1094,6 +1129,7 @@ class MemoryService:
         rows = list(
             (
                 await self._session.execute(
+                    # Leave edits in progress for the next maintenance run.
                     select(MemoryRow).where(
                         # 睡眠期整理是**按人**的：一次只动一个主体的记忆。
                         # 分组键里本来就有 subject_id（不会跨主体合并），
@@ -1107,18 +1143,25 @@ class MemoryService:
                         MemoryRow.archived_at.is_(None),
                         MemoryRow.retracted.is_(False),
                         MemoryRow.source_message_id.is_(None),
+                        ~select(CoreMemoryRow.id).where(
+                            CoreMemoryRow.source_memory_id == MemoryRow.id,
+                            CoreMemoryRow.active.is_(True),
+                        ).exists(),
+                        # Imported facts and material IDs require their own live
+                        # source checks, which a merged text cannot reproduce.
+                        MemoryRow.kind == "assertion",
+                        MemoryRow.import_key.is_(None),
+                        MemoryRow.slot.not_in((SEDIMENT_SLOT, ACTOR_IMPRESSION_SLOT, "pinned_message")),
+                        self._retained_memory(now),
                         MemoryRow.value.is_not(None),
                         MemoryRow.slot.is_not(None),
                         MemoryRow.created_at < cutoff,
-                        # 已过期的事实（valid_until 已过）**不能**参与合并：
-                        # 合并出的新摘要没有 valid_until，等于把过期事实
-                        # 复活成"现行事实"（实测：三条过期的居住地
-                        # 压缩后变成可召回的"用户住在：北京、上海、广州"）。
-                        or_(
-                            MemoryRow.valid_until.is_(None),
-                            MemoryRow.valid_until > now,
-                        ),
-                    )
+                        # A single undated summary cannot represent individual
+                        # expiry times or future/historical assertions.
+                        MemoryRow.fact_phase == "current",
+                        MemoryRow.valid_until.is_(None),
+                        or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
+                    ).with_for_update(skip_locked=True).execution_options(populate_existing=True)
                 )
             ).scalars()
         )
@@ -1148,16 +1191,18 @@ class MemoryService:
                     row.slot,
                     row.origin,
                     row.visibility,
-                    row.source_window_id or "",
+                    row.source_window_id,
+                    row.source_visibility,
+                    row.source_account,
                 )
                 by_slot.setdefault(key, []).append(row)
 
         groups = 0
         archived = 0
-        for key, group in by_slot.items():
+        for group in by_slot.values():
             if len(group) < min_group:
                 continue
-            _subject_id, slot, origin_value, _visibility, _window = key
+            slot = group[0].slot
             values: list[str] = []
             for row in group:
                 v = (row.value or "").strip()
@@ -1166,11 +1211,16 @@ class MemoryService:
             if len(values) < 2:
                 # 全是同一个值 → 是重复而不是"一组事实"，交给归档处理
                 continue
+            # Keep the original retention clock, even if the user later
+            # lowers the policy cap. Do not combine the age of one fact and
+            # the shorter deadline of another into a premature expiry.
+            oldest = min(group, key=lambda r: (r.created_at, self.effective_retention_days(r)))
+            days = min(self.effective_retention_days(r) for r in group)
+            if self.effective_retention_days(oldest) != days:
+                continue
             summary_text = _summary_text(str(slot or ""), values)
             merged_source_event_ids = list(
-                dict.fromkeys(
-                    eid for r in group for eid in (r.source_event_ids or [])
-                )
+                dict.fromkeys(eid for r in group for eid in _derivation_refs(r))
             )
             summary = MemoryRow(
                 id=new_id("mem"),
@@ -1178,22 +1228,24 @@ class MemoryService:
                 kind="assertion",
                 text=summary_text,
                 # 沿用组内真实来源，不抬高也不降低证据等级
-                origin=origin_value,
+                origin=group[0].origin,
                 visibility=group[0].visibility,
+                source_account=group[0].source_account,
                 confidence=min(float(r.confidence) for r in group),
                 source_event_ids=merged_source_event_ids,
                 source_window_id=group[0].source_window_id,
                 source_visibility=group[0].source_visibility,
                 slot=slot,
                 value=None,
-                retention_days=min(int(r.retention_days or 365) for r in group),
+                created_at=oldest.created_at,
+                retention_days=days,
                 turn_id=None,
             )
             self._session.add(summary)
             await self._session.flush()
             for row in group:
                 row.archived_at = now
-                row.archive_reason = f"compacted into {summary.id}"
+                row.archive_reason = f"{COMPACTION_PREFIX}{summary.id}"
                 row.superseded_by = summary.id
                 archived += 1
             groups += 1
@@ -1239,7 +1291,7 @@ class MemoryService:
     async def archive_expired(self, *, now: datetime | None = None, limit: int = 500) -> int:
         """把保留期已到的记忆与情节归档（不物理删除）。
 
-        判定：``created_at + min(行值, 策略上限) < now``。
+        判定：``created_at + min(行值, 策略上限) <= now``。
         ``valid_until`` 到期只是"不再作事实使用"（recall 已过滤），
         与"保留期到期"是两件事——前者仍可能被审计，后者进入归档。
 
@@ -1247,32 +1299,33 @@ class MemoryService:
         """
 
         now = now or datetime.now(UTC)
-        archived = 0
-
-        rows = list(
-            (
-                await self._session.execute(
-                    select(MemoryRow).where(
-                        MemoryRow.archived_at.is_(None),
-                        MemoryRow.retracted.is_(False),
-                        MemoryRow.created_at.is_not(None),
-                    )
-                )
-            ).scalars()
-        )
+        # Taking the subject lock also serializes release of a summary's members
+        # with edits to one of those members. Retain archival of orphaned records.
+        owner = select(Subject.id).where(Subject.id == MemoryRow.subject_id)
+        rows = list(await self._session.scalars(
+            select(MemoryRow).where(
+                MemoryRow.archived_at.is_(None),
+                MemoryRow.retracted.is_(False),
+                ~self._retained_memory(now),
+                or_(~owner.exists(), owner.with_for_update(skip_locked=True).exists()),
+            ).limit(limit).with_for_update(skip_locked=True).execution_options(populate_existing=True)
+        ))
         for row in rows:
-            created = row.created_at
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=UTC)
-            days = self.effective_retention_days(row)
-            if created + timedelta(days=days) <= now:
-                row.archived_at = now
-                row.archive_reason = self._archive_reason(row, days)
-                archived += 1
-                if archived >= limit:
-                    break
+            row.archived_at = now
+            row.archive_reason = self._archive_reason(row, self.effective_retention_days(row))
         await self._session.flush()
-        return archived
+        # Only the oldest member's deadline led to this archive. Original rows
+        # must pass their own retention and source checks before becoming visible.
+        await restore_members(
+            self._session,
+            [row for row in rows if row.slot and row.value is None and not row.superseded_by],
+            self._retained_memory(now), active_source(MemoryRow),
+            MemoryRow.kind == "assertion", MemoryRow.fact_phase == "current",
+            MemoryRow.import_key.is_(None), MemoryRow.source_message_id.is_(None),
+            or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
+            or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
+        )
+        return len(rows)
 
     def _archive_reason(self, row: MemoryRow, days: int) -> str:
         """归档理由里写清"是行内的到期，还是被策略上限压下来的到期"。"""
@@ -1535,8 +1588,6 @@ class MemoryService:
 
         # 核心记忆也一并失效：它是"每轮常驻"的，不清掉的话
         # 用户说了"忘记我"之后，角色仍会每轮把它念出来——这是最直接的失信。
-        from ling.infra.models import CoreMemoryRow
-
         core = await self._session.execute(
             update(CoreMemoryRow)
             .where(

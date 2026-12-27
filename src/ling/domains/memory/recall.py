@@ -14,12 +14,14 @@ from sqlalchemy import ColumnElement, case, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
-from ling.domains.memory.entities import EntityService
+from ling.domains.memory.entities import EntityService, query_names
 from ling.domains.memory.evidence import _jaccard, _query_like_tokens, _tokens, wants_history
 from ling.domains.memory.recall_query import (
     has_progress_topic,
     is_progress_update,
     needs_recent_topic,
+    other_person_anchor,
+    question_body,
 )
 from ling.domains.memory_sources import ACTOR_IMPRESSION_SLOT
 from ling.infra.models import MemoryEntityRow, MemoryEpisode, MemoryRow, User, Window
@@ -152,19 +154,38 @@ _QUESTION_CUE = re.compile(r"[?？]|哪|什么|怎样|怎么|如何|几号|几�
 
 def _topic_tokens(text: str) -> set[str]:
     """Keep topic terms when conversational scaffolding would be the only match."""
-    return {token for token in _query_like_tokens(_RECALL_FILLER.sub(" ", text)) if len(token) >= 2}
+    return {
+        token for token in _query_like_tokens(_RECALL_FILLER.sub(" ", text))
+        if len(token) >= 2 and token not in {"的那", "的这", "说的"}
+    }
+
+
+_CONFIRMATION = re.compile(r"是不是|是否|对不对|有没有|[吗嘛吧][?？。 ]*$")
+_CONFIRM_FILLER = re.compile(r"是不是|是否|对不对|有没有|(?:跟|和|与)我是?|我对|[那这](?:边|份|个|件|座|家)")
 
 
 def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
+    # Confirmation questions often have no question mark. Drop their framing
+    # only from the lexical query, keeping each clause's own subject matter.
+    if _CONFIRMATION.search(query):
+        parts = [
+            terms
+            for sentence in re.findall(r"[^\n。.!！;；?？]+[?？]?", query)
+            if _CONFIRMATION.search(sentence) or _QUESTION_CUE.search(sentence)
+            for part in _QUERY_CLAUSES.findall(sentence)
+            if (terms := _topic_tokens(_CONFIRM_FILLER.sub(" ", question_body(part))))
+        ]
+        if parts:
+            return parts
     if not explicit:
         questions = [
             terms
             for part in _QUERY_CLAUSES.findall(query)
-            if _QUESTION_CUE.search(part) and (terms := _topic_tokens(part))
+            if _QUESTION_CUE.search(part) and (terms := _topic_tokens(question_body(part)))
         ]
         if questions:
             return questions
-    return [_topic_tokens(query)]
+    return [_topic_tokens(question_body(query) if query.rstrip().endswith(("?", "？")) else query)]
 
 
 def _word_match(text: str, topics: list[set[str]], *, explicit: bool) -> bool:
@@ -944,31 +965,52 @@ async def recall(
 
     allowed = {v.value for v in visibility_allow}
     if fact_slot is not None:
-        current = await service._current_facts(
+        facts = await service._slot_facts(
             fact_slot, subjects=subjects, allowed=allowed, now=now,
-            audience=audience, source_filter=source_filter,
+            audience=audience, source_filter=source_filter, past=include_history,
         )
-        result.strategy = "fact_conflict" if len(current) > 1 else "current_fact"
-        if len(current) == 1:
-            result.hits = [_assertion_hit(current[0], 1.0 / (RRF_K + 1))]
+        if include_history or fact_slot in {"has_pet", "ongoing_project"}:
+            # Multiple simultaneous projects or pets do not constitute a conflict.
+            result.strategy = "past_fact" if include_history else "current_fact"
+            result.hits = [_assertion_hit(row, 1.0 / (RRF_K + i)) for i, row in enumerate(facts[:limit], 1)]
+        else:
+            result.strategy = "fact_conflict" if len(facts) > 1 else "current_fact"
+            if len(facts) == 1:
+                result.hits = [_assertion_hit(facts[0], 1.0 / (RRF_K + 1))]
         return await service._finish_recall(result, query, trace_window_id) if record_log else result
 
     explicit = bool(_EXPLICIT_RECALL.search(query)) or wants_history(query) or needs_recent_topic(query.rsplit("\n", 1)[-1])
+    # Keep the actual turn intact for embeddings, traces, and source lookup.
     topics = _query_topics(query, explicit=explicit)
     try:
         entities = await EntityService(session).resolve(subject_id=subject_id, text=query)
-        entity_ids = [entity.id for entity in entities]
     except Exception:  # The optional entity resolver may be unavailable.
-        entity_ids = []
+        entities = []
+    entity_ids = [entity.id for entity in entities]
+    names = {name for e in entities if e.kind == "person" for name in query_names(e)}
+    other = other_person_anchor(query, known_people=names) if audience else None
     rows = await _assertion_candidates(
         service, subjects, now, allowed, audience, include_history, set().union(*topics),
         entity_ids, diag.assertion_paths,
     )
+    # A person can be mentioned under a different, previously linked alias.
+    person_ids = [
+        e.id for e in entities if e.kind == "person" and other
+        and other in query_names(e)
+    ]
+    # A shared nickname does not tell us which linked person was meant.
+    if len(person_ids) > 1:
+        person_ids = []
+    associated = await _linked_ids(session, person_ids, "memory", rows)
     use_gists = service.policy.gist_mode == "active"
     records_on_request = service.policy.records_on_request
     candidates = []
     for row in rows:
         if records_on_request and row.kind == "episode":
+            continue
+        # Overlap on a field like "birthday" alone cannot identify a person.
+        if (other and row.kind in {"assertion", "episode"}
+                and other not in row.text.casefold() and row.id not in associated):
             continue
         if row.visibility not in allowed or service._retention_expired(row, now):
             continue
@@ -996,11 +1038,14 @@ async def recall(
             MemoryEpisode.occurred_at.desc(), MemoryEpisode.id.asc(),
         ).limit(_EPISODE_LIMIT)))
     diag.episode_fetched = len(episode_rows)
+    # A summary of the speaker's own message can also match the predicate alone.
+    associated_episodes = await _linked_ids(session, person_ids, "experience", episode_rows)
     episodes = [
         ep for ep in episode_rows if ep.visibility in allowed
         and not service._episode_retention_expired(ep, now)
         and (source_filter is None or source_filter(ep))
         and visible_to_audience(ep, audience)
+        and (not other or other in ep.summary.casefold() or ep.id in associated_episodes)
     ]
     diag.filtered_out = len(rows) - len(candidates) + len(episode_rows) - len(episodes)
 
@@ -1066,6 +1111,8 @@ async def recall(
             half_life=service.policy.recency_half_life_days, diagnostics=diag,
             limit=min(limit, service.policy.max_injected_memories),
         )
+        if other:
+            recalled = [h for h in recalled if other in h.text.casefold()]
         diag.recent_candidates = sum(h.kind == "recent" for h in recalled)
         eligible.extend(recalled)
     episode_order = {ep.id: i for i, ep in enumerate(episode_rows)}
