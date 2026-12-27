@@ -62,7 +62,9 @@ def compare(before: Path, after: Path) -> tuple[list[str], bool]:
                 lines.append(f"- 复核 {name}　{old[name]} → {new[name]}")
                 regressed = True
         # A different creative decision, reply or even silence can be appropriate.
-        for name in ("model", "actions", "activity", "reply_facts", "reply"):
+        for name in (
+            "model", "actions", "schedule", "activity", "outcome", "body", "works", "reply_facts", "reply",
+        ):
             if old.get(name) != new.get(name):
                 lines.append(f"- 观察 {name}　{old.get(name)} → {new.get(name)}")
         lines.append("")

@@ -47,3 +47,16 @@ def test_comparison_requires_equivalent_samples(tmp_path):
     (right / "another.json").write_bytes((right / "run.json").read_bytes())
     with pytest.raises(ValueError):
         compare(left, right)
+
+
+def test_compare_distinguishes_a_proposal_from_the_actual_schedule_result(tmp_path):
+    left, right = tmp_path / "before", tmp_path / "after"
+    for folder, choice in ((left, "elapsed"), (right, "simulate")):
+        _save(folder, [], [])
+        path = folder / "run.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        report.update(mode="live-solitude", actions=["simulate"], schedule={"choice": choice})
+        path.write_text(json.dumps(report), encoding="utf-8")
+    lines, review = compare(left, right)
+    assert not review
+    assert any("schedule" in line and "elapsed" in line and "simulate" in line for line in lines)
