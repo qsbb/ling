@@ -30,6 +30,7 @@ from ling.kernel.tool_discovery import DISCOVER
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk, ToolCall
 from tests.integration.test_tools_turn_wiring import _bind_model
+from tests.integration.test_tools_turn_wiring import endpoint as endpoint  # noqa: F401
 
 ALBUMS = "qq_get_qun_album_list"
 PHOTOS = "qq_get_group_album_media_list"
@@ -215,6 +216,37 @@ async def dispatch(f):
             assert private not in logged
         assert "data" not in row.checkpoint["observation"]
         return row.checkpoint["observation"]
+
+
+@pytest.mark.parametrize("preface", [False, True])
+async def test_streamed_activity_lookup_keeps_one_unambiguous_choice(
+    gallery, logged_in, endpoint, preface
+):
+    first = {"index": 0, "id": "lookup", "type": "function"}
+    first["function"] = {"name": DISCOVER, "arguments": ""}
+    rest = {"index": 0, "function": {"name": "", "arguments": '{"query":"相册"}'}}
+    parts = [{"tool_calls": [first]}, {"tool_calls": [rest]}, {}]
+    if preface:
+        parts.insert(0, {"content": "先查一下相册。"})
+    endpoint.script = [(parts, "tool_calls")]
+    await step(
+        gallery.settings,
+        logged_in.app.state.router,
+        activity_id="a",
+        revision=0,
+        clock=utcnow,
+        capability_resolver=gallery.resolve,
+    )
+    (request,) = endpoint.requests
+    assert DISCOVER in {tool["function"]["name"] for tool in request["tools"]}
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, "a")
+        if preface:
+            assert row.state == "paused" and "tool_page" not in row.checkpoint
+        else:
+            assert row.state == "running" and ALBUMS in row.checkpoint["tool_page"]["matches"]
+        assert not await db.scalar(select(Operation.id).where(Operation.kind == actions.KIND))
+    assert "不附加正文" in request["messages"][0]["content"]
 
 
 async def read(f, name=ALBUMS, args=None):

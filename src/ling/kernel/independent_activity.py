@@ -324,7 +324,7 @@ async def _decision(
         except life_association.Withdrawn:
             return {}
 
-    prompt += " 只选一步。使用工具时只调用一个对应的原生工具，不要输出工具 JSON。"
+    prompt += " 只选一步。使用工具时只发一个原生工具调用，不附加正文、解释或工具 JSON。"
     if external and discovery_scope:
         prompt += " 延期可返回 JSON。"
     elif "上一步真实结果" in data:
