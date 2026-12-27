@@ -230,6 +230,8 @@ async def _decision(
         else ()
     )
     directory = None
+    endings: list[str] = []
+    observed = context.get("上一步真实结果") or {}
     if external and discovery_scope:
         choices = listing_view or tool_discovery.ListingView("", {}, {})
         external = tuple(choices.narrow(t) for t in external)
@@ -238,7 +240,6 @@ async def _decision(
         context.pop("工具", None)  # the local subset would look like the entire menu
         context = {"最初目的": goal, **context}
         endings = ["stop"]
-        observed = context.get("上一步真实结果")
         if (observed and observed.get("可重看") is not False
                 and observed.get("status") in (None, "observed", "succeeded")):
             endings.append("finish")
@@ -271,6 +272,17 @@ async def _decision(
             )
         if listing_view:
             context["上一步真实结果"]["data"] = listing_view.visible_data(external)
+    elif (native and not audience_bound and not private_draft
+          and "此刻已有的意愿" not in context and observed.get("tool") == "workshop"
+          and observed.get("file") in context.get("自己的作品", ())):
+        # The file has been verified on resume. A native model should not have to
+        # switch to a text response just to finish after opening or saving it.
+        endings = ["stop"]
+        if observed.get("syntax_ok") is not False:
+            endings.append("finish")
+        local_choices += action_choice.definitions(endings)
+        context["工具"] = [*context["工具"], *endings]
+    if endings:
         context["此刻"] = (
             "对照已有进展和最初目的，选择下一步。"
             + ("若已得到所需结果，可选 activity_finish。" if "finish" in endings else "")
@@ -325,7 +337,7 @@ async def _decision(
             return {}
 
     prompt += " 只选一步。使用工具时只发一个原生工具调用，不附加正文、解释或工具 JSON。"
-    if external and discovery_scope:
+    if endings:
         prompt += " 延期可返回 JSON。"
     elif "上一步真实结果" in data:
         prompt += " 结束或延期只返回 JSON。"

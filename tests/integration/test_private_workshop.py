@@ -10,6 +10,53 @@ from ling.domains.intent.service import IntentService
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, Message
 from ling.kernel import independent_activity as lane
+from tests.integration.test_tool_discovery import names, proposal
+from tests.integration.test_tools_turn_wiring import _bind_model
+from tests.integration.test_tools_turn_wiring import endpoint as endpoint  # noqa: F401
+
+
+@pytest.mark.parametrize("ending", ["finish", "stop"])
+async def test_native_workshop_can_end_on_the_verified_read(logged_in, endpoint, ending):
+    await _bind_model(logged_in, enabled=True)
+    settings = logged_in.settings
+    root = settings.data_dir / "actor-workspaces" / settings.actor_id
+    root.mkdir(parents=True)
+    file = "work-" + "a" * 24 + ".md"
+    (root / file).write_text("旧作里有只松鼠。")
+    async with session_scope() as db:
+        intent = await IntentService(db, actor_id=settings.actor_id).propose(
+            source_kind="event",
+            source_ref="synthetic:read",
+            goal="想打开旧作，看看里面有什么小动物",
+            kind="act",
+            visibility="actor_private",
+        )
+    await worker.handle_intent_tick({})
+    async with session_scope() as db:
+        aid = await db.scalar(
+            select(ActivityRow.id).where(ActivityRow.intent_id == intent.intent_id)
+        )
+    endpoint.script = [
+        proposal(("open", "activity_open_work", {"file": file})),
+        proposal(("end", "activity_" + ending, {})),
+    ]
+    for revision in range(2):
+        await lane.step(
+            settings,
+            logged_in.app.state.router,
+            activity_id=aid,
+            revision=revision,
+            clock=lambda: datetime.now(UTC),
+        )
+    first, second = endpoint.requests
+    assert "activity_finish" not in names(first)
+    assert {"activity_finish", "activity_stop", "activity_save_work"} <= names(second)
+    assert "松鼠" in second["messages"][-1]["content"]
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        assert row.state == ("completed" if ending == "finish" else "cancelled")
+        assert bool(row.completion_evidence) == (ending == "finish")
+    assert list(root.iterdir()) == [root / file]
 
 
 @pytest.mark.parametrize("revise", [True, False])
