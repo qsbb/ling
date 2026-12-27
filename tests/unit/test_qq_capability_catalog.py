@@ -253,3 +253,30 @@ def test_catalogue_describes_window_and_version_restrictions_independently():
         assert (row["audience"] == "account_private") != window_scope_allowed(
             row, window(group=True)
         )
+
+
+@pytest.mark.parametrize("platform", ["napcat", "snowluma"])
+def test_group_operations_distinguish_a_group_from_the_source_message(platform):
+    from ling.capabilities import qq_snowluma
+
+    version = qq_snowluma.VERSION if platform == "snowluma" else VERSIONS[-1]
+    current = {
+        "qq_set_group_name": {"group_name": "雨天读书会"},
+        "qq_set_group_card": {"card": "纸鹤"},
+        "qq_set_group_portrait": {"resource_ref": "msg_picture", "ordinal": 0},
+        "qq_get_group_member_list": {},
+    }
+    specs = capability_specs(
+        channel="onebot",
+        grants=frozenset(current),
+        window=window(True),
+        connector=NS(_qq_observed_version=version),
+        group_role="owner",
+    )
+    assert {s.tool_id for s in specs} == current.keys()
+    for spec in specs:
+        validator = Draft202012Validator(spec.input_schema)
+        args = current[spec.tool_id]
+        assert validator.is_valid(args)
+        assert validator.is_valid({**args, "group_ref": "qr_" + "a" * 40})
+        assert not validator.is_valid({**args, "group_ref": "msg_picture"})

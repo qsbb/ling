@@ -7,7 +7,7 @@ from typing import Any
 from connectors.onebot.business import invoke
 
 from ling.capabilities.qq_observation import NUM, cdn_url, clean
-from ling.capabilities.qq_params import REF, TEXT, obj
+from ling.capabilities.qq_params import GROUP_REF, REF, TEXT, obj
 from ling.capabilities.qq_state import BoundScope, ScopeError, get_ref, keybox, remember
 
 _ALBUM = {"group_id": "string", "album_id": "string"}
@@ -31,7 +31,7 @@ CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
 
 
 def schema(action: str) -> dict:
-    props = {"group_ref": REF}
+    props = {"group_ref": GROUP_REF}
     required = []
     if action in READS:
         props["cursor_ref"] = REF

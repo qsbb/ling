@@ -141,6 +141,11 @@ REF = {
     "maxLength": 96,
     "pattern": "^(?:qr_[a-f0-9]{40}|msg_[a-zA-Z0-9_-]{1,64})$",
 }
+GROUP_REF: dict[str, object] = {
+    "type": "string",
+    "pattern": "^qr_[a-f0-9]{40}$",
+    "description": "操作当前群时省略。指定群时只填已取得的群引用，不能填消息引用。",
+}
 NUMBER = {"type": "string", "pattern": "^[1-9][0-9]{3,19}$", "maxLength": 20}
 FLAGS = {
     "approve",
@@ -341,7 +346,7 @@ def field_plan(
             continue
         required = not raw_key.endswith("?")
         if key == "group_id":
-            result["group_ref"] = (key, "group", REF, False)
+            result["group_ref"] = (key, "group", GROUP_REF, False)
         elif key in {"user_id", "friend_id", "target_id"}:
             many = isinstance(field_type, list)
             result["people_refs" if many else "person_ref"] = (
@@ -458,7 +463,7 @@ def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, A
     if action == "set_group_card":
         return obj(
             {
-                "group_ref": REF,
+                "group_ref": GROUP_REF,
                 "person_ref": {**REF, "description": "不填则修改自己的群名片"},
                 "card": {"type": "string", "maxLength": 128, "description": "空字符串清空群名片"},
             },
@@ -535,7 +540,7 @@ def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, A
         "click_inline_keyboard_button",
     }:
         if action == "set_group_leave":
-            return obj({"group_ref": REF})
+            return obj({"group_ref": GROUP_REF})
         if action == "click_inline_keyboard_button":
             return obj({"button_ref": REF}, ("button_ref",))
         if action == "get_mini_app_ark":

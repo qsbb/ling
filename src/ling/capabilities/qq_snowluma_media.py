@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ling.capabilities.qq_observation import cdn_url, clean
-from ling.capabilities.qq_params import REF, TEXT, obj
+from ling.capabilities.qq_params import GROUP_REF, REF, TEXT, obj
 from ling.capabilities.qq_state import BoundScope, ScopeError, get_ref, keybox, remember
 
 VOICE_LIST = "get_ai_characters"
@@ -45,7 +45,7 @@ def schema(action: str, *, sl: bool = True) -> dict:
     if action == OCR:
         return obj({"resource_ref": REF}, ("resource_ref",))
     if action == VOICE_LIST:
-        properties = {"group_ref": REF, "start": {"type": "integer", "minimum": 0}}
+        properties = {"group_ref": GROUP_REF, "start": {"type": "integer", "minimum": 0}}
         if not sl:
             properties["chat_type"] = {
                 "type": "integer",
@@ -54,7 +54,7 @@ def schema(action: str, *, sl: bool = True) -> dict:
                 "description": "默认 1 为朗读。其他模式仅浏览平台样本",
             }
         return obj(properties)
-    return obj({"group_ref": REF, "voice_ref": REF, "text": TEXT}, ("voice_ref", "text"))
+    return obj({"group_ref": GROUP_REF, "voice_ref": REF, "text": TEXT}, ("voice_ref", "text"))
 
 
 def _key(v: Any) -> bool:

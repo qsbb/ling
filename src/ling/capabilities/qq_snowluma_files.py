@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from connectors.onebot.business import invoke
 
 from ling.capabilities.qq_observation import cdn_url, clean
-from ling.capabilities.qq_params import REF, TEXT, obj
+from ling.capabilities.qq_params import GROUP_REF, REF, TEXT, obj
 from ling.capabilities.qq_state import BoundScope, ScopeError, get_ref, keybox, remember
 
 _GROUP = {"group_id": "string"}
@@ -50,7 +50,7 @@ _PAGE = {
 
 
 def schema(action: str) -> dict[str, Any]:
-    props = {"group_ref": REF}
+    props = {"group_ref": GROUP_REF}
     required: list[str] = []
     if action in LISTS:
         props.update(_PAGE)
