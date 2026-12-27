@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -30,6 +31,7 @@ class Playback:
         self.settings = env.app.state.settings
         self.clock = datetime.now(UTC)
         self.action = None
+        self.instructions = []
         self.seen = []
         self.prompts = []
         self.downloads = []
@@ -52,6 +54,7 @@ class Playback:
     async def stream(self, config, *, messages, **kwargs):
         data = json.loads(messages[-1].content)
         if "候选" in data or "工具" in data:
+            self.instructions.append(messages[0].content)
             self.prompts.append(data)
             result = self.action
         else:
@@ -92,6 +95,26 @@ class Playback:
             assert evt.topic == "activity.intent.step" and evt.payload["step"] == revision
         await step(self.settings, self, activity_id=self.aid, revision=revision, clock=lambda: self.clock)
         return await snapshot(self.aid)
+
+
+async def test_later_example_saves_only_the_selected_video_without_watching(logged_in, monkeypatch):
+    player = Playback(logged_in, monkeypatch)
+    one, two = await player.enqueue([BV, OTHER])
+    await player.start("later", one)
+    assert (await player.advance(0, {"action": "later"})).state == "paused"
+    example = re.search(r'\{[^{}]*"later"[^{}]*\}', player.instructions[0])
+    assert example
+    later = json.loads(example.group())
+    assert later["number"] in (1, 2)
+    assert (await player.control("resume", 1)).status_code == 200
+    await player.advance(2, later)
+    for number, item_id in enumerate((one, two), 1):
+        detail = (await logged_in.client.get(BILI + "/items/" + item_id)).json()
+        selected = number == later["number"]
+        assert detail["item"]["saved"] is selected
+        assert detail["item"]["suggestions"][0]["state"] == ("later" if selected else "pending")
+        assert not detail["history"]
+    assert not player.downloads and not player.seen
 
 
 async def test_cross_activity_resume_and_skip_are_distinct(logged_in, monkeypatch):
