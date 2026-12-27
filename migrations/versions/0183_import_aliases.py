@@ -19,6 +19,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if op.get_bind().scalar(sa.text("SELECT EXISTS (SELECT 1 FROM memory_import_aliases)")):
+    db = op.get_bind()
+    db.execute(sa.text("LOCK TABLE memory_import_aliases IN ACCESS EXCLUSIVE MODE"))
+    if db.scalar(sa.text("SELECT EXISTS (SELECT 1 FROM memory_import_aliases)")):
         raise RuntimeError("存在跨插件的同源记录。旧版本不能同步遗忘副本，请保留当前结构或恢复升级前备份。")
     op.drop_table("memory_import_aliases")
