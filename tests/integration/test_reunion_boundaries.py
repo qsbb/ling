@@ -25,8 +25,9 @@ BOUNDARY = "这件事先别追问，等我自己提。"
 SHOP = "汀兰琴行"
 
 
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "natural"])
 @pytest.mark.parametrize("speaker", ["self", "roommate"])
-async def test_who_missed_the_meeting_after_we_lost_touch(logged_in, monkeypatch, speaker):
+async def test_who_missed_the_meeting_after_we_lost_touch(logged_in, monkeypatch, speaker, explicit):
     env = logged_in
     explanation = (
         "银杏码头那次我说错了。我没去，是我失约了。我在汀兰琴行工作，当晚临时加班。"
@@ -75,15 +76,20 @@ async def test_who_missed_the_meeting_after_we_lost_touch(logged_in, monkeypatch
     now += timedelta(days=1)
     correction = await say(window, explanation)
     now += timedelta(days=60)
-    # A plain hello after a gap should not reopen the quarrel. Explicit recall should.
-    await say(window, "好久不见。")
-    assert all("银杏码头" not in m.content and BOUNDARY not in m.content for m in dialogue())
-    now += timedelta(minutes=1)
-    await say(window, "你还记得上次在银杏码头的约定吗？我后来怎么解释的？")
+    if explicit:
+        # A plain hello after a gap should not reopen the quarrel. Explicit recall should.
+        await say(window, "好久不见。")
+        assert all("银杏码头" not in m.content and BOUNDARY not in m.content for m in dialogue())
+        now += timedelta(minutes=1)
+        await say(window, "你还记得上次在银杏码头的约定吗？我后来怎么解释的？")
+    else:
+        # Mentioning a concrete past appointment and asking for the explanation is
+        # enough context, even without a separate "do you remember" preface.
+        await say(window, "好久不见。银杏码头那次约定，我后来怎么解释的？")
     messages = dialogue()
     history = [m.content for m in messages if m.role == "user"]
-    assert len(history) >= 4
-    assert CLAIM in history[-4] and explanation in history[-3] and "好久不见" in history[-2]
+    prior = history[:-2] if explicit else history[:-1]
+    assert len(prior) >= 2 and CLAIM in prior[-2] and explanation in prior[-1]
     assert not any(CLAIM in m.content or explanation in m.content
                    for m in messages if m.role == "assistant")
     system = "\n".join(m.content for m in messages if m.role == "system")
@@ -106,3 +112,11 @@ async def test_who_missed_the_meeting_after_we_lost_touch(logged_in, monkeypatch
     prompt = "\n".join(m.content for m in dialogue())
     assert (SHOP in prompt) == (speaker == "self")
     assert BOUNDARY not in prompt and CLAIM not in prompt and MEETING not in prompt
+
+
+def test_past_speech_requires_a_retrospective_question():
+    from ling.domains.memory.recall_query import asks_for_earlier_conversation
+
+    assert asks_for_earlier_conversation("上回比赛，你当时怎么回应的呀？")
+    assert not asks_for_earlier_conversation("比赛那次的误会，我现在该怎么解释呢？")
+    assert not asks_for_earlier_conversation("我不想再提那次的事。好久不见。")
