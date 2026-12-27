@@ -163,7 +163,7 @@ export function PolicyForm({
   const errorBanner = useRef<HTMLDivElement>(null);
   useEffect(() => {
     // 窄屏的发布按钮固定在底部，长表单的报错可能出现在视口上方。
-    if (error) errorBanner.current?.scrollIntoView({ block: 'nearest' });
+    if (error) errorBanner.current?.scrollIntoView?.({ block: 'nearest' });
   }, [error]);
   const [message, setMessage] = useState<string | null>(null);
   const [issues, setIssues] = useState<ReadonlyMap<string, string>>(new Map());
