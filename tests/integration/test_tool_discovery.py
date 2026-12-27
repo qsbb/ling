@@ -234,6 +234,25 @@ async def test_unrelated_large_catalog_does_not_force_search(logged_in, endpoint
     assert not catalog[0]
 
 
+async def test_a_weak_hint_can_suggest_a_read_but_never_a_write_or_review_only_call(
+    logged_in, endpoint, catalog
+):
+    calls, offers = catalog
+    await _bind_model(logged_in, enabled=True)
+    target = "plugin_station_159"
+    for name, label, options in (
+        (target, "查看茶铺菜单", {}),
+        ("plugin_station_157", "给盆栽浇花", {"risk": ToolRisk.external_call}),
+        ("plugin_station_158", "阅读外卖账单", {"requires_confirmation": True}),
+    ):
+        spec, handle = offers[name]
+        offers[name] = (replace(spec, description=label, **options), handle)
+    endpoint.script = [({"content": "在下雨呢。"}, "stop")]
+    await _web_reply(logged_in, text="茶馆旁的花店门外在下雨。")
+    assert names(endpoint.requests[0]).intersection(offers) == {target}
+    assert not calls
+
+
 async def test_replaced_menu_rebinds_local_lookup_to_the_remaining_grants(
     logged_in,
     endpoint,

@@ -4988,6 +4988,7 @@ class TurnCoordinator:
         explicit_tool_id = ""
         sources: tuple[str, ...] = ()
         external_tool_ids: set[str] = set()
+        plugin_readers: set[str] = set()
         turn_tool_ids: set[str] = set()
         if local_only:
             from ling.capabilities.tools import ToolRegistry
@@ -5103,6 +5104,8 @@ class TurnCoordinator:
                     raise ModelError(ModelErrorKind.error, "tool_name_conflict：已授权工具重名，未发送歧义目录")
                 registry.register(spec, handler)
                 external_tool_ids.add(spec.tool_id)
+                if spec.risk == ToolRisk.read_only and not spec.requires_confirmation:
+                    plugin_readers.add(spec.tool_id)
         approved_private: set[str] = set()
         same_window_send: str | None = None
         if not explicit_request and audience is not None and turn_tool_defs:
@@ -5152,6 +5155,7 @@ class TurnCoordinator:
             registry=registry,
             navigation=ChatNavigation(
                 turn_id or new_id("turn"), self._initiative.wish if self._initiative else user_text,
+                readers=frozenset(plugin_readers),
             ) if not explicit_tool_id else None,
             explicit_tool_id=explicit_tool_id,
             search_options=len(sources) if explicit_tool_id == WEB_SEARCH_TOOL_ID else 0,

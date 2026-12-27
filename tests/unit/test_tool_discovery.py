@@ -276,6 +276,27 @@ def test_tools_before_history_sacrifices_and_context_overflow():
     assert evidence["dropped_history_messages"] == 0
 
 
+def test_weak_cue_is_only_spare_space_for_a_distinguishable_reading():
+    tea = ToolDefinition("plugin_cafe", "茶铺菜单")
+    mug = ToolDefinition("plugin_shop", "茶杯库存")
+    rain = ToolDefinition("plugin_desk", "降水记录")
+    readers = frozenset((tea.name, mug.name, rain.name))
+    index = Directory([tea, rain], scope="here")
+    assert names(index.project("小茶馆", readers=readers)) == {tea.name, DISCOVER}
+    assert not index.search("小茶馆").matches
+    assert names(index.project("小茶馆")) == {DISCOVER}
+    assert names(index.project("小茶馆", readers=readers, selected=[rain.name])) == {
+        rain.name,
+        DISCOVER,
+    }
+    assert names(index.project("查降水再去小茶馆", readers=readers)) == {rain.name, DISCOVER}
+    assert names(index.project("小茶馆", readers=readers, allow_search=False)) == set()
+    narrow = Directory([tea, rain], scope="here", budget=tool_tokens((index.lookup,)))
+    assert names(narrow.project("小茶馆", readers=readers)) == {DISCOVER}
+    both = Directory([tea, mug, rain], scope="here")
+    assert names(both.project("小茶馆", readers=readers)) == {DISCOVER}
+
+
 async def test_a_miss_shows_distinct_purposes_once_without_labelling_them_as_hits():
     tools = [
         *(ToolDefinition(f"plugin_{i}", f"读取气象站 {i} 的风速") for i in range(120)),

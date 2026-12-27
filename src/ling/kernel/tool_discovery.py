@@ -561,6 +561,23 @@ class Directory:
         stop = start + len(chosen)
         return Page(tuple(chosen), self._cursor(query, stop) if stop < len(names) else "")
 
+    def _reading_hints(self, goal: str, readers: frozenset[str]) -> tuple[str, ...]:
+        """A shared character can suggest a reading, not establish a search hit.
+
+        茶馆 and 茶铺 share no bigram. Only use a character distinguishing
+        one currently visible read-only purpose. Never index the result text.
+        """
+        query = {ch for ch in goal if "\u3400" <= ch <= "\u9fff"}
+        if not query or not readers:
+            return ()
+        owner: dict[str, str | None] = {}
+        for name in self.order:
+            if name in readers:
+                for ch in query.intersection(self.tools[name].description.partition("。")[0]):
+                    owner[ch] = None if ch in owner else name
+        counts = Counter(n for n in owner.values() if n is not None)
+        return tuple(sorted(counts, key=lambda n: (-counts[n], self.position[n])))
+
     def project(
         self,
         goal: str,
@@ -568,6 +585,7 @@ class Directory:
         selected: Iterable[str] = (),
         objects: Iterable[tuple[str, str]] = (),
         within: str = "",
+        readers: frozenset[str] = frozenset(),
         allow_search: bool = True,
         browse_on_miss: bool = False,
     ) -> tuple[ToolDefinition, ...]:
@@ -606,9 +624,11 @@ class Directory:
             for name in (*linked, *ranking)
         )
         queue = dict.fromkeys((*selected, *suggestions))
-        # A miss stays a miss. Only an explicit failed search opens a few
-        # different purposes in spare space, never in the list of matches.
+        # A miss stays a miss. Neither browsing examples nor weak language
+        # cues may displace an actual match, a page or a current object.
         extras = self.examples if browse_on_miss else ()
+        if not (extras or queue or refs or within) and allow_search and readers:
+            extras = self._reading_hints(goal, readers)
         remaining = self.capacity if allow_search else self.budget
         shown: set[str] = set()
         for name in (*queue, *extras):
@@ -644,9 +664,10 @@ def directory(
 class ChatNavigation:
     """Transient choices for one turn. Never reuse an old query or an old scope in another turn."""
 
-    def __init__(self, scope: str, goal: str) -> None:
+    def __init__(self, scope: str, goal: str, *, readers: frozenset[str] = frozenset()) -> None:
         self.scope = scope
         self.goal = goal
+        self.readers = readers
         self.index: Directory | None = None
         self._next: Directory | None = None
         self.selected: tuple[str, ...] = ()
@@ -698,6 +719,7 @@ class ChatNavigation:
             self.goal,
             selected=self.selected,
             objects=self.objects,
+            readers=self.readers,
             allow_search=self._next is not None,
             browse_on_miss=browse_on_miss,
         )
