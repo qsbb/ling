@@ -364,7 +364,7 @@ async def consider(
         from ling.domains.work.plan import life_view
 
         return await life_view(
-            db, settings.actor_id, now, lock=lock,
+            db, settings.actor_id, now.astimezone(zone), lock=lock,
             private_current=lambda w: life_creation.work_current(db, settings, w, at, lock=lock),
             original_choice=creative_options.original_choice if creative_options else None,
         )
@@ -390,7 +390,10 @@ async def consider(
                 menu.prior and not await solitude.same_menu(session, settings, await solitude.config(session, settings), menu)
             ):
                 raise life_association.Withdrawn
-            if linked and await own_work(session, at=now + timedelta(seconds=monotonic() - started)) != initiatives:
+            if enabled and any(initiatives.values()) and (
+                (await work.policy(session, settings.actor_id))[0] != work_revision
+                or await own_work(session, at=moment()) != initiatives
+            ):
                 raise life_association.Withdrawn
 
     async with session_scope() as session:
@@ -492,6 +495,7 @@ async def consider(
     if enabled and context is not None:
         motive += (
             "若想分几次继续自己的事，选 work，用 goal 给出目标。无需汇报。"
+            "方向的 horizon 区分 long 长期和 short 短期，事项里的 goal_id 对应实际关联的方向 id。"
             "可选填 goal_id 关联现有方向，或只填 direction 留下新的长期方向。"
         )
         motive += (
