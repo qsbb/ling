@@ -126,8 +126,9 @@ function VoicePolicy({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyCha
   });
   const [initial, setInitial] = useState(voice);
   const [uploading, setUploading] = useState(false);
-  const changed = !voice.error && voice.loaded && (uploading || voice.preference !== initial.preference ||
-    JSON.stringify(voice.draft) !== JSON.stringify(initial.draft));
+  const voiceChanged = JSON.stringify(voice.draft) !== JSON.stringify(initial.draft);
+  const preferenceChanged = voice.preference !== initial.preference;
+  const changed = !voice.error && voice.loaded && (uploading || preferenceChanged || voiceChanged);
   /** 字段级错误（音色）：键是短名。 */
   const [fieldIssues, setFieldIssues] = useState<ReadonlyMap<VoiceField | 'kind', string>>(
     new Map(),
@@ -230,10 +231,10 @@ function VoicePolicy({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyCha
     const current = voiceRef.current;
     if (!current.loaded) return {};
     return {
-      voice: voicePayloadFrom(current.draft),
-      voice_preference: current.preference,
+      ...(voiceChanged && { voice: voicePayloadFrom(current.draft) }),
+      ...(preferenceChanged && { voice_preference: current.preference }),
     };
-  }, []);
+  }, [voiceChanged, preferenceChanged]);
 
   const issuesForPanel = useMemo(() => new Map<string, string>(fieldIssues), [fieldIssues]);
 

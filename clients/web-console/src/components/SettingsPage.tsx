@@ -391,7 +391,7 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
         });
         return false;
       }
-      const published = await api.publish(draft.revision);
+      const published = await api.publish(draft.revision, draft.base_revision);
       setMessage({
         kind: 'ok',
         text: `已保存并生效 · 修订 #${published.published_revision}`,

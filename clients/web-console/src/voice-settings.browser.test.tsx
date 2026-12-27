@@ -475,6 +475,49 @@ describe('对话工具设置', () => {
     });
   }, TIMEOUT);
 
+  it('发布以草稿的基准版本为准，冲突保留输入，重试使用新草稿', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page } = await openDialogue();
+    const edits: unknown[] = [];
+    const publishes: unknown[] = [];
+    await page.route('**/v1/settings/draft', route => {
+      edits.push(route.request().postDataJSON());
+      return route.fulfill(json({
+        revision: edits.length === 1 ? 8 : 10, base_revision: edits.length === 1 ? 0 : 9,
+        validation_errors: [],
+      }));
+    });
+    await page.route('**/v1/settings/publish', route => {
+      publishes.push(route.request().postDataJSON());
+      return route.fulfill(publishes.length === 1
+        ? json({ error: { code: 'conflict', message: '保存期间设置已更新，本次修改未发布。' } }, 409)
+        : json({ published_revision: 10 }));
+    });
+    await page.getByTestId('dialogue-tab-replies').click();
+    await page.setViewportSize({ width: 320, height: 700 });
+    const field = page.getByLabel('私聊偏好', { exact: true });
+    const preference = '吃饭时可以晚点回';
+    await field.fill(preference);
+    await page.getByRole('radiogroup', { name: '忙碌时的 QQ 私聊' })
+      .evaluate(node => node.scrollIntoView({ block: 'end' }));
+    await save(page);
+    const alert = page.getByText(/本次修改未发布/);
+    await alert.waitFor();
+    await expect.poll(() => alert.evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(rect.x + 5, rect.y + 5));
+    })).toBe(true);
+    expect(await field.inputValue()).toBe(preference);
+    expect(await page.getByText(/已发布。新策略/).count()).toBe(0);
+    await save(page);
+    await page.getByText(/已发布。新策略/).waitFor();
+    expect(publishes).toEqual([
+      { revision: 8, expected_revision: 0 }, { revision: 10, expected_revision: 9 },
+    ]);
+    const change = { dialogue: { private_reply_preference: preference } };
+    expect(edits).toEqual([change, change]);
+  }, TIMEOUT);
+
   it('旧书签进入日常的对话设置，切换分区独立发布，返回时保留正确页签', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue();
@@ -486,9 +529,7 @@ describe('对话工具设置', () => {
     await save(page);
     await expect.poll(() => drafts.length).toBe(1);
     const replies = drafts[0]?.body.dialogue;
-    expect(replies).toMatchObject({ private_reply_preference: '吃饭时可以晚点回' });
-    expect(replies).not.toHaveProperty('group_reply_delivery_enabled');
-    expect(replies).not.toHaveProperty('voice');
+    expect(replies).toEqual({ private_reply_preference: '吃饭时可以晚点回' });
     await page.getByTestId('dialogue-tab-groups').click();
     await page.getByRole('button', { name: /^默认规则/ }).click();
     const disclosure = page.locator('.policy-more');
@@ -636,7 +677,7 @@ describe('语音设置：自然语言偏好', () => {
     expect(drafts).toEqual([]);
   }, TIMEOUT);
 
-  it('只提交音色与手写偏好，清空可恢复默认', async (ctx) => {
+  it('单改语音偏好不覆盖其他窗口选的音色，清空可恢复默认', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue({ voice_willingness: 'expressive' });
     for (const [index, value] of ['念诗时再用语音', ''].entries()) {
@@ -644,8 +685,7 @@ describe('语音设置：自然语言偏好', () => {
       await save(page);
       await expect.poll(() => drafts.length).toBe(index + 1);
       const dialogue = drafts[index]!.body.dialogue!;
-      expect(Object.keys(dialogue).sort()).toEqual(['voice', 'voice_preference']);
-      expect(dialogue).toMatchObject({ voice_preference: value });
+      expect(dialogue).toEqual({ voice_preference: value });
       await page.getByText(/已发布/).first().waitFor();
     }
   }, TIMEOUT);
@@ -730,6 +770,7 @@ describe('语音设置：切 kind 清掉旧家的字段', () => {
     await save(page);
     await expect.poll(() => drafts.length).toBe(1);
     const voice = (drafts[0]?.body.dialogue as Record<string, unknown>).voice as Record<string, unknown>;
+    expect(drafts[0]?.body.dialogue).not.toHaveProperty('voice_preference');
     expect(voice.kind).toBe('mimo_tts');
     expect(voice.reference_asset_id).toBe(ASSET_ID);
     // 这三条就是"残留字段被带上去"的形状：界面上看不见，但请求体里在。

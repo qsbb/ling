@@ -160,6 +160,11 @@ export function PolicyForm({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ExplainedError | null>(null);
+  const errorBanner = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // 窄屏的发布按钮固定在底部，长表单的报错可能出现在视口上方。
+    if (error) errorBanner.current?.scrollIntoView({ block: 'nearest' });
+  }, [error]);
   const [message, setMessage] = useState<string | null>(null);
   const [issues, setIssues] = useState<ReadonlyMap<string, string>>(new Map());
   const onConfigLoadedRef = useRef(onConfigLoaded);
@@ -254,9 +259,8 @@ export function PolicyForm({
       // 否则界面显示已配好、库里还是上一份（"控件能看见、值到不了后端"）。
       const extra = extraValues?.() ?? {};
       // 多个独立页面共用 dialogue，不能把读取时的其他页面配置一并写回。
-      const patch = section === 'dialogue'
-        ? Object.fromEntries((editor?.keys ?? []).map(key => [key, values[key]]))
-        : values;
+      // 未编辑的字段可能已经在其他页面更新，交给服务端从当前生效版本继承。
+      const patch = Object.fromEntries(Array.from(changed, key => [key, values[key]]));
       const draft = await api.saveDraft({ [section]: { ...patch, ...extra } });
       // 段外的字段（音色）由调用方自己去标——它没有对应的数字字段。
       onDraftIssues?.(draft.validation_errors);
@@ -284,7 +288,7 @@ export function PolicyForm({
         });
         return;
       }
-      await api.publish(draft.revision);
+      await api.publish(draft.revision, draft.base_revision);
       setInitial(values);
       setMessage(publishedMessage);
       onPublished?.();
@@ -346,7 +350,7 @@ export function PolicyForm({
       {loading ? <p className="page__hint">加载中…</p> : null}
 
       {error ? (
-        <div className="banner banner--error" role="alert">
+        <div ref={errorBanner} className="banner banner--error" role="alert">
           <AlertIcon />
           <div>
             <strong>{error.reason}</strong>

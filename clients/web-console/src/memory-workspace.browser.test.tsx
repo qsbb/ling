@@ -706,10 +706,13 @@ describe('记忆工作区：独立浏览器验收', () => {
     const { page } = await openWorkspace({ start: '学习设置' });
     let published = SETTINGS.memory;
     let draft = published;
+    const edits: unknown[] = [];
     let revision = SETTINGS.revision;
     await page.route(`**${CONFIG}`, route => route.fulfill(json({ ...SETTINGS, revision, memory: published })));
     await page.route('**/v1/settings/draft', route => {
-      draft = route.request().postDataJSON().memory;
+      const patch = route.request().postDataJSON().memory;
+      edits.push(patch);
+      draft = { ...published, ...patch };
       return route.fulfill(json({ revision: revision + 1, validation_errors: [] }));
     });
     await page.route('**/v1/settings/publish', route => {
@@ -758,6 +761,11 @@ describe('记忆工作区：独立浏览器验收', () => {
     await mode.selectOption('records');
     await page.getByRole('button', { name: '保存并发布' }).click();
     await expect.poll(() => (published as { gist_mode?: string }).gist_mode).toBe('records');
+    expect(edits).toEqual([
+      { max_injected_memories: 0, gist_mode: 'active', gist_processing: false },
+      { gist_mode: 'records' },
+    ]);
+    expect(published.max_injected_memories).toBe(0);
     expect(await processing.count()).toBe(0);
   }, CASE_TIMEOUT);
 

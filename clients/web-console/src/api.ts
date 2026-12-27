@@ -1471,10 +1471,10 @@ export const api = {
       jsonInit('POST', payload),
     );
   },
-  publish(revision: number): Promise<{ published_revision: number }> {
+  publish(revision: number, expectedRevision?: number): Promise<{ published_revision: number }> {
     return request<{ published_revision: number }>(
       '/v1/settings/publish',
-      jsonInit('POST', { revision }),
+      jsonInit('POST', { revision, expected_revision: expectedRevision }),
     );
   },
   rollback(toRevision: number): Promise<{ published_revision: number }> {

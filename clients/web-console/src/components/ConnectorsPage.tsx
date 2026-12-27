@@ -1574,7 +1574,7 @@ export function ConnectorsPage({ onBack, onDirtyChange, embedded = false, area =
         }));
         return;
       }
-      await api.publish(draft.revision);
+      await api.publish(draft.revision, draft.base_revision);
       const refreshed = await api.settingsConfig();
       const updated = refreshed.dialogue ?? nextDialogue;
       setCadence({

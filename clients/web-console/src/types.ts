@@ -1094,6 +1094,7 @@ export type MemorySource = 'binding' | 'env' | null;
 
 export interface DraftResponse {
   revision: number;
+  base_revision?: number;
   state: string;
   validation_errors: ValidationIssue[];
 }
