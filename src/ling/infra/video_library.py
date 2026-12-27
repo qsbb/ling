@@ -63,7 +63,22 @@ class VideoObservation(Base):
     item_id: Mapped[str] = mapped_column(ForeignKey("video_items.id", ondelete="CASCADE"))
     activity_id: Mapped[str] = mapped_column(String(64), index=True)
     evidence: Mapped[dict] = mapped_column(JSON)
+    persona_id: Mapped[str | None] = mapped_column(String(64))
+    media_grant: Mapped[list[int] | None] = mapped_column(JSON(none_as_null=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class VideoReview(Base):
+    """A single Web turn borrows a witness. No excerpt is copied onto the turn."""
+
+    __tablename__ = "video_reviews"
+
+    turn_id: Mapped[str] = mapped_column(ForeignKey("turns.id", ondelete="CASCADE"), primary_key=True)
+    observation_id: Mapped[str] = mapped_column(
+        ForeignKey("video_observations.id", ondelete="CASCADE"), index=True,
+    )
+    subject_id: Mapped[str] = mapped_column(String(64), index=True)
+    stamp: Mapped[str] = mapped_column(String(64))
 
 
 class VideoSamples(Base):

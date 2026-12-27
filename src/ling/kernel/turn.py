@@ -1205,7 +1205,7 @@ class TurnCoordinator:
         voice_probe_done = False
         voice_probe_selected = False
         guarded_stream = False
-        worldbook_private = False
+        private_reference = False
         quoted_external_content = bool(reply_reference and any(a.excerpt for a in reply_reference.attachments))
         source_generation: int | None = None
         # 本轮上下文里渲染给她的 `[msg_id:…]` → 原始平台 id。
@@ -2058,18 +2058,27 @@ class TurnCoordinator:
                         return ()
 
                 lore = ()
+                video_excerpt = None
                 if (
                     not scoped_contact and window.channel == "web" and not is_group_window and not focus_only
                     and voice_state is None and not tool_ledger.explicit_tool_id and not tool_ledger.explicit_guidance
                 ):
-                    lore = await worldbook_lore()
-                    if lore:
+                    from ling.kernel import video_review
+
+                    async with session_scope() as review_db:
+                        video_excerpt = await video_review.selected(
+                            review_db, turn_id=turn_id, window_id=window_id,
+                            subject=subject_id, persona=str(persona_id or ""),
+                        )
+                    if not video_excerpt:
+                        lore = await worldbook_lore()
+                    if lore or video_excerpt:
                         # 授权内容只交给固定的纯文本模型，禁止再向工具传参。
                         tool_ledger = _ToolLedger(turn_id=turn_id)
 
                 # 先决定会改变本轮输出的动作。继续时才生成、记录和流式发送语言。
                 offer = compiled.recall_offer
-                if (offer and not lore and not tool_ledger.explicit_guidance
+                if (offer and not lore and not video_excerpt and not tool_ledger.explicit_guidance
                         and not tool_ledger.explicit_tool_id):
                     def cancelled() -> bool:
                         return token.stopped or self._emergency_stops.is_stopped(window_id)
@@ -2156,7 +2165,7 @@ class TurnCoordinator:
                     if (
                         self._contact_continuation is not None
                         and choose_in_reply and held_by_me and not is_group_window and not direct_inbound_debug
-                        and not (quoted_external_content or focus_only or lore)
+                        and not (quoted_external_content or focus_only or lore or video_excerpt)
                         and self._settings is not None and self._settings.agenda_observation_enabled
                         and (channel == "web" or (
                             channel in {"onebot", "qqbot"} and window.trusted_instance_key is not None
@@ -2182,7 +2191,7 @@ class TurnCoordinator:
                         revisit=choose_in_reply,
                         delay=compiled.action_delay and not direct_inbound_debug,
                         videos=() if native_read else videos,
-                        enabled=not (quoted_external_content or focus_only or lore),
+                        enabled=not (quoted_external_content or focus_only or lore or video_excerpt),
                         contact_continuation=contact_continuation,
                     )
                     prompt = menu.issue(messages)
@@ -2230,8 +2239,14 @@ class TurnCoordinator:
                     messages.insert(index, ChatMessageIn(role="system", content=group_guidance))
 
                 guarded_stream = guarded_stream or needs_recheck(compiled.context_sources)
+                if video_excerpt:
+                    # The borrowing is specific to this response. Keep it out of prompt snapshots,
+                    # tools, follow-up jobs and ordinary conversation history.
+                    private_reference = guarded_stream = True
+                    compiled.context_sources.add(video_excerpt.source(turn_id))
+                    messages.insert(0, ChatMessageIn(role="system", content=video_excerpt.text))
                 if lore:
-                    worldbook_private = guarded_stream = True
+                    private_reference = guarded_stream = True
                     # Added *after* the ordinary debugging snapshot. Do not retain the
                     # worldbook payload or make it available during inline tool rounds.
                     book = json.dumps([{"情报": entry.item.text, "知情方式": entry.item.awareness} for entry in lore],
@@ -2658,7 +2673,7 @@ class TurnCoordinator:
                                 rounds=tool_rounds,
                                 on_visible=_push_visible,
                                 state=stream_state,
-                                allow_fallback=not worldbook_private,
+                                allow_fallback=not private_reference,
                                 request_guard=protect_recall, note_request=note_request,
                                 refresh_group=refresh_group if group_view is not None else None,
                             )
@@ -2773,11 +2788,11 @@ class TurnCoordinator:
                         )):
                     settlement.result = TurnStreamEvent("turn.stopped", {"state": "stopped"})
                     return
-                if worldbook_private and (token.stopped or await worldbook_lore() != lore):
+                if lore and (token.stopped or await worldbook_lore() != lore):
                     delivered = ""
                     stopped = True
 
-                if not (stopped or token.stopped or error or worldbook_private):
+                if not (stopped or token.stopped or error or private_reference):
                     try:
                         if qq_browse is not None:
                             await qq_browse.finish()
@@ -2885,7 +2900,7 @@ class TurnCoordinator:
                     )
                 if (
                     defer_intent is not None and not delivered.strip()
-                    and not worldbook_private and not direct_inbound_debug and self._resumed_reply is None
+                    and not private_reference and not direct_inbound_debug and self._resumed_reply is None
                 ):
                     # 合法延后：到点再说。**本轮不产生任何外发**。
                     defer_plan = await self._schedule_deferred(
@@ -2946,7 +2961,7 @@ class TurnCoordinator:
                     watch_refs = [watch.target] if watch else []
                 else:
                     delivered, watch_refs = parse_watch_markers(delivered)
-                if watch_refs and not worldbook_private:
+                if watch_refs and not private_reference:
                     # 她这一轮想看一眼视频。**先读，再决定怎么收尾**：
                     # 读到后如果正文是空的，就让她接着说一句（见下面），
                     # 而不是先发一条空消息再补一条。
@@ -3036,7 +3051,7 @@ class TurnCoordinator:
                     # 正文非空时：观察已经写进证据，下一轮上下文会自动带上
                     # （context.py 的描述块），**不再额外发一条消息**。
 
-                if direct_inbound_debug and not is_group_window and not (stopped or token.stopped or error or worldbook_private):
+                if direct_inbound_debug and not is_group_window and not (stopped or token.stopped or error or private_reference):
                     from ling.kernel.autonomy import is_explicit_silence
 
                     requested_delay = defer_intent is not None and not delivered.strip()
@@ -3070,7 +3085,7 @@ class TurnCoordinator:
                 if (
                     self._contact_continuation is not None and continuation_action is not None
                     and not delivered.strip()
-                    and held_by_me and not (lease_lost or stopped or token.stopped or error or worldbook_private)
+                    and held_by_me and not (lease_lost or stopped or token.stopped or error or private_reference)
                 ):
                     from ling.kernel.continuity_sharing import ContactContinuation
 
@@ -3129,7 +3144,7 @@ class TurnCoordinator:
                         ):
                             settlement.result = TurnStreamEvent("turn.stopped", {"state": "stopped"})
                             return
-                        if worldbook_private and await worldbook_lore() != lore:
+                        if lore and await worldbook_lore() != lore:
                             raise TurnSourceChanged
                 if check_pressure and (stopped or token.stopped):
                     stopped, delivered, speech_text = True, "", None
@@ -3137,7 +3152,7 @@ class TurnCoordinator:
                 await self._finalize(
                     config=config,
                     pressure=pressure,
-                    derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
+                    derive_input_facts=not quoted_external_content and not focus_only and not private_reference
                     and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
                     private_choice=stream_state.followup,
                     operation_unconfirmed=operation_unconfirmed,
@@ -3147,7 +3162,7 @@ class TurnCoordinator:
                         if group_view and qq_browse and not qq_browse.opened else frozenset()
                     ),
                     expression_selection=selected,
-                    worldbook_private=worldbook_private,
+                    private_reference=private_reference,
                     conversation=conversation,
                     persona_id=persona_id,
                     voice_state=voice_state,
@@ -3191,15 +3206,15 @@ class TurnCoordinator:
                     )
                     await self._finalize(
                         config=config,
-                        derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private,
-                        worldbook_private=worldbook_private,
+                        derive_input_facts=not quoted_external_content and not focus_only and not private_reference,
+                        private_reference=private_reference,
                         conversation=conversation,
                         persona_id=cancelled_persona_id,
                         voice_state=voice_state,
                         window_id=window_id,
                         subject_id=subject_id,
                         turn_id=turn_id,
-                        delivered="" if worldbook_private or guarded_stream else delivered,
+                        delivered="" if private_reference or guarded_stream else delivered,
                         context_sources=sorted(compiled.context_sources) if compiled else (),
                         target_label=target_label,
                         stopped=True,
@@ -3234,7 +3249,7 @@ class TurnCoordinator:
             )
             await settlement.recover(
                 stopped=token.stopped,
-                text="" if voice_state or voice_probe_selected or guarded_stream or worldbook_private
+                text="" if voice_state or voice_probe_selected or guarded_stream or private_reference
                 else strip_all_markers(strip_context_bracket_tags(stream_safe_voice_and_silence(delivered)[0])),
             )
         finally:
@@ -3948,7 +3963,7 @@ class TurnCoordinator:
         settlement: TurnSettlement,
         attempt: int = 1,
         user_text: str = "",
-        worldbook_private: bool = False,
+        private_reference: bool = False,
         floor_held: bool = True,
         # 曾经持有发言权、后来续约失败（租约被他人合法接管）。
         # 与"从未取得"是两件事，对外要给出不同的可审计原因。
@@ -4274,9 +4289,9 @@ class TurnCoordinator:
                 attempt=attempt,
                 context_sources=context_sources,
             )
-        if actor_message is not None and worldbook_private:
+        if actor_message is not None and private_reference:
             # Keep the actual reply visible to the owner in its conversation,
-            # but never turn a literary echo into future recall or derived facts.
+            # but never turn a borrowed excerpt into future recall or derived facts.
             await conversation.session.execute(update(Message).where(
                 Message.id == actor_message.message_id,
             ).values(memory_hidden_at=utcnow()))
@@ -4377,7 +4392,7 @@ class TurnCoordinator:
             error_detail=error.message if error else None,
             model_label=target_label,
         )
-        if actor_message and state is TurnState.completed and not chose_voice and not worldbook_private:
+        if actor_message and state is TurnState.completed and not chose_voice and not private_reference:
             from ling.domains.result_notices import web_reply
 
             await web_reply(conversation.session, window_id, turn_id, attempt, actor_message.message_id)
@@ -4467,7 +4482,7 @@ class TurnCoordinator:
                 turn_id, outcome="failed", reason=turn_failure_text(code, error.diagnostic_code if error else None)
             )
         if (group_seen and state is TurnState.completed and handled_as == "silence" and chosen
-                and chosen.participation and not worldbook_private and all(
+                and chosen.participation and not private_reference and all(
                     ref.startswith("relationship_setting:")
                     or (ref.startswith(("message:", "shared:")) and ref.partition(":")[2] in group_seen)
                     for ref in context_sources
@@ -4494,7 +4509,7 @@ class TurnCoordinator:
         if (private_choice is not None and state is TurnState.completed
                 and not operation_unconfirmed and (handled_as == "silence" or has_output)):
             silent = handled_as == "silence"
-            if silent and derive_input_facts and not worldbook_private and all(
+            if silent and derive_input_facts and not private_reference and all(
                 ref.startswith("relationship_setting:") for ref in context_sources
             ):
                 from ling.kernel.exchange_reflection import offer_silence
@@ -4519,10 +4534,10 @@ class TurnCoordinator:
                     "reason": "主对话选择沉默" if silent else "主对话选择回应",
                 },
             )
-            intent = private_choice.followup(user_text) if derive_input_facts and not worldbook_private else None
+            intent = private_choice.followup(user_text) if derive_input_facts and not private_reference else None
             logger.info(
                 "私聊跟进判断 route=dialogue status=%s",
-                "restricted" if not derive_input_facts or worldbook_private else ("parsed" if intent else "not_selected"),
+                "restricted" if not derive_input_facts or private_reference else ("parsed" if intent else "not_selected"),
             )
             if intent:
                 from ling.domains.intent.service import record_followup
@@ -4757,7 +4772,7 @@ class TurnCoordinator:
         )
 
         settlement.event_id = saved_event.id
-        if (not suppressed and not worldbook_private and settlement.source_ids
+        if (not suppressed and not private_reference and settlement.source_ids
                 and (state is TurnState.completed or (state is TurnState.stopped and actor_message))):
             window_row = await conversation.get_window_for_turn(window_id, subject_id=subject_id)
             effect_id = await queue_result(
@@ -4774,7 +4789,7 @@ class TurnCoordinator:
                 )
 
         # 随轮次提交事件任务，由 worker 在请求事务之外发送。
-        if state is TurnState.completed and not worldbook_private:
+        if state is TurnState.completed and not private_reference:
             if settlement.device_options and self._settings and delivered and not suppressed and not literal_reply:
                 from ling.universal.dialogue import mirror
 

@@ -88,6 +88,7 @@ class SendTurnBody(BaseModel):
     text: str = Field(default="", max_length=8000)
     reply_to_message_id: IdStr | None = None
     attachment_evidence_ids: list[IdStr] = Field(default_factory=list, max_length=9)
+    video_observation_id: IdStr | None = None
     sticker_id: IdStr | None = None
 
     @model_validator(mode="after")
@@ -742,6 +743,7 @@ async def _send_web(
             recovery_owner=recovery_owner, client_turn_id=body.client_turn_id,
             text=body.text, voice_call=body.voice_call,
             reply_to_message_id=body.reply_to_message_id,
+            video_observation_id=body.video_observation_id,
             attachment_evidence_ids=tuple(body.attachment_evidence_ids), sticker_id=body.sticker_id,
         ),
         conversation=conversation, config=config,

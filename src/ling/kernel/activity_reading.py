@@ -31,6 +31,7 @@ class VideoLease:
     reason: str = ""
     completed: bool = False
     cursor: public_video.Cursor | None = None
+    persona_id: str | None = None
 
     async def current(self, db):
         return not self.handle or await slot.fence_ok(db, self.handle)

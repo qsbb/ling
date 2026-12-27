@@ -17,6 +17,7 @@ from ling.api.errors import LingError, forbidden, invalid, not_found
 from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteUpload
 from ling.capabilities.web_search import search_sources
 from ling.contracts.v1 import ErrorCode
+from ling.domains.awareness.service import AwarenessService
 from ling.domains.media import library, local_clips
 from ling.domains.media.video import MAX_FRAMES, MAX_VIDEO_BYTES, VideoReadError, ffmpeg_available
 from ling.domains.world import bili_watch
@@ -27,9 +28,9 @@ from ling.domains.world.bili_video import (
     parse_video_input,
     watch_video,
 )
-from ling.infra.models import ActivityRow, utcnow
+from ling.infra.models import ActivityRow, Window, WindowDialogueOverride, utcnow
 from ling.infra.video_library import VideoItem, VideoObservation, VideoSamples
-from ling.kernel import video_sessions
+from ling.kernel import video_review, video_sessions
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.video_sources import resolve
 
@@ -252,10 +253,42 @@ async def detail(
     return {
         "item": (await _entries(session, [item]))[0],
         "history": [
-            {"activity_id": r.activity_id, "at": r.created_at,
+            {"activity_id": r.activity_id, "at": r.created_at, "id": r.id, "can_review": bool(r.persona_id),
              "evidence": {k: v for k, v in r.evidence.items() if k not in {"digest", "samples_ms"}}}
             for r in rows[:30]
         ], "next": rows[29].id if len(rows) > 30 else None,
+    }
+
+
+@router.get("/{platform}/reviews/{observation_id}")
+async def preview_review(
+    platform: Platform, observation_id: str, auth: OwnerAuth, session: DbSession, settings: SettingsDep,
+    config: ConfigDep, response: Response,
+) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    actor, subject = settings.actor_id, auth.user.subject_id
+    with shelf_errors():
+        seen, item = await video_review.witness(
+            session, actor=actor, subject=subject, observation_id=observation_id, watch=settings.bili_watch_enabled,
+        )
+    if item.platform != platform:
+        raise not_found()
+    if not (await AwarenessService(session).policy(subject)).allows_long_term_memory:
+        raise LingError(ErrorCode.conflict, "当前隔离模式不允许引用过去的记录", status_code=409)
+    cfg = await config.effective()
+    rows = await session.execute(sa.select(Window, WindowDialogueOverride.overrides).outerjoin(
+        WindowDialogueOverride, WindowDialogueOverride.window_id == Window.id,
+    ).where(
+        Window.actor_id == actor, Window.subject_id == subject, Window.channel == "web",
+        Window.visibility == "subject_private", ~Window.archived, Window.contact_unavailable_reason.is_(None),
+        Window.recovery_owner_subject_id.is_(None),
+    ).order_by(Window.updated_at.desc(), Window.id))
+    return {
+        "id": seen.id, "title": item.title, "page": item.details.get("page"), "at": seen.created_at,
+        "evidence": {k: v for k, v in seen.evidence.items() if k not in {"digest", "samples_ms"}},
+        "windows": [{"id": window.id, "title": window.title} for window, overrides in rows
+                    if video_review.window_persona(cfg, overrides) == seen.persona_id],
+        "can_create": cfg.persona_id == seen.persona_id,
     }
 
 

@@ -68,7 +68,8 @@ async def retained(db: AsyncSession, row, records: list[dict]) -> bool:
     return count == len(ids)
 
 
-async def publish(db: AsyncSession, row, observation, before: Cursor | None, now: datetime) -> bool:
+async def publish(db: AsyncSession, row, observation, lease, now: datetime) -> bool:
+    before: Cursor | None = lease.cursor
     proof = observation["reading"]
     hit = observation["items"][proof["result"] - 1]
     ref = parse_video_url(proof["url"])
@@ -90,5 +91,5 @@ async def publish(db: AsyncSession, row, observation, before: Cursor | None, now
         return False
     evidence = {k: proof[k] for k in ("kind", "note", "digest", "more", "samples_ms", "seen_ms")}
     await library.record(db, item, receipt_id=observation["receipt_ref"], activity_id=row.id,
-                         evidence=evidence, at=now)
+                         evidence=evidence, at=now, persona_id=lease.persona_id)
     return True

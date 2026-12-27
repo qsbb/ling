@@ -231,6 +231,9 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
                 config = await _config(db, settings)
             if emergency_stopped(settings) or source not in search_sources(config.dialogue, settings.brave_search_api_key):
                 return None
+            if lease.persona_id is not None and lease.persona_id != config.persona_id:
+                return None
+            lease.persona_id = config.persona_id
             return config
 
         records = row.checkpoint["public_searches"]

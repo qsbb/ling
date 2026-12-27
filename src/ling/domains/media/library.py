@@ -173,7 +173,7 @@ async def change(
 
 async def record(
     db: AsyncSession, item: VideoItem, *, receipt_id: str, activity_id: str,
-    evidence: dict, at: datetime,
+    evidence: dict, at: datetime, persona_id: str | None = None, media_grant: tuple[int, int] | None = None,
 ) -> None:
     """Project the exact understood range. Never infer continuity between samples."""
     kind = evidence["kind"]
@@ -201,6 +201,7 @@ async def record(
     item.revision += 1
     db.add(VideoObservation(
         id=receipt_id, item_id=item.id, activity_id=activity_id,
-        evidence=evidence, created_at=at,
+        evidence=evidence, created_at=at, persona_id=persona_id,
+        media_grant=list(media_grant) if media_grant else None,
     ))
     await db.flush()

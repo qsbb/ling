@@ -274,7 +274,12 @@ async def _commit(settings, turn: Turn, number, action, proof, reason, lease, no
         receipt_id = new_id("seen")
         if proof:
             item = await db.get_one(VideoItem, entry["item"])
-            await library.record(db, item, activity_id=row.id, receipt_id=receipt_id, evidence=proof, at=now)
+            await library.record(
+                db, item, activity_id=row.id, receipt_id=receipt_id, evidence=proof, at=now,
+                persona_id=turn.config.persona_id,
+                media_grant=await sessions.clip_consent(db, video["subject"], turn.config)
+                if item.platform == "douyin" else None,
+            )
             if entry["pick"] and (pick := await db.get(VideoSuggestion, entry["pick"])):
                 pick.state = "opened"
             entry["restart"] = False
