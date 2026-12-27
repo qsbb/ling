@@ -9,7 +9,7 @@ from ling import worker
 from ling.infra.db import session_scope
 from ling.infra.models import ActorAccount, MemoryRow, utcnow
 from tests.integration.test_archive_gists import HISTORY, _compile, _index, _job, _upload
-from tests.integration.test_archive_processing import EVENT, LONG, _setup
+from tests.integration.test_archive_processing import LONG, QUOTE, _setup
 from tests.integration.test_astrbot_memory_import import _bind
 from tests.integration.test_memory_gists import latest
 from tests.integration.test_memory_policy import _new_session, _publish
@@ -94,8 +94,8 @@ async def test_individual_long_summary_consent_does_not_authorize_a_second_file(
     assert not model.calls and not await _index(env)
     await worker.handle_memory_gist(await latest())
     current = (await c.get(url)).json()
-    assert len(model.calls) == 1 and model.calls[0]["summary"] == LONG
-    assert current["state"] == "processed" and current["items"][0]["title"] == EVENT["title"]
+    assert len(model.calls) == 1 and "".join(model.calls[0]["summary"].values()) == LONG
+    assert current["state"] == "processed" and current["items"][0]["title"] == QUOTE[:-1]
     assert (await c.get(other)).json()["state"] == "needs_model"
 
 
