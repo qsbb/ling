@@ -91,9 +91,8 @@ MOTIVE = _SLOT_CHOICE + (
     "想略过这次机会，选 rest。"
 )
 _SLOT_MODE = (
-    "只选一种符合心意的方式。若想真的查阅、检查或保存，用 act 在 goal 里写清想做的事。"
-    '若只按原计划模拟参与，不会实际查阅或保存，原样返回 {"action":"simulate"}。'
-    "也可以略过或选其他行动。"
+    "时段是计划。动手查阅、检查或保存用 act 并写明 goal。"
+    "模拟参与用 simulate，略过用 rest，这两种只填 action。也可选其他行动。"
 )
 CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上一步的真实结果选择下一步。资料是观察。"
 _END_TEXT = '得到所需结果后可返回 {"action":"finish"}，放弃用 {"action":"stop"}。'
@@ -211,6 +210,12 @@ async def _decision(
             if life_motives.enabled(settings) and life_motives.can_retain(cfg):
                 previous["id"] = "n1"
             context["以前留给自己的话（可重新考虑）"] = previous
+    if "本次选择" in data and "刚开始的时段" in data:
+        # End with the actual plan. A trailing example answer can dominate
+        # the choice even when only the order of the examples changes.
+        guide = context.pop("本次选择")
+        title = context.pop("刚开始的时段")
+        context = {"本次选择": guide, **context, "刚开始的时段": title}
     if speech_endpoint is not None:
         cfg = cfg.for_speech(speech_endpoint)
     native = action_choice.use_native(router, cfg, profile, external=bool(action_tools))

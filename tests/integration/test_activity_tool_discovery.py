@@ -747,7 +747,11 @@ async def test_taking_a_slot_and_actually_opening_something_need_different_evide
     model = Planner(proposal)
     await consider(e.settings, model, now=now, **offer)
     assert len(model.menus) == 1
-    assert "simulate" in model.menus[0]["本次选择"] and "goal" in model.menus[0]["本次选择"]
+    menu = model.menus[0]
+    assert next(iter(menu)) == "本次选择"
+    assert next(reversed(menu)) == "刚开始的时段" and menu["刚开始的时段"] == "独处"
+    assert all(word in menu["本次选择"] for word in ("act", "goal", "simulate", "rest"))
+    assert '{"action"' not in menu["本次选择"]
     async with session_scope() as db:
         source = await db.get_one(ActivityRow, offer["source_activity_id"])
         assert schedule_choice(source) == selected and not source.completion_evidence
