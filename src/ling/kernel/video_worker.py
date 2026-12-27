@@ -6,6 +6,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+import sqlalchemy as sa
+
 from ling.domains.activity.service import ActivityService
 from ling.domains.activity_sources import source_current
 from ling.domains.media import library
@@ -18,7 +20,7 @@ from ling.domains.presence.body import rest
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, IntentRow
 from ling.infra.security import new_id
-from ling.infra.video_library import VideoItem, VideoSuggestion
+from ling.infra.video_library import VideoItem, VideoObservation, VideoSuggestion
 from ling.kernel import activity_continuity as continuity
 from ling.kernel import activity_reading, activity_search, video_reading
 from ling.kernel import video_sessions as sessions
@@ -44,6 +46,16 @@ class Changed(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class Authority:
+    body: int
+    solitude: int
+    configuration: int
+    persona: str | None
+    revision: int | None
+    media_grant: tuple[int, int] | None
+
+
 @dataclass
 class Turn:
     activity: ActivityRow
@@ -51,7 +63,7 @@ class Turn:
     revision: int
     config: EffectiveConfig
     context: dict
-    stamp: tuple
+    stamp: Authority
     cards: dict[int, tuple[dict, VideoItem, VideoSuggestion | None]]
 
 
@@ -98,12 +110,33 @@ async def _authority(db, settings, row, now):
         persona.profile if persona else None,
         persona.traits.get("interests") if persona else None, audience="background",
     )
-    stamp = (body.generation, await generation(db), cfg.revision, cfg.persona_id,
-             persona.revision if persona else None, consent)
+    stamp = Authority(body.generation, await generation(db), cfg.revision, cfg.persona_id,
+                      persona.revision if persona else None, consent)
     return cfg, narrative, stamp
 
 
-async def _cards(db, row, *, lock=False):
+async def _impressions(db, items, persona, grant):
+    """An aggregate cursor is not a personal recollection. Read the latest compatible proof for each mode."""
+    ids = [i.id for i in items if i.last_seen_at]
+    if not persona or not ids:
+        return {}
+    seen = VideoObservation
+    mode = seen.evidence["kind"].as_string()
+    query = sa.select(seen).where(seen.item_id.in_(ids), seen.persona_id == persona).distinct(
+        seen.item_id, mode,
+    ).order_by(seen.item_id, mode, seen.created_at.desc(), seen.id.desc())
+    prior: dict[str, dict] = {}
+    for obs in await db.scalars(query):
+        if (tuple(obs.media_grant) if obs.media_grant else None) != grant:
+            continue
+        proof = obs.evidence
+        prior.setdefault(obs.item_id, {})[proof["kind"]] = {
+            k: proof[k] for k in ("seen_ms", "page", "count", "start_sec", "last_sec", "note") if k in proof
+        }
+    return prior
+
+
+async def _cards(db, row, *, lock=False, persona=None, grant=None):
     video = row.checkpoint[sessions.KEY]
     queue = video["queue"]
     query = library.query_items(row.actor_id, video["subject"], video["platform"]).where(
@@ -112,6 +145,7 @@ async def _cards(db, row, *, lock=False):
     items = list(await db.scalars(query.with_for_update() if lock else query))
     picks = await library.picks_for(db, items)
     by_id = {item.id: item for item in items}
+    prior = await _impressions(db, items, persona, grant)
     cards, prompt = {}, []
     for number, entry in enumerate(queue, 1):
         item = by_id.get(entry["item"])
@@ -120,7 +154,7 @@ async def _cards(db, row, *, lock=False):
         pick = next((p for p in picks.get(item.id, []) if p.id == entry["pick"]), None)
         if entry["pick"] and (not pick or pick.state not in ("pending", "opened")):
             continue
-        modes = video_reading.available(item, entry["start"], replay=entry["restart"])
+        modes = video_reading.available(item, entry["start"], replay=entry["restart"], progress=entry.get("pass"))
         modes = [m for m in modes if [number, m] not in video["tried"]]
         if not modes:
             continue
@@ -131,10 +165,11 @@ async def _cards(db, row, *, lock=False):
             "主题": item.details.get("tags", []), "从第几秒开始": entry["start"],
             "收到的建议": pick.message if pick else None,
             "本次邀请": item.id == video["requested"], "当前一条": item.id == video["current"],
-            "已确认": {
-                k: {field: v[field] for field in ("seen_ms", "page", "count", "note") if field in v}
-                for k, v in item.progress.items()
-            },
+            "正在重看": bool(entry["restart"] or "pass" in entry),
+            "最近一次确认": prior.get(item.id, {}),
+            "时长（秒）": item.details.get("duration_sec"), "图集张数": (
+                item.details.get("samples") if item.details["kind"] == "album" else None
+            ),
             "可选动作": [*modes, "skip", "later"],
         })
     return cards, prompt
@@ -164,7 +199,7 @@ async def _claim(settings, activity_id, revision, now):
         except (Changed, library.ShelfChanged) as exc:
             await sessions.pause(db, row, str(exc), now)
             return None
-        cards, options = await _cards(db, row)
+        cards, options = await _cards(db, row, persona=stamp.persona, grant=stamp.media_grant)
         if not cards:
             if video["tried"] and video["reason"]:
                 await sessions.pause(db, row, video["reason"], now)
@@ -277,12 +312,16 @@ async def _commit(settings, turn: Turn, number, action, proof, reason, lease, no
             await library.record(
                 db, item, activity_id=row.id, receipt_id=receipt_id, evidence=proof, at=now,
                 persona_id=turn.config.persona_id,
-                media_grant=await sessions.clip_consent(db, video["subject"], turn.config)
-                if item.platform == "douyin" else None,
+                media_grant=turn.stamp.media_grant,
             )
             if entry["pick"] and (pick := await db.get(VideoSuggestion, entry["pick"])):
                 pick.state = "opened"
-            entry["restart"] = False
+            if entry["restart"] or "pass" in entry:
+                # A replay advances through this visit without erasing any earlier receipts.
+                cursor = entry.setdefault("pass", {})
+                merged = library.merge_progress(cursor.get(action, {}), proof)
+                cursor[action] = {k: v for k, v in merged.items() if k not in {"note", "quote"}}
+                entry["restart"] = False
             video["count"] += 1
             reason = {"frames": "确认了一批采样画面", "album": "看了一张图片",
                       "subtitles": "理解了一段字幕", "intro": "读了作品简介"}[action]
@@ -329,6 +368,7 @@ async def step(settings, router, *, activity_id: str, revision: int, clock) -> N
             try:
                 proof = await video_reading.read(
                     router, turn.config, item, action, entry["start"], replay=entry["restart"], check=check,
+                    progress=entry.get("pass"),
                 )
                 reason = ""
             except video_reading.CannotRead as exc:

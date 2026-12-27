@@ -116,6 +116,17 @@ def pending():
     return sa.exists().where(VideoSuggestion.item_id == VideoItem.id, VideoSuggestion.state == "pending")
 
 
+def unfinished():
+    return sa.or_(*(VideoItem.progress[k]["more"].as_boolean() for k in ("frames", "subtitles", "album")))
+
+
+def waiting():
+    return sa.and_(
+        ~VideoItem.hidden, VideoItem.details["kind"].as_string() != "link",
+        sa.or_(pending(), unfinished(), sa.and_(VideoItem.saved, VideoItem.last_seen_at.is_(None))),
+    )
+
+
 async def activity_links(
     db: AsyncSession, *, actor: str, subject: str, activities: list[str],
 ) -> dict[str, list[dict]]:
@@ -193,14 +204,10 @@ async def change(
     await db.flush()
 
 
-async def record(
-    db: AsyncSession, item: VideoItem, *, receipt_id: str, activity_id: str,
-    evidence: dict, at: datetime, persona_id: str | None = None, media_grant: tuple[int, int] | None = None,
-) -> None:
+def merge_progress(previous: dict, evidence: dict) -> dict:
     """Project the exact understood range. Never infer continuity between samples."""
     kind = evidence["kind"]
     summary = dict(evidence)
-    previous = item.progress.get(kind, {})
     if kind == "frames" and previous.get("digest") == evidence.get("digest"):
         if previous and previous.get("samples_ms") != evidence["samples_ms"]:
             raise ShelfChanged("视频采样方案已变更")
@@ -216,8 +223,17 @@ async def record(
         summary["ranges"] = ranges
         summary["count"] = sum(b - a for a, b in ranges)
         summary["more"] = summary["count"] < evidence["total"]
-    if kind == "album" and previous.get("page", 0) > evidence["page"]:
+    if kind == "album" and previous.get("digest") == evidence.get("digest") and previous.get("page", 0) > evidence["page"]:
         summary = previous
+    return summary
+
+
+async def record(
+    db: AsyncSession, item: VideoItem, *, receipt_id: str, activity_id: str,
+    evidence: dict, at: datetime, persona_id: str | None = None, media_grant: tuple[int, int] | None = None,
+) -> None:
+    kind = evidence["kind"]
+    summary = merge_progress(item.progress.get(kind, {}), evidence)
     item.progress = {**item.progress, kind: summary}
     item.last_seen_at = at
     item.revision += 1

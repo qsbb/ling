@@ -80,7 +80,7 @@ class Command(Input):
 async def _session_view(db, row: ActivityRow):
     summary = video_sessions.summary(row)
     scope = row.checkpoint[video_sessions.KEY]
-    ids = list(dict.fromkeys(q["item"] for q in scope["queue"]))
+    ids = list(dict.fromkeys(q["item"] for q in scope["queue"] if not q.get("done")))
     items = {i.id: i for i in await db.scalars(library.query_items(
         row.actor_id, scope["subject"], scope["platform"],
     ).where(VideoItem.id.in_(ids), ~VideoItem.hidden))}
@@ -205,11 +205,7 @@ async def list_items(
     elif view == "history":
         query = query.where(VideoItem.last_seen_at.is_not(None))
     elif view == "continue":
-        query = query.where(~VideoItem.hidden, sa.or_(
-            VideoItem.progress["frames"]["more"].as_boolean(),
-            VideoItem.progress["subtitles"]["more"].as_boolean(),
-            VideoItem.progress["album"]["more"].as_boolean(),
-        ))
+        query = query.where(~VideoItem.hidden, library.unfinished())
     if term := q.strip():
         query = query.where(sa.or_(
             VideoItem.title.icontains(term, autoescape=True),

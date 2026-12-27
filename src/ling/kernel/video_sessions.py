@@ -110,25 +110,34 @@ async def candidates(
         if not pinned:
             raise library.ShelfChanged("这条内容已移除、隐藏或只能在原站打开")
     # The model sees a short list, never the full archive. Preserve distinct requested positions.
-    items = list(await db.scalars(base.where(
-        sa.or_(library.pending(), VideoItem.saved),
-    ).order_by(library.pending().desc(), VideoItem.updated_at.asc(), VideoItem.id).limit(8)))
-    if pinned:
-        items = [pinned, *(v for v in items if v.id != pinned.id)]
-    by_item = await library.picks_for(db, items)
     choices: list[dict] = []
-    for item in items:
-        picks: list[VideoSuggestion | None] = [p for p in by_item.get(item.id, []) if p.state == "pending"]
-        for pick in picks or [None]:
-            start = pick.start_sec if pick else 0
-            restart = replay and item is pinned
-            if video_reading.available(item, start, replay=restart):
+    query = base.where(library.waiting()).order_by(
+        library.pending().desc(), VideoItem.last_seen_at.desc().nulls_last(), VideoItem.updated_at.asc(), VideoItem.id,
+    )
+    offset = 0
+    while len(choices) < 8:
+        batch = list(await db.scalars(query.limit(8).offset(offset)))
+        items = [v for v in batch if v is not pinned]
+        if pinned and not offset:
+            items.insert(0, pinned)
+        by_item = await library.picks_for(db, items)
+        for item in items:
+            picks: list[VideoSuggestion | None] = [p for p in by_item.get(item.id, []) if p.state == "pending"]
+            for pick in picks or [None]:
+                start = pick.start_sec if pick else 0
+                restart = replay and item is pinned
+                if not video_reading.available(item, start, replay=restart):
+                    if not pick:
+                        continue
+                    # A new suggestion for an exhausted point is an invitation to revisit it.
+                    restart = True
                 choices.append({
                     "item": item.id, "pick": pick.id if pick else None,
                     "start": start, "restart": restart,
                 })
-            elif item is pinned and not replay and not picks:
-                raise library.ShelfChanged("现有材料已读过，可选择重新看")
+        if len(batch) < 8:
+            break
+        offset += len(batch)
     if pinned and not any(c["item"] == pinned.id for c in choices):
         raise library.ShelfChanged("这个位置没有新的材料，可以重新看")
     return choices[:8]
@@ -142,8 +151,7 @@ async def offer(db, settings, config) -> list[str]:
     if not owner or not await owner_current(db, owner):
         return []
     items = sa.select(VideoItem.platform).where(
-        VideoItem.actor_id == settings.actor_id, VideoItem.subject_id == owner,
-        library.pending(), ~VideoItem.hidden, VideoItem.details["kind"].as_string() != "link",
+        VideoItem.actor_id == settings.actor_id, VideoItem.subject_id.in_([owner, ""]), library.waiting(),
     ).distinct()
     platforms = set(await db.scalars(items))
     names = []

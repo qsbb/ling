@@ -41,7 +41,7 @@ class Material:
     frames: tuple[ImagePart, ...] = ()
 
 
-def available(item: VideoItem, start: int, *, replay: bool = False) -> list[str]:
+def available(item: VideoItem, start: int, *, replay: bool = False, progress: dict | None = None) -> list[str]:
     kind = item.details["kind"]
     if kind == "link" or item.hidden:
         return []
@@ -54,7 +54,7 @@ def available(item: VideoItem, start: int, *, replay: bool = False) -> list[str]
         return modes
     unseen = []
     for mode in modes:
-        prior = item.progress.get(mode)
+        prior = (item.progress if progress is None else progress).get(mode)
         if not prior:
             unseen.append(mode)
         elif mode == "frames":
@@ -163,10 +163,10 @@ async def _visual(item: VideoItem, start: int, prior: dict) -> Material:
 
 
 async def read(
-    router, config, item: VideoItem, mode: str, start: int, *, replay: bool, check,
+    router, config, item: VideoItem, mode: str, start: int, *, replay: bool, check, progress: dict | None = None,
 ) -> dict:
     """Only the selected material reaches perception. A title or an invitation cannot prove understanding."""
-    prior = {} if replay else item.progress.get(mode, {})
+    prior = {} if replay else (item.progress if progress is None else progress).get(mode, {})
     try:
         async with asyncio.timeout(OPEN_TIMEOUT):
             await check()
