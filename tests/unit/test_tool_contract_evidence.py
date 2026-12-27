@@ -1,5 +1,7 @@
 """Native tool availability and factual stage/action choices, with no live providers."""
 
+import json
+import re
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -112,6 +114,21 @@ def test_activity_names_and_shapes_come_from_actual_offer_and_are_not_receipts()
         ToolCall("id", "activity_start_live", '{"confirm":true}'),
     ]:
         assert resolve(bad, view) is None
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_examples_of_text_and_image_drafts_match_their_own_action_schemas(private):
+    from ling.kernel.independent_activity import action_formats
+
+    actions = ["save_work"] if private else ["creative_draft", "save_work"]
+    instructions = action_formats(actions, private_draft=private)
+    view = definitions(actions, private_draft=private)
+    examples = [json.loads(block) for block in re.findall(r"\{[^{}]*\}", instructions)]
+    assert sorted(item["action"] for item in examples) == sorted(actions)
+    for example in examples:
+        args = {key: value for key, value in example.items() if key != "action"}
+        call = ToolCall("id", "activity_" + example["action"], json.dumps(args))
+        assert resolve(call, view) == example
 
 
 def test_plugin_natural_grant_is_an_explicit_revision_guarded_choice(tmp_path):

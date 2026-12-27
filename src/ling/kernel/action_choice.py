@@ -69,7 +69,7 @@ _LABELS = {
     "edit_private": "在私稿中接着编辑刚读到的作品，下一步再决定如何写",
     "open_work": "读自己的作品",
     "check_python": "静态检查自己的作品，不执行",
-    "save_work": "保存自己的作品",
+    "save_work": "保存 Markdown 正文或 Python 源码。新版本自动命名并读回，连续原样保存不会新增版本。",
     "creative_draft": "保存一份画作或模拟拍照草稿。只记录配文和画面构思，不生图、不发送。",
     "share_link": "经既有投递层分享已核准的来源",
     "start_live": "在本次已授权的时段与舞台申请开播；平台回执另行验证",
@@ -85,7 +85,7 @@ def definitions(offered: Sequence[str], *, private_draft: bool = False) -> tuple
     return tuple(
         ToolDefinition(
             name="activity_" + name,
-            description=_LABELS[name],
+            description="将完整的 Markdown 正文保存为私人草稿。" if private_draft and name == "save_work" else _LABELS[name],
             parameters={
                 "type": "object",
                 "properties": fields(name),

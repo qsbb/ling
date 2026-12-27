@@ -146,11 +146,14 @@ def action_formats(actions: list[str], *, private_draft: bool = False) -> str:
     if private_draft and "save_work" in actions:
         prompt += '保存私稿用 {"action":"save_work","text":"完整的 Markdown 正文"}。'
     elif "save_work" in actions:
-        prompt += "save_work 把 text 正文存为自己作品的新版本（format 为 md 或 py）。"
+        prompt += (
+            '保存文字作品用 {"action":"save_work","format":"md","text":"完整的 Markdown 正文"}，'
+            "保存 Python 源码时 format 填 py。新版本自动命名并读回，连续原样保存不会新增版本。"
+        )
     if activity_creative.ACTION in actions:
         prompt += (
-            "creative_draft 保存一份私人草稿。kind 选 creative_sketch（画画）或 photo_share（模拟拍照），"
-            "caption 填配文，image_prompt 写画面构思。不会生图或发给任何人。"
+            '保存私人画面构思用 {"action":"creative_draft","kind":"creative_sketch","caption":"配文","image_prompt":"画面描述"}。'
+            "模拟拍照时 kind 填 photo_share。只用这四项，不生图、不发送。"
         )
     if "open_work" in actions:
         prompt += "open_work 的 file 是列出的现有作品名。"
@@ -1575,11 +1578,14 @@ async def step(
                     or (action != "save_work" and decision.get("file") not in files)):
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "work_unavailable"}, now=now)
                 return
-            if (inspiration and previous_observation and previous_observation.get("derived")
-                    and decision.get("text") == context["上一步真实结果"]["text"]):
-                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "no_new_observation"}, now=now)
-                return
             try:
+                # Continuity has just verified the saved bytes. Comparing after perform()
+                # would generate a fresh filename and make every repeat look different.
+                prior = cp.get("observation")
+                if (prior and bool(prior.get("derived")) == (inspiration is not None)
+                        and local_workshop.repeats_save(prior, decision)):
+                    await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "no_new_observation"}, now=now)
+                    return
                 obs = local_workshop.perform(
                     settings.data_dir, row.actor_id, row.id, revision, decision, derived=inspiration is not None,
                 )

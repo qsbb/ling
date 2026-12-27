@@ -159,6 +159,20 @@ def read_work(root: Path, actor: str, file: str) -> dict:
         return _receipt(file, _read(folder, file))
 
 
+def repeats_save(previous: dict | None, choice: dict) -> bool:
+    """Compare only the immediately preceding, revalidated save, including its full body."""
+    if not previous or previous.get("tool") != "workshop" or previous.get("action") != "save_work":
+        return False
+    form, text = choice.get("format"), choice.get("text")
+    return (
+        choice.get("action") == "save_work"
+        and form in ("md", "py")
+        and previous["file"].endswith("." + form)
+        and isinstance(text, str)
+        and hashlib.sha256(text.encode("utf-8")).hexdigest() == previous["sha256"]
+    )
+
+
 def saved_text(root: Path, actor: str, file: str, digest: str, *, derived: bool = False) -> str:
     """Owner readback of the exact committed version, without expanding model context."""
     with _desk(root, actor) as folder:
