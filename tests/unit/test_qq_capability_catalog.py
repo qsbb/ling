@@ -225,3 +225,31 @@ def test_native_published_folder_checks_tree_and_owner_scope(monkeypatch, tmp_pa
             tree_hash(root, "fixture")
     finally:
         obj.chmod(0o700)
+
+
+def test_catalogue_describes_window_and_version_restrictions_independently():
+    from ling.capabilities.qq_catalog import version_allowed, window_scope_allowed
+
+    rows = {r["tool_id"]: r for r in capability_catalog() if r["channel"] == "onebot"}
+    for name in (
+        "qq_get_profile_like",
+        "qq_profile_like_people",
+        "qq_client_open_miniapp",
+        "qq_get_friend_msg_history",
+        "qq_membership_apply",
+        "qq_get_qzone_share_ark",
+    ):
+        assert rows[name]["audience"] == "account_private"
+        assert window_scope_allowed(rows[name], window())
+        assert not window_scope_allowed(rows[name], window(group=True))
+    assert rows["qq_membership_dissolve"]["allowed_role"] == "owner"
+    assert rows["qq_send_like"]["audience"] == "bound_window_and_object"
+    assert rows["qq_set_msg_emoji_like"]["group_only_versions"] == ["snowluma-2.4.2"]
+    for row in rows.values():
+        for version in row["versions"]:
+            only_in_group = version in row.get("group_only_versions", ())
+            assert version_allowed(row, version, window()) != only_in_group
+            assert version_allowed(row, version, window(group=True))
+        assert (row["audience"] == "account_private") != window_scope_allowed(
+            row, window(group=True)
+        )

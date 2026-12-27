@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChatIcon, LogsIcon, RefreshIcon } from './Icons';
+import { QQCapabilityCatalog } from './QQCapabilityCatalog';
 import { QQDeviceGrantPanel } from './QQDeviceGrantPanel';
 import { api, type QQCapabilityOverview, type QQGrant, type QQOperation } from '../api';
 
@@ -23,7 +24,7 @@ const sameSelection = (a: string[], b: string[]) => a.length === b.length && a.e
 export function QQCapabilityPanel() {
   const [overview,setOverview]=useState<QQCapabilityOverview|null>(null);
   const [source,setSource]=useState(''), [grant,setGrant]=useState<QQGrant|null>(null);
-  const [target,setTarget]=useState(''), [chosen,setChosen]=useState<string[]>([]), [search,setSearch]=useState('');
+  const [target,setTarget]=useState(''), [chosen,setChosen]=useState<string[]>([]);
   const [automatic,setAutomatic]=useState<string[]>([]);
   const [detail,setDetail]=useState<QQOperation|null>(null), [busy,setBusy]=useState(false), [note,setNote]=useState('');
   const sequence=useRef(0), sourceSeq=useRef(0), opSeq=useRef(0);
@@ -51,8 +52,9 @@ export function QQCapabilityPanel() {
       ...(mode === 'auto' ? [id] : []),
     ]);
   };
-  const rows=(overview?.catalog||[]).filter(c=>!(daily && dailyTools.some(t=>t.id===c.grant_key && (!cross || t.id===send.id))) && (!destination || c.channel===destination.channel) &&
-    [c.action,c.tool_id,c.label,c.category,c.channel,c.route].join(' ').toLowerCase().includes(search.toLowerCase()));
+  const rows=(overview?.catalog || []).filter(c =>
+    !(daily && dailyTools.some(t => t.id === c.grant_key && (!cross || t.id === send.id)))
+    && (!destination || c.channel === destination.channel));
   const view=async(id:string)=>{const n=++opSeq.current;setDetail(null);try{const d=await api.qqOperation(id);if(n===opSeq.current)setDetail(d);}
     catch{if(n===opSeq.current)setNote('操作详情不可用。');}};
   const save=async()=>{if(!source||!grant||busy)return;setBusy(true);setNote('');
@@ -99,16 +101,9 @@ export function QQCapabilityPanel() {
         ? '发送受官方回复时限和次数限制，仅能撤回两分钟内本人发送且有回执的消息，以 QQ 确认为准。'
         : '仅能撤回本轮工具发出且有回执的消息。'}普通回复不受影响。</small>
     </fieldset></details>}
-    <details className="qq-catalog"><summary>完整能力目录</summary>
-    <p>共收录 {overview.catalog.length} 条协议映射，包含别名和管理操作。能否实际执行请查看账号授权和操作回执。</p>
-    <label>筛选能力 <input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="域、动作名或协议"/></label>
-    <ul className="qq-catalog__list">{rows.map((c,i)=><li key={c.channel+':'+(c.action??c.capability_id)+':'+i}>
-      <label><input type="checkbox" aria-label={c.label} checked={chosen.includes(c.grant_key)} disabled={!grant||!destination||!c.model_callable||busy}
-        onChange={e=>setChosen(v=>e.target.checked?[...new Set([...v,c.grant_key])]:v.filter(k=>k!==c.grant_key))}/>
-        {c.label} · {c.channel} · {c.category}</label><small> {c.model_callable?'可按窗口授权':'不向模型开放'} / {c.route}
-          {grant?.last_projection&&c.model_callable&&<> / 上一轮实际请求：{grant.last_projection.forwarded.includes(c.tool_id)?'已列入（不代表调用）':grant.last_projection.has_wire&&grant.last_projection.names_complete?'未列入':'无完整名单证据'}</>}
-          {c.requires_confirmation?' / 操作前需确认':''} / {c.live_verified?'已实机核验':'未证实当前账号可用'}。{c.evidence}</small></li>)}</ul>
-    </details>
+    <QQCapabilityCatalog key={destination?.channel ?? 'all'} catalog={rows} grant={grant}
+      chosen={chosen} disabled={!destination || busy}
+      onChange={(id, checked) => setChosen(v => checked ? [...new Set([...v, id])] : v.filter(k => k !== id))}/>
     {grant && (!daily || !sameSelection(chosen, grant.tools) ||
       !sameSelection(automatic, grant.automatic ?? [])) && <div className="qq-capabilities__save">
       <small>授权版本 {grant.revision}</small>

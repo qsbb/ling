@@ -1101,3 +1101,72 @@ it('QQ 设备按小程序名称独立授权，窄屏和深浅主题可核对名�
     targets:[], miniapp_names:['示例日历']});
   await panel.getByText(/已授权给此设备范围/).waitFor();
 }, TIMEOUT);
+
+it('QQ 目录能按版本和日常说法查找，切换筛选保留跨平台勾选', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openDialogue();
+  const entry = (action: string, label: string, versions: string[], route = 'napcat') => ({
+    channel: 'onebot', tool_id: 'qq_' + action, grant_key: 'qq_' + action, route, action, label, versions,
+    model_callable: true, requires_confirmation: action === 'send_like', evidence: '测试回执',
+  });
+  const nc = '4.18.42', sl = 'snowluma-2.4.2';
+  const catalog = [
+    entry('send_like', '互动.赞资料', ['4.18.9', '4.18.28', '4.18.41-local', nc, sl]),
+    entry('set_qq_profile', '资料.变更本人资料', [nc, sl]),
+    entry('get_private_file_url', '私聊文件.打开文件', [nc]),
+    entry('get_qzone_share_ark', '空间.制作分享卡', [sl], 'snowluma'),
+    entry('client_open_miniapp', '在 QQ 内打开设备已授权的确切小程序名称。', [], 'client'),
+  ];
+  const win = { id: 'q', title: '测试私聊', channel: 'onebot', visibility: 'subject_private', bound: true };
+  let saved: unknown;
+  await page.route('**/v1/settings/qq-capabilities', r => r.fulfill({ json: { catalog, windows: [win], operations: [] } }));
+  await page.route('**/v1/settings/qq-capabilities/windows/q', r => {
+    if (r.request().method() === 'PUT') saved = r.request().postDataJSON();
+    return r.fulfill({ json: saved ?? { revision: 1, tools: [], target_window_id: 'q' } });
+  });
+  await page.getByTestId('nav-system').click();
+  await page.getByTestId('nav-tools').click();
+  await page.getByTestId('ext-tab-qq').click();
+  await page.getByLabel('来源窗口').selectOption('q');
+  await page.getByText('当前私聊的操作限制').waitFor();
+  const panel = page.locator('.qq-catalog');
+  await panel.locator('summary').press('Enter');
+  const find = panel.getByLabel('筛选能力');
+  const versions = panel.getByLabel('适用平台与版本');
+  await versions.selectOption({ label: 'SnowLuma 2.4.2' });
+  expect(await panel.getByLabel('私聊文件.打开文件').count()).toBe(0);
+  await find.fill('改名');
+  expect(await panel.getByLabel('资料.变更本人资料').count()).toBe(1);
+  await find.fill('名片点赞');
+  const like = panel.getByLabel('互动.赞资料');
+  expect(await panel.locator('li').first().innerText()).not.toContain('NapCat');
+  await like.press('Space');
+  expect(await like.isChecked()).toBe(true);
+  for (const theme of ['light', 'dark']) {
+    if (theme === 'dark') {
+      await page.getByTestId('nav-open').click();
+      await page.getByTestId('nav-drawer').getByTestId('theme-toggle').click();
+      await page.getByRole('radio', { name: '夜间' }).check();
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Escape');
+    }
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 880 });
+      await like.scrollIntoViewIfNeeded();
+      expect(await page.locator('html').getAttribute('data-theme')).toBe(theme);
+      expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1 &&
+        Array.from(el.querySelectorAll('input,select,li')).every(x => x.getBoundingClientRect().left >= 0 &&
+          x.getBoundingClientRect().right <= innerWidth + 1))).toBe(true);
+      expect(await like.isChecked()).toBe(true);
+    }
+  }
+  await versions.selectOption({ label: 'NapCat 4.18.42' });
+  await find.fill('qq_get_qzone_share_ark');
+  await panel.getByText(/没有匹配的能力/).waitFor();
+  await versions.selectOption({ label: 'QQ 客户端' });
+  await find.fill('打开小程序');
+  await panel.getByRole('checkbox').check();
+  expect(saved).toBeUndefined();
+  await page.getByRole('button', { name: '保存 2 项授权' }).click();
+  await expect.poll(() => saved).toMatchObject({ tools: ['qq_send_like', 'qq_client_open_miniapp'] });
+}, TIMEOUT);

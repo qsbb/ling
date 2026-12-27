@@ -204,6 +204,14 @@
 .qq-capabilities input { accent-color: var(--accent); }
 .qq-capabilities .qq-daily-grants { margin: 0; }
 .qq-capabilities .qq-catalog { border-top: 1px solid var(--line); }
+.qq-catalog__filters {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 154px), 1fr));
+  margin-block: 12px;
+}
+.qq-catalog__filters :is(select, input) { width: 100%; }
+.qq-catalog__list label { display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
+.qq-catalog__list label:has(:disabled) { cursor: default; }
+.qq-catalog__list small { padding-inline-start: 24px; }
 .qq-catalog__list, .qq-receipts__list {
   list-style: none;
   margin: 0;

@@ -188,9 +188,6 @@ def onebot_rows() -> list[dict[str, Any]]:
             retry="fresh_read_only"
             if row["effect"] == "read_only"
             else "never_repeat_without_evidence",
-            audience="account_private"
-            if action in GLOBAL or action in qq_qzone.ACTIONS
-            else "bound_window_and_object",
             test_id="onebot:" + action,
         )
         if action == "set_doubt_friends_add_request":
@@ -336,6 +333,12 @@ def onebot_rows() -> list[dict[str, Any]]:
                 input_schema=schema,
             )
         )
+    for row in rows:
+        row["audience"] = "account_private" if _private_only(row) else "bound_window_and_object"
+        if row["action"] in qq_snowluma.GROUP_ONLY and qq_snowluma.VERSION in row["versions"]:
+            row["group_only_versions"] = [qq_snowluma.VERSION]
+        if row["tool_id"] == "qq_membership_dissolve":
+            row["allowed_role"] = "owner"
     return rows
 
 
@@ -359,37 +362,36 @@ def row_for(capability: str) -> dict[str, Any] | None:
     )
 
 
-def window_scope_allowed(row: dict[str, Any], window: Any) -> bool:
+def _private_only(row: dict[str, Any]) -> bool:
     from connectors.sdk.qq_contract import PRIVATE_CLIENT
 
+    return (
+        row.get("capability_id") in PRIVATE_CLIENT
+        or row["action"] in GLOBAL
+        or row["action"] in qq_qzone.ACTIONS
+        or row["tool_id"] in {*REQUESTS, "qq_membership_apply", "qq_resources_list_published"}
+        or row["action"]
+        in {
+            "forward_friend_single_msg",
+            "forward_group_single_msg",
+            "send_online_file",
+            "send_online_folder",
+            "get_friend_msg_history",
+            "get_private_file_url",
+            "upload_private_file",
+            "mark_private_msg_as_read",
+            "friend_poke",
+        }
+    )
+
+
+def window_scope_allowed(row: dict[str, Any], window: Any) -> bool:
     if window is None:
         return False
     if getattr(window, "archived", True) or getattr(window, "contact_unavailable", False):
         return False
     vis = getattr(window, "visibility", "")
-    if vis not in {"subject_private", "group_scope"}:
-        return False
-    return not (
-        vis == "group_scope"
-        and (
-            row.get("capability_id") in PRIVATE_CLIENT
-            or row["action"] in GLOBAL
-            or row["action"] in qq_qzone.ACTIONS
-            or row["tool_id"] in {*REQUESTS, "qq_membership_apply", "qq_resources_list_published"}
-            or row["action"]
-            in {
-                "forward_friend_single_msg",
-                "forward_group_single_msg",
-                "send_online_file",
-                "send_online_folder",
-                "get_friend_msg_history",
-                "get_private_file_url",
-                "upload_private_file",
-                "mark_private_msg_as_read",
-                "friend_poke",
-            }
-        )
-    )
+    return vis == "subject_private" or (vis == "group_scope" and not _private_only(row))
 
 
 def capability_specs(
