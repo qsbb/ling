@@ -342,8 +342,16 @@ async def test_only_structured_receipts_offer_object_continuations():
     result = json.loads(await state.lookup({"query": ALBUMS}))
     assert result["matches"] == [ALBUMS] and not result["executed"]
     assert ALBUMS in view()
+    cold = json.loads(await state.lookup({"query": "群相册"}))
+    assert ALBUMS in cold["matches"] and PHOTOS not in cold["matches"]
     state.observe(ALBUMS, receipt)
+    # Another lookup proposed in the same batch still sees the pre-read menu.
+    assert json.loads(await state.lookup({"query": "群相册"})) == cold
     assert {PHOTOS, ALBUMS} <= view()
+    assert json.loads(await state.lookup({"cursor": cold["next_cursor"]}))["status"] == "stale_cursor"
+    ready = json.loads(await state.lookup({"query": "群相册"}))
+    assert PHOTOS in ready["matches"] and ALBUMS not in ready["matches"]
+    assert json.loads(await state.lookup({"query": ALBUMS}))["matches"] == [ALBUMS]
 
 
 def test_group_file_ordinal_is_not_an_image_a_flash_transfer_or_an_mcp_argument():
@@ -361,8 +369,9 @@ def test_group_file_ordinal_is_not_an_image_a_flash_transfer_or_an_mcp_argument(
     assert view.resolve(url.name, args) == {"file_ref": ref}
     for tool in other:
         assert view.narrow(tool) == tool and view.resolve(tool.name, args) == args
+    ready = Directory([url, *other], scope="group", objects=view.next_fields())
+    assert names(ready.project("")) == {url.name, DISCOVER}
     index = Directory([url, *other], scope="group")
-    assert names(index.project("", objects=view.next_fields())) == {url.name, DISCOVER}
     assert names(index.project("", selected=[other[0].name])) == {other[0].name, DISCOVER}
 
 

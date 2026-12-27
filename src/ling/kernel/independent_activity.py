@@ -250,6 +250,7 @@ async def _decision(
         ]
         directory = tool_discovery.directory(
             external, scope=discovery_scope,
+            objects=listing_view.next_fields() if listing_view else (),
             budget=tool_discovery.available_tokens(cfg, profile, preliminary, local_choices, pinned_target),
         )
         if directory:
@@ -266,7 +267,6 @@ async def _decision(
             within = listing_view.reader if listing_view and listing_view.data.get("parent") else ""
             external = directory.project(
                 goal if not listing_view or within else "", selected=page.matches if page else (),
-                objects=listing_view.next_fields() if listing_view else (),
                 within=within,
                 browse_on_miss=bool(page and page.status == "no_match"),
             )

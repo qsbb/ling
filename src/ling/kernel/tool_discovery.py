@@ -357,6 +357,7 @@ class Directory:
         scope: str,
         budget: int = PAGE_TOKENS,
         max_entries: int | None = None,
+        objects: Iterable[tuple[str, str]] = (),
     ):
         self.tools = {t.name: t for t in tools}
         if DISCOVER in self.tools or len(self.tools) != len(tools):
@@ -378,6 +379,10 @@ class Directory:
         self.terms: dict[str, set[str]] = {}
         self.inputs: dict[str, set[str]] = {}
         self.required: dict[str, set[str]] = {}
+        # Search and the first projection share one snapshot of usable field
+        # types. A receipt arriving during a batch can only affect the next step.
+        self.objects = frozenset(objects)
+        self.links: dict[str, set[str]] = {}
         frequencies: Counter[str] = Counter()
         digest = hashlib.sha256(scope.encode())
         for name in self.order:
@@ -400,6 +405,15 @@ class Directory:
             self.cost[name] = definition_tokens(tool)
             fields = tool.parameters.get("properties")
             self.inputs[name] = set(fields) if isinstance(fields, dict) else set()
+            if self.objects and name.startswith("qq_"):
+                compatible = {
+                    key
+                    for reader, key in self.objects
+                    if key in self.inputs[name] and _accepts_reference(reader, name, key)
+                }
+                if compatible:
+                    self.links[name] = compatible
+                    digest.update(json.dumps(sorted(compatible)).encode())
             required = tool.parameters.get("required")
             self.required[name] = (
                 {item for item in required if isinstance(item, str)}
@@ -534,14 +548,15 @@ class Directory:
             return Page(status="stale_cursor" if cursor else "no_match")
         stop_at = len(names)
         if query and query not in self.tools:
-            # For a mixed match, let the first page start with getting the missing objects.
-            # A second page still contains all dependent tools, in a stable order.
+            # Keep both directions reachable. For a mixed match, show how to get
+            # the object first, or what can use it if the reader already returned it.
             matched = set(self._rank(query, suggest=True))
-            later = {
-                name
-                for name in matched
-                if (source := self._source(name, set())) != name and source in matched
-            }
+            later = set()
+            for name in matched:
+                source = self._source(name, set())
+                if source != name and source in matched:
+                    ready = self._source(name, self.links.get(name, set())) == name
+                    later.add(source if ready else name)
             leading = matched - later
             if leading:
                 names = [n for n in names if n in leading] + [n for n in names if n not in leading]
@@ -583,24 +598,13 @@ class Directory:
         goal: str,
         *,
         selected: Iterable[str] = (),
-        objects: Iterable[tuple[str, str]] = (),
         within: str = "",
         readers: frozenset[str] = frozenset(),
         allow_search: bool = True,
         browse_on_miss: bool = False,
     ) -> tuple[ToolDefinition, ...]:
         """An explicit page, object actions and the current goal compete only for display space."""
-        refs = set(objects)
-        links = {}
-        if refs:
-            for name in self.order:
-                compatible = {
-                    key
-                    for reader, key in refs
-                    if key in self.inputs[name] and _accepts_reference(reader, name, key)
-                }
-                if compatible:
-                    links[name] = compatible
+        links = self.links
         ranking = self._rank(goal.strip(), suggest=True) if goal.strip() else []
         relevance = set(ranking)
         # Once inside a child (album, folder), keep navigation and relevant
@@ -627,7 +631,7 @@ class Directory:
         # A miss stays a miss. Neither browsing examples nor weak language
         # cues may displace an actual match, a page or a current object.
         extras = self.examples if browse_on_miss else ()
-        if not (extras or queue or refs or within) and allow_search and readers:
+        if not (extras or queue or self.objects or within) and allow_search and readers:
             extras = self._reading_hints(goal, readers)
         remaining = self.capacity if allow_search else self.budget
         shown: set[str] = set()
@@ -651,11 +655,12 @@ def directory(
     *,
     scope: str,
     budget: int = PAGE_TOKENS,
+    objects: Iterable[tuple[str, str]] = (),
 ) -> Directory | None:
     """Leave small menus alone. A lookup that costs more than the whole menu saves nothing."""
     if len(tools) < 2 or tool_tokens(tools) <= budget:
         return None
-    index = Directory(tools, scope=scope, budget=budget)
+    index = Directory(tools, scope=scope, budget=budget, objects=objects)
     if tool_tokens(tools) <= tool_tokens((index.lookup,)):
         return None
     return index
@@ -691,9 +696,10 @@ class ChatNavigation:
         if (
             self.index is None
             or self.index.budget != budget
+            or self.index.objects != self.objects
             or tuple(self.index.tools.values()) != tuple(tools)
         ):
-            self.index = directory(tools, scope=self.scope, budget=budget)
+            self.index = directory(tools, scope=self.scope, budget=budget, objects=self.objects)
         self._next = self.index if allow_search else None
         if not self.index:
             return tuple(tools)
@@ -704,6 +710,7 @@ class ChatNavigation:
                 [t for t in tools if t.name in next_scope],
                 scope=self.scope,
                 budget=budget,
+                objects=self.objects,
             )
         if self._looked_up:
             self.selected = tuple(dict.fromkeys(self._pages))
@@ -718,7 +725,6 @@ class ChatNavigation:
         projected = self.index.project(
             self.goal,
             selected=self.selected,
-            objects=self.objects,
             readers=self.readers,
             allow_search=self._next is not None,
             browse_on_miss=browse_on_miss,

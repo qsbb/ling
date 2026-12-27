@@ -568,7 +568,7 @@ async def test_bound_group_does_not_ask_for_or_accept_a_different_group(gallery)
         assert (await db.get(ActivityRow, "a")).state == "paused"
 
 
-async def test_follow_a_cold_activity_cursor_and_keep_the_underlying_observation(gallery):
+async def test_browse_from_a_verified_album_and_keep_the_underlying_observation(gallery):
     f = gallery
     original = await read(f)
     query = "群相册" + "☂"
@@ -578,13 +578,14 @@ async def test_follow_a_cold_activity_cursor_and_keep_the_underlying_observation
         page = row.checkpoint["tool_page"]
         assert row.checkpoint["observation"] == original
         assert query not in str(row.checkpoint) and "sealed_query" in page
-        assert page["next_cursor"] and page["matches"] == [ALBUMS]
+        assert page["next_cursor"] and page["matches"] == [PHOTOS]
     seen = await decide(f, 3, DISCOVER, {"cursor": page["next_cursor"]})
     assert "sealed_query" not in str(seen) and "纸船" in str(seen)
+    assert PHOTOS in seen[0][1] and ALBUMS not in seen[0][1]
     async with session_scope() as db:
         row = await db.get(ActivityRow, "a")
         assert row.checkpoint["observation"] == original
-        assert PHOTOS in row.checkpoint["tool_page"]["matches"]
+        assert ALBUMS in row.checkpoint["tool_page"]["matches"]
         assert not row.completion_evidence
     await decide(f, 4, PHOTOS, {"album_ref": "album_2"})
     await dispatch(f)
