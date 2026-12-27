@@ -210,9 +210,20 @@ def onebot_rows() -> list[dict[str, Any]]:
         ("qq_messages_reply", "向当前会话引用原消息回复；禁止换目标", "send_msg"),
         ("qq_membership_dissolve", "群管理.解散群", "set_group_leave"),
     ]:
+        entry = by_action[action]
+        if name == "qq_membership_dissolve":
+            # SL only implements leave. Its handler does not accept is_dismiss.
+            entry = {
+                **entry,
+                "versions": [v for v in entry["versions"] if v != qq_snowluma.VERSION],
+                **{
+                    key: {v: sig for v, sig in entry[key].items() if v != qq_snowluma.VERSION}
+                    for key in ("input_signatures", "output_signatures")
+                },
+            }
         rows.append(
             {
-                **by_action[action],
+                **entry,
                 "label": label,
                 "grant_key": name,
                 "tool_id": name,
@@ -414,7 +425,17 @@ def capability_specs(
         selected[name] = ToolSpec(
             name,
             "1",
-            row["label"] + "。" + row["evidence"] + "。引用须来自当前已授权视野。",
+            row["label"]
+            + "。"
+            + row["evidence"]
+            + "。引用须来自当前已授权视野。"
+            + (
+                "此操作会把原消息所在整个会话标为已读。"
+                if actual_version == qq_snowluma.VERSION
+                and action
+                in {"mark_msg_as_read", "mark_group_msg_as_read", "mark_private_msg_as_read"}
+                else ""
+            ),
             risk,
             row["requires_confirmation"],
             risk not in {ToolRisk.irreversible, ToolRisk.external_publish},

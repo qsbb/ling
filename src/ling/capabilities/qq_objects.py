@@ -81,6 +81,12 @@ async def parameters(
     op_id: str,
 ) -> tuple[dict[str, Any], str, str | None]:
     from ling.capabilities import qq_expressions
+    from ling.capabilities import qq_snowluma_groups as groups
+    from ling.capabilities.qq_params import GROUP_ADMIN
+
+    if types.get("snowluma") and action in groups.MARK:
+        msg, mid = await witnessed(db, s, args["message_ref"])
+        return {"message_id": mid, groups.MARK[action]: s.target}, s.target, msg.id
 
     if types.get("snowluma") and action in qq_expressions.READS | qq_expressions.FAVORITES:
         return await qq_expressions.parameters(db, c, s, action, args)
@@ -274,6 +280,8 @@ async def parameters(
                         allowed.add("member")
                     if action in {"get_stranger_info", "nc_get_user_status"}:
                         allowed.add("found_person")
+                    if types.get("snowluma") and action in GROUP_ADMIN:
+                        allowed = {"member"}
                     raw, r = await get_ref(db, s, box, ref, allowed)
                     if r.kind == "member" and r.target != target:
                         raise ScopeError("wrong_member_context")

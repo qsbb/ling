@@ -88,6 +88,79 @@ QUOTA = {"can_at_all": False, "remain_at_all_count_for_group": 0, "remain_at_all
 
 # Resolved Ling fields and the native data portion of a successful envelope.
 EXAMPLES = {
+    **{
+        a: (GROUP | MESSAGE, None)
+        for a in ("set_group_todo", "cancel_group_todo", "complete_group_todo")
+    },
+    **{a: (MESSAGE, None) for a in ("set_essence_msg", "delete_essence_msg")},
+    "get_group_todo_list": (GROUP, []),
+    "get_essence_msg_list": (GROUP, []),
+    "get_group_info_ex": (GROUP, GROUP_INFO),
+    "get_group_detail_info": (GROUP, GROUP_INFO),
+    "get_group_honor_info": (
+        GROUP,
+        {
+            "group_id": 23456,
+            "talkative_list": [],
+            "performer_list": [],
+            "legend_list": [],
+            "emotion_list": [],
+            "strong_newbie_list": [],
+        },
+    ),
+    "get_group_admin_settings": (
+        GROUP,
+        {
+            "add_type": 0,
+            "robot_member_switch": 1,
+            "robot_member_examine": 0,
+            "member_invite_policy": "disabled",
+            "allow_member_upload_album": True,
+            "allow_member_temporary_session": False,
+            "allow_member_create_group": False,
+            "new_member_history_visible": True,
+            "no_finger_open": 1,
+            "no_code_finger_open": 0,
+        },
+    ),
+    "get_group_admin_permissions": (
+        MEMBER,
+        {
+            "group_id": 23456,
+            "user_id": 12345,
+            "recall_member_message": True,
+            "kick_member": True,
+            "kick_member_per_day": 20,
+            "receive_verify": None,
+        },
+    ),
+    "set_group_admin_permissions": (
+        MEMBER | {"kick_member": True, "kick_member_per_day": 10},
+        None,
+    ),
+    "set_group_admin_receive_verify": (MEMBER | {"enable": False}, None),
+    "set_group_search": (GROUP | {"no_finger_open": 0}, None),
+    "set_group_member_permissions": (GROUP | {"allow_member_upload_album": True}, None),
+    "set_group_whole_ban": (GROUP | {"enable": True}, None),
+    "set_group_leave": (GROUP | {"is_dismiss": False}, None),
+    "set_group_special_title": (MEMBER | {"special_title": "阅读家"}, None),
+    "set_group_kick": (MEMBER, None),
+    "set_group_kick_members": (GROUP | {"user_id": ["12345", "45678"]}, None),
+    "set_group_ban": (MEMBER | {"duration": 0}, None),
+    "set_group_admin": (MEMBER | {"enable": True}, None),
+    "set_group_add_option": (GROUP | {"add_type": 2}, None),
+    "set_group_member_invite_policy": (GROUP | {"policy": "disabled"}, None),
+    "set_group_new_member_history_visibility": (GROUP | {"visible": True}, None),
+    "set_group_robot_add_option": (GROUP | {"robot_member_switch": 1}, None),
+    "get_group_tags": ({"group_class": 1}, {"tags": [{"type": 2, "name": "测试"}]}),
+    "add_group_tag": ({"group_class": 1, "name": "测试"}, None),
+    "delete_group_tag": ({"group_class": 1, "name": "测试"}, None),
+    "_send_group_notice": (GROUP | {"content": "测试", "popup": True}, None),
+    "_del_group_notice": (GROUP | {"notice_id": "id"}, None),
+    "_mark_all_as_read": ({}, None),
+    "mark_group_msg_as_read": (GROUP | MESSAGE, None),
+    "mark_private_msg_as_read": (USER | MESSAGE, None),
+    "mark_msg_as_read": (MESSAGE | {"target_id": "12345"}, None),
     "fetch_sys_faces": ({}, {"packs": []}),
     "search_sys_faces": ({"query": "太阳"}, {"faces": []}),
     "fetch_face_entity": ({"face_id": 0}, {"q_sid": "0", "q_des": "惊讶", "is_super": False}),
@@ -190,7 +263,7 @@ def test_exact_version_and_reviewed_subset():
     for action in SL_TYPES:
         assert sl.field_types(action) == SL_TYPES[action]
     for action in (
-        "set_group_leave",
+        "set_group_anonymous",
         "get_cookies",
         "send_packet",
         "get_recent_contact",
@@ -216,7 +289,10 @@ def test_each_resolved_contract_and_ok_receipt(action):
     prepared = sl.prepare(action, p)
     assert p == before
     for k in p.keys() & {"group_id", "user_id", "message_id", "msg_seq", "bot_appid"}:
-        assert type(prepared[k]) is int and prepared[k] == int(p[k])
+        if isinstance(p[k], list):
+            assert prepared[k] == [int(v) for v in p[k]]
+        else:
+            assert type(prepared[k]) is int and prepared[k] == int(p[k])
     assert sl.validate_result(action, p, receipt)
     assert not sl.validate_result(action, p, {"result": -1})
     with pytest.raises(ScopeError):

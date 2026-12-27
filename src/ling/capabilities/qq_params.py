@@ -35,7 +35,7 @@ REQUESTS = {
     "qq_contacts_respond_request": ("set_friend_add_request", "friend"),
     "qq_set_doubt_friends_add_request": ("set_doubt_friends_add_request", "doubt"),
 }
-READ_ADMIN = {"get_group_shut_list"}
+READ_ADMIN = {"get_group_shut_list", "get_group_admin_settings", "get_group_admin_permissions"}
 GROUP_ADMIN = READ_ADMIN | {
     "set_group_add_option",
     "set_group_ban",
@@ -45,6 +45,8 @@ GROUP_ADMIN = READ_ADMIN | {
     "set_group_portrait",
     "set_group_whole_ban",
     "set_group_admin",
+    "set_group_admin_permissions",
+    "set_group_admin_receive_verify",
     "set_group_member_invite_policy",
     "set_group_member_permissions",
     "set_group_new_member_history_visibility",
@@ -56,12 +58,21 @@ GROUP_ADMIN = READ_ADMIN | {
     "set_essence_msg",
     "delete_essence_msg",
 }
-OWNER = {"set_group_admin", "set_group_special_title", "set_group_member_permissions"}
+OWNER = {
+    "set_group_admin",
+    "set_group_special_title",
+    "set_group_member_permissions",
+    "set_group_admin_permissions",
+    "set_group_admin_receive_verify",
+}
 GLOBAL = {
     "get_friend_list",
     "get_recent_contact",
     "get_friends_with_category",
     "get_group_list",
+    "get_group_tags",
+    "add_group_tag",
+    "delete_group_tag",
     "get_group_system_msg",
     "get_group_ignore_add_request",
     "get_group_ignored_notifies",
@@ -484,7 +495,13 @@ def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, A
             ("resource_ref",),
         )
     fields = field_plan(action, types)
-    return obj({k: v[2] for k, v in fields.items()}, (k for k, v in fields.items() if v[3]))
+    schema = obj({k: v[2] for k, v in fields.items()}, (k for k, v in fields.items() if v[3]))
+    if types.get("snowluma"):
+        from ling.capabilities import qq_snowluma_groups as groups
+
+        if action in groups.CONTRACTS:
+            return groups.schema(action, schema)
+    return schema
 
 
 def valid(schema: dict[str, Any], args: object) -> bool:

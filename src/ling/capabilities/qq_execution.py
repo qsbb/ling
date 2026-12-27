@@ -7,6 +7,7 @@ from typing import Any
 from connectors.onebot.business import invoke
 
 from ling.capabilities import qq_expressions, qq_qzone, qq_qzone_observation, qq_snowluma
+from ling.capabilities import qq_snowluma_groups as sl_groups
 from ling.capabilities.qq_catalog import (
     field_types,
     lock,
@@ -81,6 +82,11 @@ async def verify_effect(
     c: Any, s: BoundScope, action: str, p: dict[str, Any], target: str, *, sl: bool
 ) -> bool:
     """Use independent object/target-bound readback when the platform exposes it."""
+    if sl and action in sl_groups.CONTRACTS:
+        if await c.verified_recovery_receiver(refresh=True) != s.receiver:
+            return False
+        if await sl_groups.readback(c, action, p):
+            return await c.verified_recovery_receiver(refresh=True) == s.receiver
     if action in {"set_qq_profile", "set_self_longnick", "set_qzone_profile"}:
         if await c.verified_recovery_receiver(refresh=True) != s.receiver:
             return False
@@ -130,6 +136,10 @@ async def verify_effect(
                 "set_group_whole_ban": "enable",
             }[action]
         )
+        if sl and action == "set_group_whole_ban":
+            if not isinstance(d, dict) or type(d.get(k)) is not int:
+                return False
+            expected = -1 if p["enable"] else 0
         return (
             isinstance(d, dict)
             and str(d.get("group_id")) == target
@@ -457,7 +467,9 @@ async def execute_onebot(
                 }
         async with session_scope() as db:
             observed: Any
-            if sl and action in qq_expressions.READS:
+            if sl and action in sl_groups.READS:
+                observed = await sl_groups.observed_group(s, db, action, data)
+            elif sl and action in qq_expressions.READS:
                 observed = await qq_expressions.observe(
                     db, s, keybox(connector), action, args, p, data, source
                 )

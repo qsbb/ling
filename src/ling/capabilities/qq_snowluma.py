@@ -13,6 +13,7 @@ from copy import deepcopy
 from typing import Any, TypeGuard
 
 from ling.capabilities import qq_expressions
+from ling.capabilities import qq_snowluma_groups as groups
 from ling.capabilities.qq_observation import MID, NUM, cdn_url
 from ling.capabilities.qq_params import native_schema, valid
 from ling.capabilities.qq_qzone import SL_TYPES
@@ -26,6 +27,7 @@ GROUP_ONLY = frozenset(
         "click_inline_keyboard_button",
         "get_group_msg_history",
         *qq_expressions.REACTIONS,
+        *groups.GROUP_ONLY,
     }
 )
 
@@ -77,6 +79,7 @@ _NODE = _segment("node", {"id": "string", "nickname?": '=""', "content?": "=[]"}
 # Omitted identifiers cannot silently select an unintended destination. In
 # particular, SL defaults a missing group card/name to an empty string.
 _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
+    **groups.CONTRACTS,
     "fetch_sys_faces": ({}, "expression"),
     "search_sys_faces": ({"query": "string"}, "expression"),
     "fetch_face_entity": ({"face_id": "integer"}, "expression"),
@@ -167,6 +170,7 @@ _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
 }
 # Actions absent from the NapCat lock need their own product and evidence labels.
 EXCLUSIVE = {
+    **groups.EXCLUSIVE,
     "fetch_sys_faces": ("R", "表情.按分组浏览系统表情", "使用 emoji_ref 发原生表情"),
     "search_sys_faces": (
         "R",
@@ -217,9 +221,16 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
     if action not in _CONTRACTS or not valid(native_schema(field_types(action)), p):
         raise ScopeError("snowluma_signature_mismatch")
     wire = dict(p)
-    for key in ("group_id", "user_id", "message_id", "msg_seq", "bot_appid"):
+    for key in ("group_id", "user_id", "message_id", "msg_seq", "bot_appid", "target_id"):
         if key in p:
-            wire[key] = _number(p[key], message=key == "message_id")
+            if action == "set_group_kick_members" and key == "user_id":
+                wire[key] = [_number(user) for user in p[key]]
+                if not wire[key] or len(set(wire[key])) != len(wire[key]):
+                    raise ScopeError("invalid_group_targets")
+            else:
+                wire[key] = _number(p[key], message=key == "message_id")
+    if action in groups.CONTRACTS:
+        groups.prepare(action, p, wire)
     if action == "send_custom_face":
         if ("group_id" in p) == ("user_id" in p):
             raise ScopeError("missing_or_ambiguous_send_target")
@@ -290,6 +301,8 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
     if action not in _CONTRACTS:
         return False
     shape = _CONTRACTS[action][1]
+    if action in groups.READS:
+        return groups.valid_result(shape, p, data)
     if shape == "expression":
         return qq_expressions.valid_result(action, p, data)
     if shape == "null":

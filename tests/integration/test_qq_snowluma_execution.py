@@ -121,7 +121,14 @@ async def test_snowluma_private_profile_changes_require_matching_account_readbac
         "qq_set_msg_emoji_like",
         "qq_get_recent_contact",
     )
-    assert set(specs) == {"qq_set_qq_profile", "qq_set_self_longnick", "qq_set_qq_avatar"}
+    assert set(specs) == {
+        "qq_set_qq_profile",
+        "qq_set_self_longnick",
+        "qq_set_qq_avatar",
+        "qq_set_group_admin",
+    }
+    assert (await run("qq_set_group_admin", {"enable": True}))["status"] == "denied"
+    assert not any(action == "set_group_admin" for action, _ in calls)
     assert set(specs["qq_set_qq_profile"]["properties"]) == {"nickname", "personal_note", "sex"}
     assert set(specs["qq_set_qq_avatar"]["properties"]) == {"resource_ref"}
     res["set_qq_profile"] = None
