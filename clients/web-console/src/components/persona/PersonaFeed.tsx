@@ -19,8 +19,8 @@ const STATES: Record<string, string> = {
   persona_changed: '生效人设已更新，请重新选择',
 };
 
-export function PersonaFeed() {
-  const [source, setSource] = useState('');
+export function PersonaFeed({ initialSource = '' }: { initialSource?: string } = {}) {
+  const [source, setSource] = useState(initialSource);
   const [banned, setBanned] = useState('');
   const [result, setResult] = useState<FeedSelection | null>(null);
   const [error, setError] = useState('');

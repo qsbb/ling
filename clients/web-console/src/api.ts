@@ -363,7 +363,7 @@ export function serverNowMsFromResponse(response: Response): number | null {
   return Number.isNaN(parsed) ? null : parsed;
 }
 
-function jsonInit(method: string, body: unknown): RequestInit {
+export function jsonInit(method: string, body: unknown): RequestInit {
   return {
     method,
     headers: { 'Content-Type': 'application/json' },

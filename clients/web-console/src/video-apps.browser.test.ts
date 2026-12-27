@@ -1,0 +1,295 @@
+import { expect, it } from 'vitest';
+import type { Page } from 'playwright';
+import { browser, fixture, origin, picture, videoHome } from './dorm.browser.test-helpers';
+import type { Item, Overview } from './dorm/video/api';
+
+const bili = '/v1/media/videos/bilibili';
+const bv = 'BV1234567890';
+const url = 'https://www.bilibili.com/video/' + bv;
+const parts = [
+  { page: 1, cid: 11, title: '起稿', duration_sec: 130 },
+  { page: 2, cid: 22, title: '街灯亮了以后', duration_sec: 186 },
+];
+function work(id = 'work'): Item {
+  return {
+    id, title: '雨天的街角 · 水彩速写', author: '小岛画室', origin: 'owner', revision: 3, platform: 'bilibili',
+    saved: false, favorite: false, hidden: false, updated_at: '2026-10-14T10:00:00Z', last_seen_at: null,
+    details: { kind: 'bilibili', page: 2, parts: 2, cid: 22, bvid: bv, url: url + '?p=2', part_title: parts[1]!.title,
+      duration_sec: 186, tags: ['水彩', '街景', '绘画过程'], intro: '用湿画法画出傍晚积水里的街灯倒影。' },
+    suggestions: [{ id: 'pick', message: '想让你看看倒影是怎么画的。', state: 'pending', start_sec: 12 }], progress: {},
+  };
+}
+
+async function layout(page: Page) {
+  const overflow = await page.locator('.dorm-content, .video-app, .vid-dialog, .vid-grid').evaluateAll(elements =>
+    elements.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1).map(el => el.className));
+  expect(overflow).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  if (page.viewportSize()!.width < 500) {
+    const small = await page.locator('.video-app .button, .video-app .domain-tab, .vid-access').evaluateAll(elements =>
+      elements.filter(el => el.clientWidth && el.getBoundingClientRect().height < 43.8).map(el => el.textContent));
+    expect(small).toEqual([]);
+  }
+}
+
+async function catalog(page: Page) {
+  const history: {path: string; payload: Record<string, unknown>}[] = [];
+  const item = work(), another = { ...work('more'), title: '手作纸灯笼', author: '云间工作室',
+    details: { ...work().details, page: 1, part_title: '折出纸灯笼的轮廓', duration_sec: 126 }, suggestions: [], saved: true };
+  const home: Overview = videoHome('bilibili');
+  const invalid: string[] = [];
+  const receipts = () => Object.values(item.progress).map(evidence =>
+    ({ at: item.last_seen_at, activity_id: 'round', evidence }));
+  let conflict = false;
+  await page.route('**/v1/media/videos/bilibili**', async route => {
+    const request = route.request(), link = new URL(request.url());
+    const path = link.pathname.slice(bili.length);
+    const payload = request.method() === 'POST' ? request.postDataJSON() : null;
+    if (payload) history.push({ path, payload });
+    const respond = (json: unknown) => route.fulfill({ json });
+    if (!path) return respond(home);
+    if (path === '/resolve') return respond({ results: payload.links.map((input: string, i: number) =>
+      input === '错误' ? { line: i + 1, issue: '未识别链接', parts: [] } : {
+        line: i + 1, title: item.title, author: item.author, details: { ...item.details, page: 1 }, start_sec: 0,
+        parts, issue: '',
+      }) });
+    if (path === '/items' && payload) {
+      home.pending = [item];
+      return respond({ results: [{ line: 1, item_id: 'work', changed: true }] });
+    }
+    if (path === '/items') return respond({ items: [item, another], next: null });
+    if (path === '/sessions') {
+      item.last_seen_at = '2026-10-14T10:30:00Z';
+      item.progress.frames = { kind: 'frames', note: '画面里，橘色的灯光映在青灰色的路面上。',
+        seen_ms: [12000, 14000, 16000, 18000], more: true };
+      item.suggestions[0]!.state = 'opened';
+      item.revision++;
+      home.pending = [];
+      home.recent = [item];
+      home.session = { id: 'round', version: 0, state: 'running', stage: 'reading', reason: '', current: item.id,
+        count: 1, manual: false, not_before: null, items: [item, another] };
+      return respond(home.session);
+    }
+    if (path === '/sessions/round' && home.session) {
+      home.session.version++;
+      if (payload.action === 'end') {
+        home.last_session = { ...home.session, stage: 'ended', reason: '你结束了本轮' };
+        home.session = null;
+        return respond(home.last_session);
+      }
+      const pause = payload.action === 'pause';
+      Object.assign(home.session, { state: pause ? 'paused' : 'running', stage: pause ? 'paused' : 'queued',
+        manual: pause, reason: pause ? '你暂停了本轮' : '' });
+      return respond(home.session);
+    }
+    if (path === '/items/work') {
+      if (!payload) return respond({ item, history: receipts(), next: null });
+      if (payload.action === 'favorite' && !conflict) {
+        conflict = true;
+        item.revision++;
+        return route.fulfill({status: 409, json: {error: {code: 'conflict', message: '另一台设备已更新'}}});
+      }
+      if (payload.action === 'favorite') item.favorite = true;
+      if (payload.action === 'withdraw') { item.suggestions = []; home.pending = []; }
+      item.revision++;
+      return respond({ item });
+    }
+    if (path === '/materials') return respond({ title: item.title, intro: '作者说明',
+      comments: ['路灯的颜色好温暖'], danmaku: '这里的颜色好看', subtitles: [{ start_sec: 14, text: '趁湿画出倒影。' }] });
+    if (path === '/discover' && payload.query === '限流') {
+      return route.fulfill({ status: 429, json: {error: {code: 'rate_limited', message: '请至少 60 秒后再试'}} });
+    }
+    if (path === '/discover') return respond({ items: [{
+      url: payload.page === 1 ? url : url + 'x', title: '水彩课 · 第 ' + payload.page + ' 页',
+      author: item.author, snippet: '水中的街灯', published_at: '1690000000',
+    }], next: payload.page === 1 ? 2 : null });
+    invalid.push(path);
+    return route.abort();
+  });
+  return { history, home, item, invalid };
+}
+
+for (const width of [1440, 390, 320]) {
+  for (const theme of ['light', 'dark']) {
+    it(`建议按实际分集确认，活动、作品与设备逐层返回 · ${width} ${theme}`, async () => {
+      const page = await browser.newPage({ viewport: { width, height: width > 500 ? 900 : 804 }, reducedMotion: 'reduce' });
+      try {
+        const errors = await fixture(page);
+        const { history, invalid } = await catalog(page);
+        page.setDefaultTimeout(4800);
+        await page.addInitScript(mode => localStorage.setItem('ling.theme', mode), theme);
+        await page.goto(origin + '/dashboard?view=room&app=bilibili&from=phone');
+        await page.getByText('还没有观看记录').waitFor();
+        await layout(page);
+        expect(history).toEqual([]);
+        await page.getByRole('button', { name: '推荐给她' }).click();
+        const dialog = page.getByRole('dialog', { name: '推荐给她' });
+        await dialog.getByLabel(/BV 号、av 号/).fill('错误\n' + bv);
+        await dialog.getByText('核对作品').click();
+        await dialog.getByText('1 · 未识别链接').waitFor();
+        await dialog.getByLabel('选择分 P').selectOption('2');
+        await dialog.getByLabel('起点（秒）').fill('186');
+        expect(await dialog.getByText('递给她 · 1 条').count()).toBe(0);
+        await dialog.getByLabel('起点（秒）').fill('12');
+        await dialog.getByLabel(/给她的留言/).fill('想让你看看倒影是怎么画的。');
+        await layout(page);
+        await picture(page, 'video-recommend-' + width + '-' + theme);
+        await dialog.getByText('递给她 · 1 条').click();
+        await dialog.getByText(/第 2 条 · 已放入/).waitFor();
+        expect(history[1]).toMatchObject({ path: '/items', payload: {
+          expected_cids: [22], links: [url + '?p=2&t=12'], action: 'suggest', message: '想让你看看倒影是怎么画的。',
+        } });
+        await dialog.getByText('请她现在看').click();
+        await page.getByText('正在读取', { exact: true }).waitFor();
+        expect(history.map(h => h.path)).toEqual(['/resolve', '/items', '/sessions']);
+        expect(history[2]!.payload).toMatchObject({ item_id: 'work', request_id: expect.any(String) });
+        const app = page.locator('.video-app');
+        await app.getByText(/采样画面 · 00:12、00:14、00:16、00:18/).waitFor();
+        await layout(page);
+        await picture(page, 'video-now-' + width + '-' + theme);
+        await app.getByRole('button', { name: '暂停', exact: true }).click();
+        await app.getByText('你暂停了本轮').waitFor();
+        await app.getByText('查看详情').click();
+        await app.getByText('她实际看过的部分').waitFor();
+        expect(new URL(page.url()).search).toBe('?view=room&app=bilibili&from=phone&item=work');
+        await layout(page);
+        await picture(page, 'video-detail-' + width + '-' + theme);
+        await page.getByText('返回现在').click();
+        await app.getByRole('button', { name: '允许继续' }).click();
+        await app.getByText('等待她选择').waitFor();
+        await app.getByRole('button', { name: '结束这次' }).click();
+        await app.getByText(/你结束了本轮/).waitFor();
+        expect(history.slice(-3).map(h => h.payload)).toEqual([{ action: 'pause', version: 0 },
+          { action: 'resume', version: 1 }, { action: 'end', version: 2 }]);
+        await page.getByText('返回手机').click();
+        await page.waitForURL('**?view=room&app=phone');
+        expect([...errors, ...invalid]).toEqual([]);
+      } finally { await page.close(); }
+    }, 25_000);
+  }
+}
+
+it('发现只按操作请求，翻页、限流、作品资料与并发修改都不伪造进度', async () => {
+  const page = await browser.newPage({ viewport: { width: 1360, height: 900 }, reducedMotion: 'reduce' });
+  try {
+    const errors = await fixture(page);
+    const { history, invalid, item, home } = await catalog(page);
+    home.pending = [item];
+    page.setDefaultTimeout(5500);
+    await page.goto(origin + '/dashboard?view=apps&app=bilibili&tab=discover');
+    const app = page.locator('.video-app');
+    await app.getByText('看热门').waitFor();
+    expect(history).toEqual([]);
+    await app.getByText('看热门').click();
+    await app.getByText('水彩课 · 第 1 页').waitFor();
+    await app.getByText('下一页').click();
+    await app.getByText('水彩课 · 第 2 页').waitFor();
+    await app.getByLabel('搜索 B 站').fill('限流');
+    await app.getByLabel('搜索 B 站').press('Enter');
+    await app.getByText('请至少 60 秒后再试').waitFor();
+    expect(page.url()).not.toContain(encodeURIComponent('限流'));
+    await app.getByRole('tab', {name:'片库'}).click();
+    await app.getByLabel('片库关键词').fill('街角');
+    await app.getByText('查找').click();
+    await app.getByText(item.title, { exact: true }).click();
+    await app.getByText('查看字幕、评论和弹幕').click();
+    await app.getByText('热门评论 · 1 条').click();
+    await app.getByText('路灯的颜色好温暖').waitFor();
+    await app.getByText('字幕节选 · 1 句').click();
+    await app.getByText(/趁湿画出倒影/).waitFor();
+    await app.getByText('本地收藏', { exact: true }).filter({visible:true}).click();
+    await app.getByText('另一台设备已更新').waitFor();
+    await app.getByRole('button', {name:'本地收藏'}).click();
+    await app.getByText('取消收藏').waitFor();
+    await app.getByText('撤回建议').click();
+    await app.getByText('撤回建议').waitFor({ state: 'hidden' });
+    await page.goBack();
+    await app.getByLabel('片库关键词').waitFor();
+    expect(await app.getByLabel('片库关键词').inputValue()).toBe('街角');
+    await app.getByText(item.title, { exact: true }).click();
+    await app.getByText('找相关作品').click();
+    await app.getByText('相关作品').waitFor();
+    expect(history.filter(h => h.path === '/discover').map(h => h.payload)).toEqual([
+      {source:'popular',page:1}, {source:'popular',page:2}, {source:'search',page:1,query:'限流'},
+      {source:'related',page:1,bvid:bv},
+    ]);
+    expect(history.filter(h => h.path === '/items/work').map(h => h.payload)).toEqual([
+      {action:'favorite',revision:3}, {action:'favorite',revision:4}, {action:'withdraw',revision:5,suggestion_id:'pick'},
+    ]);
+    expect(history.some(h => h.path === '/sessions')).toBe(false);
+    expect([...errors, ...invalid]).toEqual([]);
+    await layout(page);
+  } finally { await page.close(); }
+}, 25_000);
+
+for (const width of [1440, 390, 320]) {
+  it(`抖音链接不会递给模型，自有图集可以独立翻页和切换作品 · ${width}`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 844 }, reducedMotion: 'reduce', hasTouch: true });
+    try {
+      const errors = await fixture(page);
+      page.setDefaultTimeout(4800);
+      const posts: string[] = [];
+      const link = 'https://www.douyin.com/note/123456';
+      const album: Item = { ...work('gallery'), title: '手绘图集', author: '', platform: 'douyin',
+        details: { kind: 'album', samples: 2 } };
+      const clip: Item = { ...work('clip'), title: '窗边的光', author: '', platform: 'douyin',
+        details: { kind: 'clip', samples: 3 } };
+      const images = [album, clip];
+      await page.route('**/v1/media/videos/douyin/**', route => {
+        const req = route.request(), path = new URL(req.url()).pathname;
+        if (req.method() === 'POST') posts.push(path.split('/').pop()!);
+        if (path.endsWith('/resolve')) return route.fulfill({ json: {results: [
+          {line: 1, title: '抖音图文', details: {kind:'link',url:link}, parts:[],issue:''},
+        ]} });
+        if (path.endsWith('/items')) {
+          if (req.method() === 'GET') return route.fulfill({json:{ items: images, next:null }});
+          expect(req.postDataJSON().action).toBe('save');
+          return route.fulfill({ json: {results:[{line:1,item_id:'link',changed:true}]} });
+        }
+        if (path.endsWith('/local')) {
+          const form = req.postDataBuffer()?.toString('utf8') ?? '';
+          for (const key of ['authorized','title','files']) expect(form).toContain('name="' + key + '"');
+          return route.fulfill({json:{item_id:'gallery',changed:true}});
+        }
+        if (path.includes('/local/')) return route.fulfill({
+          contentType: 'image/png',
+          body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2NkYGBgAAAACQAB0WkkVgAAAABJRU5ErkJggg==', 'base64'),
+        });
+        errors.push(path);
+        return route.abort();
+      });
+      await page.goto(origin + '/dashboard?view=apps&app=douyin');
+      const app = page.locator('.video-app');
+      await app.getByText('添加到片库').click();
+      const dialog = app.getByRole('dialog');
+      await dialog.getByText('抖音链接', {exact:true}).click();
+      await dialog.locator('textarea').fill(link);
+      await dialog.getByText('核对作品').click();
+      await dialog.getByText('保存链接').click();
+      await dialog.getByText(/已保存到本地片库/).waitFor();
+      expect(await dialog.getByText('请她现在看').count()).toBe(0);
+      await dialog.getByText('关闭').click();
+      await app.getByText('添加到片库').click();
+      await dialog.getByLabel('素材', {exact: true}).setInputFiles({ name: 'test.jpg', mimeType: 'image/jpeg', buffer: Buffer.from('fixture') });
+      await dialog.getByLabel('标题').fill(album.title);
+      await dialog.getByText('加入待选').click();
+      expect(posts).toEqual(['resolve', 'items']);
+      await dialog.getByRole('checkbox').check();
+      await dialog.getByText('加入待选').click();
+      await dialog.getByText(/已放入她的待选/).waitFor();
+      await dialog.getByText('关闭').click();
+      await app.getByRole('tab', {name:'发现'}).click();
+      await app.getByText('手绘图集').waitFor();
+      await app.getByText('下一张').click();
+      await app.getByText(/图集 2 \/ 2/).waitFor();
+      await app.locator('.vid-viewer').press('ArrowDown');
+      await app.getByText('窗边的光').waitFor();
+      await app.getByText(/采样画面 1 \/ 3/).waitFor();
+      await app.getByText('上一条').click();
+      await app.getByText(/图集 1 \/ 2/).waitFor();
+      await layout(page);
+      expect(posts).toEqual(['resolve', 'items', 'local']);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  }, 25_000);
+}

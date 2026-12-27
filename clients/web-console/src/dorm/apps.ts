@@ -31,8 +31,8 @@ export function deviceLabel(app: App) {
     .map(key => names[key]).join(' · ');
 }
 
-const ownerOnly = new Set<App>(['live', 'desktop', 'wardrobe', 'desk', 'bilibili']);
-const planned = ['douyin', 'music', 'novel', 'game'] as const;
+const ownerOnly = new Set<App>(['live', 'desktop', 'wardrobe', 'desk', 'bilibili', 'douyin']);
+const planned = ['music', 'novel', 'game'] as const;
 export type OpenApp = Exclude<App, typeof planned[number]>;
 const pendingApps = new Set<App>(planned);
 

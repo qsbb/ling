@@ -1,0 +1,181 @@
+import { useEffect, useRef, useState } from 'react';
+import { SearchIcon } from '../../components/Icons';
+import { failure, videoApi, type Discovery, type Hit, type Item, type Overview } from './api';
+import { ErrorNote, metadata, Original, Progress, usePages } from './shared';
+
+export function SearchVideos({ enabled, read, add, related }: {
+  enabled: boolean; read: boolean; add: (url: string) => void; related?: Discovery;
+}) {
+  const [input, setInput] = useState('');
+  const [result, setResult] = useState<{ request: Discovery; items: Hit[]; next: number | null }>();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  const previous = useRef<Discovery | undefined>(undefined);
+  async function discover(request: Discovery) {
+    if (!enabled) return;
+    active.current?.abort();
+    const controller = active.current = new AbortController();
+    setBusy(true);
+    setError('');
+    try {
+      const data = await videoApi.discover(request, controller.signal);
+      if (controller.signal.aborted) return;
+      setResult(last => {
+        const repeated = last && last.request.source === request.source && last.request.query === request.query &&
+          request.page > last.request.page && data.items.every(h => last.items.some(p => p.url === h.url));
+        return repeated ? { ...last, next: null } : { request, ...data };
+      });
+    } catch (e) {
+      if (!controller.signal.aborted) { setError(failure(e)); setResult(undefined); }
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+  useEffect(() => () => active.current?.abort(), []);
+  useEffect(() => {
+    if (!enabled) { active.current?.abort(); setResult(undefined); setBusy(false); }
+    if (enabled && related && previous.current !== related) {
+      previous.current = related;
+      setInput(related.query ?? '');
+      void discover(related);
+    }
+  }, [related, enabled]);
+  if (!enabled) return <div className="vid-empty">
+    <h2>公开发现已关闭</h2>
+    <p>可在<a href="/extensions?tab=capabilities">工具活动</a>中开启 B 站搜索。{read && '也可以直接粘贴作品链接。'}</p>
+    <Original url="https://www.bilibili.com/" label="去 B 站 ↗" />
+  </div>;
+  return <div className="vid-stack">
+    <form className="vid-actions" role="search" onSubmit={e => {
+      e.preventDefault();
+      if (input.trim() && !busy) void discover({ source: 'search', query: input.trim(), page: 1 });
+    }}>
+      <input className="field__input vid-grow" aria-label="搜索 B 站" type="search" placeholder="搜作品或作者名"
+        value={input} maxLength={100} onChange={e => setInput(e.target.value)} />
+      <button className="button button--primary" disabled={busy || !input.trim()}><SearchIcon size={16} />搜索</button>
+      <button className="button" type="button" disabled={busy}
+        onClick={() => void discover({ source: 'popular', page: 1 })}>看热门</button>
+    </form>
+    {busy && <p role="status">正在读取公开列表…</p>}
+    <ErrorNote error={error} />
+    {!result && !error && !busy && <div className="vid-empty">
+      <h2>找一部值得一起聊的作品</h2>
+      <p>按关键词找片，或者看看公开热门。搜索内容会发送给 B 站。</p>
+    </div>}
+    {result && <>
+      <div className="vid-between">
+        <strong>{result.request.source === 'search' ? '搜索 · ' + result.request.query :
+          result.request.source === 'popular' ? '公开热门' : '相关作品'}</strong>
+        <small>第 {result.request.page} 页</small>
+      </div>
+      {!result.items.length && <p>没有找到作品，可以换个关键词。</p>}
+      <div className="vid-hits">
+        {result.items.map(hit => <article className="vid-hit" key={hit.url}>
+          <h3>{hit.title || '未提供标题'}</h3>
+          <small>{[hit.author, Number(hit.published_at) ? new Date(Number(hit.published_at) * 1000)
+            .toLocaleDateString('zh-CN') : ''].filter(Boolean).join(' · ')}</small>
+          {hit.snippet && <p className="vid-snippet">{hit.snippet}</p>}
+          <div className="vid-actions">
+            {read && <button className="button button--small" onClick={() => add(hit.url)}>选分集与起点</button>}
+            <Original url={hit.url} />
+          </div>
+        </article>)}
+      </div>
+      <div className="vid-actions">
+        {result.request.page > 1 && <button className="button" disabled={busy} onClick={() => {
+          void discover({ ...result.request, page: result.request.page - 1 });
+        }}>上一页</button>}
+        {result.next && <button className="button" disabled={busy} onClick={() => {
+          void discover({ ...result.request, page: result.next! });
+        }}>下一页</button>}
+        {!result.next && result.items.length > 0 && <small>没有更多不同的作品了</small>}
+      </div>
+    </>}
+  </div>;
+}
+
+export function LocalViewer({ item, prev, next }: {item: Item; prev?: () => void; next?: () => void}) {
+  const [index, setIndex] = useState(1);
+  const [failed, setFailed] = useState(false);
+  const start = useRef<{x: number; y: number} | null>(null);
+  const n = item.details.samples ?? 0;
+  const album = item.details.kind === 'album';
+  const image = (step: number) => {
+    setIndex(i => Math.max(1, Math.min(n, i + step)));
+    setFailed(false);
+  };
+  return <div className="vid-stack">
+    <div className="vid-viewer" tabIndex={0} role="group" aria-label="我的预览，左右换图，上下换作品"
+      onKeyDown={event => {
+        if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+        if (event.key === 'ArrowLeft') image(-1);
+        else if (event.key === 'ArrowRight') image(1);
+        else if (event.key === 'ArrowDown' && next) next();
+        else if (event.key === 'ArrowUp' && prev) prev();
+        else return;
+        event.preventDefault();
+      }}
+      onTouchStart={e => {
+        const finger = e.touches[0];
+        start.current = finger && e.touches.length === 1 ? { x: finger.clientX, y: finger.clientY } : null;
+      }}
+      onTouchCancel={() => { start.current = null; }}
+      onTouchEnd={e => {
+        const finger = e.changedTouches[0], from = start.current;
+        start.current = null;
+        if (!finger || !from) return;
+        const x = finger.clientX - from.x, y = finger.clientY - from.y;
+        if (Math.abs(x) < 44 || Math.abs(x) < Math.abs(y) * 1.5) return;
+        if (n > 1) image(x < 0 ? 1 : -1);
+        else if (x < 0) next?.();
+        else prev?.();
+      }}>
+      {failed ? <span>这张画面暂时不可用</span> :
+        <img key={index} src={videoApi.sample(item.id, index)}
+          onError={() => setFailed(true)} draggable={false} alt={item.title + ' · 第 ' + index + ' 张'} />}
+      <small aria-live="polite">我的预览 · {album ? '图集' : '采样画面'} {index} / {n}</small>
+    </div>
+    {n > 1 && <div className="vid-actions">
+      <button className="button button--small" onClick={() => image(-1)} disabled={index <= 1}>上一张</button>
+      <button className="button button--small" onClick={() => image(1)} disabled={index >= n}>下一张</button>
+    </div>}
+  </div>;
+}
+
+export function ShortFeed({ revision, open, data }: {revision: string; open: (id: string) => void; data: Overview}) {
+  const { data: list, busy, error, more, reload } = usePages('shorts', revision, (before, signal) =>
+    videoApi.list('douyin', 'all', '', before, signal));
+  const [id, setId] = useState<string>();
+  const items = list?.items.filter(item => !item.hidden && item.details.samples) ?? [];
+  const index = Math.max(0, items.findIndex(item => item.id === id));
+  const item = items[index];
+  const prev = items[index - 1], next = items[index + 1];
+  return <div className="vid-stack">
+    <div className="vid-between">
+      <h2>自有短片与图集</h2>
+      <Original url="https://www.douyin.com/" label="打开抖音 ↗" />
+    </div>
+    <p>这里按片库顺序展示本地素材。抖音推荐流需在原站浏览。你的翻页不会改变她的进度。</p>
+    <ErrorNote error={error} retry={reload} />
+    {busy && <p role="status">正在载入片单…</p>}
+    {item ? <div className="vid-grid">
+      <LocalViewer key={item.id} item={item} prev={prev && (() => setId(prev.id))} next={next && (() => setId(next.id))} />
+      <div className="vid-stack">
+        <h3>{item.title}</h3>
+        <small>{metadata(item)}</small>
+        <div className="vid-actions">
+          <button className="button" disabled={!prev} onClick={() => setId(prev?.id)}>上一条</button>
+          <button className="button" disabled={!next} onClick={() => setId(next?.id)}>下一条</button>
+        </div>
+        <strong>她的记录</strong>
+        {item.last_seen_at ? <Progress item={item} /> : <p>暂时没有确认过的画面。</p>}
+        <div><button className="button" onClick={() => open(item.id)}>查看详情</button></div>
+      </div>
+    </div> : !busy && !error && <div className="vid-empty">
+      <h3>这里还没有可预览的短片</h3>
+      <p>{data.capabilities.local_clips ? '添加有权提供的短片或图集。' : '可先添加图集。'}抖音链接保存在片库里。</p>
+    </div>}
+    {list?.next && <div><button className="button" disabled={busy} onClick={more}>载入更多</button></div>}
+  </div>;
+}

@@ -1,0 +1,87 @@
+import { ApiError, jsonInit, request } from '../../api';
+import { explainError } from '../../errors';
+
+export type Platform = 'bilibili' | 'douyin';
+export type Kind = 'frames' | 'album' | 'intro' | 'subtitles';
+export type Evidence = {
+  kind: Kind; note: string; more: boolean; seen_ms?: number[]; total?: number; page?: number;
+  language?: string; count?: number; start_sec?: number; last_sec?: number;
+};
+export type Description = {
+  kind: 'bilibili' | 'link' | 'clip' | 'album'; url?: string; page?: number; parts?: number;
+  part_title?: string; bvid?: string; cid?: number; duration_sec?: number;
+  tags?: string[]; category?: string; intro?: string; samples?: number;
+};
+export type Suggestion = {
+  id: string; message: string; start_sec: number; state: 'pending' | 'skipped' | 'later' | 'opened';
+};
+export type Item = {
+  id: string; platform: Platform; revision: number; title: string; author: string; details: Description;
+  origin: 'owner' | 'autonomous'; saved: boolean; favorite: boolean; hidden: boolean;
+  updated_at: string; last_seen_at: string | null; progress: Partial<Record<Kind, Evidence>>; suggestions: Suggestion[];
+};
+export type Observation = { at: string; activity_id: string; evidence: Evidence };
+export type Detail = { item: Item; history: Observation[]; next: string | null };
+export type Session = {
+  id: string; version: number; state: string; stage: 'queued' | 'paused' | 'reading' | 'choosing' | 'ended';
+  reason: string; current: string | null; count: number; manual: boolean; not_before: string | null;
+};
+export type Overview = {
+  platform: Platform; pending: Item[]; recent: Item[]; session: (Session & { items: Item[] }) | null;
+  last_session: Session | null; other_platform: Platform | null;
+  capabilities: { search: boolean; read: boolean; local_clips: boolean; can_analyze_uploads: boolean; account: boolean };
+};
+export type Part = { page: number; cid: number; title: string; duration_sec: number };
+export type Preview = {
+  line: number; issue: string; parts: Part[]; start_sec?: number; title?: string;
+  author?: string; details?: Description;
+};
+export type Hit = { url: string; title: string; author: string; snippet: string; published_at: string };
+export type Discovery = { source: 'search' | 'popular' | 'related'; query?: string; bvid?: string; page: number };
+export type Materials = {
+  title: string; comments: string[]; danmaku: string; subtitles: {start_sec: number; text: string}[]; intro: string;
+};
+export type Added = { line: number; issue?: string; changed?: boolean; item_id?: string };
+export type Mutation = 'save' | 'unsave' | 'favorite' | 'unfavorite' | 'hide' | 'unhide' | 'withdraw' | 'remove';
+export type Control = 'pause' | 'resume' | 'end';
+export type ListResult = { items: Item[]; next: string | null };
+export type Tab = 'now' | 'discover' | 'library';
+
+export function failure(error: unknown) {
+  return error instanceof ApiError && error.message ? error.message : explainError(error).reason;
+}
+
+const home = (platform: Platform) => '/v1/media/videos/' + platform;
+const itemPath = (platform: Platform, id: string) => home(platform) + '/items/' + encodeURIComponent(id);
+function read<T>(path: string, signal?: AbortSignal) {
+  return request<T>(path, { cache: 'no-store', signal });
+}
+function post<T>(path: string, body: unknown, signal?: AbortSignal) {
+  return request<T>(path, { ...jsonInit('POST', body), signal });
+}
+export const videoApi = {
+  overview: (platform: Platform, signal?: AbortSignal) => read<Overview>(home(platform), signal),
+  list(platform: Platform, view: string, q: string, before?: string | null, signal?: AbortSignal) {
+    const query = new URLSearchParams({ view, q });
+    if (before) query.set('before', before);
+    return read<ListResult>(home(platform) + '/items?' + query.toString(), signal);
+  },
+  detail: (platform: Platform, id: string, before?: string | null, signal?: AbortSignal) =>
+    read<Detail>(itemPath(platform, id) + (before ? '?before=' + encodeURIComponent(before) : ''), signal),
+  change: (item: Item, action: Mutation, suggestion_id?: string) =>
+    post<{item: Item | null}>(itemPath(item.platform, item.id), { action, revision: item.revision, suggestion_id }),
+  invite: (platform: Platform, request_id: string, item_id?: string, replay = false) =>
+    post<Session>(home(platform) + '/sessions', { request_id, item_id, replay }),
+  control: (platform: Platform, session: Session, action: Control) =>
+    post<Session>(home(platform) + '/sessions/' + encodeURIComponent(session.id), { action, version: session.version }),
+  resolve: (platform: Platform, links: string[], signal?: AbortSignal) =>
+    post<{results: Preview[]}>(home(platform) + '/resolve', { links }, signal),
+  add: (platform: Platform, links: string[], action: 'suggest' | 'save', message: string, expected_cids: (number | null)[]) =>
+    post<{results: Added[]}>(home(platform) + '/items', { links, action, message, expected_cids }),
+  discover: (body: Discovery, signal?: AbortSignal) =>
+    post<{items: Hit[]; next: number | null}>(home('bilibili') + '/discover', body, signal),
+  materials: (url: string, signal?: AbortSignal) =>
+    post<Materials>(home('bilibili') + '/materials', { links: [url] }, signal),
+  upload: (body: FormData) => request<{item_id: string; changed: boolean}>(home('douyin') + '/local', { method: 'POST', body }),
+  sample: (id: string, page: number) => home('douyin') + '/local/' + encodeURIComponent(id) + '/' + page,
+};

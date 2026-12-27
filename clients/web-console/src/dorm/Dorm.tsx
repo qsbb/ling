@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { navigate, routePath, sessionMode } from '../route';
+import { navigate, routePath, sessionMode, useLocationHref } from '../route';
 import { api } from '../api';
 import { describeSession, unavailableLabel } from '../components/SessionSidebar';
 import { formatRangeInZone } from '../life/timelineModel';
@@ -11,7 +11,8 @@ import { DeskReader } from './DeskReader';
 import { ShareTrial } from './ShareTrial';
 import type { Camera } from './scene';
 import { ChevronIcon } from '../components/Icons';
-import { PersonaFeed } from '../components/persona/PersonaFeed';
+import { VideoApp } from './video/VideoApp';
+import { backVideo, tabs as videoTabs } from './video/shared';
 import { useNarrowLayout } from '../shell';
 import { AppDrawer, desktopPath, DeviceApps, Glyph, openPanel } from './AppGrid';
 import { AppStatusContext, available, deviceLabel, deviceSource, names, type App, type Device, type OpenApp } from './apps';
@@ -24,7 +25,7 @@ const links: Partial<Record<App, [string, string]>> = {
   books: ['管理世界书', '/world?tab=lorebook'], web: ['查看世界书', '/world?tab=lorebook'],
   calendar: ['查看完整日程', '/world?tab=now'],
 };
-type ListApp = Exclude<OpenApp, Device | 'desk' | 'live' | 'desktop' | 'bilibili'>;
+type ListApp = Exclude<OpenApp, Device | 'desk' | 'live' | 'desktop' | 'bilibili' | 'douyin'>;
 type Entry = { id: string; title: string; meta: string; path?: string; ref?: string };
 type Content = { rows: Entry[]; empty: string; notice?: string };
 
@@ -137,8 +138,8 @@ function ContentList({ id, owner, expanded }: {
   </>;
 }
 
-function AppContent({ id, owner, desk, expanded }: {
-  id: App; owner: boolean; desk: Desk; expanded: boolean;
+function AppContent({ id, owner, desk, expanded, open }: {
+  id: App; owner: boolean; desk: Desk; expanded: boolean; open: (id: App) => void;
 }) {
   const { desktopPending } = useContext(AppStatusContext);
   if (!available(id, owner)) return null;
@@ -146,7 +147,8 @@ function AppContent({ id, owner, desk, expanded }: {
     case 'desk': return <DeskReader desk={desk} />;
     case 'phone':
     case 'computer': return <DeviceApps device={id} owner={owner} />;
-    case 'bilibili': return <PersonaFeed />;
+    case 'bilibili':
+    case 'douyin': return <VideoApp platform={id} expanded={expanded} expand={() => open(id)} />;
     // Bookmarked app previews remain usable. New tiles open these workspaces directly.
     case 'live': return <button className="dorm-link" onClick={() => navigate('/live')}>打开直播控制台 →</button>;
     case 'desktop': return <button className="dorm-link" onClick={() => navigate(desktopPath(desktopPending))}>
@@ -172,7 +174,7 @@ export function DormPreview({ id, owner, desk, open, dismiss }: {
         <button className="dw-close" aria-label="关闭物件详情" onClick={dismiss}>×</button>
       </header>
       <div className="dorm-content" key={id + String(owner)}>
-        <AppContent id={id} owner={owner} desk={desk} expanded={false} />
+        <AppContent id={id} owner={owner} desk={desk} expanded={false} open={open} />
       </div>
     </section>
   );
@@ -195,6 +197,9 @@ export default function Dorm({ mode, app, from = null, owner, memory }: {
     setSelection(previous => ({ ...previous, [mode]: key }));
   }, [mode, state]);
   const active = available(app, owner) && (mode === 'room' || app !== 'desk') ? app : null;
+  const query = new URLSearchParams(useLocationHref().split('?')[1]);
+  const videoDetail = (active === 'bilibili' || active === 'douyin') && !!query.get('item');
+  const videoParent = videoTabs.find(t => t.key === query.get('tab'))?.label ?? '现在';
   const id = active ?? (available(selected, owner) ? selected : fallback);
   const source = mode === 'room' && active ? deviceSource(active, from) : undefined;
   const device = mode === 'apps' && deviceLabel(id);
@@ -207,12 +212,13 @@ export default function Dorm({ mode, app, from = null, owner, memory }: {
   const pivot = useRef('50% 50%');
   const path = '/dashboard?view=' + mode;
   const close = useCallback(() => {
+    if (videoDetail) { backVideo(); return; }
     if (source) select(source);
     const parent = source ? path + '&app=' + source : path;
     const previous = window.history.state?.dormParent;
     if (previous === parent || previous === path) window.history.back();
     else navigate(parent, { replace: true });
-  }, [path, select, source]);
+  }, [path, select, source, videoDetail]);
   const open = useCallback((key: App, x?: number, y?: number) => {
     const r = surface.current!.getBoundingClientRect();
     pivot.current = x === undefined || y === undefined ? '50% 50%' : (x - r.left) + 'px ' + (y - r.top) + 'px';
@@ -262,11 +268,11 @@ export default function Dorm({ mode, app, from = null, owner, memory }: {
           <section {...panelPress} className="dorm-detail" ref={detail} tabIndex={-1} aria-label={names[id]}>
             <header>
               <h1><Glyph id={id} /><span>{names[id]}{device && <small>{device}</small>}</span></h1>
-              {active ? <button onClick={close}>返回{source ? names[source] : mode === 'room' ? '宿舍' : '应用'}</button>
+              {active ? <button onClick={close}>返回{videoDetail ? videoParent : source ? names[source] : mode === 'room' ? '宿舍' : '应用'}</button>
                 : id !== 'desk' && <button onClick={() => open(id)}>打开 ↗</button>}
             </header>
             <div className="dorm-content" key={id + String(owner)}>
-              <AppContent id={id} owner={owner} desk={desk} expanded={!!active} />
+              <AppContent id={id} owner={owner} desk={desk} expanded={!!active} open={open} />
             </div>
           </section>
         )}

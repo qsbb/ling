@@ -7,7 +7,7 @@
   position:relative;container:dorm / inline-size;isolation:isolate;background:var(--porcelain);color:var(--letter);
   border:1px solid var(--edge);border-radius:19px;overflow:hidden;line-height:1.5;
 }
-.dorm button:not(:where(.button)){border:0;color:inherit;font:inherit;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:6px;background:transparent;text-align:inherit}
+.dorm button:not(:where(.button,.domain-tab)){border:0;color:inherit;font:inherit;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:6px;background:transparent;text-align:inherit}
 .dorm .surface{background:radial-gradient(ellipse at 45% 50%,light-dark(#fffcf1,#414f51),var(--stage) 78%);display:grid;align-items:center;position:relative;min-width:0;min-height:390px}
 .dorm .studio{display:flex;flex-direction:column;align-self:start;min-height:inherit;justify-content:space-between;gap:3px;min-width:0;container:studio / inline-size}
 .dorm .room{width:100%;max-width:840px;margin:auto;position:relative;aspect-ratio:9/7;container:house / inline-size;isolation:isolate;user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}

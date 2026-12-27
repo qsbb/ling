@@ -16,6 +16,7 @@ describe('正式系统目录和搜索', () => {
     const bilibili = '/dashboard?view=apps&app=bilibili';
     for (const [term, path] of Object.entries({
       '直播': '/live', '桌面': '/desktop', '哔哩哔哩': bilibili, 'B站': bilibili,
+      '抖音': '/dashboard?view=apps&app=douyin', '短视频': '/dashboard?view=apps&app=douyin',
       'B 站': bilibili, 'bilibili': bilibili, '视频筛选': bilibili, '选视频': bilibili,
     })) {
       expect(searchPages(true, false, term)[0]?.path, term).toBe(path);

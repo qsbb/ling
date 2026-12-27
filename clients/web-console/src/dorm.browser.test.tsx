@@ -1,83 +1,6 @@
-// Real Vite bundle, pointer hit testing and navigation. Network is local and read-only.
-import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, expect, it } from 'vitest';
-import { chromium, type Browser, type Page } from 'playwright';
-import { createServer, type ViteDevServer } from 'vite';
-import react from '@vitejs/plugin-react';
-
-let browser: Browser;
-let server: ViteDevServer;
-let origin: string;
-beforeAll(async () => {
-  server = await createServer({
-    root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, plugins: [react()],
-    logLevel: 'silent', server: { host: '127.0.0.1', port: 0 },
-  });
-  await server.listen();
-  const address = server.httpServer!.address();
-  if (!address || typeof address === 'string') throw new Error('Vite 未监听');
-  origin = 'http://127.0.0.1:' + address.port;
-  browser = await chromium.launch();
-}, 90_000);
-
-afterAll(async () => { await browser?.close(); await server?.close(); });
-
-async function fixture(page: Page, role = 'owner', disconnected = false, clock = () => '2026-12-16T08:00:00Z') {
-  const errors: string[] = [];
-  page.on('pageerror', e => errors.push(e.message));
-  await page.route('**/*', route => {
-    const url = new URL(route.request().url());
-    if (url.origin !== origin) return route.abort();
-    if (!url.pathname.startsWith('/v1/')) return route.continue();
-    const path = url.pathname;
-    if (route.request().method() !== 'GET') errors.push(path);
-    if (path === '/v1/sessions' && page.url().includes('/dashboard?') &&
-        url.searchParams.get('ensure_default') !== 'false') errors.push(url.href);
-    const user = { id: 'user', username: 'demo', role, subject_id: 'owner', display_name: '主人', must_change_password: false };
-    const data: Record<string, unknown> = {
-      '/v1/auth/me': { user, schema_version: 'v1', config_revision: 1, test_mode: false, csrf_token: 'csrf' },
-      '/v1/desktop/computer/attention': false,
-      '/v1/version': { current: '0.0.1' },
-      '/v1/dashboard': {
-        schema_version: 'v1', generated_at: clock(), timezone: 'Asia/Shanghai',
-        sections: {
-          activity: { status: 'ok', data: { activity_id: 'a', state: 'running', kind: '画画', origin: 'simulated' } },
-          today_outline: { status: 'ok', data: {
-            state: 'ready', display_date: '2026-12-16', items: [
-              { relation: 'now', segment_id: 'one', title: '水彩练习' },
-              { relation: 'anchor', segment_id: 'two', title: '约好看电影' },
-            ],
-          } },
-          timeline: { status: 'ok', data: { items: [
-            { experience_id: 'x', summary: '给薄荷浇了水', origin: 'simulated', occurred_at: '2026-12-16T07:00:00Z' },
-          ] } },
-          connectivity: disconnected ? { status: 'unavailable' }
-            : { status: 'ok', data: { bound_model_roles: ['dialogue.fast'] } },
-        },
-      },
-      '/v1/world/wardrobe': { items: [{ outfit_id: 'one', name: '蓝外套', description_zh: '亚麻' }], today: { name: '蓝外套' } },
-      '/v1/world/creative': { drafts: [
-        { draft_id: 'a', kind: 'creative_sketch', caption: '紫藤线稿', image_prompt: 'paint', state: 'draft', origin: { activity_id: 'a', segment_id: 'one' } },
-        { draft_id: 'b', kind: 'photo_share', caption: '街景', image_prompt: 'street', origin: { segment_id: 'other' } },
-      ] },
-      '/v1/life/timeline': { display_date: '2026-12-16', display_timezone: 'Asia/Shanghai', segments: [
-        { segment_id: 'one', title: '水彩练习', is_leaf: true, status: 'current', commitment_level: 'tentative' },
-      ] },
-      '/v1/knowledge': { items: [{ item_id: 'i1', topic: '水彩资料', claim: '湿画法' }] },
-      '/v1/sessions': { sessions: ['onebot', 'qqbot', 'wechat', 'web'].map(channel =>
-        ({ channel, session_id: 'id-' + channel, title: '测试' + channel, archived: false, window_id: channel, subject_id: channel })) },
-    };
-    return Object.hasOwn(data, path) ? route.fulfill({ json: data[path] })
-      : route.fulfill({ status: 404, json: { error: { code: 'not_found', message: path } } });
-  });
-  return errors;
-}
-
-async function picture(page: Page, name: string) {
-  if (process.env.LING_ROOM_SCREENSHOTS) {
-    await page.screenshot({ path: process.env.LING_ROOM_SCREENSHOTS + '/' + name + '.png' });
-  }
-}
+import { expect, it } from 'vitest';
+import type { Page } from 'playwright';
+import { browser, fixture, origin, picture } from './dorm.browser.test-helpers';
 
 const draft = { id: 'local', kind: 'draft', version: 3, sealed: false, at: '2026-12-15T08:21:00+08:00' };
 const saved = { id: 'own', kind: 'work', version: 19, sealed: true, at: '2026-12-15T09:16:00+08:00' };
@@ -426,7 +349,7 @@ for (const width of [1440, 390]) {
         await drawer.locator('[data-app=bilibili]').waitFor();
         expect(await drawer.locator('h2').allTextContents()).toEqual(['通讯', '娱乐', '创作', '工具与资料']);
         expect(await drawer.locator('button:disabled').evaluateAll(items => items.map(el => el.getAttribute('data-app'))))
-          .toEqual(['douyin', 'music', 'novel', 'game']);
+          .toEqual(['music', 'novel', 'game']);
         expect(await drawer.getByRole('region', { name: '创作' }).getByText('直播').isVisible()).toBe(true);
         expect(await drawer.getByRole('region', { name: '工具与资料' }).getByText('桌面').isVisible()).toBe(true);
         expect(await page.locator('html').getAttribute('data-theme')).toBe(theme);
@@ -440,17 +363,26 @@ for (const width of [1440, 390]) {
           await detail.getByText('测试onebot').waitFor();
           await drawer.getByText('哔哩哔哩').click();
           await detail.getByText('手机 · 电脑').waitFor();
-          await detail.locator('textarea').fill('BV1234567890');
-          await detail.getByRole('button', { name: /打开/ }).click();
+          await detail.getByText('还没有观看记录').waitFor();
+          expect(await detail.locator('textarea').count()).toBe(0);
+          await detail.getByRole('button', { name: '打开 ↗' }).click();
         }
         await page.waitForURL('**?view=apps&app=bilibili');
-        const input = detail.locator('textarea');
-        if (narrow) await input.fill('BV1234567890');
+        await detail.getByRole('tab', { name: '现在' }).waitFor();
+        await detail.getByRole('button', { name: '推荐给她' }).click();
+        await detail.getByLabel(/BV 号、av 号/).fill('BV1234567890');
+        await detail.getByText('按人设试排与单次字幕工具').click();
+        const input = detail.locator('.tool-feed textarea');
+        await input.waitFor();
+        await page.keyboard.press('Escape');
+        await detail.getByRole('dialog').waitFor({ state: 'hidden' });
         await page.keyboard.press('Control+k');
         await page.getByRole('combobox', { name: '搜索内容' }).waitFor();
         await page.keyboard.press('Escape');
         await page.getByRole('dialog', { name: '功能搜索' }).waitFor({ state: 'hidden' });
         expect(page.url()).toContain('&app=bilibili');
+        await detail.getByRole('button', { name: '推荐给她' }).click();
+        await input.waitFor();
         expect(await input.inputValue()).toBe('BV1234567890');
         expect(calls).toEqual([]);
         await detail.getByLabel('本次禁选主题').fill('剧透');
@@ -462,6 +394,7 @@ for (const width of [1440, 390]) {
           videos: ['BV1234567890'], blocked_topics: ['剧透'], preview,
         })));
         await picture(page, `apps-feed-${width}-${theme}`);
+        await detail.getByRole('dialog').getByText('关闭', { exact: true }).click();
         await detail.getByText('返回应用').click();
         await page.waitForURL('**?view=apps');
         await drawer.getByText('哔哩哔哩').waitFor();
@@ -483,7 +416,7 @@ it('手机和电脑进入同一个视频工具，可依次返回设备和宿舍�
       await page.locator('.spot[data-to=' + device + ']').focus();
       await page.keyboard.press('Enter');
       await page.waitForURL('**?view=room&app=' + device);
-      expect(await detail.getByText('抖音').locator('..').isDisabled()).toBe(true);
+      expect(await detail.getByText('抖音').locator('..').isDisabled()).toBe(false);
       expect(await detail.getByText('QQ').isVisible()).toBe(true);
       expect(await detail.getByText('微信').isVisible()).toBe(true);
       if (device === 'phone') await detail.getByText('全部会话').waitFor();
@@ -493,7 +426,11 @@ it('手机和电脑进入同一个视频工具，可依次返回设备和宿舍�
       }
       await picture(page, 'device-' + device);
       await detail.getByText('哔哩哔哩').click();
-      await detail.getByText('按当前人设选视频').waitFor();
+      await detail.getByRole('button', { name: '推荐给她' }).waitFor();
+      await detail.getByText('返回' + title).click();
+      await page.waitForURL('**?view=room&app=' + device);
+      await detail.getByText('抖音').click();
+      await detail.getByRole('button', { name: '添加到片库' }).waitFor();
       await detail.getByText('返回' + title).click();
       await page.waitForURL('**?view=room&app=' + device);
       await page.goBack();
@@ -511,16 +448,16 @@ it('成员与管理员在应用、设备和深链均看不到所有者工作台�
       const errors = await fixture(page, role);
       const privateReads: string[] = [];
       page.on('request', req => {
-        if (/\/v1\/(desktop|live|media\/feed)/.test(req.url())) privateReads.push(req.url());
+        if (/\/v1\/(desktop|live|media\/(feed|videos))/.test(req.url())) privateReads.push(req.url());
       });
-      for (const key of ['live', 'desktop', 'bilibili']) {
+      for (const key of ['live', 'desktop', 'bilibili', 'douyin']) {
         await page.goto(origin + '/dashboard?view=apps&app=' + key);
         await page.locator('.dorm-detail').getByText('测试onebot').waitFor();
-        expect(await page.locator('.dorm').innerText()).not.toMatch(/直播|桌面|衣柜|哔哩哔哩|按当前人设选视频/);
+        expect(await page.locator('.dorm').innerText()).not.toMatch(/直播|桌面|衣柜|哔哩哔哩|抖音|按当前人设选视频/);
       }
       await page.goto(origin + '/dashboard?view=room&app=computer');
       await page.locator('.dorm-detail').getByText('浏览器').waitFor();
-      expect(await page.locator('.dorm-detail').innerText()).not.toMatch(/直播|桌面|哔哩哔哩/);
+      expect(await page.locator('.dorm-detail').innerText()).not.toMatch(/直播|桌面|哔哩哔哩|抖音/);
       expect(privateReads).toEqual([]);
       expect(errors).toEqual([]);
     } finally { await page.close(); }
