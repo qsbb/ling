@@ -269,6 +269,74 @@ async def test_hidden_copy_wins_over_a_permissive_export_and_earlier_record(logg
     assert "街景" not in listing.text and not listing.json()["total"]
 
 
+async def test_user_scoped_documents_use_their_original_key_and_only_proven_private_sessions(logged_in):
+    env = logged_in
+    await _bind(env)
+    scope = "livingmemory:user:aiocqhttp:" + OWNER_QQ
+    proof = [{"session_id": SESSION, "sender_id": OWNER_QQ, "platform": "aiocqhttp"}]
+    living = _lm(_lm_row(session_id=scope, source_messages=proof))
+    migrated = _native_archive(_copy(livingmemory_original_session_id=scope))
+    for bundle in (_bundle(migrated, living), _bundle(living, migrated)):
+        p = await _preview(env, bundle)
+        assert (p["accepted"], p["duplicates"]) == (1, 1), p
+    hidden = _lm(_lm_row(session_id=scope, source_messages=proof,
+                         metadata={"visibility": "private", "disclosed": False}))
+    p = await _preview(env, _bundle(migrated, hidden))
+    assert p["accepted"] == 0 and p["skip_reasons"] == {"restricted": 2}, p
+    data = _lm(
+        _lm_row(session_id=scope, source_messages=proof),
+        _lm_row(18, "缺少实际会话", session_id=scope),
+        _lm_row(19, "来源平台不一致", session_id=scope.replace("aiocqhttp", "discord"), source_messages=proof),
+        _lm_row(20, "来源账号不一致", session_id=scope.replace(OWNER_QQ, OTHER), source_messages=proof),
+        _lm_row(21, "聚合过群聊", session_id=scope, source_messages=proof,
+                metadata={"source_windows": [{"session_id": "default:GroupMessage:100200400"}]}),
+    )
+    p = await _preview(env, data)
+    assert p["accepted"] == 1 and p["skip_reasons"] == {"outside_private_pair": 4}, p
+    await _commit(env, data, p)
+    assert (await _preview(env, migrated))["duplicates"] == 1
+    async with session_scope() as db:
+        saved = (await db.scalars(select(MemoryRow))).one()
+        assert saved.import_source["session_id"] == SESSION
+        assert saved.import_source["original_session"] == scope
+
+
+async def test_large_csv_source_and_invalid_control_character_are_handled_per_record(logged_in):
+    env = logged_in
+    await _bind(env)
+    # A large thread in one CSV field must not reject an otherwise tiny summary.
+    csv_data = _csv(_lm_row(source_messages=[{
+        "id": 123, "session_id": SESSION, "sender_id": OWNER_QQ, "content": "x" * 160_000,
+    }]))
+    bad = _lm(_lm_row(18, "不应导入损坏的消息编号", source_messages=[{"id": "bad\x00id"}]))
+    data = _bundle(csv_data, bad)
+    p = await _preview(env, data)
+    assert p["accepted"] == 1 and p["skip_reasons"] == {"invalid_record": 1}, p
+    assert (await _commit(env, data, p))["imported"] == 1
+
+
+async def test_livingmemory_lifetime_survives_a_companion_copy_and_missing_portable_dates(logged_in):
+    env = logged_in
+    await _bind(env)
+    expired = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    p = await _preview(env, _native_archive(_copy(livingmemory_metadata={"expires_at": expired})))
+    assert p["skip_reasons"] == {"expired": 1}
+    later = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    copy = _native_archive(_copy())
+    dated = _lm(_lm_row(metadata={"valid_from": later}))
+    end = _lm(_lm_row(metadata={"expires_at": later}))
+    for files in ((copy, dated), (dated, copy)):
+        p = await _preview(env, _bundle(*files))
+        assert p["accepted"] == 0 and p["skip_reasons"] == {"not_yet_valid": 2}, p
+    for files in ((copy, end), (end, copy)):
+        p = await _preview(env, _bundle(*files))
+        assert p["accepted"] == 1 and p["sample"][0]["valid_until"] is not None, p
+    data = _bundle(copy, end)
+    await _commit(env, data, await _preview(env, data))
+    async with session_scope() as db:
+        assert (await db.scalars(select(MemoryRow))).one().valid_until == datetime.fromisoformat(later)
+
+
 async def test_explicit_persona_selection_and_no_direct_links_between_distinct_libraries(logged_in, monkeypatch):
     env = logged_in
     await _bind(env)

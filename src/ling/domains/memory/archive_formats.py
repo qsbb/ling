@@ -44,6 +44,7 @@ _PRIVATE = {"friendmessage", "privatemessage", "private", "friend"}
 _GROUP = {"groupmessage", "group", "groupchat"}
 _QQ = re.compile(r"[1-9][0-9]{4,19}")
 _PLATFORMS = {"aiocqhttp", "onebot", "qq"}
+_OTHER_PLATFORMS = {"discord", "telegram", "wechat", "weixin", "slack", "matrix", "kook"}
 _DISABLED = {"false", "0", "off", "no"}
 
 
@@ -95,7 +96,7 @@ def _platform(session: str, hints: list[str]) -> str:
     # A platform instance is configurable. A positive contrary platform
     # declaration takes precedence over a QQ-shaped number.
     adapter = session.partition(":")[0].lower()
-    if adapter in {"discord", "telegram", "wechat", "weixin", "slack", "matrix", "kook"}:
+    if adapter in _OTHER_PLATFORMS:
         return "unknown"
     values = {s.lower() for s in hints if s and s.lower() != "default"}
     if values and values <= _PLATFORMS:
@@ -103,6 +104,13 @@ def _platform(session: str, hints: list[str]) -> str:
     if not values and adapter in _PLATFORMS | {"default"}:
         return adapter if adapter in _PLATFORMS else "qq"
     return "unknown"
+
+
+def _limits(start: datetime | None, end: datetime | None, other_start: datetime | None, other_end: datetime | None):
+    return (
+        max((v for v in (start, other_start) if v), default=None),
+        min((v for v in (end, other_end) if v), default=None),
+    )
 
 
 def _lm(row: dict, *, csv_file: bool = False) -> ArchiveRecord:
@@ -119,6 +127,9 @@ def _lm(row: dict, *, csv_file: bool = False) -> ArchiveRecord:
         window = {}
     sessions = {_sid(m.get("session_id")) for m in messages if m.get("session_id")}
     sessions.update(_ids([meta.get("source_session_id"), window.get("session_id")]))
+    for previous_window in meta.get("source_windows") or ():
+        if isinstance(previous_window, dict) and previous_window.get("session_id"):
+            sessions.add(_sid(previous_window["session_id"]))
     if original and not original.startswith("livingmemory:"):
         sessions.add(original)
     session = next(iter(sessions)) if len(sessions) == 1 else ""
@@ -135,10 +146,11 @@ def _lm(row: dict, *, csv_file: bool = False) -> ArchiveRecord:
         trusted = False
     if meta.get("session_id") and _sid(meta["session_id"]) != original:
         trusted = False
-    if original.startswith(("livingmemory:user:", "livingmemory:channel:")) and (
-        original.rpartition(":")[2] != peer or group != original.startswith("livingmemory:channel:")
-    ):
-        trusted = False
+    if original.startswith(("livingmemory:user:", "livingmemory:channel:")):
+        role, _, scoped_peer = original.rpartition(":")
+        if (scoped_peer != peer or group != original.startswith("livingmemory:channel:")
+                or role.rsplit(":", 1)[-1].lower() in _OTHER_PLATFORMS):
+            trusted = False
     if meta.get("group_id") and (not group or _sid(meta["group_id"]) != peer):
         trusted = False
     times: list[datetime] = []
@@ -168,7 +180,9 @@ def _lm(row: dict, *, csv_file: bool = False) -> ArchiveRecord:
     replacements = _ids(meta.get("superseded_memory_ids")) + _ids(meta.get("consolidated_from"))
     return ArchiveRecord(
         id=ident, source_plugin="livingmemory", document_id=ident, persona_id=persona,
-        export_format="csv" if csv_file else "livingmemory", original_session=session,
+        # A migrated Companion document retains the original user/channel
+        # scope. Only the concrete UMO below establishes its audience.
+        export_format="csv" if csv_file else "livingmemory", original_session=original or session,
         memory_type="conversation_summary", subject_kind="bot" if group else "user",
         subject_id=bot if group else peer, object_kind="group" if group else "user", object_id=peer,
         scope="group" if group else "private", group_id=peer if group else "",
@@ -221,6 +235,11 @@ def _companion(row: dict, *, panel: bool = False) -> ArchiveRecord:
             data["document_id"] = _sid(meta.get("source_row_id"))
         if _inactive(lm):
             data["validity_status"] = "inactive"
+        start, end = _limits(
+            record.valid_from, record.valid_to, _timestamp(lm.get("valid_from")),
+            _timestamp(lm.get("valid_to") or lm.get("expires_at")),
+        )
+        data.update(valid_from=start, valid_to=end)
         if _restricted(lm) or meta.get("livingmemory_original_visibility") == "internal":
             data["sayability"] = "never"
     if meta.get("superseded_by") or row.get("superseded_by"):
@@ -231,6 +250,10 @@ def _companion(row: dict, *, panel: bool = False) -> ArchiveRecord:
 
 
 def _csv_rows(file: BinaryIO) -> Iterator[dict]:
+    # The standard reader defaults to 128 KiB even for a quoted conversation.
+    # It exposes a process-wide limit, so only raise it to the importer ceiling.
+    if csv.field_size_limit() < MAX_RECORD_BYTES:
+        csv.field_size_limit(MAX_RECORD_BYTES)
     reader = io.TextIOWrapper(file, encoding="utf-8-sig", newline="")
     try:
         rows = csv.DictReader(reader, strict=True)
@@ -290,6 +313,7 @@ class Inventory:
     holds: dict[tuple[str, ...], SkipReason] = field(default_factory=dict)
     withdrawn: list[ArchiveRecord] = field(default_factory=list)
     incomplete: set[str] = field(default_factory=set)
+    limits: dict[tuple[str, ...], tuple[datetime | None, datetime | None]] = field(default_factory=dict)
 
     @staticmethod
     def _addresses(record: ArchiveRecord) -> Iterator[tuple[str, ...]]:
@@ -308,6 +332,9 @@ class Inventory:
                 "content": "", "source_event_ids": [], "source_message_ids": [], "replaces": [],
             }))
 
+        if record.valid_from or record.valid_to:
+            for key in self._addresses(record):
+                self.limits[key] = _limits(*self.limits.get(key, (None, None)), record.valid_from, record.valid_to)
         if record.sayability not in {"direct", "indirect"} or record.sensitivity not in {"internal", "private", "public"}:
             hold(record, "restricted")
         elif record.review_status not in {"auto", "approved"}:
@@ -318,6 +345,18 @@ class Inventory:
             hold(record, "expired")
         for old in previous(record):
             hold(old, "inactive")
+
+    def dated(self, record: ArchiveRecord) -> ArchiveRecord:
+        """An undated copy cannot extend an explicit validity period."""
+        if not self.limits:
+            return record
+        start, end = record.valid_from, record.valid_to
+        for key in self._addresses(record):
+            if key in self.limits:
+                start, end = _limits(start, end, *self.limits[key])
+        if (start, end) == (record.valid_from, record.valid_to):
+            return record
+        return record.model_copy(update={"valid_from": start, "valid_to": end})
 
     def inspect(self, kind: str, row: dict) -> None:
         if kind == "acl_policy" and _off(row.get("recall_enabled")):

@@ -15,7 +15,15 @@ from itertools import islice
 from time import perf_counter
 from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import Column, MetaData, Row, String, Table, any_, bindparam, func, select
 from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -137,9 +145,18 @@ class ArchiveRecord(BaseModel):
     @field_validator("content")
     @classmethod
     def _valid_content(cls, value: str) -> str:
-        if not value.strip() or "\x00" in value:
-            raise ValueError("empty content or NUL")
+        if not value.strip():
+            raise ValueError("empty content")
         return value
+
+    @model_validator(mode="after")
+    def _storable(self) -> ArchiveRecord:
+        # PostgreSQL text, including array items and JSONB, cannot store NUL.
+        if any("\0" in v for v in vars(self).values() if isinstance(v, str)) or any(
+            "\0" in ref for refs in (self.source_event_ids, self.source_message_ids, self.replaces) for ref in refs
+        ):
+            raise ValueError("NUL in archive field")
+        return self
 
     @property
     def is_summary(self) -> bool:
@@ -608,6 +625,8 @@ async def process_archive(
             accepted_rows: list[tuple[ArchiveRecord, tuple[str, ...]]] = []
             lookup: set[str] = set()
             for record in batch:
+                if record is not None and archive.inventory:
+                    record = archive.inventory.dated(record)
                 reason = "invalid_record" if record is None else record.skip_reason(
                     archive.source, now=now, reviewed_at=review_time, retention_cutoff=cutoff,
                 )
