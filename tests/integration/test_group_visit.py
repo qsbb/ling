@@ -1,0 +1,364 @@
+"""A free slot can lead to a scoped group visit, without a fabricated inbound message."""
+
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import select
+
+from ling.domains.activity.service import schedule_choice
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow, IntentRow, Operation, OutboxEvent, utcnow
+from ling.kernel import channel_actions, independent_activity
+from ling.models.router import StreamOutcome
+from ling.ports.model import ModelChunk
+from tests.integration.test_activity_tool_discovery import (
+    ACCOUNT,
+    ALBUMS,
+    GROUP,
+    PHOTOS,
+    SECRET,
+    decide,
+    dispatch,
+    group_window,
+)
+from tests.integration.test_solitude import _start
+
+URL = "/v1/settings/qq-capabilities/windows/gallery"
+ALIAS = "纸艺小组"
+TOOLS = [ALBUMS, PHOTOS, "qq_set_group_name", "qq_set_group_remark", "qq_get_group_file_url"]
+BROWSE = {"action": "browse_groups"}
+ENTER = {"action": "visit", "target": "g1"}
+
+
+async def save(env, *, label=ALIAS, tools=None, revision=1, status=200):
+    data = {"revision": revision, "tools": TOOLS if tools is None else tools}
+    if label is not None:
+        data["independent_browse_label"] = label
+    r = await env.client.put(
+        URL, json=data, headers={"Origin": str(env.client.base_url).rstrip("/")}
+    )
+    assert r.status_code == status, r.text
+    if status == 200:
+        assert r.json().get("independent_browse_label") == label
+        return r.json()
+
+
+@pytest.fixture
+async def free_slot(logged_in):
+    async with group_window(logged_in) as f:
+        f.settings = replace(f.settings, autonomous_life_enabled=True)
+        f.now = utcnow()
+        f.slot = await _start(logged_in, f.now, title="私人的傍晚练习")
+        f.env = logged_in
+        yield f
+
+
+async def choose(f, *answers, during=None):
+    menus = []
+
+    async def stream(*_, **kw):
+        m = json.loads(kw["messages"][-1].content)
+        menus.append(m)
+        if during:
+            await during(len(menus))
+        yield (
+            ModelChunk(delta=json.dumps(answers[len(menus) - 1]), done=True, finish_reason="stop"),
+            StreamOutcome(),
+        )
+
+    await independent_activity.consider(
+        f.settings, SimpleNamespace(stream=stream), now=f.now, **f.slot
+    )
+    return menus
+
+
+async def accepted():
+    async with session_scope() as db:
+        return (await db.scalars(select(IntentRow).where(IntentRow.kind == "act"))).one_or_none()
+
+
+async def begin(f):
+    await save(f.env)
+    menus = await choose(f, BROWSE, ENTER)
+    assert len(menus) == 2 and "相册" in str(menus[0]["可用能力"])
+    assert ALIAS not in str(menus[0]) and ALIAS in str(menus[1])
+    assert "私人的傍晚练习" not in str(menus[1])
+    assert all(
+        k not in str(menus)
+        for k in ("合成影社", "gallery", ACCOUNT, GROUP, "群文件", "qq_set_group_name")
+    )
+    assert not f.calls
+    item = await accepted()
+    assert (
+        item
+        and item.source_kind == "self"
+        and item.window_id == "gallery"
+        and item.visibility == "actor_private"
+    )
+    assert item.state == "handed_off" and item.explicit_deadline
+    aid = item.handoff_ref.removeprefix("activity:")
+    async with session_scope() as db:
+        assert schedule_choice(await db.get_one(ActivityRow, f.slot["source_activity_id"])) == "act"
+        event = await db.get_one(OutboxEvent, f"step_{aid}_0")
+        assert event.payload == {"activity_id": aid, "step": 0}
+    return aid
+
+
+async def test_free_slot_can_reach_an_album_then_finish_without_sending(free_slot):
+    f = free_slot
+    aid = await begin(f)
+    assert await choose(f, BROWSE, ENTER) == []
+    [(m, shown)] = await decide(f, 0, ALBUMS, activity_id=aid)
+    assert shown == {ALBUMS, PHOTOS, "activity_stop"}
+    assert "私人的傍晚练习" not in str(m)
+    await dispatch(f, activity_id=aid)
+    [(m, shown)] = await decide(f, 1, PHOTOS, {"album_ref": "album_2"}, activity_id=aid)
+    assert "纸船" in str(m) and SECRET not in str(m)
+    await dispatch(f, activity_id=aid)
+    [(m, shown)] = await decide(f, 2, "activity_finish", activity_id=aid)
+    assert "雨后" in str(m) and "activity_finish" in shown
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        assert row.state == "completed"
+        assert not await db.scalar(select(IntentRow.id).where(IntentRow.kind != "act"))
+    assert [
+        name
+        for name, _ in f.calls
+        if name not in {"get_login_info", "get_version_info", "get_group_member_info"}
+    ] == ["get_qun_album_list", "get_group_album_media_list"]
+
+
+@pytest.mark.parametrize(
+    "state", ["existing", "disabled", "rest", "unknown", "with_text", "changed", "decline"]
+)
+async def test_visit_cannot_be_inferred_from_window_grants_or_free_text(free_slot, state):
+    f = free_slot
+    if state != "existing":
+        await save(f.env)
+    if state == "disabled":
+        f.settings = replace(f.settings, autonomous_life_enabled=False)
+
+    async def change(i):
+        if state == "changed" and i == 2:
+            await save(f.env, label=None, revision=2)
+
+    first = {"action": "rest"} if state == "rest" else BROWSE
+    second = {
+        "unknown": dict(ENTER, target="g2"),
+        "with_text": dict(ENTER, goal="用私稿改群名"),
+        "decline": {"action": "stop"},
+    }.get(state, ENTER)
+    menus = await choose(f, first, second, during=change)
+    assert ("相册" in str(menus[0])) == (state not in ("existing", "disabled"))
+    assert len(menus) == (1 if state in ("existing", "disabled", "rest") else 2)
+    assert not f.calls and await accepted() is None
+
+
+@pytest.mark.parametrize("tools", [[], [PHOTOS], ["qq_set_group_name"], ["qq_get_group_file_url"]])
+async def test_grant_requires_at_least_one_listing_root(free_slot, tools):
+    await save(free_slot.env, tools=tools, status=422)
+    assert (await free_slot.env.client.get(URL)).json()["revision"] == 1
+
+
+@pytest.mark.parametrize("when", ["before", "pending", "after", "write"])
+async def test_visit_cannot_outlive_a_grant_or_pick_up_chat_writes(free_slot, when):
+    f = free_slot
+    aid = await begin(f)
+    if when == "write":
+        await decide(f, 0, "qq_set_group_remark", {"remark": "周末"}, activity_id=aid)
+        async with session_scope() as db:
+            assert not await db.scalar(
+                select(Operation.id).where(Operation.kind == channel_actions.KIND)
+            )
+        assert not [n for n, _ in f.calls if n.startswith("set_")]
+        return
+    if when != "before":
+        await decide(f, 0, ALBUMS, activity_id=aid)
+        if when == "after":
+            await dispatch(f, activity_id=aid)
+    await save(f.env, label=None, revision=2)
+    await save(f.env, revision=3)
+    f.calls.clear()
+    if when == "pending":
+        async with session_scope() as db:
+            oid = (await db.get_one(ActivityRow, aid)).checkpoint["observation"]["operation_id"]
+        await channel_actions.dispatch(f.settings, oid, f.resolve, decision="execute")
+        async with session_scope() as db:
+            assert (await db.get_one(Operation, oid)).state in {"denied", "cancelled"}
+    else:
+        assert await decide(f, int(when == "after"), ALBUMS, activity_id=aid) == []
+        async with session_scope() as db:
+            assert (await db.get_one(ActivityRow, aid)).state == "cancelled"
+    assert not f.calls
+
+
+@pytest.mark.parametrize(
+    "change", ["paused", "reset_stop", "deadline", "account", "off", "lost_permit"]
+)
+async def test_selection_stays_bound_to_this_slot_and_account(free_slot, change):
+    from datetime import timedelta
+
+    from ling.infra.models import Window
+    from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+
+    f = free_slot
+    aid = await begin(f)
+    if change == "paused":
+        for i, paused in enumerate([True, False]):
+            result = await f.env.client.put(
+                "/v1/life/observations/autonomous-pause",
+                json={"paused": paused, "expected_revision": i},
+            )
+            assert result.status_code == 200
+    elif change == "reset_stop":
+        stop = EmergencyStopRegistry(f.settings.data_dir / EMERGENCY_STOP_FILENAME)
+        stop.activate("gallery")
+        stop.clear("gallery")
+    elif change == "off":
+        f.settings = replace(f.settings, autonomous_life_enabled=False)
+    else:
+        async with session_scope() as db:
+            row = await db.get_one(ActivityRow, aid)
+            if change == "deadline":
+                intent = await db.get_one(IntentRow, row.intent_id)
+                intent.expires_at = utcnow() - timedelta(seconds=1)
+            elif change == "account":
+                window = await db.get_one(Window, "gallery")
+                window.platform_account_ref = "888999"
+            else:
+                row.checkpoint = {k: v for k, v in row.checkpoint.items() if k != "visit_permit"}
+    assert not await decide(f, 0, ALBUMS, activity_id=aid)
+    assert not f.calls
+    async with session_scope() as db:
+        assert (await db.get_one(ActivityRow, aid)).state in {"cancelled", "paused"}
+
+
+async def test_worker_routes_only_the_group_chosen_from_the_list(free_slot, monkeypatch):
+    from ling import worker
+    from ling.infra.models import Window
+    from ling.ports.model import ToolCall
+    from tests.integration.test_activity_tool_discovery import FILES_ROOT
+
+    f = free_slot
+    await save(f.env)
+    other_group = "700088"
+    f.data["get_group_member_info"]["group_id"] = other_group
+    async with session_scope() as db:
+        db.add(
+            Window(
+                id="gallery-b",
+                actor_id=f.settings.actor_id,
+                persona_id=f.settings.persona_id,
+                subject_id="s",
+                title="不会给模型的标题",
+                channel="onebot",
+                visibility="group_scope",
+                origin_status="known",
+                origin_scope="onebot",
+                origin_instance_id="fixture_gallery",
+                platform_account_ref=ACCOUNT,
+                connector_window_ref="qa:group:" + other_group,
+            )
+        )
+        await db.flush()
+        await channel_actions.set_grants(
+            db,
+            actor=f.settings.actor_id,
+            window_id="gallery-b",
+            target_window_id=None,
+            revision=0,
+            tools=[FILES_ROOT, PHOTOS, "qq_get_group_file_url", "qq_set_group_remark"],
+            independent_browse_label="观星社",
+        )
+    prompts = []
+
+    async def stream(*_, **kw):
+        data = json.loads(kw["messages"][-1].content)
+        tools = {t.name for t in kw.get("tools", ())}
+        prompts.append((data, tools))
+        i = len(prompts)
+        if i <= 2:
+            reply = BROWSE if i == 1 else dict(ENTER, target="g2")
+            yield (
+                ModelChunk(delta=json.dumps(reply), done=True, finish_reason="stop"),
+                StreamOutcome(),
+            )
+        else:
+            name = FILES_ROOT if i == 3 else "activity_finish"
+            arguments = {"file_count": 10} if i == 3 else {}
+            yield (
+                ModelChunk(
+                    tool_call=ToolCall(f"c{i}", name, json.dumps(arguments)),
+                    tool_call_complete=True,
+                ),
+                StreamOutcome(),
+            )
+            yield ModelChunk(done=True, finish_reason="tool_calls"), StreamOutcome()
+
+    async def connector(window):
+        assert window.id == "gallery-b"
+        return f.resolve(window)
+
+    monkeypatch.setattr(worker, "get_settings", lambda: f.settings)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=stream))
+    monkeypatch.setattr(worker, "_connector_for_window", connector)
+    await worker.handle_activity_intent_consider(f.slot)
+    item = await accepted()
+    assert item and item.window_id == "gallery-b"
+    assert "纸艺小组" not in str(prompts[0]) and "观星社" not in str(prompts[0])
+    assert prompts[1][0]["可选群"] == {"g1": ["纸艺小组", "相册"], "g2": ["观星社", "群文件"]}
+    assert "不会给模型的标题" not in str(prompts)
+    aid = item.handoff_ref.removeprefix("activity:")
+    async with session_scope() as db:
+        first = (await db.get_one(OutboxEvent, f"step_{aid}_0")).payload
+    await worker.handle_activity_intent_step(first)
+    assert prompts[2][1] == {FILES_ROOT, "activity_stop"}
+    assert "纸艺小组" not in str(prompts[2]) and "观星社" in str(prompts[2])
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        oid = row.checkpoint["observation"]["operation_id"]
+    receipt = {"contract": 1, "operation_id": oid}
+    await worker.handle_reserved_qq_action(receipt)
+    await worker.handle_qq_action_observed(receipt)
+    await worker.handle_activity_intent_step({"activity_id": aid, "step": 1})
+    assert len(prompts) == 4 and "船.txt" in str(prompts[3])
+    assert all(
+        n not in (PHOTOS, "qq_get_group_file_url", "qq_set_group_remark")
+        for _, names in prompts
+        for n in names
+    )
+    assert [(n, str(p["group_id"])) for n, p in f.calls if n == "get_group_root_files"] == [
+        ("get_group_root_files", other_group)
+    ]
+    async with session_scope() as db:
+        assert (await db.get_one(ActivityRow, aid)).state == "completed"
+
+
+async def test_change_while_considering_a_listing_cannot_dispatch_it(free_slot):
+    f = free_slot
+    aid = await begin(f)
+
+    async def revoke(*_):
+        await save(f.env, label=None, revision=2)
+
+    assert await decide(f, 0, ALBUMS, inspect=revoke, activity_id=aid)
+    assert not [n for n, _ in f.calls if n == "get_qun_album_list"]
+    async with session_scope() as db:
+        assert not await db.scalar(
+            select(Operation.id).where(Operation.kind == channel_actions.KIND)
+        )
+
+
+async def test_explicit_browse_label_is_not_a_private_window_grant(free_slot):
+    from ling.infra.models import Window
+
+    f = free_slot
+    for label in ("   ", "a\nb", "x" * 61):
+        await save(f.env, label=label, status=422)
+    async with session_scope() as db:
+        window = await db.get_one(Window, "gallery")
+        window.visibility = "subject_private"
+        window.connector_window_ref = "qa:private:911"
+    await save(f.env, status=422)

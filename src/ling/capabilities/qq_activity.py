@@ -80,6 +80,24 @@ _LISTS = (
 )
 _KIND = "activity_listing"
 
+# A visit started outside a conversation is limited to these native lists.
+# In particular, asking for a download URL is a separate platform action.
+VISIT_ROOTS = {
+    "qq_get_qun_album_list": "相册",
+    "qq_get_group_root_files": "群文件",
+}
+_CHILDREN = {
+    "qq_get_qun_album_list": "qq_get_group_album_media_list",
+    "qq_get_group_root_files": "qq_get_group_files_by_folder",
+}
+
+
+def visit_readers(grants: list[str]) -> frozenset[str]:
+    return frozenset(
+        name for root, child in _CHILDREN.items() if root in grants
+        for name in (root, child) if name in grants
+    )
+
 
 def model_spec(spec: ToolSpec, *, in_group: bool, activity: bool) -> ToolSpec:
     """Expose only choices that the current OneBot destination actually permits."""

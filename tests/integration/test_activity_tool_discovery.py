@@ -1,6 +1,7 @@
 """Native activity choice → durable operation → OneBot HTTP → same-scope observation."""
 
 import json
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -42,6 +43,38 @@ SECRET = "native-locator-should-remain-at-the-connector"
 
 @pytest.fixture
 async def gallery(logged_in):
+    async with group_window(logged_in) as f:
+        actor = f.settings.actor_id
+        async with session_scope() as db:
+            db.add(
+                IntentRow(
+                    id="i",
+                    actor_id=actor,
+                    window_id="gallery",
+                    subject_id="s",
+                    kind="act",
+                    source_kind="event",
+                    goal="闲逛",
+                    dedupe_key="i",
+                    state="handed_off",
+                )
+            )
+            db.add(
+                ActivityRow(
+                    id="a",
+                    actor_id=actor,
+                    intent_id="i",
+                    kind="act",
+                    state="running",
+                    origin="tool_receipt",
+                    checkpoint={"step": 0, "goal": "闲逛"},
+                )
+            )
+        yield f
+
+
+@asynccontextmanager
+async def group_window(logged_in):
     await _bind_model(logged_in, enabled=True)
     settings = logged_in.app.state.settings
     actor = settings.actor_id
@@ -69,30 +102,6 @@ async def gallery(logged_in):
                 origin_instance_id="fixture_gallery",
                 platform_account_ref=ACCOUNT,
                 connector_window_ref="qa:group:" + GROUP,
-            )
-        )
-        db.add(
-            IntentRow(
-                id="i",
-                actor_id=actor,
-                window_id="gallery",
-                subject_id="s",
-                kind="act",
-                source_kind="event",
-                goal="闲逛",
-                dedupe_key="i",
-                state="handed_off",
-            )
-        )
-        db.add(
-            ActivityRow(
-                id="a",
-                actor_id=actor,
-                intent_id="i",
-                kind="act",
-                state="running",
-                origin="tool_receipt",
-                checkpoint={"step": 0, "goal": "闲逛"},
             )
         )
         await db.flush()
@@ -146,7 +155,9 @@ async def gallery(logged_in):
         )
 
 
-async def decide(f, rev, name=None, args=None, *, inspect=None, text_action="stop"):
+async def decide(
+    f, rev, name=None, args=None, *, inspect=None, text_action="stop", activity_id="a"
+):
     views = []
 
     async def stream(*_, **kwargs):
@@ -171,7 +182,7 @@ async def decide(f, rev, name=None, args=None, *, inspect=None, text_action="sto
     await step(
         f.settings,
         SimpleNamespace(stream=stream),
-        activity_id="a",
+        activity_id=activity_id,
         revision=rev,
         clock=utcnow,
         capability_resolver=f.resolve,
@@ -179,9 +190,9 @@ async def decide(f, rev, name=None, args=None, *, inspect=None, text_action="sto
     return views
 
 
-async def dispatch(f):
+async def dispatch(f, *, activity_id="a"):
     async with session_scope() as db:
-        row = await db.get(ActivityRow, "a")
+        row = await db.get(ActivityRow, activity_id)
         assert row.state == "paused" and row.checkpoint["observation"]["status"] == "reserved", (
             row.checkpoint
         )
@@ -190,7 +201,7 @@ async def dispatch(f):
         await actions.dispatch(f.settings, oid, f.resolve, decision="execute")
         await actions.resume_observed_activity(f.settings, oid)
     async with session_scope() as db:
-        row = await db.get(ActivityRow, "a")
+        row = await db.get(ActivityRow, activity_id)
         op = await db.get(Operation, oid)
         receipts = (
             await db.scalars(

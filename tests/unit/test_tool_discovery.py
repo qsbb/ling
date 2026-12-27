@@ -587,3 +587,37 @@ def test_unfiltered_browsing_reaches_a_distinct_use_before_numbered_duplicates_f
     assert "营业" not in d.lookup.description and "外部文字" not in d.lookup.description
     assert d.search().matches == Directory([rare, *reversed(many)], scope="first").search().matches
     assert d.search("气压值").matches[0] == many[0].name
+
+
+async def test_visits_offer_each_opted_in_group_once_and_cannot_select_another_page():
+    from ling.kernel import group_visit
+
+    groups = tuple(
+        group_visit.Destination(
+            f"window{i}", "owner", f"社团{i}", 1, "permit", frozenset({"qq_get_qun_album_list"})
+        )
+        for i in range(500)
+    )
+    visited = []
+
+    async def walk(prompt, data, choices):
+        visible = data["可选群"]
+        assert all(
+            label == [item.label, "相册"]
+            for item, label in zip(choices, visible.values(), strict=True)
+        )
+        assert not any(raw in str(data) for raw in ["window", "owner", "permit", "qq_"])
+        visited.extend(visible)
+        if "下一页" in prompt:
+            return {"action": "next"}
+        return {"action": "visit", "target": next(reversed(visible))}
+
+    assert await group_visit.choose(groups, walk) == groups[-1]
+    assert visited == [f"g{i + 1}" for i in range(len(groups))]
+
+    async def stale(prompt, data, choices):
+        if "g1" in data["可选群"]:
+            return {"action": "next"}
+        return {"action": "visit", "target": "g1"}
+
+    assert await group_visit.choose(groups, stale) is None

@@ -85,6 +85,7 @@ class QQGrantRequest(BaseModel):
     revision: int = Field(ge=0)
     tools: list[str] = Field(max_length=512)
     automatic: list[str] = Field(default_factory=list, max_length=2)
+    independent_browse_label: str | None = Field(default=None, min_length=1, max_length=60)
     target_window_id: str | None = Field(default=None, max_length=64)
 
 
@@ -113,7 +114,8 @@ async def qq_capabilities(auth: OwnerAuth, settings: SettingsDep, session: DbSes
         Window.channel.in_(("onebot","qqbot","web"))).order_by(Window.id))).all()
     operations = (await session.scalars(select(Operation).where(Operation.actor_id == settings.actor_id, Operation.kind == qa.KIND)
             .order_by(Operation.created_at.desc()).limit(100))).all()
-    return {"catalog": qa.catalog(), "windows": [{"id":w.id, "title":w.display_name_override or w.title, "channel":w.channel,
+    return {"catalog": qa.catalog(), "autonomous_life_enabled": settings.autonomous_life_enabled,
+            "windows": [{"id":w.id, "title":w.display_name_override or w.title, "channel":w.channel,
             "subject_id":w.subject_id, "visibility":w.visibility, "instance_id":w.origin_instance_id, "receiver":w.platform_account_ref, "bound":qa.origin_allowed(w,w),
             "grant_revision":qa.grant_data(w)["revision"]} for w in windows], "operations":[qa.public_operation(o) for o in operations]}
 

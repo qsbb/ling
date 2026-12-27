@@ -55,6 +55,7 @@ from ling.kernel import (
     activity_reading,
     activity_search,
     computer_readings,
+    group_visit,
     life_association,
     life_creation,
     life_motives,
@@ -557,6 +558,12 @@ async def consider(
             clues["可用能力"].append("保存画作或模拟拍照的私人草稿")
         cfg = await solitude.config(session, settings)
         clues["可用能力"].extend(await activity_search.motive_hints(session, settings, segment, cfg))
+        visits: tuple[group_visit.Destination, ...] = ()
+        if autonomous and not fixed and action_choice.use_native(router, cfg, "life.action", external=True):
+            visits = await group_visit.options(session, settings)
+            if visits:
+                kinds = "、".join(dict.fromkeys(k for visit in visits for k in visit.kinds()))
+                clues["可用能力"].append(f"可选择已开放的 QQ 群浏览{kinds}清单，进入时核对平台")
         desk = local_workshop.inspect_desk(settings.data_dir, settings.actor_id)
         if not desk.read_error:
             if desk.files:
@@ -622,6 +629,8 @@ async def consider(
     if can_reread:
         motive += '仅当想重新考虑与他人的相处时用 {"action":"reread"}，不会主动联系。'
     actions = "act、rest、body、simulate" + ("、reflect" if can_read else "") + ("、reread" if can_reread else "")
+    if visits and not creative_options:
+        actions += "、browse_groups"
     if enabled and context is not None:
         actions += "，也可选 work 或 direction"
     motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
@@ -669,6 +678,8 @@ async def consider(
         motive += '选择原安排时只返回 {"action":"simulate"}，略过时只返回 {"action":"rest"}。这两种选择都只写 action。'
         if not creative_options:
             decision_input["本次选择"] = _SLOT_MODE
+    if visits:
+        motive += group_visit.INVITATION
     checks: _StreamChecks = {"recheck_authorization": recheck}
     choice = await _decision(
         settings, router, motive, decision_input,
@@ -681,7 +692,30 @@ async def consider(
         if not await still_open(session):
             return
     inspiration = None
-    if creative_options and choice == {"action": "independent"}:
+    visit = None
+    if visits and choice == group_visit.BROWSE:
+        async def ask_group(prompt, data, page):
+            async def check_page():
+                await recheck()
+                async with session_scope() as db:
+                    for item in page:
+                        if not await group_visit.current(db, settings, item):
+                            raise life_association.Withdrawn
+
+            return await _decision(
+                settings, router, prompt, data, profile="life.action", audience_bound=True,
+                recheck_authorization=check_page,
+            )
+
+        destination = await group_visit.choose(visits, ask_group)
+        if destination is None:
+            return
+        if destination == "stop":
+            choice = {"action": "rest"}
+        else:
+            visit = destination
+            choice = {"action": "act", "goal": "想看看选中的群里有哪些可浏览的清单"}
+    elif creative_options and choice == {"action": "independent"}:
         # A separate, stateless request. Do not copy the mixed packet, its
         # reflection menu, titles, notes or any words returned by that decision.
         clean = {**slot, "可用能力": clues["可用能力"], "自己的模拟身体": baseline}
@@ -847,22 +881,30 @@ async def consider(
             return
         if inspiration and not local_workshop.writable(settings.data_dir, settings.actor_id):
             return
+        if visit and not await group_visit.current(session, settings, visit, lock=True):
+            return
         if not await offered.resolve(session, settings.actor_id, source_activity_id, "act", moment()):
             return
         intents = IntentService(session, actor_id=settings.actor_id)
         intent = await intents.propose(
             source_kind="self",
-            source_ref=ref,
+            source_ref=f"group_visit:{epoch}:{visit.revision}:{segment.id}" if visit else ref,
+            window_id=visit.window if visit else None,
+            subject_id=visit.subject if visit else None,
+            expires_at=segment_end if visit else None,
             goal=goal,
             visibility="actor_private",
             kind="act",
             dedupe_key=f"initiative:{source_activity_id}",
             not_before=now,
         )
-        if inspiration and intent:
+        if (inspiration or visit) and intent:
             # Bind the private activity and its first outbox step atomically.
             activity_service = ActivityService(session, actor_id=settings.actor_id)
             owner = await activity_service.accept_intent(intent, now=now, inspiration=inspiration)
+            if visit:
+                task = await session.get_one(ActivityRow, owner.removeprefix("activity:"))
+                task.checkpoint = {**task.checkpoint, "visit_permit": visit.permit}
             await intents.handed_off(intent.intent_id, owner)
     diag.record("activity", "activity_decision", "succeeded", stage="consider", owner_only=True)
 
@@ -1026,6 +1068,10 @@ async def step(
         from ling.domains.activity_sources import source_current
         if not await source_current(session, row):
             return "source_unavailable"
+        if group_visit.is_visit(intent):
+            source = await session.get(Window, intent.window_id)
+            if not source or not await group_visit.allowed(session, settings, row, intent, source):
+                return "source_unavailable"
         return None
 
     async with session_scope() as session:
@@ -1077,6 +1123,7 @@ async def step(
             )
             return
         window = await session.get(Window, intent.window_id) if intent.window_id else None
+        visiting = group_visit.is_visit(intent)
         can_speak = bool(
             window
             and not window.archived
@@ -1115,8 +1162,14 @@ async def step(
             + (["reach_out"] if can_speak else []),
             "上一步真实结果": _step_observation(row.checkpoint.get("observation")),
             **({"自己的作品": files} if desk else {}),
-            **await own_clues(session, settings.actor_id),
+            **({} if visiting else await own_clues(session, settings.actor_id)),
         }
+        if visiting:
+            # The previous slot and the other groups are not part of this audience.
+            if not window or not window.tool_grants:
+                return
+            context["工具"] = []
+            context["所选群的称呼"] = window.tool_grants["independent_browse_label"]
         slot = await activity_creative.source_slot(session, row, intent)
         if slot and slot.segment.start_at <= now < slot.segment.end_at and activity_creative.ACTION not in row.checkpoint:
             context["工具"].append(activity_creative.ACTION)
@@ -1303,6 +1356,15 @@ async def step(
         from ling.kernel.channel_actions import project_tools
         action_tools = await project_tools(settings=settings, source=window, subject=intent.subject_id,
             origin=f"activity:{activity_id}:{revision}", resolve=capability_resolver)
+    if visiting and not action_tools:
+        async with session_scope() as session:
+            current = await load(session, lock=True)
+            if current:
+                await ActivityService(session, actor_id=current.actor_id).transition(
+                    current.id, "cancelled", now=clock(),
+                    checkpoint={**current.checkpoint, "outcome": "source_unavailable"},
+                )
+        return
     devices = {}
     if can_speak and not restricted_actions and row.visibility in ("subject_private", "window_private"):
         devices, offers = await device_activity.offers(settings, intent.window_id, activity_id, revision)
@@ -1353,8 +1415,11 @@ async def step(
         async def recheck_listing() -> None:
             async with session_scope() as session:
                 current = await load(session)
-                if (current is None or current.checkpoint.get("observation") != receipt
-                        or listing != await activity_listing(session, settings, current, receipt, capability_resolver)):
+                if (current is None or await usable_source(session, current, clock())
+                        or (current.checkpoint.get("observation") or {}) != receipt
+                        or (listing is not None and listing != await activity_listing(
+                            session, settings, current, receipt, capability_resolver,
+                        ))):
                     raise life_association.Withdrawn
 
         decision = await _decision(
@@ -1365,7 +1430,7 @@ async def step(
                 sorted((spec.tool_id, spec.binding_revision) for spec, _ in action_tools)]),
             previous_page=row.checkpoint.get("tool_page"),
             listing_view=listing_view,
-            recheck_authorization=recheck_listing if listing is not None else None,
+            recheck_authorization=recheck_listing if visiting or listing is not None else None,
         )
     elif intent.subject_id or intent.window_id:
         decision = await _decision(

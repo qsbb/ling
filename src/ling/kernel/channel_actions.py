@@ -191,6 +191,7 @@ async def set_grants(
     tools: list[str],
     target_window_id: str | None,
     automatic: list[str] | None = None,
+    independent_browse_label: str | None = None,
 ) -> dict:
     source = await session.scalar(
         select(Window).where(Window.id == window_id, Window.actor_id == actor).with_for_update()
@@ -202,6 +203,15 @@ async def set_grants(
         raise ScopeError("revision_conflict")
     target = await session.get(Window, target_window_id or source.id)
     normalized = sorted(set(tools))
+    if independent_browse_label is not None:
+        independent_browse_label = independent_browse_label.strip()
+        if (
+            not target or source.id != target.id or source.channel != "onebot"
+            or source.visibility != "group_scope" or not source.subject_id
+            or not qq_activity.visit_readers(normalized)
+            or not 1 <= len(independent_browse_label) <= 60 or not independent_browse_label.isprintable()
+        ):
+            raise ScopeError("independent_browse_invalid")
     direct = set(automatic or ())
     cross = bool(target and source.channel == "web" and target.id != source.id)
     actions = PRIVATE_ACTIONS.get(target.channel) if target else None
@@ -226,6 +236,7 @@ async def set_grants(
     recipient = await _private_recipient(session, source, target) if cross and direct else None
     source.tool_grants = {
         **({"recipient": recipient} if recipient else {}),
+        **({"independent_browse_label": independent_browse_label} if independent_browse_label else {}),
         "revision": revision + 1,
         "tools": normalized,
         **({"automatic": sorted(direct)} if direct else {}),
@@ -348,6 +359,21 @@ async def _bound(
     permit = _permit(settings, scope.source, target.id)
     if not permit or (scope.permit is not None and permit != scope.permit):
         raise ScopeError("emergency_stop_changed")
+    visit_readers = None
+    if scope.origin.startswith("activity:"):
+        from ling.infra.models import ActivityRow, IntentRow
+        from ling.kernel import group_visit
+
+        activity_id = scope.origin.removeprefix("activity:").rpartition(":")[0]
+        activity = await db.get(ActivityRow, activity_id)
+        intent = await db.get(IntentRow, activity.intent_id) if activity and activity.intent_id else None
+        if not activity or not intent:
+            raise ScopeError("source_withdrawn")
+        if group_visit.is_visit(intent):
+            visit_readers = await group_visit.allowed(db, settings, activity, intent, source)
+            if not visit_readers:
+                raise ScopeError("grant_revoked")
+            grant = {**grant, "tools": sorted(visit_readers)}
     connector = resolve(target) if resolve else None
     if inspect.isawaitable(connector):
         connector = await connector
@@ -392,7 +418,7 @@ async def _bound(
         install(connector, box=SecretBox(settings))
         await observe_version(connector, stable_instance=target.origin_instance_id)
         group_role = await current_role_for_projection(connector, target, frozenset(grant["tools"]))
-        if not inherited:
+        if not inherited and visit_readers is None:
             client_grants = await available_client_actions(
                 connector=connector,
                 window=target,
@@ -411,6 +437,11 @@ async def _bound(
         group_role=group_role,
     )
     projected = {x.tool_id: x for x in specs}
+    if visit_readers is not None:
+        projected = {
+            name: spec for name, spec in projected.items()
+            if name in visit_readers and spec.risk == ToolRisk.read_only and not spec.requires_confirmation
+        }
     actions = PRIVATE_ACTIONS.get(target.channel)
     if (actions and scope.origin.startswith("turn:") and (target.id == source.id or grant.get("recipient"))
             and target.visibility == "subject_private" and grant.get("automatic")):

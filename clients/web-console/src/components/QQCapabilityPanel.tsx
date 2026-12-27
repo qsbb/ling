@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChatIcon, LogsIcon, RefreshIcon } from './Icons';
+import { ChoiceRow } from './EditorControls';
 import { QQCapabilityCatalog } from './QQCapabilityCatalog';
 import { QQDeviceGrantPanel } from './QQDeviceGrantPanel';
 import { api, type QQCapabilityOverview, type QQGrant, type QQOperation } from '../api';
@@ -18,6 +19,7 @@ const officialTools = [
   { id: 'qqbot_c2c_reply', label: '补发私聊文字' },
   { id: 'qqbot_recall_own', label: '撤回刚补发的文字' },
 ] as const;
+const hasListing = (tools: string[]) => tools.includes('qq_get_qun_album_list') || tools.includes('qq_get_group_root_files');
 const privateTools = [...oneBotTools,...officialTools];
 const sameSelection = (a: string[], b: string[]) => a.length === b.length && a.every(item => b.includes(item));
 
@@ -26,21 +28,36 @@ export function QQCapabilityPanel() {
   const [source,setSource]=useState(''), [grant,setGrant]=useState<QQGrant|null>(null);
   const [target,setTarget]=useState(''), [chosen,setChosen]=useState<string[]>([]);
   const [automatic,setAutomatic]=useState<string[]>([]);
+  const [visitLabel, setVisitLabel] = useState('');
+  const [visits, setVisits] = useState(false);
+  const loadVisit = (grant?: QQGrant) => {
+    setVisitLabel(grant?.independent_browse_label ?? '');
+    setVisits(!!grant?.independent_browse_label);
+  };
   const [detail,setDetail]=useState<QQOperation|null>(null), [busy,setBusy]=useState(false), [note,setNote]=useState('');
   const sequence=useRef(0), sourceSeq=useRef(0), opSeq=useRef(0);
   const refresh=async () => { const n=++sequence.current; try {const v=await api.qqCapabilities();
     if (sequence.current===n) setOverview(v);
   } catch {if(sequence.current===n)setNote('无法读取 QQ 能力目录，请检查管理员权限。');} };
   useEffect(()=>{void refresh();},[]);
-  useEffect(()=>{const n=++sourceSeq.current; setGrant(null);setChosen([]);setAutomatic([]);setTarget('');
+  useEffect(()=>{const n=++sourceSeq.current; setGrant(null);loadVisit();setChosen([]);setAutomatic([]);setTarget('');
     if(!source)return;
-    void api.qqGrant(source).then(v=>{if(n!==sourceSeq.current)return;setGrant(v);setTarget(v.target_window_id || source);setChosen(v.tools);setAutomatic(v.automatic ?? []);})
+    void api.qqGrant(source).then(v=>{if(n!==sourceSeq.current)return;setGrant(v);loadVisit(v);setTarget(v.target_window_id || source);setChosen(v.tools);setAutomatic(v.automatic ?? []);})
       .catch(()=>{if(n===sourceSeq.current)setNote('无法读取窗口授权。');});},[source]);
   const origin=overview?.windows.find(w=>w.id===source);
   const targets=overview?.windows.filter(w=>w.bound && (w.id===source || (origin?.channel==='web' &&
     origin.visibility==='subject_private' && w.visibility===origin.visibility && origin.subject_id===w.subject_id))) || [];
   const destination=targets.find(w=>w.id===target);
   const cross = origin?.channel==='web' && !!destination && destination.id!==source;
+  const group = destination?.channel === 'onebot' && destination.id === source && destination.visibility === 'group_scope';
+  const opensLists = group && visits && hasListing(chosen);
+  const missingLabel = opensLists && !visitLabel.trim();
+  const lists = [
+    chosen.includes('qq_get_qun_album_list') &&
+      (chosen.includes('qq_get_group_album_media_list') ? '相册和照片清单' : '相册目录'),
+    chosen.includes('qq_get_group_root_files') &&
+      (chosen.includes('qq_get_group_files_by_folder') ? '群文件和子文件夹清单' : '群文件根目录'),
+  ].filter(Boolean).join('、');
   const daily = !!destination && (destination.id === source || cross) && (destination.channel === 'onebot' || destination.channel === 'qqbot')
     && destination.visibility === 'subject_private';
   const dailyTools = destination?.channel === 'qqbot' ? officialTools : oneBotTools;
@@ -57,9 +74,13 @@ export function QQCapabilityPanel() {
     && (!destination || c.channel === destination.channel));
   const view=async(id:string)=>{const n=++opSeq.current;setDetail(null);try{const d=await api.qqOperation(id);if(n===opSeq.current)setDetail(d);}
     catch{if(n===opSeq.current)setNote('操作详情不可用。');}};
-  const save=async()=>{if(!source||!grant||busy)return;setBusy(true);setNote('');
-    try{const v=await api.setQQGrant(source,{revision:grant.revision,tools:chosen,automatic,target_window_id:destination?.id||null});
-      setGrant(v);setChosen(v.tools);setAutomatic(v.automatic??[]);setNote('已保存，将从下一轮对话生效。');await refresh();}
+  const save=async()=>{if(!source||!grant||busy||missingLabel)return;setBusy(true);setNote('');
+    try{const v=await api.setQQGrant(source,{revision:grant.revision,tools:chosen,automatic,target_window_id:destination?.id||null,
+      ...(opensLists ? {independent_browse_label:visitLabel.trim()} : {})});
+      loadVisit(v);
+      setGrant(v);setChosen(v.tools);setAutomatic(v.automatic??[]);setNote(group ? (v.independent_browse_label
+        ? '已保存本群授权。独处浏览将在符合条件的空闲时段可用。'
+        : '已保存本群授权，独处浏览已关闭。') : '已保存，将从下一轮对话生效。');await refresh();}
     catch{setNote('未保存：绑定不可用、权限不足或版本冲突。请重新选择窗口读取最新设置。');}
     finally{setBusy(false);}};
   const decide=async(d:'confirm'|'cancel')=>{if(!detail||busy)return;setBusy(true);setNote('');
@@ -72,14 +93,16 @@ export function QQCapabilityPanel() {
         <button type="button" className="button button--small" aria-label="刷新目录与回执" title="刷新目录与回执"
           onClick={()=>void refresh()}><RefreshIcon /> 刷新</button>
       </header>
-    <p>私聊可以按当前账号的权限处理日常操作。需要限制操作或扩大范围时再调整。</p>
+    <p>{origin?.visibility === 'group_scope'
+      ? '授权只对所选群生效。聊天时可用的操作和独处时可浏览的内容分开设置。'
+      : '私聊可以按当前账号的权限处理日常操作。需要限制操作或扩大范围时再调整。'}</p>
     {note&&<p className="qq-capabilities__notice" role="status">{note}</p>}
     {!overview && !note && <p role="status">正在读取窗口和授权目录…</p>}
     {overview&&<>
     <div className="qq-capabilities__windows">
     <label>来源窗口 <select value={source} disabled={busy} onChange={e=>{setSource(e.target.value);setNote('');}}>
       <option value="">选择窗口或仅浏览目录</option>{overview.windows.map(w=><option key={w.id} value={w.id}>{w.title} · {w.channel} · {w.id}</option>)}</select></label>
-    {source&&grant&&<label>授权目标 <select value={target} disabled={busy} onChange={e=>{setTarget(e.target.value);setChosen([]);setAutomatic([]);}}>
+    {source&&grant&&<label>授权目标 <select value={target} disabled={busy} onChange={e=>{setTarget(e.target.value);loadVisit();setChosen([]);setAutomatic([]);}}>
       <option value="">未绑定</option>{targets.map(w=><option key={w.id} value={w.id}>{w.title} · {w.channel} · {w.id}</option>)}</select></label>}
     </div>
     {source && grant && origin?.channel === 'web' &&
@@ -101,13 +124,33 @@ export function QQCapabilityPanel() {
         ? '发送受官方回复时限和次数限制，仅能撤回两分钟内本人发送且有回执的消息，以 QQ 确认为准。'
         : '仅能撤回本轮工具发出且有回执的消息。'}普通回复不受影响。</small>
     </fieldset></details>}
+    {group && grant && <div className="qq-visit">
+      <ChoiceRow label="独处时浏览本群" options={['关闭', '允许']} value={opensLists}
+        disabled={busy || !hasListing(chosen)} onChange={setVisits}
+        hint={hasListing(chosen)
+          ? `无人发消息时，她也能自己选择查看${lists}。仅查看列表，不下载、不发言。`
+          : '先在下方勾选「浏览群相册」或「浏览根目录」。取消最后一项后，保存会同时关闭独处浏览。'} />
+      {opensLists && <>
+        <label>她选择本群时看到的称呼
+          <input value={visitLabel} maxLength={60} placeholder="例如，周末影社" disabled={busy}
+            onChange={e=>setVisitLabel(e.target.value)} required aria-invalid={missingLabel} />
+        </label>
+        {missingLabel && <small>请填写一个方便她辨认的称呼。这个称呼不会发送到群里。</small>}
+        {overview.autonomous_life_enabled === false &&
+          <small>当前未开启自主生活。保存授权后，她仍需等自主生活开启才能浏览。</small>}
+      </>}
+    </div>}
     <QQCapabilityCatalog key={destination?.channel ?? 'all'} catalog={rows} grant={grant}
       chosen={chosen} disabled={!destination || busy}
-      onChange={(id, checked) => setChosen(v => checked ? [...new Set([...v, id])] : v.filter(k => k !== id))}/>
+      onChange={(id, checked) => {
+        const next = checked ? [...new Set([...chosen, id])] : chosen.filter(k => k !== id);
+        if (!hasListing(next)) setVisits(false);
+        setChosen(next);
+      }}/>
     {grant && (!daily || !sameSelection(chosen, grant.tools) ||
       !sameSelection(automatic, grant.automatic ?? [])) && <div className="qq-capabilities__save">
       <small>授权版本 {grant.revision}</small>
-      <button type="button" className="button button--primary" disabled={busy||(!destination&&chosen.length>0)}
+      <button type="button" className="button button--primary" disabled={busy||missingLabel||(!destination&&chosen.length>0)}
         onClick={()=>void save()}>保存 {chosen.length} 项授权</button>
     </div>}
     </>}

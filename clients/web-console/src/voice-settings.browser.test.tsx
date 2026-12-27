@@ -1170,3 +1170,105 @@ it('QQ 目录能按版本和日常说法查找，切换筛选保留跨平台勾�
   await page.getByRole('button', { name: '保存 2 项授权' }).click();
   await expect.poll(() => saved).toMatchObject({ tools: ['qq_send_like', 'qq_client_open_miniapp'] });
 }, TIMEOUT);
+
+it('群聊的独处浏览由管理员单独开启，称呼和授权随窗口隔离', async ctx => {
+  if (skip(ctx)) return;
+  const { page } = await openDialogue();
+  const catalog = ([
+    ['qq_get_qun_album_list', '相册.浏览群相册'],
+    ['qq_get_group_album_media_list', '相册.列出群相册媒体'],
+    ['qq_get_group_root_files', '群文件.浏览根目录'],
+  ] as const).map(([id, label]) => ({
+    channel: 'onebot', tool_id: id, grant_key: id, label, route: 'napcat', action: id.slice(3),
+    model_callable: true, requires_confirmation: false, evidence: '当前群的清单',
+  }));
+  const windows = ['影社', '书会', '私聊'].map((title, index) => ({
+    id: 'w' + index, title, channel: 'onebot', bound: true,
+    visibility: index === 2 ? 'subject_private' : 'group_scope',
+  }));
+  const saved: Record<string, unknown>[] = [];
+  let fail = true;
+  await page.route('**/v1/settings/qq-capabilities', route => route.fulfill({
+    json: { catalog, windows, operations: [], autonomous_life_enabled: false },
+  }));
+  await page.route('**/v1/settings/qq-capabilities/windows/*', route => {
+    const req = route.request(), id = req.url().split('/').at(-1);
+    if (req.method() === 'PUT') {
+      expect(id).toBe('w0');
+      if (fail) {
+        fail = false;
+        return route.fulfill({ status: 409, json: { error: { code: 'conflict', message: '版本变化' } } });
+      }
+      saved.push({ ...req.postDataJSON(), revision: saved.length + 2 });
+    }
+    const initial = { revision: 1, target_window_id: id, tools: [] };
+    return route.fulfill({ json: id === 'w0' ? saved.at(-1) ?? initial : initial });
+  });
+  await page.getByTestId('nav-system').click();
+  await page.getByTestId('nav-tools').click();
+  await page.getByTestId('ext-tab-qq').click();
+  const source = page.getByLabel('来源窗口');
+  await source.selectOption('w0');
+  const visit = page.getByRole('radiogroup', { name: '独处时浏览本群' });
+  const allow = visit.getByRole('radio', { name: '允许' });
+  const save = page.getByRole('button', { name: /保存 .*项授权/ });
+  await visit.waitFor();
+  expect(await allow.isDisabled()).toBe(true);
+  await page.locator('.qq-catalog > summary').press('Enter');
+  const album = page.getByLabel('相册.浏览群相册');
+  await album.check();
+  await visit.getByRole('radio', { name: '关闭' }).press('ArrowRight');
+  const alias = page.getByLabel('她选择本群时看到的称呼');
+  await alias.waitFor();
+  expect(await allow.isChecked()).toBe(true);
+  expect(await save.isDisabled()).toBe(true);
+  await alias.fill('   ');
+  expect(await save.isDisabled()).toBe(true);
+  await alias.fill('  周末影社  ');
+  await page.getByText(/当前未开启自主生活/).waitFor();
+  expect(saved).toHaveLength(0);
+  for (const theme of ['light', 'dark']) {
+    if (theme === 'dark') {
+      await page.getByTestId('nav-open').click();
+      await page.getByTestId('nav-drawer').getByTestId('theme-toggle').click();
+      await page.getByRole('radio', { name: '夜间' }).check();
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Escape');
+    }
+    for (const width of [1440, 390, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      await visit.scrollIntoViewIfNeeded();
+      expect(await page.locator('html').getAttribute('data-theme')).toBe(theme);
+      expect(await page.locator('.qq-visit').evaluate(el =>
+        el.scrollWidth <= el.clientWidth + 1 &&
+        Array.from(el.querySelectorAll('label, input:not([type=radio])')).every(x =>
+          x.getBoundingClientRect().left >= 0 && x.getBoundingClientRect().right <= innerWidth + 1)
+      )).toBe(true);
+    }
+  }
+  await save.click();
+  await page.getByText(/未保存.*绑定不可用/).waitFor();
+  expect(await alias.inputValue()).toBe('  周末影社  ');
+  await save.click();
+  await page.getByText(/已保存本群授权/).waitFor();
+  expect(saved).toEqual([{
+    target_window_id: 'w0', revision: 2, tools: ['qq_get_qun_album_list'],
+    automatic: [], independent_browse_label: '周末影社',
+  }]);
+  await source.selectOption('w1');
+  await page.getByText(/先在下方勾选/).waitFor();
+  expect(await alias.count()).toBe(0);
+  await source.selectOption('w2');
+  await page.getByText('当前私聊的操作限制').waitFor();
+  expect(await visit.count()).toBe(0);
+  await source.selectOption('w0');
+  await alias.waitFor();
+  expect(await alias.inputValue()).toBe('周末影社');
+  await page.locator('.qq-catalog > summary').press('Enter');
+  await album.uncheck();
+  await album.check();
+  expect(await allow.isChecked()).toBe(false);
+  await save.click();
+  await page.getByText(/独处浏览已关闭/).waitFor();
+  expect(saved[1]).not.toHaveProperty('independent_browse_label');
+}, TIMEOUT);
