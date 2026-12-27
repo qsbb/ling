@@ -202,8 +202,9 @@ def _check_ownership(root):
     assert memory_writes.isdisjoint(set.union(*OWNERS.values()))
     assert memory_writes == {
         "EntityRow", "MemoryEmbeddingRow", "MemoryEntityRow", "MemoryEpisode",
-        "MemoryGistBatch", "MemoryImportForgetMarker", "MemoryRetrievalLog", "MemoryRow",
-        "MemorySourceForgetMarker", "OutboxEvent", "SharedArrangement",
+        "MemoryGistBatch", "MemoryImportAlias", "MemoryImportForgetMarker",
+        "MemoryRetrievalLog", "MemoryRow", "MemorySourceForgetMarker", "OutboxEvent",
+        "SharedArrangement",
     }
     coordinator = root / "kernel/forget_source.py"
     assert not _writes(coordinator.read_text(encoding="utf-8"))
