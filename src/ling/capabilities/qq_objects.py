@@ -101,10 +101,13 @@ async def parameters(
     op_id: str,
 ) -> tuple[dict[str, Any], str, str | None]:
     from ling.capabilities import qq_contacts, qq_expressions
+    from ling.capabilities import qq_snowluma_albums as albums
     from ling.capabilities import qq_snowluma_files as files
     from ling.capabilities import qq_snowluma_groups as groups
     from ling.capabilities.qq_params import GROUP_ADMIN
 
+    if types.get("snowluma") and action in albums.CONTRACTS:
+        return await albums.parameters(db, c, s, action, args)
     if types.get("snowluma") and action in files.CONTRACTS:
         return await files.parameters(db, c, s, action, args)
     if action == "set_friends_category":

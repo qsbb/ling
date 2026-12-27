@@ -242,6 +242,16 @@ async def describe_review_refs(
                         + "，发起人："
                         + str(value["applicant"])
                     )
+                elif row.kind == "sl_album":
+                    from ling.capabilities.qq_observation import clean
+
+                    result[label] = f"群 {row.target} · 相册 · {clean(value['name'])}"
+                elif row.kind == "sl_media":
+                    kind = "视频" if value["kind"] == "video" else "图片"
+                    result[label] = (
+                        f"群 {row.target} · 相册 {value['album']} · {kind} {value['name']}"
+                        + (f" · 上传时间 {value['time']}" if value.get("time") else "")
+                    )
                 elif row.kind == "sl_asset":
                     result[label] = value["label"]
                 elif row.kind in {"sl_group_folder", "sl_group_file"}:

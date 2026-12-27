@@ -87,7 +87,23 @@ HISTORY = MESSAGE | {"disable_get_url": True, "count": 20}
 QUOTA = {"can_at_all": False, "remain_at_all_count_for_group": 0, "remain_at_all_count_for_uin": 0}
 
 # Resolved Ling fields and the native data portion of a successful envelope.
+ALBUM = GROUP | {"album_id": "album"}
+PHOTO = ALBUM | {"lloc": "photo"}
 EXAMPLES = {
+    "get_qun_album_list": (GROUP, {"album_list": [], "attach_info": "", "has_more": False}),
+    "get_group_album_media_list": (ALBUM, {"mediaList": [], "nextAttachInfo": ""}),
+    "set_group_album_media_like": (PHOTO | {"batch_id": "12"}, {"status": 0}),
+    "cancel_group_album_media_like": (PHOTO | {"batch_id": "12"}, {"status": 1}),
+    "do_group_album_comment": (
+        PHOTO | {"content": "好看"},
+        {"id": "9", "content": [{"content": "好看"}], "user": {"uin": "12345"}},
+    ),
+    "del_group_album_media": (PHOTO, {"success": True}),
+    "upload_image_to_qun_album": (ALBUM | IMAGE | {"album_name": "假期"}, None),
+    "upload_video_to_qun_album": (
+        ALBUM | {"file": "https://gchat.qpic.cn/example.mp4", "album_name": "假期"},
+        {"id": "example-video"},
+    ),
     **{
         a: (GROUP | MESSAGE, None)
         for a in ("set_group_todo", "cancel_group_todo", "complete_group_todo")

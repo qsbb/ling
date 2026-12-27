@@ -391,9 +391,12 @@ def field_plan(
 
 def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, Any]:
     from ling.capabilities import qq_contacts, qq_expressions
+    from ling.capabilities import qq_snowluma_albums as albums
     from ling.capabilities import qq_snowluma_files as files
     from ling.capabilities.qq_qzone import ACTIONS, plan
 
+    if types.get("snowluma") and action in albums.CONTRACTS:
+        return albums.schema(action)
     if types.get("snowluma") and action in files.CONTRACTS:
         return files.schema(action)
 

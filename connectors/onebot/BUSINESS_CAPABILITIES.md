@@ -21,7 +21,11 @@ python -m connectors.onebot.verify_qq_contracts 4.18.28 /path/to/copy/napcat.mjs
 
 4.18.41-local 在原生 API 中只报裸 `4.18.41`。确认是这个版本但没有对应包锁证明时，只走四版共同且签名相同的方法。完全无法识别包/版本时，不向模型挂出未核实的原生业务；目录仍能查条件，独立的已授权客户端通道不冒充原生支持。需要专属能力时，管理员可在原生端对**确切运行包**做上述核查，加 `--attest-root <共享登记目录> --key-file <专用发布密钥> --stable-instance <设置实例键> --runtime-instance <运行标识> --receiver <本账号> --endpoint <配置的API基址>`。签名、包哈希、绑定或有效期（一天）不符，不信任 fork 专有路由。绝不为了探测可用性调用一个写操作。
 
-SnowLuma 单独核对 `get_version_info` 的 `SnowLuma`、`2.4.2-node` 和 `v11` 三个字段。当前支持 151 个原生动作，其中 29 个涉及空间。对应的请求和回执规则见 `ling.capabilities.qq_snowluma` 和 `ling.capabilities.qq_qzone`。相同动作在两端的参数、消息号和回执可能不同。切换平台后，原平台的空间对象和翻页凭据不能沿用。
+SnowLuma 单独核对 `get_version_info` 的 `SnowLuma`、`2.4.2-node` 和 `v11` 三个字段。当前支持 159 个原生动作，其中 29 个涉及空间。对应的请求和回执规则见 `ling.capabilities.qq_snowluma` 和 `ling.capabilities.qq_qzone`。相同动作在两端的参数、消息号和回执可能不同。切换平台后，原平台的空间对象和翻页凭据不能沿用。
+
+## 群相册
+
+SnowLuma 支持按页浏览群相册、图片和视频，向已有相册上传单张图片或视频，也可以评论、点赞、取消赞和删除媒体。翻页引用只适用于原群和原相册。相册媒体引用已包含原相册和媒体标识，缺少真实上传批次时无法点赞。删除前会重新读取原页面核对媒体。上传视频后收到视频编号只能证明平台受理。
 
 ## 群文件与私聊文件
 

@@ -13,6 +13,7 @@ from ling.capabilities import (
     qq_qzone_observation,
     qq_snowluma,
 )
+from ling.capabilities import qq_snowluma_albums as sl_albums
 from ling.capabilities import qq_snowluma_files as sl_files
 from ling.capabilities import qq_snowluma_groups as sl_groups
 from ling.capabilities.qq_catalog import (
@@ -442,6 +443,15 @@ async def execute_onebot(
         and not qq_qzone_observation.valid_write(action, p, data)
     ):
         return result("unknown", "malformed_native_receipt", "接口回包与本次操作不符，结果未核实。")
+    if sl and action == sl_albums.COMMENT:
+        if (
+            str(data["user"]["uin"]) != receiver
+            or await connector.verified_recovery_receiver(refresh=True) != receiver
+        ):
+            return result(
+                "unknown", "album_comment_author_mismatch", "未能核实相册评论的发送账号。"
+            )
+        return result("succeeded", "native_album_comment", "平台已返回本账号的同内容评论。")
     if action == "delete_msg":
         # Only a claimed own_message reference can reach this branch. invoke()
         # already checked the OneBot status and retcode, including null data.
@@ -494,6 +504,8 @@ async def execute_onebot(
             observed: Any
             if capability == qq_contacts.LIKERS:
                 observed = await qq_contacts.likers(db, s, keybox(connector), data)
+            elif sl and action in sl_albums.READS:
+                observed = await sl_albums.observe(db, s, keybox(connector), action, args, p, data)
             elif sl and action in sl_files.READS:
                 observed = await sl_files.observe(db, s, keybox(connector), action, args, p, data)
             elif sl and action in qq_contacts.READS:
