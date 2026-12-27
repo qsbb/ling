@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -81,6 +82,56 @@ async def _publish(env: TestEnv, payload: dict) -> dict:
 async def test_dialogue_defaults_when_unset(logged_in: TestEnv) -> None:
     body = (await logged_in.client.get("/v1/settings/config")).json()
     assert body["dialogue"] == DEFAULTS
+
+
+async def test_late_publish_keeps_proactive_delivery_disabled(logged_in: TestEnv) -> None:
+    client = logged_in.client
+    patch = {"dialogue": {"private_reply_preference": "晚饭后再聊"}}
+    early = (await client.put("/v1/settings/draft", json=patch)).json()
+    disabled = await _publish(logged_in, {"dialogue": {"proactive_delivery_enabled": False}})
+    late = await client.post(
+        "/v1/settings/publish", json={"revision": early["revision"], "expected_revision": 0},
+    )
+    assert late.status_code == 409, late.text
+    assert early["base_revision"] == 0
+    current = (await client.get("/v1/settings/config")).json()
+    assert current["revision"] == disabled["revision"]
+    assert current["dialogue"]["proactive_delivery_enabled"] is False
+    assert current["dialogue"]["private_reply_preference"] == ""
+
+    fresh = (await client.put("/v1/settings/draft", json=patch)).json()
+    assert fresh["base_revision"] == disabled["revision"]
+    retry = await client.post(
+        "/v1/settings/publish",
+        json={"revision": fresh["revision"], "expected_revision": fresh["base_revision"]},
+    )
+    assert retry.status_code == 200
+    result = (await client.get("/v1/settings/config")).json()["dialogue"]
+    assert result["proactive_delivery_enabled"] is False
+    assert result["private_reply_preference"] == "晚饭后再聊"
+
+
+async def test_concurrent_policy_drafts_only_one_publishes_on_same_base(logged_in: TestEnv) -> None:
+    client = logged_in.client
+    base = await _publish(logged_in, {"dialogue": {"proactive_delivery_enabled": False}})
+    drafts = await asyncio.gather(*(
+        client.put("/v1/settings/draft", json={"dialogue": {"proactive_daily_limit": limit}})
+        for limit in (0, 3)
+    ))
+    assert [d.status_code for d in drafts] == [200, 200]
+    assert len({d.json()["revision"] for d in drafts}) == 2
+    assert {d.json()["base_revision"] for d in drafts} == {base["revision"]}
+    results = await asyncio.gather(*(
+        client.post("/v1/settings/publish", json={
+            "revision": draft.json()["revision"], "expected_revision": base["revision"],
+        }) for draft in drafts
+    ))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    current = (await client.get("/v1/settings/config")).json()
+    winner = next(i for i, result in enumerate(results) if result.status_code == 200)
+    assert current["revision"] == drafts[winner].json()["revision"]
+    assert current["dialogue"]["proactive_daily_limit"] == (0, 3)[winner]
+    assert current["dialogue"]["proactive_delivery_enabled"] is False
 
 
 async def test_private_preference_supersedes_old_always_reply(logged_in: TestEnv) -> None:

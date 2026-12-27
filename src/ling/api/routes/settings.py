@@ -272,6 +272,8 @@ class ModelEdit(ResolveBody):
 
 class PublishBody(BaseModel):
     revision: int
+    # 保存后接着发布时回传草稿所基于的修订。旧客户端及主动选用历史版本时可省略。
+    expected_revision: int | None = Field(default=None, ge=0, strict=True)
 
 
 class RollbackBody(BaseModel):
@@ -1684,6 +1686,7 @@ async def save_draft(
     await session.commit()
     return {
         "revision": result.revision,
+        "base_revision": result.base_revision,
         "state": result.state,
         "validation_errors": [i.to_dict() for i in result.validation_errors],
     }
@@ -1947,7 +1950,9 @@ async def save_models(
 async def publish(
     body: PublishBody, request: Request, auth: OwnerWrite, config: ConfigDep, session: DbSession
 ) -> dict[str, object]:
-    revision = await config.publish(body.revision, published_by=auth.user.id)
+    revision = await config.publish(
+        body.revision, published_by=auth.user.id, expected_revision=body.expected_revision,
+    )
     secrets = {}
     for pid in (await config.effective()).providers:
         secret = await config.read_secret(pid)

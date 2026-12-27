@@ -153,6 +153,7 @@ class ValidationIssue:
 class DraftResult:
     revision: int
     state: str
+    base_revision: int
     validation_errors: list[ValidationIssue] = field(default_factory=list)
 
 
@@ -584,6 +585,11 @@ class ConfigService:
         note: str | None = None,
         created_by: str | None = None,
     ) -> DraftResult:
+        from ling.settings.window_policy import lock_dialogue_config
+
+        # 草稿从生效版本复制整份配置，修订号按当前最大值分配。
+        # 与发布共用事务锁，避免两个窗口拿到同一修订号。
+        await lock_dialogue_config(self._session)
         base = await self.effective()
         current_payload = payload_from_effective(base)
         _apply_patch(
@@ -612,7 +618,10 @@ class ConfigService:
         )
         self._session.add(row)
         await self._session.flush()
-        return DraftResult(revision=row.revision, state=row.state, validation_errors=issues)
+        return DraftResult(
+            revision=row.revision, state=row.state, base_revision=base.revision,
+            validation_errors=issues,
+        )
 
     async def resolve_preview(
         self,
@@ -964,7 +973,10 @@ class ConfigService:
         issues.extend(_slot_issues(payload, providers))
         return issues
 
-    async def publish(self, revision: int, *, published_by: str | None = None) -> int:
+    async def publish(
+        self, revision: int, *, published_by: str | None = None,
+        expected_revision: int | None = None,
+    ) -> int:
         from ling.settings.window_policy import lock_dialogue_config
 
         await lock_dialogue_config(self._session)
@@ -975,6 +987,12 @@ class ConfigService:
         ).scalar_one_or_none()
         if row is None:
             raise LingError(ErrorCode.not_found, f"修订 {revision} 不存在", status_code=404)
+        active = await self.published_revision()
+        if expected_revision is not None and expected_revision != (active.revision if active else 0):
+            raise LingError(
+                ErrorCode.conflict, "保存期间设置已更新，本次修改未发布。请核对后再保存。",
+                status_code=409,
+            )
         issues = await self.validate_payload(dict(row.payload or {}))
         blocking = [i for i in issues if i.blocking]
         row.validation_errors = [i.to_dict() for i in issues]
@@ -988,7 +1006,6 @@ class ConfigService:
             )
         # 旧版的保存草稿与发布是两次请求。期间新增的清单项也可能已被停用或设限。
         # 只有发布草稿走此检查，回滚到曾经生效的修订仍按原快照还原。
-        active = await self.published_revision()
         if active is not None:
             if row.state == "draft":
                 _check_removed_models(active.payload.get("providers", []), row.payload)
@@ -1048,6 +1065,9 @@ class ConfigService:
             raise LingError(
                 ErrorCode.invalid_request, "persona_id 不能为空", status_code=422
             )
+        from ling.settings.window_policy import lock_dialogue_config
+
+        await lock_dialogue_config(self._session)
         base = await self.effective()
         payload = payload_from_effective(base)
         payload["persona_id"] = persona_id

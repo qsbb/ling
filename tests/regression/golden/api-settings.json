@@ -122,6 +122,7 @@
   },
   "saveDraft": {
     "body": {
+      "base_revision": "integer",
       "revision": "integer",
       "state": "string",
       "validation_errors": []
@@ -132,6 +133,7 @@
   },
   "saveDraft/second": {
     "body": {
+      "base_revision": "integer",
       "revision": "integer",
       "state": "string",
       "validation_errors": []
