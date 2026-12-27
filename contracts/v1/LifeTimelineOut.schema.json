@@ -266,6 +266,13 @@
         "state": {
           "title": "State",
           "type": "string"
+        },
+        "video_items": {
+          "items": {
+            "$ref": "#/$defs/VideoActivityLink"
+          },
+          "title": "Video Items",
+          "type": "array"
         }
       },
       "required": [
@@ -663,6 +670,55 @@
       ],
       "title": "TimelineState",
       "type": "string"
+    },
+    "VideoActivityLink": {
+      "additionalProperties": false,
+      "description": "仅主人可见，链接至本次活动在片库中仍可查到的批次。",
+      "properties": {
+        "batches": {
+          "minimum": 1,
+          "title": "Batches",
+          "type": "integer"
+        },
+        "item_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Item Id",
+          "type": "string"
+        },
+        "page": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page"
+        },
+        "platform": {
+          "enum": [
+            "bilibili",
+            "douyin"
+          ],
+          "title": "Platform",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "item_id",
+        "platform",
+        "title",
+        "batches"
+      ],
+      "title": "VideoActivityLink",
+      "type": "object"
     }
   },
   "$id": "https://ling.local/contracts/v1/LifeTimelineOut.schema.json",
