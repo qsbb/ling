@@ -1,5 +1,5 @@
 /* 群聊分区。群设置按群保存，群背景与跳转链接按接收窗口分开。 */
-.gc-picker, .group-advice > label, .group-links, .gc-legacy, .gc-switch {
+.gc-picker, .group-advice > label, .group-links, .gc-legacy {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -24,7 +24,7 @@
 .gc-legacy .button { flex: none; }
 .group-account { padding-block: 18px; border-bottom: 1px solid var(--line-hairline); }
 .group-advice { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
-.group-advice > label, .gc-switch { font-weight: 570; font-size: 14px; }
+.group-advice > label { font-weight: 570; font-size: 14px; }
 .group-advice > label { flex-wrap: wrap; }
 .group-advice > label small { margin-left: 4px; }
 .group-advice > label > small { margin-left: auto; }
@@ -69,8 +69,7 @@
 }
 .group-accounts select { width: min(100%, 24rem); }
 .group-accounts .group-limit-input, .group-accounts select { font-weight: 400; }
-.gc-switch { padding-block: 16px; border-bottom: 1px solid var(--line-hairline); cursor: pointer; }
-.gc-switch small { display: block; margin-top: 4px; }
+.gc-toolbar__switches .switch-row { padding-block: 16px; border-bottom: 1px solid var(--line-hairline); }
 .gc__banner { display: flex; gap: 12px; }
 .gc__empty {
   padding: 18px 16px;

@@ -15,16 +15,8 @@
   border-bottom: 1px solid var(--line);
 }
 
-.window-policy__access label {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  width: fit-content;
-}
-
-.window-policy__access small {
-  color: var(--ink-soft);
-}
+.window-policy [role='alert'] { color: var(--danger); overflow-wrap: anywhere; }
+.window-policy__field output { display: block; color: var(--ink-soft); font-size: 13px; }
 
 .window-policy__reply-limit {
   display: flex;
@@ -40,11 +32,6 @@
 
 .window-policy select {
   width: min(100%, 24rem);
-  padding: 0.5rem;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
 }
 
 .window-policy p {
@@ -114,4 +101,16 @@
   .window-policy__field { grid-template-columns: minmax(0, 1fr); }
   .window-policy__field select { width: 100%; min-height: 42px; }
 }
-.window-policy__field a { color: var(--accent); font-size: 13px; }
+.window-policy__field a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 550;
+  text-decoration: none;
+}
+.window-policy__field a:hover { text-decoration: underline; }
+@media (pointer: coarse) {
+  .window-policy__field a { min-height: 44px; }
+}

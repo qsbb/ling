@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { SwitchRow } from './EditorControls';
 import { api, ApiError, type OneBotDeferredSetting } from '../api';
 
 /**
@@ -32,7 +33,7 @@ export function OneBotDeferred({ sessionId }: { sessionId: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   /**
-   * 上一次确认过的服务端值。保存失败时把复选框拨回它——**界面显示的状态
+   * 上一次确认过的服务端值。保存失败时把开关拨回它——**界面显示的状态
    * 必须等于服务端的状态**，不能让一次失败的点击看起来像生效了。
    */
   const confirmed = useRef<boolean | null>(null);
@@ -48,20 +49,16 @@ export function OneBotDeferred({ sessionId }: { sessionId: string }) {
       setSetting(result);
     }).catch((reason: unknown) => {
       if (!active) return;
-      // 群聊、网页与官方 QQ 机器人会话在这里拿到 422：这个功能对它们不存在。
-      // 界面本来就没挂载这个组件（见 `supportsOneBotDeferred`），这里是兜底：
-      // 不显示、也不把 422 当成"读失败"念给用户听。
-      if (reason instanceof ApiError && reason.status === 422) {
-        setSetting({ enabled: false });
-        return;
-      }
-      if (reason instanceof ApiError && (reason.status === 404 || reason.status === 403)) return;
+      // 该会话不可用、无权读取或不支持这项设置时，隐藏入口。
+      if (reason instanceof ApiError && [403, 404, 422].includes(reason.status)) return;
       setError(errorText(reason));
     });
     return () => { active = false; };
   }, [sessionId]);
 
-  if (setting === null) return null;
+  if (setting === null) return error
+    ? <p role="alert">没能读取「允许晚点回」。{error}</p>
+    : null;
 
   const enabled = setting.enabled;
 
@@ -85,21 +82,10 @@ export function OneBotDeferred({ sessionId }: { sessionId: string }) {
 
   return (
     <div className="window-policy__access window-policy__deferred">
-      <label>
-        <input
-          type="checkbox"
-          aria-label="允许晚点回"
-          checked={enabled}
-          disabled={busy}
-          onChange={(event) => void save(event.target.checked)}
-        />
-        允许晚点回
-      </label>
-      <small>
-        {enabled
+      <SwitchRow label="允许晚点回" value={enabled} disabled={busy} onChange={next => void save(next)}
+        hint={busy ? '正在保存…' : enabled
           ? '她可以在这次私聊里决定过一会儿再回，等多久也由她判断。能立刻回的时候照常聊。'
-          : '只能在私聊里开启。开启后，等不等、等多久都由她在实际对话中决定。'}
-      </small>
+          : '只影响本次私聊。开启后，是否晚点回、等多久由她决定。'} />
       {error ? <p role="alert">{error}</p> : null}
     </div>
   );

@@ -1,5 +1,5 @@
 import { GroupAdvice, GroupLinks } from './GroupAdvice';
-import { ChoiceRow, EditorPane } from './EditorControls';
+import { ChoiceRow, EditorPane, SwitchRow } from './EditorControls';
 /**
  * 对话设置「群聊」中的分群设置（QQ Phase 3，后端 `/v1/group-culture/*`）。
  *
@@ -425,19 +425,14 @@ function GroupJargonManager({ group, onPatch, onDirtyChange }: GroupEditorProps)
   return (
     <section data-testid="group-jargon-manager" aria-label="群黑话与梗">
       <div className="gc-toolbar__switches">
-        <label className="gc-switch">
-          <span>自动学习黑话<small>从群聊中发现并记下新黑话。</small></span>
-          <input type="checkbox" role="switch" aria-label="自动学习黑话"
-            checked={optimistic.jargon_learning_enabled ?? group.jargon_learning_enabled}
-            disabled={busy} data-testid="group-auto-learn-toggle"
-            onChange={e => void toggleSetting('jargon_learning_enabled', e.target.checked)} />
-        </label>
-        <label className="gc-switch">
-          <span>允许跨群使用本群梗<small>仅限标为「可跨群」的词条。只在和共同群友互动时使用，不透露来源群。</small></span>
-          <input type="checkbox" role="switch" aria-label="允许跨群使用本群梗"
-            checked={exportAllowed} disabled={busy} data-testid="group-cross-export-toggle"
-            onChange={e => void toggleSetting('allow_cross_group_export', e.target.checked)} />
-        </label>
+        <SwitchRow label="自动学习黑话" hint="从群聊中发现并记下新黑话。"
+          value={optimistic.jargon_learning_enabled ?? group.jargon_learning_enabled}
+          disabled={busy} testId="group-auto-learn-toggle"
+          onChange={value => void toggleSetting('jargon_learning_enabled', value)} />
+        <SwitchRow label="允许跨群使用本群梗"
+          hint="仅限标为「可跨群」的词条。只在和共同群友互动时使用，不透露来源群。"
+          value={exportAllowed} disabled={busy} testId="group-cross-export-toggle"
+          onChange={value => void toggleSetting('allow_cross_group_export', value)} />
       </div>
 
       {!exportAllowed ? (

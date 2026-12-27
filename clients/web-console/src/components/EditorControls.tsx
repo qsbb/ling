@@ -92,3 +92,22 @@ export function ChoiceRow({
     </div>
   );
 }
+
+/** 点击整行即提交。调用方控制保存期间的禁用、出错恢复和回执。 */
+export function SwitchRow({ label, hint, value, disabled, onChange, testId }: {
+  label: string;
+  hint?: ReactNode;
+  value: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+  testId?: string;
+}) {
+  const hintId = useId();
+  return (
+    <label className="switch-row">
+      <span>{label}{hint && <small id={hintId}>{hint}</small>}</span>
+      <input type="checkbox" role="switch" aria-label={label} aria-describedby={hint ? hintId : undefined}
+        checked={value} disabled={disabled} data-testid={testId} onChange={event => onChange(event.target.checked)} />
+    </label>
+  );
+}

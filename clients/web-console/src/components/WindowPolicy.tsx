@@ -1,3 +1,4 @@
+import { SwitchRow } from './EditorControls';
 import { GroupAdvice, GroupLinks } from './GroupAdvice';
 import { GroupLimitInput, describeLimit, validLimit } from './GroupLimitInput';
 import { dialogueTabHref } from '../tabs';
@@ -414,14 +415,13 @@ function WindowAllowlist({ target }: { target: AccessTarget }) {
 
   return (
     <div className="window-policy__access">
-      <label>
-        <input type="checkbox" checked={listed} disabled={busy || !enabled}
-          onChange={(event) => void update(event.target.checked)} />
-        {target.kind === 'group' ? '本群在白名单中' : '该账号在白名单中'}
-      </label>
-      {access && mode !== 'whitelist' ? <small>当前未启用白名单模式。</small> : null}
-      {mode === 'whitelist' && value === undefined ? <small>服务端不支持快捷修改。</small> : null}
-      {!busy && !access && !error ? <small>当前无法读取出入许可。</small> : null}
+      <SwitchRow label={target.kind === 'group' ? '本群在白名单中' : '该账号在白名单中'}
+        value={listed} disabled={busy || !enabled} onChange={checked => void update(checked)}
+        hint={busy ? (access ? '正在核对白名单…' : '正在读取白名单…')
+          : !access ? (!error && '当前无法读取出入许可。')
+          : mode !== 'whitelist' ? '当前未启用白名单模式。'
+          : value === undefined ? '服务端不支持快捷修改。'
+          : !access.editable ? '当前账号只能查看白名单。' : undefined} />
       {error ? <p role="alert">{error}</p> : null}
     </div>
   );
@@ -589,7 +589,7 @@ export function WindowPolicy({ sessionId, accessTarget, groupReplyLimit, onGroup
                 <div key={definition.key} className="window-policy__field">
                   <div>
                     <label htmlFor={id}>{definition.label}</label>
-                    <output style={{ display: 'block', color: 'var(--ink-soft)', fontSize: '0.85rem' }}>
+                    <output>
                       {valueLabel(definition, field.effective, personas)} · {field.source === 'instance'
                         ? '账号 ' + policy.instance_id : sourceLabel(field.source)}
                     </output>
