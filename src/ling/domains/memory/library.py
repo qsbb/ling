@@ -253,7 +253,9 @@ async def read_library(
     )
     episode_query = select(MemoryEpisode).where(MemoryEpisode.subject_id == subject_id, active_source(MemoryEpisode))
     if source is not None:
-        memory_query = memory_query.where(MemoryRow.import_source["source"].as_string() == source)
+        memory_query = memory_query.where(
+            MemoryRow.import_key.is_not(None) if source == "astrbot" else MemoryRow.import_source["source"].as_string() == source,
+        )
     if include not in {"retracted", "all"}:
         memory_query = memory_query.where(MemoryRow.retracted.is_(False))
     if include not in {"archived", "all"}:

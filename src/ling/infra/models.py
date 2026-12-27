@@ -1418,6 +1418,16 @@ class MemorySourceForgetMarker(Base):
     forgotten_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class MemoryImportAlias(Base):
+    """A secondary content-free key for the same original document."""
+
+    __tablename__ = "memory_import_aliases"
+    __table_args__ = (Index("ix_memory_import_aliases_source", "source_key"),)
+
+    alias_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_key: Mapped[str] = mapped_column(String(64))
+
+
 class MemoryImportForgetMarker(Base):
     """A content-free archive record key, independent of its destination account."""
 

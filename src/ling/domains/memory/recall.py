@@ -90,6 +90,7 @@ class RecallResult:
 
 def _assertion_hit(row: MemoryRow, score: float, signals: RawSignals | None = None) -> MemoryHit:
     kind = row.kind
+    text = row.text
     refs = list(row.source_event_ids or [])
     if row.import_key:
         from ling.domains.memory.archive_gists import source_reference
@@ -97,6 +98,8 @@ def _assertion_hit(row: MemoryRow, score: float, signals: RawSignals | None = No
         # External archive identifiers (including account numbers) belong in
         # the library, not in context metadata or the model request.
         refs = [source_reference(row)]
+        if (row.import_source or {}).get("sayability") == "indirect":
+            text = "旧插件记录（只可间接提及，不可当作原话或当前约定）：" + text
     if row.slot == ACTOR_IMPRESSION_SLOT:
         kind = "impression"
     elif kind == "procedure" and row.slot != _PROCEDURE_SOURCE_SLOT:
@@ -105,7 +108,7 @@ def _assertion_hit(row: MemoryRow, score: float, signals: RawSignals | None = No
         memory_id=row.id,
         raw_signals=signals.as_dict() if signals else None,
         kind=kind,
-        text=row.text,
+        text=text,
         origin=Origin(row.origin),
         visibility=Visibility(row.visibility),
         confidence=float(row.confidence),

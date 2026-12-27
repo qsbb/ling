@@ -77,4 +77,4 @@ def verified_archive(scoped_subject_id: str | None = None) -> ColumnElement[bool
         # statement, not searched once per imported assertion. Never cache
         # authorization between queries.
         verified_import = (MemoryRow.subject_id == scoped_subject_id) & tuple_(owner_qq, MemoryRow.source_account).in_(bindings)
-    return ~forgotten_import & verified_import
+    return ~forgotten_import & verified_import & MemoryRow.archive_reason.is_distinct_from("source_restricted")

@@ -102,13 +102,17 @@ async def erase_import(
 ) -> set[str]:
     """The archive key follows its corrections across account splits."""
     from ling.domains.memory.archive_gists import invalidate
+    from ling.domains.memory.archive_lineage import family
+    from ling.infra.models import MemoryImportAlias
 
-    await session.execute(insert(MemoryImportForgetMarker).values(
-        source_key=source_key, subject_id=subject_id, forgotten_at=forgotten_at,
-    ).on_conflict_do_nothing(index_elements=[MemoryImportForgetMarker.source_key]))
+    keys = await family(session, source_key)
+    await session.execute(insert(MemoryImportForgetMarker).on_conflict_do_nothing(), [
+        {"source_key": key, "subject_id": subject_id, "forgotten_at": forgotten_at} for key in keys
+    ])
     rows = (await session.execute(delete(MemoryRow).where(
-        MemoryRow.import_key == source_key,
+        MemoryRow.import_key.in_(keys),
     ).returning(MemoryRow.id, MemoryRow.subject_id))).all()
+    await session.execute(delete(MemoryImportAlias).where(MemoryImportAlias.source_key.in_(keys)))
     await invalidate(session, [row.id for row in rows])
     await _delete_memory_derivatives(session, [row.id for row in rows], [])
     return {row.subject_id for row in rows}

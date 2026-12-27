@@ -10,6 +10,7 @@ from datetime import datetime
 from tempfile import TemporaryFile
 from time import perf_counter
 from typing import Annotated, BinaryIO, Literal
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, Header, Request, Response
 from pydantic import BaseModel, ValidationError
@@ -24,7 +25,7 @@ from ling.capabilities.channels import onebot_config
 from ling.config import Settings
 from ling.contracts.v1 import ErrorCode
 from ling.domains.identity.service import IdentityService
-from ling.domains.memory import archive_gists
+from ling.domains.memory import archive_formats, archive_gists
 from ling.domains.memory import astrbot_import as importer
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import MemoryService
@@ -48,7 +49,9 @@ _FILE_BODY = {
 }
 _ERRORS = {
     "invalid_encoding": (422, ErrorCode.invalid_request, "导入文件需要使用 UTF-8 编码"),
-    "unsupported_archive": (422, ErrorCode.invalid_request, "请选择 AstrBot 导出或 Ling 迁移的 JSONL 文件"),
+    "unsupported_archive": (422, ErrorCode.invalid_request, "请选择我会牢牢记住你、LivingMemory 的导出文件或 Ling 迁移 JSONL"),
+    "incomplete_archive": (422, ErrorCode.invalid_request, "文件长度、记录数或访问规则与导出声明不一致，请检查原文件"),
+    "invalid_library": (422, ErrorCode.invalid_request, "来源库名称最多 64 个字符，请勿使用控制字符"),
     "qq_binding_required": (
         409, ErrorCode.conflict, "请先确认此 QQ 已绑定到你在 Ling 的自然人",
     ),
@@ -74,7 +77,7 @@ class PreviewOut(importer.ImportCounts):
 
 
 class SourceChoicesOut(BaseModel):
-    sources: list[importer.SourcePair]
+    sources: list[dict[str, str]]
 
 
 class CommitOut(importer.ImportCounts):
@@ -84,10 +87,13 @@ class CommitOut(importer.ImportCounts):
 
 
 async def _destination(
-    session: DbSession, target: importer.ImportTarget, enabled: bool, window_id: str | None,
+    session: DbSession, target: importer.ImportTarget, enabled: bool, window_id: str | None, archive: importer.Archive,
 ) -> tuple[importer.ImportTarget, list[dict[str, str]]]:
     from dataclasses import replace
 
+    from ling.domains.memory.archive_lineage import withdrawals
+
+    target = replace(target, withdrawals=await withdrawals(session, archive, target))
     choices = await archive_gists.destinations(
         session, target.destination.subject_id, actor=target.actor_id, persona=target.persona_id,
     ) if enabled else []
@@ -107,11 +113,11 @@ def _public_error(exc: importer.ArchiveError) -> LingError:
 @asynccontextmanager
 async def _uploaded_archive(
     request: Request, settings: Settings, timing: importer.ArchiveTiming,
-) -> AsyncIterator[tuple[BinaryIO, str, importer.ArchiveHeader | importer.AstrBotNativeHeader]]:
+) -> AsyncIterator[tuple[BinaryIO, str, importer.ArchiveHeader | importer.AstrBotNativeHeader, archive_formats.Inventory]]:
     # Use the data volume: /tmp may be a memory-backed filesystem in Compose.
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
-    with TemporaryFile(dir=settings.data_dir) as file:
+    with TemporaryFile(dir=settings.data_dir) as file, TemporaryFile(dir=settings.data_dir) as normalized:
         # This is stream wait + disk spool + hashing, not pure network time.
         with timing.stage("upload"):
             async for chunk in request.stream():
@@ -121,8 +127,10 @@ async def _uploaded_archive(
                     digest.update(chunk)
         with timing.stage("header"):
             await run_in_threadpool(file.seek, 0)
-            header = await run_in_threadpool(importer.read_archive_header, file)
-        yield file, digest.hexdigest(), header
+            records, header, inventory = await run_in_threadpool(
+                archive_formats.prepare, file, normalized, settings.data_dir,
+            )
+        yield records, digest.hexdigest(), header, inventory
 
 
 def _log_archive_timing(
@@ -149,9 +157,44 @@ def _requested_source(request: Request) -> importer.SourcePair | None:
     if owner_qq is None and bot_qq is None:
         return None
     try:
-        return importer.SourcePair.model_validate({"owner_qq": owner_qq, "bot_qq": bot_qq})
+        return importer.SourcePair.model_validate({
+            "owner_qq": owner_qq, "bot_qq": bot_qq or "",
+            "persona_id": unquote(request.headers.get("X-Ling-Import-Persona", "")),
+        })
     except ValidationError as exc:
         raise importer.ArchiveError("invalid_source_pair") from exc
+
+
+def _library(request: Request) -> str:
+    value = unquote(request.headers.get("X-Ling-Import-Library", "")).strip()
+    if len(value) > 64 or (value and not value.isprintable()):
+        raise importer.ArchiveError("invalid_library")
+    return value
+
+
+async def _source(
+    request: Request, file: BinaryIO, timing: importer.ArchiveTiming, session: DbSession,
+    auth: AuthContext, namespaces: set[str],
+) -> importer.SourcePair | SourceChoicesOut:
+    requested = _requested_source(request)
+    if requested and "X-Ling-Import-Persona" in request.headers:
+        return requested
+    owners = await IdentityService(session).proven_login_account_ids(auth.user.subject_id, namespaces)
+    if not owners or (requested and requested.owner_qq not in owners):
+        raise importer.ArchiveError("qq_binding_required")
+    with timing.stage("source_discovery"):
+        choices = await run_in_threadpool(importer.find_native_sources, file, owners)
+    if requested:
+        choices = [item for item in choices
+                   if item.owner_qq == requested.owner_qq and item.bot_qq in ("", requested.bot_qq)]
+        if not choices:
+            return requested  # A group-only export needs the owner's explicit selection.
+        choices = [item.model_copy(update={"bot_qq": requested.bot_qq}) for item in choices]
+    if not choices:
+        raise importer.ArchiveError("astrbot_source_unmatched")
+    if len(choices) > 1:
+        return SourceChoicesOut(sources=[item.model_dump(exclude_defaults=True) for item in choices])
+    return choices[0]
 
 
 async def _onebot_namespaces(session: DbSession, settings: Settings) -> set[str]:
@@ -169,7 +212,7 @@ async def _onebot_namespaces(session: DbSession, settings: Settings) -> set[str]
 
 async def _resolve_target(
     session: DbSession, auth: AuthContext, source: importer.SourcePair, onebot_namespaces: set[str],
-    settings: Settings, *, persona_id: str, include_group: bool, lock: bool = False,
+    settings: Settings, *, persona_id: str, include_group: bool, library: str, lock: bool = False,
 ) -> importer.ImportTarget:
     subject, binding = await IdentityService(session).resolve_proven_login_binding(
         subject_id=auth.user.subject_id,
@@ -191,6 +234,7 @@ async def _resolve_target(
         persona_id=persona_id,
         instance_id=binding.connector_instance,
         include_group=include_group,
+        source_persona=source.persona_id, library=library,
     )
 
 
@@ -204,34 +248,24 @@ async def preview(
     timing, started = importer.ArchiveTiming(), perf_counter()
     outcome: Literal["processed", "choose_source", "rejected", "incomplete"] = "incomplete"
     try:
-        async with _uploaded_archive(request, settings, timing) as (file, digest, header):
+        async with _uploaded_archive(request, settings, timing) as (file, digest, header, inventory):
             namespaces = await _onebot_namespaces(session, settings)
             source = None
             if isinstance(header, importer.AstrBotNativeHeader):
-                source = _requested_source(request)
-                if source is None:
-                    owners = await IdentityService(session).proven_login_account_ids(
-                        auth.user.subject_id, namespaces,
-                    )
-                    if not owners:
-                        raise importer.ArchiveError("qq_binding_required")
-                    with timing.stage("source_discovery"):
-                        choices = await run_in_threadpool(importer.find_native_sources, file, owners)
-                    if not choices:
-                        raise importer.ArchiveError("astrbot_source_unmatched")
-                    if len(choices) > 1:
-                        outcome = "choose_source"
-                        return SourceChoicesOut(sources=choices)
-                    source = choices[0]
-            archive = importer.open_archive(file, digest=digest, header=header, source=source)
+                selection = await _source(request, file, timing, session, auth, namespaces)
+                if isinstance(selection, SourceChoicesOut):
+                    outcome = "choose_source"
+                    return selection
+                source = selection
+            archive = importer.open_archive(file, digest=digest, header=header, source=source, inventory=inventory)
             with timing.stage("authorization"):
                 effective = await config.effective()
                 target = await _resolve_target(
                     session, auth, archive.source, namespaces, settings, persona_id=effective.persona_id,
-                    include_group=include_group,
+                    include_group=include_group, library=_library(request),
                 )
                 reviewed_at = utcnow().replace(microsecond=0)
-                target, windows = await _destination(session, target, effective.memory.can_consolidate, window_id)
+                target, windows = await _destination(session, target, effective.memory.can_consolidate, window_id, archive)
                 retention = MemoryService(session, policy=effective.memory).write_retention_days()
             result = await importer.process_archive(
                 session, archive=archive, target=target, now=reviewed_at, retention_days=retention,
@@ -255,8 +289,8 @@ async def preview(
             load_signing_root_key(settings),
             user_id=auth.user.id, target=target, digest=archive.digest,
             reviewed_at=int(reviewed_at.timestamp()), expires=int(expires.timestamp()), retention_days=retention,
-        ) if result.accepted or result.counts.speaker_links else None,
-        expires_at=expires if result.accepted or result.counts.speaker_links else None,
+        ) if result.writable else None,
+        expires_at=expires if result.writable else None,
     )
 
 
@@ -273,16 +307,24 @@ async def commit(
     try:
         if not token:
             raise importer.ArchiveError("preview_invalid")
-        async with _uploaded_archive(request, settings, timing) as (file, digest, header):
-            source = _requested_source(request) if isinstance(header, importer.AstrBotNativeHeader) else None
-            archive = importer.open_archive(file, digest=digest, header=header, source=source)
+        async with _uploaded_archive(request, settings, timing) as (file, digest, header, inventory):
+            namespaces = await _onebot_namespaces(session, settings)
+            source = None
+            if isinstance(header, importer.AstrBotNativeHeader):
+                if not _requested_source(request):
+                    raise importer.ArchiveError("preview_invalid")
+                selection = await _source(request, file, timing, session, auth, namespaces)
+                if isinstance(selection, SourceChoicesOut):
+                    raise importer.ArchiveError("preview_invalid")
+                source = selection
+            archive = importer.open_archive(file, digest=digest, header=header, source=source, inventory=inventory)
             with timing.stage("authorization"):
                 effective = await config.effective()
                 target = await _resolve_target(
-                    session, auth, archive.source, await _onebot_namespaces(session, settings),
-                    settings, persona_id=effective.persona_id, include_group=include_group, lock=True,
+                    session, auth, archive.source, namespaces,
+                    settings, persona_id=effective.persona_id, include_group=include_group, library=_library(request), lock=True,
                 )
-                target, _ = await _destination(session, target, effective.memory.can_consolidate, window_id)
+                target, _ = await _destination(session, target, effective.memory.can_consolidate, window_id, archive)
                 retention = MemoryService(session, policy=effective.memory).write_retention_days()
                 reviewed_at = importer.check_confirmation(
                     load_signing_root_key(settings),
@@ -308,7 +350,7 @@ async def commit(
     finally:
         _log_archive_timing(timing, started=started, phase="commit", outcome=outcome)
 
-    if result.accepted or result.counts.speaker_links:
+    if result.writable:
         audit_event(
             "memory_imported", actor=auth.user.id, target_type="subject",
             target_id=target.destination.subject_id,

@@ -41,6 +41,15 @@ def source_revision(row: MemoryRow) -> str:
     return hashlib.sha256(material.encode()).hexdigest()
 
 
+def _archive_scope(row: MemoryRow) -> str:
+    meta = row.import_source or {}
+    parts = [
+        row.source_account, meta.get("library", ""), meta.get("persona_id", ""),
+        meta.get("bot_qq"), meta.get("session_id"),
+    ]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
 def source_reference(row: MemoryRow) -> str:
     # A context reference is limited to 128 chars, including the 64-char row id.
     digest = base64.urlsafe_b64encode(bytes.fromhex(source_revision(row))).decode().rstrip("=")
@@ -179,7 +188,8 @@ def _batch(row: MemoryRow, dest: Destination, revision: int, policy: MemoryPolic
         access_revision=revision, version=1, processed=1, sealed=True,
         message_ids=[], import_ids=[row.id], last_at=row.created_at, last_sequence=0, valid_until=expires,
         fingerprints={row.id: source_revision(row)},
-        basis={"binding": dest.proof, "indirect": (row.import_source or {}).get("sayability") != "direct"},
+        basis={"binding": dest.proof, "indirect": (row.import_source or {}).get("sayability") != "direct",
+               "archive_scope": _archive_scope(row)},
     )
 
 

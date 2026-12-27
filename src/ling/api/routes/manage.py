@@ -267,7 +267,7 @@ async def list_memory(
     ] = None,
     view: Literal["library"] | None = None,
     records: bool = False,
-    source: Literal["astrbot_memory_companion"] | None = None,
+    source: Literal["astrbot_memory_companion", "astrbot_livingmemory", "astrbot"] | None = None,
     memory_id: Annotated[
         str | None,
         Query(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$", description="仅在记忆库中定位单条记忆。"),

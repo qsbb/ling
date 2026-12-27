@@ -430,6 +430,11 @@ async def purge_subject(
             )
             result.entities_deleted = int(getattr(links, "rowcount", 0) or 0)
 
+        from ling.infra.models import MemoryImportAlias
+
+        await session.execute(delete(MemoryImportAlias).where(
+            MemoryImportAlias.source_key.in_(select(MemoryRow.import_key).where(MemoryRow.subject_id == subject_id)),
+        ))
         memories = await session.execute(
             delete(MemoryRow).where(MemoryRow.subject_id == subject_id)
         )

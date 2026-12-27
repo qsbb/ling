@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import islice
 from time import perf_counter
-from typing import Annotated, Any, BinaryIO, Literal
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import Column, MetaData, Row, String, Table, any_, bindparam, func, select
@@ -31,10 +31,12 @@ from ling.domains.memory.archive_speakers import (
 from ling.infra.models import (
     EntityRow,
     MemoryEntityRow,
-    MemoryImportForgetMarker,
     MemoryRow,
 )
 from ling.infra.security import new_id
+
+if TYPE_CHECKING:
+    from ling.domains.memory.archive_formats import Inventory
 
 PREVIEW_LIMIT = 12
 RECORD_BATCH_SIZE = 128
@@ -75,11 +77,13 @@ class ArchiveError(ValueError):
 class SourcePair(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    bot_qq: QQ
+    bot_qq: QQ | Literal[""]
     owner_qq: QQ
+    persona_id: Annotated[str, Field(max_length=120)] = ""
 
 
 class ArchiveHeader(SourcePair):
+    bot_qq: QQ
     format: Literal["ling-astrbot-memory-jsonl"]
     version: Literal[1]
 
@@ -88,6 +92,8 @@ class AstrBotNativeHeader(BaseModel):
     record_type: Literal["header"]
     format: Literal["astrbot-memory-jsonl"]
     version: Literal[1]
+    plugin: Literal["astrbot_plugin_memory_companion"] = "astrbot_plugin_memory_companion"
+    counts: dict[str, int] | None = None
 
 
 class ArchiveRecord(BaseModel):
@@ -112,7 +118,7 @@ class ArchiveRecord(BaseModel):
     sensitivity: Label
     review_status: Label
     validity_status: Label
-    content: Annotated[str, Field(min_length=1, max_length=4_000)]
+    content: Annotated[str, Field(min_length=1, max_length=MAX_RECORD_BYTES)]
     confidence: Annotated[float, Field(ge=0, le=1)]
     created_at: AwareDatetime
     updated_at: AwareDatetime
@@ -121,6 +127,12 @@ class ArchiveRecord(BaseModel):
     valid_to: AwareDatetime | None
     source_event_ids: Annotated[list[Reference], Field(max_length=1_000)]
     source_message_ids: Annotated[list[Reference], Field(max_length=1_000)]
+    source_plugin: Annotated[str, Field(max_length=120)] = "memory_companion"
+    persona_id: Annotated[str, Field(max_length=120)] = ""
+    export_format: Literal["portable", "panel", "livingmemory", "csv", "migration"] = "migration"
+    document_id: Annotated[str, Field(max_length=64)] = ""
+    original_session: Annotated[str, Field(max_length=200)] = ""
+    replaces: list[Reference] = Field(default_factory=list)
 
     @field_validator("content")
     @classmethod
@@ -157,7 +169,9 @@ class ArchiveRecord(BaseModel):
             and (self.object_kind, self.object_id) in {
                 ("bot", source.bot_qq), ("user", source.owner_qq),
             }
-            and self.owner_bot_id == source.bot_qq
+            and (self.owner_bot_id == source.bot_qq or (
+                not self.owner_bot_id and self.export_format in {"livingmemory", "csv"}
+            ))
         )
 
     def belongs_to_group(self, source: SourcePair) -> bool:
@@ -176,13 +190,22 @@ class ArchiveRecord(BaseModel):
             and self.scope == "group"
             and self.visibility in {"group_public", "group_scope"}
             and self.subject_kind == "bot"
-            and self.subject_id == source.bot_qq
+            and bool(source.bot_qq)
+            and (self.subject_id == source.bot_qq or (
+                not self.subject_id and self.export_format in {"livingmemory", "csv"}
+            ))
             and self.object_kind == "group"
             and self.object_id == self.group_id
-            and self.owner_bot_id == source.bot_qq
+            and (self.owner_bot_id == source.bot_qq or (
+                not self.owner_bot_id and self.export_format in {"livingmemory", "csv"}
+            ))
         )
 
     def belongs_to(self, source: SourcePair) -> bool:
+        if self.persona_id != source.persona_id:
+            return False
+        if not self.owner_bot_id and self.export_format not in {"livingmemory", "csv"}:
+            return False
         return self.belongs_to_private(source) or self.belongs_to_group(source)
 
     def skip_reason(
@@ -227,6 +250,7 @@ class Archive:
     records: Iterator[ArchiveRecord | None]
     digest: str
     file: BinaryIO
+    inventory: Inventory | None = None
 
 
 def _decode(line: bytes) -> str:
@@ -265,7 +289,9 @@ def _native_memory(data: dict) -> ArchiveRecord | None:
     if not isinstance(metadata, dict):
         metadata = {}
 
-    record = {key: data[key] for key in ArchiveRecord.model_fields if key in data}
+    record = {key: data[key] for key in ArchiveRecord.model_fields if key in data and key not in {
+        "export_format", "document_id", "original_session", "replaces",
+    }}
     message_ids = _reference_ids([data.get("message_id")]) + _reference_ids(
         metadata.get("source_message_ids")
     )
@@ -313,7 +339,10 @@ def _records(file: BinaryIO, *, native: bool) -> Iterator[ArchiveRecord | None]:
             record_type = entry.get("record_type") if isinstance(entry, dict) else None
             if not native:
                 if record_type != "timeline":
-                    yield ArchiveRecord.model_validate_json(record, strict=True)
+                    yield _migration_record(record)
+                continue
+            if record_type == "prepared":
+                yield ArchiveRecord.model_validate(entry["data"])
                 continue
             if record_type in _ASTRBOT_NON_MEMORY_TYPES:
                 continue
@@ -321,6 +350,13 @@ def _records(file: BinaryIO, *, native: bool) -> Iterator[ArchiveRecord | None]:
             yield _native_memory(data) if isinstance(data, dict) else None
         except (ValueError, RecursionError):
             yield None
+
+
+def _migration_record(record: str) -> ArchiveRecord:
+    parsed = ArchiveRecord.model_validate_json(record, strict=True)
+    if parsed.export_format != "migration" or parsed.document_id or parsed.replaces or parsed.original_session:
+        raise ValueError("Invalid migration record")
+    return parsed
 
 
 def read_archive_header(file: BinaryIO) -> ArchiveHeader | AstrBotNativeHeader:
@@ -340,27 +376,35 @@ def read_archive_header(file: BinaryIO) -> ArchiveHeader | AstrBotNativeHeader:
 def find_native_sources(file: BinaryIO, owner_qqs: set[str]) -> list[SourcePair]:
     """Find QQ pairs belonging to the signed-in owner and rewind to the first record."""
     start = file.tell()
-    pairs: dict[tuple[str, str], SourcePair] = {}
+    pairs: dict[tuple[str, str, str], SourcePair] = {}
     try:
         for record in _records(file, native=True):
             if record is None or record.subject_id not in owner_qqs:
                 continue
-            key = (record.subject_id, record.owner_bot_id)
+            if not record.owner_bot_id and record.export_format not in {"livingmemory", "csv"}:
+                continue
+            key = (record.subject_id, record.owner_bot_id, record.persona_id)
             if key in pairs or record.subject_id == record.owner_bot_id:
                 continue
             try:
-                source = SourcePair(owner_qq=record.subject_id, bot_qq=record.owner_bot_id)
+                source = SourcePair(owner_qq=record.subject_id, bot_qq=record.owner_bot_id, persona_id=record.persona_id)
             except ValidationError:
                 continue
             if record.belongs_to(source):
                 pairs[key] = source
     finally:
         file.seek(start)
+    # A LivingMemory export may omit the bot. Match the same owner's
+    # selection only when there is one unambiguous destination for this persona.
+    for owner, bot, persona in list(pairs):
+        if not bot and sum(o == owner and p == persona and bool(b) for o, b, p in pairs) == 1:
+            del pairs[owner, bot, persona]
     return [pairs[key] for key in sorted(pairs)]
 
 
 def open_archive(
     file: BinaryIO, *, digest: str, header: ArchiveHeader | AstrBotNativeHeader, source: SourcePair | None,
+    inventory: Inventory | None = None,
 ) -> Archive:
     native = isinstance(header, AstrBotNativeHeader)
     if isinstance(header, ArchiveHeader):
@@ -369,7 +413,7 @@ def open_archive(
         raise ArchiveError("preview_invalid")
     if source.bot_qq == source.owner_qq:
         raise ArchiveError("invalid_source_pair")
-    return Archive(source, _records(file, native=native), digest, file)
+    return Archive(source, _records(file, native=native), digest, file, inventory)
 
 
 class Destination(BaseModel):
@@ -391,6 +435,9 @@ class ImportTarget:
     include_group: bool = False
     window_id: str | None = None
     window_stamp: str | None = None
+    source_persona: str = ""
+    library: str = ""
+    withdrawals: tuple[str, ...] = ()
 
 
 def sign_confirmation(
@@ -398,11 +445,11 @@ def sign_confirmation(
     reviewed_at: int, expires: int, retention_days: int,
 ) -> str:
     payload = json.dumps([
-        "ling:astrbot-memory-import:v7", user_id, target.destination.subject_id,
+        "ling:astrbot-memory-import:v8", user_id, target.destination.subject_id,
         target.destination.qq, target.destination.bot_qq,
         target.binding_id, target.binding_revision, target.forget_generation,
         target.actor_id, target.persona_id, target.instance_id, target.include_group,
-        target.window_id, target.window_stamp,
+        target.window_id, target.window_stamp, target.library, target.source_persona, target.withdrawals,
         digest, reviewed_at, expires, retention_days,
     ], separators=(",", ":")).encode()
     signature = hmac.digest(root_key, payload, "sha256").hex()
@@ -447,6 +494,13 @@ class ImportCounts(BaseModel):
     speaker_links: int = 0
     experiences: int = 0
     needs_model: int = 0
+    formats: dict[str, int] = Field(default_factory=dict)
+    incomplete: list[str] = Field(default_factory=list)
+    source_persona: str = ""
+    library: str = ""
+    changed: int = 0
+    linked_sources: int = 0
+    withdrawn: int = 0
 
 
 class ImportSample(BaseModel):
@@ -457,6 +511,7 @@ class ImportSample(BaseModel):
     created_at: datetime
     valid_until: datetime | None
     scope: Literal["private", "group"] = "private"
+    plugin: str = "memory_companion"
 
 
 @dataclass(frozen=True)
@@ -464,6 +519,10 @@ class ImportResult:
     counts: ImportCounts
     accepted: int
     sample: list[ImportSample]
+
+    @property
+    def writable(self) -> bool:
+        return bool(self.accepted or self.counts.speaker_links or self.counts.linked_sources or self.counts.withdrawn)
 
 
 ArchiveStage = Literal[
@@ -521,15 +580,20 @@ async def process_archive(
     skip_reasons: Counter[SkipReason] = Counter()
     scope_skip_reasons: dict[str, Counter[SkipReason]] = {}
     sample: list[ImportSample] = []
+    from ling.domains.memory import archive_lineage as lineage
     from ling.domains.memory.archive_gists import MAX_SUMMARY, queue_import
 
     total = duplicates = accepted = speaker_links = experiences = needs_model = 0
+    changed = linked_sources = 0
+    seen_mappings: dict[str, str] = {}
     accepted_scopes: Counter[str] = Counter()
     with timing.stage("prepare"):
         if write:
             await lock_archive_account(session, archive.source.owner_qq)
+            await lineage.withdraw(session, target)
         else:
             await session.execute(CreateTable(_PREVIEW_IDS))
+    replaced = await lineage.earlier_replacements(session, target.destination.subject_id)
     with timing.stage("timeline"):
         has_speakers = await _stage_speaker_sources(session, archive, target)
     while True:
@@ -540,55 +604,72 @@ async def process_archive(
         total += len(batch)
         with timing.stage("dedup"):
             candidates: dict[str, ArchiveRecord] = {}
+            roots: dict[str, str] = {}
+            accepted_rows: list[tuple[ArchiveRecord, tuple[str, ...]]] = []
+            lookup: set[str] = set()
             for record in batch:
                 reason = "invalid_record" if record is None else record.skip_reason(
                     archive.source, now=now, reviewed_at=review_time, retention_cutoff=cutoff,
                 )
                 if reason is None and record is not None and record.is_group and not target.include_group:
                     reason = "group_not_selected"
+                if reason is None and record is not None and archive.inventory:
+                    reason = archive.inventory.check(record)
                 if reason is not None:
                     skip_reasons[reason] += 1
                     scope = record.scope if record is not None and record.scope in {"private", "group"} else "unknown"
                     scope_skip_reasons.setdefault(scope, Counter())[reason] += 1
                     continue
                 assert record is not None
-                memory_id = _memory_id(target.destination.subject_id, archive.source, record.id)
-                if memory_id in candidates:
-                    duplicates += 1
-                    continue
-                candidates[memory_id] = record
-
-            keys = {_import_key(archive.source, record.id): memory_id for memory_id, record in candidates.items()}
-            if keys:
-                forgotten = await session.scalars(select(MemoryImportForgetMarker.source_key).where(
-                    MemoryImportForgetMarker.source_key.in_(keys),
-                ))
-                for key in forgotten:
-                    record = candidates.pop(keys[key])
+                chain = lineage.key_chain(archive.source, target.library, record)
+                accepted_rows.append((record, chain))
+                lookup.update(chain)
+                if record.persona_id and not target.library and record.export_format in {"portable", "panel"}:
+                    lookup.add(_import_key(archive.source, record.id))
+            resolved = await lineage.resolve(session, target.destination.subject_id, lookup)
+            mappings: dict[str, str] = {}
+            for record, chain in accepted_rows:
+                if record.persona_id and not target.library and record.export_format in {"portable", "panel"}:
+                    legacy = _import_key(archive.source, record.id)
+                    old = resolved.existing.get(legacy)
+                    if legacy in resolved.forgotten or (old and "persona_id" not in old.source):
+                        chain = (*chain, legacy)
+                root = resolved.root(chain)
+                if resolved.forgotten.intersection((*chain, root)):
                     skip_reasons["forgotten"] += 1
                     scope_skip_reasons.setdefault(record.scope, Counter())["forgotten"] += 1
+                    continue
+                if replaced.intersection((*chain, root)):
+                    skip_reasons["inactive"] += 1
+                    scope_skip_reasons.setdefault(record.scope, Counter())["inactive"] += 1
+                    continue
+                known = resolved.existing.get(root)
+                mid = known.id if known else lineage.row_id(archive.source, target, record, root)
+                for alias in chain:
+                    if alias == root or alias in resolved.aliases or alias in seen_mappings:
+                        continue
+                    if alias in resolved.existing:
+                        continue
+                    mappings[alias] = seen_mappings[alias] = root
+                if known and known.text_hash != hashlib.sha256(record.content.encode()).hexdigest():
+                    changed += 1
+                if mid in candidates:
+                    duplicates += 1
+                    if not known and candidates[mid].content != record.content:
+                        changed += 1
+                    continue
+                candidates[mid] = record
+                roots[mid] = root
             if not candidates:
                 continue
-            # Account splits keep the memory ID but change its owning subject.
-            # Look up this small batch by its indexed source keys before testing ownership.
-            # During a large, atomic import PG's stats can lag; starting with subject_id
-            # otherwise scans the same growing history for each batch.
-            keyed = select(MemoryRow.import_key, MemoryRow.id, MemoryRow.subject_id).where(
-                MemoryRow.import_key == any_(bindparam("source_keys", list(keys), type_=ARRAY(String))),
-            ).cte("batch_import_keys").prefix_with("MATERIALIZED")
-            existing_rows = (await session.execute(select(keyed.c.import_key, keyed.c.id).where(
-                keyed.c.subject_id == target.destination.subject_id,
-            ).order_by(keyed.c.id.desc()))).tuples().all()
-            existing_by_key = {key: row_id for key, row_id in existing_rows if key is not None}
-            for source_key, existing_id in existing_by_key.items():
-                incoming_id = keys[source_key]
-                if existing_id != incoming_id and incoming_id in candidates:
-                    candidates[existing_id] = candidates.pop(incoming_id)
+            linked_sources += len(mappings)
+            if write:
+                await lineage.remember(session, mappings)
         if write:
             with timing.stage("write"):
                 inserted_ids, inserted_scopes = await _insert_memories(
                     session, source=archive.source, target=target, candidates=candidates,
-                    retention_days=retention_days,
+                    retention_days=retention_days, roots=roots,
                 )
             inserted = len(inserted_ids)
             summaries = [
@@ -652,6 +733,10 @@ async def process_archive(
             scope_counts=dict(accepted_scopes),
             scope_skip_reasons={scope: dict(reasons) for scope, reasons in scope_skip_reasons.items()},
             speaker_links=speaker_links, experiences=experiences, needs_model=needs_model,
+            changed=changed, linked_sources=linked_sources, withdrawn=len(target.withdrawals),
+            formats=dict(archive.inventory.formats) if archive.inventory else {},
+            incomplete=sorted(archive.inventory.incomplete) if archive.inventory else [],
+            source_persona=target.source_persona, library=target.library,
         ),
         accepted=accepted,
         sample=sample,
@@ -687,7 +772,6 @@ async def _speaker_links(
         return 0
     owner = target.destination.subject_id
     existing = set(summaries) if write else summaries.keys() & (existing_ids or set())
-    prefix = f"astrbot:{source.bot_qq}:{source.owner_qq}:event:"
     if existing:
         # Group/private evidence and retraction checks remain in SQL. Limit their
         # input by primary key first so stale stats cannot choose a subject- or
@@ -716,7 +800,10 @@ async def _speaker_links(
             and row.visibility == row.source_visibility == (
                 Visibility.group_scope if summaries[row.id].is_group else Visibility.subject_private
             )
-            and all(prefix + ref in row.source_event_ids for ref in summaries[row.id].source_event_ids)
+            and all(
+                f"{_ref_prefix(source, target, summaries[row.id])}:event:{ref}" in row.source_event_ids
+                for ref in summaries[row.id].source_event_ids
+            )
         }
         summaries = {mid: r for mid, r in summaries.items() if mid not in existing or mid in allowed}
     references = sorted({ref for record in summaries.values() for ref in record.source_event_ids if ref.isprintable()})
@@ -738,9 +825,10 @@ async def _speaker_links(
                 != (record.scope, record.session_id, record.platform)
             ) or observation.label not in record.content:
                 continue
-            identity = "\x1f".join((
-                source.bot_qq, target.instance_id, record.platform, record.session_id, observation.account,
-            ))
+            parts = [source.bot_qq, target.instance_id, record.platform, record.session_id, observation.account]
+            if target.library or record.persona_id:
+                parts.extend([target.library, record.persona_id])
+            identity = "\x1f".join(parts)
             key = "archive_speaker:" + hashlib.sha256(identity.encode()).hexdigest()
             links.setdefault((mid, key), observation)
     if not links:
@@ -785,6 +873,7 @@ async def _speaker_links(
 
 def _sample(record: ArchiveRecord) -> ImportSample:
     return ImportSample(
+        plugin=record.source_plugin,
         source_id=record.id,
         kind="episode" if record.is_summary else "assertion",
         text=record.content[:400],
@@ -813,6 +902,16 @@ async def _ensure_group_window(
     return window.id
 
 
+def _ref_prefix(source: SourcePair, target: ImportTarget, record: ArchiveRecord) -> str:
+    living = record.export_format in {"livingmemory", "csv"}
+    if not living and not target.library and not record.persona_id:
+        return f"astrbot:{source.bot_qq}:{source.owner_qq}"
+    # Local event numbers are meaningful only within the original archive.
+    namespace = json.dumps(["lm" if living else "mc", target.library, record.owner_bot_id,
+                            source.owner_qq, record.session_id, record.persona_id])
+    return "astrbot:" + hashlib.sha256(namespace.encode()).hexdigest()[:24]
+
+
 async def _insert_memories(
     session: AsyncSession,
     *,
@@ -820,9 +919,11 @@ async def _insert_memories(
     target: ImportTarget,
     candidates: dict[str, ArchiveRecord],
     retention_days: int,
+    roots: dict[str, str],
 ) -> tuple[list[str], Counter[str]]:
     rows = []
-    ref = f"astrbot:{source.bot_qq}:{source.owner_qq}"
+    from ling.domains.memory.archive_formats import LM_SOURCE
+    from ling.domains.memory.archive_lineage import replaced_keys
     from ling.domains.memory.entities import EntityService
 
     entity_service = EntityService(session)
@@ -846,6 +947,8 @@ async def _insert_memories(
             group_entities[record.group_id] = entity.id
     for memory_id, record in candidates.items():
         is_group = record.is_group
+        living = record.export_format in {"livingmemory", "csv"}
+        ref = _ref_prefix(source, target, record)
         visibility = Visibility.group_scope.value if is_group else Visibility.subject_private.value
         rows.append({
             "id": memory_id,
@@ -868,9 +971,16 @@ async def _insert_memories(
             "created_at": record.created_at,
             "updated_at": record.updated_at,
             "retention_days": retention_days,
-            "import_key": _import_key(source, record.id),
+            "import_key": roots[memory_id],
             "import_source": {
-                "source": SOURCE,
+                "source": LM_SOURCE if living else SOURCE,
+                "source_plugin": record.source_plugin,
+                "export_format": record.export_format,
+                "persona_id": record.persona_id,
+                "library": target.library,
+                "original_session": record.original_session or None,
+                "document_id": record.document_id or None,
+                "replaces": replaced_keys(source, target.library, record),
                 "target_actor": target.actor_id,
                 "target_persona": target.persona_id,
                 "sayability": record.sayability,
@@ -882,7 +992,7 @@ async def _insert_memories(
                 "visibility": record.visibility,
                 "platform": record.platform,
                 "session_id": record.session_id,
-                "bot_qq": source.bot_qq,
+                "bot_qq": record.owner_bot_id,
                 "owner_qq": source.owner_qq,
                 "occurred_at": record.occurred_at.isoformat() if record.occurred_at else None,
                 "created_at": record.created_at.isoformat(),

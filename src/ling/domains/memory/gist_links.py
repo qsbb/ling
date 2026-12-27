@@ -94,13 +94,24 @@ def _group(items: list[Pair], labels: dict[str, dict[str, str]], focus: Gist | N
     for (_, reason, key), group in buckets.items():
         if len(group) < 2 or not any(b.kind == "archive" for _, b in group):
             continue
-        ids = frozenset(e.id for e, _ in group)
-        if (focus and focus.id not in ids) or len({b.id for _, b in group}) < 2:
-            continue
-        if ids in result and reason != "object":
-            continue
-        members = sorted(group, key=lambda pair: (pair[0].mentioned_at, pair[0].id))
-        result[ids] = Link(reason, names[key] if reason == "object" else key, members)
+        # An owner may connect several old personas to one current chat.
+        # Their local documents must not become each other's evidence.
+        scopes: dict[str, list[Pair]] = defaultdict(list)
+        local = []
+        for event, batch in group:
+            if batch.kind == "archive":
+                scopes[(batch.basis or {}).get("archive_scope", batch.id)].append((event, batch))
+            else:
+                local.append((event, batch))
+        for subset in scopes.values():
+            pairs = subset + local
+            ids = frozenset(e.id for e, _ in pairs)
+            if (focus and focus.id not in ids) or len({b.id for _, b in pairs}) < 2:
+                continue
+            if ids in result and reason != "object":
+                continue
+            members = sorted(pairs, key=lambda pair: (pair[0].mentioned_at, pair[0].id))
+            result[ids] = Link(reason, names[key] if reason == "object" else key, members)
     return sorted(result.values(), key=lambda link: (link.reason != "object", len(link.members)))
 
 

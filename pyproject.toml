@@ -17,6 +17,8 @@ authors = [{ name = "qsbb", email = "86879267+qsbb@users.noreply.github.com" }]
 dependencies = [
   "fastapi>=0.115,<1",
   "jsonschema>=4.23,<5",
+  # 逐条解析旧记忆 JSON，避免将整份档案和原对话同时载入内存。
+  "ijson>=3.3,<4",
   "uvicorn[standard]>=0.30,<1",
   "pydantic>=2.9,<3",
   "pydantic-settings>=2.5,<3",
