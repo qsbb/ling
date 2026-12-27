@@ -181,6 +181,23 @@ async def erase_records(
     # original turn id. Its archived inputs still carry an explicit link.
     summaries = await dissolve_compactions(session, subject_id=subject_id, changed=assertion_ids)
     assertion_ids.extend(set(summaries).difference(assertion_ids))
+    if assertion_ids:
+        # A legacy summary can be corrected repeatedly without passing the
+        # forgotten turn to its edits. Follow only revisions made by supersede:
+        # later statements can point at the same predecessor but have their own
+        # turn and start with revision zero, even for a spoken correction.
+        revisions = select(MemoryRow.id, MemoryRow.consent_revision).where(
+            MemoryRow.subject_id == subject_id,
+        )
+        edits = revisions.where(MemoryRow.id.in_(assertion_ids)).cte(recursive=True)
+        edits = edits.union(revisions.join(edits, MemoryRow.supersedes == edits.c.id).where(
+            MemoryRow.turn_id.is_(None), MemoryRow.source_message_id.is_(None),
+            MemoryRow.consent_revision == edits.c.consent_revision + 1,
+        ))
+        assertion_ids.extend(await session.scalars(select(MemoryRow.id).where(
+            MemoryRow.subject_id == subject_id, MemoryRow.id.in_(select(edits.c.id)),
+            MemoryRow.id.not_in(assertion_ids),
+        ).with_for_update()))
     await _delete_memory_derivatives(session, assertion_ids, episode_ids)
     await session.execute(delete(MemoryRow).where(MemoryRow.id.in_(assertion_ids)))
     await session.execute(delete(MemoryEpisode).where(MemoryEpisode.id.in_(episode_ids)))

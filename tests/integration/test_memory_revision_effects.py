@@ -209,3 +209,60 @@ async def test_compacted_summary_does_not_restart_the_retention_clock(logged_in:
         expiry = now + timedelta(days=service.write_retention_days() - 90)
         assert await service.archive_expired(now=expiry) == 1
         assert not await service.list_memories(logged_in.subject_id, include="active")
+
+
+async def test_forget_legacy_source_removes_edits_to_the_whole_summary(logged_in: TestEnv) -> None:
+    env = logged_in
+    summary_id = await _compact(env)
+    async with session_scope() as db:
+        episode = (await db.scalars(select(MemoryEpisode))).one()
+        for key in (summary_id, "dessert-0"):
+            (await db.get_one(MemoryRow, key)).source_event_ids = ["legacy-event"]
+    edits = []
+    target = summary_id
+    for text in ("用户喜欢蓝莓塔和银耳汤", "用户只喜欢蓝莓塔"):
+        edited = await env.client.post(f"/v1/memory/{target}/supersede", json={"text": text})
+        assert edited.status_code == 200, edited.text
+        target = edited.json()["memory_id"]
+        edits.append(target)
+    assert "蓝莓塔" in await _context(env, "还记得我喜欢什么？")
+    result = await env.client.post(f"/v1/memory/{episode.id}/forget")
+    assert result.status_code == 200, result.text
+    async with session_scope() as db:
+        assert not await CoreMemoryService(db).list_active(env.subject_id)
+        for key in (summary_id, "dessert-0", *edits):
+            assert await db.get(MemoryRow, key) is None
+        # Replacing a whole summary deliberately hid the old group. Leave it hidden.
+        for other in ("dessert-1", "dessert-2"):
+            assert (await db.get_one(MemoryRow, other)).archived_at is not None
+    assert "蓝莓塔" not in await _context(env, "还记得我喜欢什么？")
+
+
+@pytest.mark.parametrize("operation", ["change", "correct"])
+async def test_forgetting_a_turn_keeps_a_later_independent_fact(logged_in: TestEnv, operation: str) -> None:
+    from ling.contracts.v1 import MemoryProposal, Origin, Visibility
+
+    env = logged_in
+    await _compact(env)
+    async with session_scope() as db:
+        episode = (await db.scalars(select(MemoryEpisode))).one()
+        service = MemoryService(db)
+        ids = []
+        for name, turn_id in (("西岭书店", episode.turn_id), ("松林书社", "second-turn")):
+            key = await service.propose(
+                MemoryProposal(
+                    proposal_id=f"job-{turn_id}", kind="assertion", text=f"用户在{name}工作",
+                    origin=Origin.user_statement, source_event_ids=[f"turn:{turn_id}"],
+                    visibility=Visibility.subject_private, confidence=0.95,
+                ),
+                subject_id=env.subject_id, turn_id=turn_id, slot="works_at", value=name,
+                fact_operation=operation, source_window_id=episode.window_id,
+            )
+            ids.append(key)
+        assert (await db.get_one(MemoryRow, ids[1])).supersedes == ids[0]
+    result = await env.client.post(f"/v1/memory/{episode.id}/forget")
+    assert result.status_code == 200, result.text
+    async with session_scope() as db:
+        assert await db.get(MemoryRow, ids[0]) is None
+        assert not (await db.get_one(MemoryRow, ids[1])).retracted
+    assert "松林书社" in await _context(env, "我现在哪儿工作？")
