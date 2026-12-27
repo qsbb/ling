@@ -615,6 +615,12 @@ describe('布局：桌面一行，窄屏折成竖排且不横向溢出', () => {
     const page = await openPage(state, { width: 375, height: 667 });
 
     expect(await page.locator('#ep-endpoint').count()).toBe(0);
+    await page.setViewportSize({ width: 320, height: 667 });
+    const hint = page.getByText('填写地址并核对授权范围');
+    const icon = page.locator('.ep-register__plus');
+    const plus = (await icon.boundingBox())!;
+    expect((await hint.boundingBox())!.y).toBeGreaterThanOrEqual(plus.y + plus.height);
+    await page.setViewportSize({ width: 375, height: 667 });
     await page.getByRole('button', { name: /登记 HTTP 插件/ }).click();
     await page.fill('#ep-endpoint', 'http://127.0.0.1:8197');
     await page.locator('.ep-grant').filter({ has: page.getByTestId('ep-grant-tools') }).click();

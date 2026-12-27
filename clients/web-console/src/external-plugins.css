@@ -112,6 +112,7 @@
 
 .ep-register__plus {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   width: 20px;
@@ -127,6 +128,16 @@
   margin-left: auto;
   color: var(--ink-faint);
   font-size: 12.5px;
+}
+
+@media (max-width: 440px) {
+  .ep-register__toggle {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr);
+    row-gap: 4px;
+  }
+  .ep-register__hint { grid-column: 2; margin: 0; }
+  .ep-register__hint:empty { display: none; }
 }
 
 .ep-form {

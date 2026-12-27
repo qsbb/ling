@@ -321,7 +321,7 @@ button.sys-row:hover { background: var(--paper-hover); }
 @container system (max-width: 680px) {
   .sys-stream, .diag-quick {gap:8px; }
   .diag-quick input[type="search"],.sys-stream > input[type="search"] {flex:1 1 100%;}
-  .sys-controls .diag-quick select, .sys-stream select {flex:1; width:auto;}
+  .sys-controls .diag-quick select, .sys-stream select {flex:1 1 8em; width:auto;}
   .diag-more .sys-actions > * {flex:1 1 auto;}
   .sys-controls .diag-more .sys-pair {width:100%;}
   .sys-stream button,.diag-quick button,.sys-controls .diag-quick select,.sys-stream select {min-height:40px;padding:7px 10px;}
@@ -329,6 +329,18 @@ button.sys-row:hover { background: var(--paper-hover); }
   .sys-controls.diag-more .sys-pair input {flex:1 1 100px;}
   .sys-controls.diag-more .sys-pair select {width:auto;}
   [data-view="performance"] .sys-controls .sys-pair {display:grid;grid-template-columns:32px 1fr;}
+}
+@container system (max-width: 395px) {
+  .sys-stream, .diag-quick:has(button[type=reset]) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sys-stream > input[type="search"], .diag-quick input[type="search"] { grid-column: 1 / -1; }
+  .sys-stream .ghost-button, .diag-quick .ghost-button { justify-content: center; }
+  .sys-stream button, .diag-quick button, .sys-controls .diag-quick select, .sys-stream select {
+    min-height: 44px;
+    padding-inline: 6px;
+  }
 }
 .page.system-workspace:not([data-view="overview"]) .page__title { margin-block:0; }
 .sys-trace[open] > .button {margin-bottom:12px;}

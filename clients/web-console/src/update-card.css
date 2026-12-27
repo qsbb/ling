@@ -558,3 +558,7 @@
   .release-main > :not(.release-hero, .release-impact, .release-more, dialog) { margin-inline: 12px; }
   .release-source .release-source-check { grid-template-columns: minmax(0, 1fr); }
 }
+@container release (max-width: 350px) {
+  .release-impact { grid-template-columns: 1.2fr 1fr 1fr; }
+  .release-impact > div { padding-inline: 5px; }
+}
