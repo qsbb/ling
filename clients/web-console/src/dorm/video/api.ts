@@ -20,8 +20,13 @@ export type Item = {
   id: string; platform: Platform; revision: number; title: string; author: string; details: Description;
   origin: 'owner' | 'autonomous'; saved: boolean; favorite: boolean; hidden: boolean;
   updated_at: string; last_seen_at: string | null; progress: Partial<Record<Kind, Evidence>>; suggestions: Suggestion[];
+  latest?: Observation | null;
 };
 export type Observation = { id: string; at: string; activity_id: string; evidence: Evidence; can_review: boolean };
+export type HistoryRow = Observation & {
+  item_id: string; author: string; title: string; source: 'owner' | 'popular' | 'autonomous';
+  page?: number | null; part_title?: string | null; hidden: boolean;
+};
 export type ReviewChoice = {
   id: string; at: string; title: string; page: number | null; evidence: Evidence;
   windows: {id: string; title: string | null}[]; can_create: boolean;
@@ -71,6 +76,21 @@ export const videoApi = {
   player: (id: string, signal: AbortSignal) =>
     request<Player>(itemPath('douyin', id) + '/preview', { method: 'POST', cache: 'no-store', signal }),
   overview: (platform: Platform, signal?: AbortSignal) => read<Overview>(home(platform), signal),
+  history(platform: Platform, filters: {q: string; kind: string; source: string; day: string},
+          before: string | null, signal: AbortSignal) {
+    const params = new URLSearchParams();
+    for (const field of ['q', 'kind', 'source'] as const) {
+      if (filters[field]) params.set(field, filters[field]);
+    }
+    if (filters.day) {
+      const date = new Date(filters.day + 'T00:00:00');
+      params.set('start', date.toISOString());
+      date.setDate(date.getDate() + 1);
+      params.set('end', date.toISOString());
+    }
+    if (before) params.set('before', before);
+    return read<{items: HistoryRow[]; next: string | null}>(home(platform) + '/history?' + params, signal);
+  },
   list(platform: Platform, view: string, q: string, before?: string | null, signal?: AbortSignal) {
     const query = new URLSearchParams({ view, q });
     if (before) query.set('before', before);

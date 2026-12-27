@@ -114,6 +114,8 @@ async def add(
     elif action == "save":
         changed = save_at(item, source.start_sec)
     details = dict(source.details)
+    if page := item.details.get("popular_page"):
+        details["popular_page"] = page
     if points := saved_starts(item):
         details["saved_starts"] = points
     if item.details != details or item.title != source.title or item.author != source.author:
@@ -130,6 +132,71 @@ def query_items(actor: str, subject: str, platform: str):
         VideoItem.actor_id == actor, VideoItem.platform == platform,
         VideoItem.subject_id.in_([subject, ""]),
     )
+
+
+def matches(term: str):
+    return sa.or_(*(
+        field.icontains(term, autoescape=True) for field in (
+            VideoItem.title, VideoItem.author, VideoItem.details["part_title"].as_string(),
+            VideoItem.details["bvid"].as_string(), VideoItem.details["id"].as_string(),
+        )
+    ))
+
+
+def visible_evidence(row: VideoObservation) -> dict:
+    return {
+        "activity_id": row.activity_id, "at": row.created_at, "id": row.id, "can_review": bool(row.persona_id),
+        "evidence": {k: v for k, v in row.evidence.items() if k not in {"digest", "samples_ms"}},
+    }
+
+
+async def latest(db: AsyncSession, items: list[VideoItem]) -> dict[str, dict]:
+    ids = [item.id for item in items if item.last_seen_at]
+    if not ids:
+        return {}
+    seen = VideoObservation
+    rows = await db.scalars(sa.select(seen).where(seen.item_id.in_(ids)).distinct(seen.item_id).order_by(
+        seen.item_id, seen.created_at.desc(), seen.id.desc(),
+    ))
+    return {row.item_id: visible_evidence(row) for row in rows}
+
+
+async def history(
+    db: AsyncSession, *, actor: str, subject: str, platform: str, term: str, kind: str | None,
+    source: str | None, start: datetime | None, end: datetime | None, before: str | None, limit: int,
+) -> dict:
+    """Filter individual receipts. A frame yesterday does not prove a frame today."""
+    seen = VideoObservation
+    origin = sa.case(
+        (VideoItem.details["popular_page"].as_integer().is_not(None), "popular"),
+        (VideoItem.subject_id == "", "autonomous"), else_="owner",
+    )
+    query = query_items(actor, subject, platform).add_columns(seen, origin).join(seen)
+    if term:
+        query = query.where(matches(term))
+    if kind:
+        query = query.where(seen.evidence["kind"].as_string() == kind)
+    if source:
+        query = query.where(origin == source)
+    if start:
+        query = query.where(seen.created_at >= start)
+    if end:
+        query = query.where(seen.created_at < end)
+    if before:
+        anchor = (await db.execute(query.where(seen.id == before))).one_or_none()
+        if not anchor:
+            raise ShelfChanged("记录已更新，请从头查看")
+        query = query.where(sa.tuple_(seen.created_at, seen.id) < (anchor[1].created_at, before))
+    rows = (await db.execute(query.order_by(seen.created_at.desc(), seen.id.desc()).limit(limit + 1))).all()
+    return {
+        "items": [
+            {**visible_evidence(record), "item_id": item.id, "title": item.title, "author": item.author,
+             "source": label, "page": item.details.get("page"), "part_title": item.details.get("part_title"),
+             "hidden": item.hidden}
+            for item, record, label in rows[:limit]
+        ],
+        "next": rows[limit - 1][1].id if len(rows) > limit else None,
+    }
 
 
 def pending():

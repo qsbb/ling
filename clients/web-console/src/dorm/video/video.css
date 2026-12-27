@@ -142,3 +142,21 @@
   .vid-dialog :is(.button, .field__input) { min-height: 44px; }
   .vid-line .vid-grow { flex-basis: 100%; }
 }
+
+.vid-history-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.vid-history-fields .field__input { flex: 1 1 110px; width: auto; min-width: 0; max-width: 100%; }
+.vid-history-fields input[type=date] { flex-basis: 150px; }
+.vid-history { border-top: 1px solid var(--edge); }
+.vid-history summary { display: flex; align-items: center; gap: 10px; padding: 12px 0; cursor: pointer; }
+.vid-history summary::-webkit-details-marker { display: none; }
+.vid-history summary > span { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.vid-history summary::after {
+  content: '›'; display: grid; place-items: center; width: 24px; height: 24px; line-height: 1;
+  font-size: 19px; color: var(--slate);
+}
+.vid-history[open] summary::after { transform: rotate(90deg); }
+@container video (max-width: 420px) {
+  .vid-history summary { flex-wrap: wrap; }
+  .vid-history summary > span { flex-basis: 100%; }
+  .vid-history summary::after { margin-left: auto; }
+}

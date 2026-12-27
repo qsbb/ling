@@ -71,7 +71,7 @@ function Now(props: Controls & {compact?: boolean}) {
     pending.length ? '等她挑选' : resume ? '上次看到这里' : front ? '最近看过' : '还没有观看记录';
   const entries = s ? s.items.filter(i => i.id !== current?.id) : pending.filter(i => i.id !== front?.id);
   const extra = recent.filter(i => i.id !== front?.id && !entries.some(entry => entry.id === i.id));
-  const note = front && Object.values(front.progress).at(-1)?.note;
+  const note = front?.latest?.evidence.note;
   const quickAdd = data.platform === 'bilibili' ? '推荐给她' : '添加到片库';
   return <div className={compact ? 'vid-stack' : 'vid-grid'}>
     <div className="vid-stack">

@@ -3,6 +3,7 @@ import { failure, videoApi, type Discovery, type Materials, type Mutation, type 
 import { Dialog, ErrorNote, ItemButton, Original, Progress, dateLabel, evidenceLabel, filters, metadata, stamp, states, usePages } from './shared';
 import { LocalViewer } from './Discover';
 import { DouyinPlayer } from './DouyinPlayer';
+import { History } from './History';
 import { navigate } from '../../route';
 import { ReviewDialog } from './Review';
 
@@ -10,7 +11,8 @@ export function Library({ data, open, revision }: {data: Overview; open: (id: st
   const [view, setView] = useState('all');
   const [filter, setFilter] = useState('');
   const [input, setInput] = useState('');
-  const { data: page, error, busy, reload, more } = usePages(JSON.stringify([data.platform, view, filter]),
+  const history = view === 'history';
+  const { data: page, error, busy, reload, more } = usePages(history ? '' : JSON.stringify([data.platform, view, filter]),
     revision, (before, signal) => videoApi.list(data.platform, view, filter, before, signal));
 
   return <div className="vid-stack">
@@ -25,17 +27,19 @@ export function Library({ data, open, revision }: {data: Overview; open: (id: st
         }} />
       <button className="button">查找</button>
     </form>
+    {history ? <History platform={data.platform} term={filter} revision={revision} /> : <>
     <ErrorNote error={error} retry={reload} />
     {page && <div>
       {page.items.map(item => <ItemButton key={item.id} item={item} open={open} />)}
       {!page.items.length && !busy && <div className="vid-empty">
         <h2>{filter ? '没有匹配的作品' : view === 'all' ? '片库还是空的' : '这里还没有记录'}</h2>
         <p>{filter ? '试试缩短关键词，或换个筛选范围。' :
-          view === 'history' ? '只有她确认过的内容会记在这里。' : '保存的作品、递给她的建议和她看过的内容都可以在片库找到。'}</p>
+          '保存的作品、递给她的建议和她看过的内容都可以在片库找到。'}</p>
       </div>}
     </div>}
     {busy && <p role="status">正在读取片库…</p>}
     {page?.next && <div><button className="button" disabled={busy} onClick={more}>载入更多</button></div>}
+    </>}
   </div>;
 }
 

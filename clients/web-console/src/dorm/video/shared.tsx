@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { navigate } from '../../route';
-import { failure, videoApi, type Detail, type Evidence, type Item, type ListResult, type Overview, type Platform, type Tab } from './api';
+import { failure, videoApi, type Detail, type Evidence, type Item, type Overview, type Platform, type Tab } from './api';
 
 export const platformName = { bilibili: '哔哩哔哩', douyin: '抖音' };
 export const tabs = [
@@ -98,7 +98,7 @@ export function ErrorNote({ error, retry }: { error: string; retry?: () => void 
   </div> : null;
 }
 
-export function goVideo(tab: Tab, id?: string) {
+export function goVideo(tab: Tab, id?: string, activity?: string) {
   const url = new URL(location.href);
   url.searchParams.delete('activity');
   if (tab === 'now') url.searchParams.delete('tab');
@@ -106,6 +106,7 @@ export function goVideo(tab: Tab, id?: string) {
   const state = window.history.state ?? {};
   if (id) {
     url.searchParams.set('item', id);
+    if (activity) url.searchParams.set('activity', activity);
     navigate(url.pathname + url.search, { state: { ...state, videoParent: location.pathname + location.search } });
   } else {
     url.searchParams.delete('item');
@@ -157,7 +158,7 @@ export function useOverview(platform: Platform, revision: number) {
   return { data, error };
 }
 
-export function usePages<T extends Detail | ListResult>(
+export function usePages<T extends Detail | {items: {id: string}[]; next: string | null}>(
   key: string, revision: string, load: (before: string | null, signal: AbortSignal) => Promise<T>,
 ) {
   const [result, setResult] = useState<{key: string; data: T}>();

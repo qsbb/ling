@@ -10,7 +10,7 @@ from typing import Literal
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Form, Query, Response, UploadFile
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from ling.api.deps import ConfigDep, DbSession, SettingsDep
 from ling.api.errors import LingError, forbidden, invalid, not_found
@@ -111,7 +111,8 @@ def _can_search(config, settings) -> bool:
 
 async def _entries(session, items):
     picks = await library.picks_for(session, items)
-    return [library.present(item, picks.get(item.id, [])) for item in items]
+    latest = await library.latest(session, items)
+    return [{**library.present(item, picks.get(item.id, [])), "latest": latest.get(item.id)} for item in items]
 
 
 def _readable(platform, settings):
@@ -226,12 +227,7 @@ async def list_items(
         kinds = {"links": ["link"], "local": ["clip", "album"], "feed": ["link", "clip", "album"]}
         query = query.where(~VideoItem.hidden, VideoItem.details["kind"].as_string().in_(kinds[view]))
     if term := q.strip():
-        query = query.where(sa.or_(
-            VideoItem.title.icontains(term, autoescape=True),
-            VideoItem.author.icontains(term, autoescape=True),
-            VideoItem.details["part_title"].as_string().icontains(term, autoescape=True),
-            VideoItem.details["bvid"].as_string().icontains(term, autoescape=True),
-        ))
+        query = query.where(library.matches(term))
     order = VideoItem.last_seen_at if view == "history" else VideoItem.updated_at
     if before:
         anchor = await session.scalar(base.where(VideoItem.id == before))
@@ -243,6 +239,25 @@ async def list_items(
         "items": await _entries(session, items[:limit]),
         "next": items[limit - 1].id if len(items) > limit else None,
     }
+
+
+@router.get("/{platform}/history")
+async def history(
+    platform: Platform, auth: OwnerAuth, session: DbSession, settings: SettingsDep, response: Response,
+    q: str = Query("", max_length=120), kind: Literal["intro", "frames", "album", "subtitles"] | None = None,
+    source: Literal["owner", "autonomous", "popular"] | None = None,
+    start: AwareDatetime | None = None, end: AwareDatetime | None = None,
+    before: str | None = None, limit: int = Query(30, ge=1, le=100),
+) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    if start and end and start >= end:
+        raise invalid("请检查查询的起止时间")
+    with shelf_errors():
+        await library.generation(session, auth.user.subject_id)
+        return await library.history(
+            session, actor=settings.actor_id, subject=auth.user.subject_id, platform=platform, term=q.strip(),
+            kind=kind, source=source, start=start, end=end, before=before, limit=limit,
+        )
 
 
 @router.get("/{platform}/items/{item_id}")
@@ -269,11 +284,8 @@ async def detail(
     ).limit(31)))
     return {
         "item": (await _entries(session, [item]))[0],
-        "history": [
-            {"activity_id": r.activity_id, "at": r.created_at, "id": r.id, "can_review": bool(r.persona_id),
-             "evidence": {k: v for k, v in r.evidence.items() if k not in {"digest", "samples_ms"}}}
-            for r in rows[:30]
-        ], "next": rows[29].id if len(rows) > 30 else None,
+        "history": [library.visible_evidence(r) for r in rows[:30]],
+        "next": rows[29].id if len(rows) > 30 else None,
     }
 
 

@@ -75,6 +75,8 @@ async function catalog(page: Page) {
       item.last_seen_at = '2026-10-14T10:30:00Z';
       item.progress.frames = { kind: 'frames', note: '画面里，橘色的灯光映在青灰色的路面上。',
         seen_ms: [12000, 14000, 16000, 18000], more: true };
+      item.latest = { id: 'observation', at: item.last_seen_at, activity_id: 'round',
+        can_review: true, evidence: item.progress.frames };
       if (item.suggestions[0]) item.suggestions[0].state = 'opened';
       item.revision++;
       home.pending = [];
@@ -688,4 +690,75 @@ for (const width of [1440, 390, 320]) {
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   }, 25_000);
+}
+
+for (const width of [1440, 390, 320]) {
+  it(`按本地日合并分集记录并精确返回已选的片段 · ${width}`, async () => {
+    const page = await browser.newPage({viewport:{width,height:860}, timezoneId:'Asia/Shanghai', reducedMotion:'reduce'});
+    try {
+      const errors = await fixture(page);
+      const { item, invalid } = await catalog(page);
+      page.setDefaultTimeout(4500);
+      await page.addInitScript(mode => localStorage.setItem('ling.theme', mode), width === 390 ? 'dark' : 'light');
+      const history = ['2026-12-19T16:05:00Z', '2026-12-19T16:00:00Z', '2026-12-19T15:59:00Z'].map((at,i) => ({
+        id: 'receipt-' + i, item_id:item.id, activity_id:'visit-' + i, can_review:true,
+        source:'popular', hidden:false, title:item.title, author:item.author, page:2, part_title:item.details.part_title,
+        at, evidence: {kind:'frames',more:true,seen_ms:[(2-i)*8000,(2-i)*8000+2000],
+          note:['画面里亮起了橘色的街灯。','蓝色的颜料沿水痕晕开。','还只有铅笔线稿。'][i]},
+      }));
+      const calls: URLSearchParams[] = [];
+      await page.route('**/v1/media/videos/bilibili/history**', route => {
+        const q = new URL(route.request().url()).searchParams;
+        calls.push(q);
+        const filtered = history.filter(r => (!q.has('kind') || q.get('kind') === r.evidence.kind) &&
+          (!q.has('start') || r.at >= '2026-12-19T16:00:00Z'));
+        const rows = q.has('before') ? filtered.slice(1) : filtered.slice(0, 1);
+        return route.fulfill({json:{items:rows, next: !q.has('before') && filtered.length > 1 ? 'receipt-0' : null}});
+      });
+      await page.route('**/v1/media/videos/bilibili/items/work**', route => {
+        const id = new URL(route.request().url()).searchParams.get('activity_id');
+        return route.fulfill({json:{item,history:history.filter(r => r.activity_id === id),next:null}});
+      });
+      await page.goto(origin + '/dashboard?view=apps&app=bilibili&tab=library');
+      const app = page.locator('.video-app');
+      await app.getByLabel('筛选片库').selectOption('history');
+      await app.getByText('更早的记录').click();
+      await app.getByText('2026年12月19日').waitFor();
+      expect(calls.at(-1)?.get('before')).toBe('receipt-0');
+      expect(await app.locator('.vid-history').count()).toBe(2);
+      await app.getByLabel('记录类型').selectOption('subtitles');
+      await app.getByText('没有匹配的记录').waitFor();
+      await app.getByLabel('记录类型').selectOption('frames');
+      await app.getByLabel('作品来源').selectOption('popular');
+      await app.getByLabel('观看日期').fill('2026-12-20');
+      await app.getByLabel('片库关键词').fill('街角');
+      await app.getByText('查找').click();
+      await app.getByText('更早的记录').click();
+      await app.getByText(/00:05 · 2 批/).waitFor();
+      expect(Object.fromEntries(calls.at(-1)!)).toEqual({q:'街角', kind:'frames',source:'popular',
+        start:'2026-12-19T16:00:00.000Z',end:'2026-12-20T16:00:00.000Z',before:'receipt-0'});
+      expect(await app.locator('.vid-history').count()).toBe(1);
+      await app.locator('.vid-history summary').click();
+      await app.getByText('蓝色的颜料沿水痕晕开。').waitFor();
+      await page.waitForFunction(() => {
+        const row = document.querySelector('.vid-history[open] article');
+        if (!row) return false;
+        const rect = row.getBoundingClientRect(), bounds = row.closest('.dorm-content')!.getBoundingClientRect();
+        return rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1;
+      });
+      await picture(page,'video-history-' + width);
+      await layout(page);
+      await app.getByText('查看这次活动').last().click();
+      await app.getByText('这次活动中看过的部分').waitFor();
+      await app.locator('.vid-work').getByText('蓝色的颜料沿水痕晕开。').waitFor();
+      expect(await app.locator('.vid-work').getByText('画面里亮起了橘色的街灯。').count()).toBe(0);
+      expect(new URL(page.url()).searchParams.get('activity')).toBe('visit-1');
+      await page.getByText('返回片库').click();
+      await app.getByText('蓝色的颜料沿水痕晕开。').waitFor();
+      expect(await app.getByLabel('观看日期').inputValue()).toBe('2026-12-20');
+      expect(await app.getByLabel('片库关键词').inputValue()).toBe('街角');
+      expect(await app.locator('.vid-history[open]').count()).toBe(1);
+      expect([...errors, ...invalid]).toEqual([]);
+    } finally { await page.close(); }
+  }, 30_000);
 }
