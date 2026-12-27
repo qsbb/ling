@@ -1351,6 +1351,16 @@ class TimelineBodyAction(StrictModel):
     occurred_at: datetime
 
 
+class VideoActivityLink(StrictModel):
+    """仅主人可见，链接至本次活动在片库中仍可查到的批次。"""
+
+    item_id: IdStr
+    platform: Literal["bilibili", "douyin"]
+    title: str
+    page: int | None = None
+    batches: int = Field(ge=1)
+
+
 class LifeTimelineFact(StrictModel):
     """活动进程或日程机会的状态。关联只在两侧都可见时提供。
 
@@ -1365,6 +1375,7 @@ class LifeTimelineFact(StrictModel):
     schedule_segment_id: IdStr | None = None
     simulation_name: str | None = Field(default=None, description="实际参与的模拟活动类别，独立于原定标题")
     body_actions: list[TimelineBodyAction] = Field(default_factory=list, description="仅主人可见的实际模拟动作")
+    video_items: list[VideoActivityLink] = Field(default_factory=list)
     schedule_outcome: Literal[
         "pending", "elapsed", "skipped", "delegated", "simulating", "simulated", "unverified",
     ] | None = None

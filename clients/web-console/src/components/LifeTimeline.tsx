@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { eventTime, isResting, planTitle, restByItem, restSummary } from '../life/restModel';
 import { RestLines } from './RestLines';
+import { VideoActivityLinks } from './VideoActivityLinks';
 import { explainError, type ExplainedError } from '../errors';
 import {
   LAYER_LABEL,
@@ -210,6 +211,7 @@ export function RecordRow({ record, now, timeZone, timeline, loose = false, test
       {live && fact.scene_valid_until ? (
         <span className="tl-fact__scene">情景有效至 {eventTime(fact.scene_valid_until, timeZone, day)}</span>
       ) : null}
+      {owner && <VideoActivityLinks area="timeline" item={fact} />}
     </li>
   );
 }

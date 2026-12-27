@@ -234,7 +234,8 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
             <Library data={data} open={open} revision={version} />
           </PageTabPanel>
         </div>
-        {item && <WorkDetail key={item} data={data} id={item} revision={version} add={edit} busy={busy} invite={invite}
+        {item && <WorkDetail key={item} data={data} id={item} activity={query.get('activity')}
+          revision={version} add={edit} busy={busy} invite={invite}
           changed={changed} back={backVideo} search={request => { setSearch(request); goVideo('discover'); }} />}
       </> : <>
         <Now {...controls} compact />

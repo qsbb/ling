@@ -233,7 +233,7 @@ async def list_items(
 @router.get("/{platform}/items/{item_id}")
 async def detail(
     platform: Platform, item_id: str, auth: OwnerAuth, session: DbSession, settings: SettingsDep,
-    response: Response, before: str | None = None,
+    response: Response, before: str | None = None, activity_id: str | None = Query(None, min_length=1, max_length=64),
 ) -> dict:
     response.headers["Cache-Control"] = "private, no-store"
     item = await session.scalar(library.query_items(
@@ -242,6 +242,8 @@ async def detail(
     if not item:
         raise not_found("这条记录已不可用")
     query = sa.select(VideoObservation).where(VideoObservation.item_id == item.id)
+    if activity_id is not None:
+        query = query.where(VideoObservation.activity_id == activity_id)
     if before:
         anchor = await session.scalar(query.where(VideoObservation.id == before))
         if not anchor:

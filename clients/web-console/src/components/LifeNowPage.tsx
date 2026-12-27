@@ -31,6 +31,7 @@ import {
 } from './ProactiveHistory';
 import { ContinuityControls } from './ContinuityControls';
 import { ActivitySchedule } from './ActivitySchedule';
+import { VideoActivityLinks } from './VideoActivityLinks';
 import '../life-day.css';
 import { BodyPanel, useBody } from './BodyPanel';
 import { WorkDisclosure } from './WorkPanel';
@@ -164,6 +165,7 @@ function LifeRecords({
               {activity?.can_manage && item.kind === 'independent' ? (
                 <ActivitySchedule item={item} refresh={handleChanged} />
               ) : null}
+              {activity?.can_manage && <VideoActivityLinks area="records" item={item} />}
             </li>
           ))}
         </ul>
@@ -358,7 +360,8 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const [error, setError] = useState<ExplainedError | null>(null);
   const [timelineFailed, setTimelineFailed] = useState(false);
   const [checkingBody, setCheckingBody] = useState(false);
-  const [showRecords, setShowRecords] = useState(false);
+  const [showRecords, setShowRecords] = useState(() =>
+    typeof window !== 'undefined' && window.history.state?.videoArea === 'records');
   const body = useBody(practiceOwner && tab === 'now');
   const bodyGeneration = body.view?.generation;
   const timelineGeneration = timeline?.body_generation;

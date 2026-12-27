@@ -100,6 +100,9 @@
 .vid-viewer small { position: absolute; left: 12px; bottom: 12px; background: #101719c9; color: #fff; padding: 4px 10px; border-radius: 10px; }
 @container video (max-width: 620px) {
   .vid-grid { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .vid-work[data-activity=true] > div:first-child { display: contents; }
+  .vid-work[data-activity=true] > div:first-child > div:first-child { order: -2; }
+  .vid-work[data-activity=true] > aside { order: -1; }
   .vid-intro { padding: 0; gap: 5px; }
   .video-app :is(.button, .field__input, .domain-tab, .vid-access), .dorm .video-app .vid-access { min-height: 44px; }
   .vid-hero { gap: 12px; }

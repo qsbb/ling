@@ -98,6 +98,7 @@ export function ErrorNote({ error, retry }: { error: string; retry?: () => void 
 
 export function goVideo(tab: Tab, id?: string) {
   const url = new URL(location.href);
+  url.searchParams.delete('activity');
   if (tab === 'now') url.searchParams.delete('tab');
   else url.searchParams.set('tab', tab);
   const state = window.history.state ?? {};
@@ -111,9 +112,11 @@ export function goVideo(tab: Tab, id?: string) {
 }
 
 export function backVideo() {
+  if (window.history.state?.videoFromWorld) { window.history.back(); return; }
   const parent = window.history.state?.videoParent;
   const url = new URL(location.href);
   url.searchParams.delete('item');
+  url.searchParams.delete('activity');
   if (parent === url.pathname + url.search) window.history.back();
   else navigate(url.pathname + url.search, { replace: true });
 }
@@ -183,8 +186,9 @@ export function usePages<T extends Detail | ListResult>(
     }
   }
   useEffect(() => {
-    if (key) void fetchPage(null);
-    return () => request.current?.abort();
+    let active = true;
+    queueMicrotask(() => { if (active && key) void fetchPage(null); });
+    return () => { active = false; request.current?.abort(); };
   }, [key, revision]);
   return { data, busy, error, more: () => void fetchPage(data?.next ?? null), reload: () => void fetchPage(null) };
 }

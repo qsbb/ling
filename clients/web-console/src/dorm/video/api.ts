@@ -70,8 +70,12 @@ export const videoApi = {
     if (before) query.set('before', before);
     return read<ListResult>(home(platform) + '/items?' + query.toString(), signal);
   },
-  detail: (platform: Platform, id: string, before?: string | null, signal?: AbortSignal) =>
-    read<Detail>(itemPath(platform, id) + (before ? '?before=' + encodeURIComponent(before) : ''), signal),
+  detail(platform: Platform, id: string, before?: string | null, signal?: AbortSignal, activity?: string | null) {
+    const query = new URLSearchParams();
+    if (before) query.set('before', before);
+    if (activity) query.set('activity_id', activity);
+    return read<Detail>(itemPath(platform, id) + (query.size ? '?' + query : ''), signal);
+  },
   review: (platform: Platform, id: string, signal?: AbortSignal) =>
     read<ReviewChoice>(home(platform) + '/reviews/' + encodeURIComponent(id), signal),
   change: (item: Item, action: Mutation, suggestion_id?: string) =>

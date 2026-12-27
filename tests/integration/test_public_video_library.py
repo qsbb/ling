@@ -79,6 +79,10 @@ async def test_source_withdrawn_while_reopening_never_reappears(logged_in, monke
     await loop.run(2, OPEN)
     assert loop.fetches.count(("mp4", VIDEO)) == 2
     assert (await logged_in.client.get(BILI)).json()["recent"] == []
+    history = (await logged_in.client.get("/v1/activity")).json()["history"]
+    view = next(v for v in history if v["activity_id"] == loop.aid)
+    assert not view.get("video_items")
+    assert not any(r.get("reading", {}).get("tracked") for r in view["checkpoint"].get("public_searches", []))
     async with session_scope() as db:
         only = await db.scalar(select(VideoItem))
         if action == "remove":

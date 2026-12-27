@@ -116,6 +116,28 @@ def pending():
     return sa.exists().where(VideoSuggestion.item_id == VideoItem.id, VideoSuggestion.state == "pending")
 
 
+async def activity_links(
+    db: AsyncSession, *, actor: str, subject: str, activities: list[str],
+) -> dict[str, list[dict]]:
+    """Only link retained, visible observations. Never copy notes, frames or pending picks into a day."""
+    if not activities or not subject or await has_open_purge(db, subject_id=subject):
+        return {}
+    seen = VideoObservation
+    rows = await db.execute(sa.select(
+        seen.activity_id, VideoItem.id, VideoItem.platform, VideoItem.title,
+        VideoItem.details["page"].as_integer(), sa.func.count(seen.id),
+    ).join_from(seen, VideoItem).where(
+        seen.activity_id.in_(activities), VideoItem.actor_id == actor,
+        VideoItem.subject_id.in_([subject, ""]), ~VideoItem.hidden,
+    ).group_by(seen.activity_id, VideoItem.id).order_by(sa.func.max(seen.created_at).desc(), VideoItem.id))
+    links: dict[str, list[dict]] = {}
+    for activity, item, platform, title, page, count in rows:
+        links.setdefault(activity, []).append({
+            "item_id": item, "platform": platform, "title": title, "page": page, "batches": count,
+        })
+    return links
+
+
 async def picks_for(db: AsyncSession, items: list[VideoItem]) -> dict[str, list[VideoSuggestion]]:
     if not items:
         return {}

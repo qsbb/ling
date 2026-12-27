@@ -328,3 +328,41 @@ async def test_provider_outage_is_not_reported_as_missing_material(logged_in, mo
         assert row.state == "paused" and player.downloads == []
     else:
         assert summary["tried"] == [[1, "frames"]]
+
+
+async def test_world_links_only_retained_observations_in_the_owners_activity(logged_in, monkeypatch):
+    from sqlalchemy import update
+
+    from ling.infra.models import User
+
+    client = logged_in.client
+    player = Playback(logged_in, monkeypatch)
+    one, two = await player.enqueue([BV + "?p=2", OTHER])
+    first = await player.start("trip", one)
+    await player.advance(0, "frames", 1)
+    await player.advance(1, "frames", 1)
+    await player.advance(2, "finish")
+    aid = first["id"]
+    expected = [{"item_id": one, "batches": 2, "platform": "bilibili", "title": "街角", "page": 2}]
+
+    async def world():
+        for path, field in (("/v1/activity", "history"), ("/v1/life/timeline", "facts")):
+            result = await client.get(path)
+            assert result.status_code == 200, result.text
+            assert "私下附言" not in result.text and "蓝色的街角" not in result.text and two not in result.text
+            yield next((f for f in result.json()[field] if f["activity_id"] == aid), None)
+    async for row in world():
+        assert row and row.get("video_items") == expected, row
+    path = BILI + "/items/" + one
+    assert len((await client.get(path, params={"activity_id": aid})).json()["history"]) == 2
+    assert not (await client.get(path, params={"activity_id": "other"})).json()["history"]
+    async with session_scope() as db:
+        await db.execute(update(User).values(role="admin"))
+    async for row in world():
+        assert not row
+    async with session_scope() as db:
+        await db.execute(update(User).values(role="owner"))
+    item = (await client.get(path)).json()["item"]
+    assert (await client.post(path, json={"action": "remove", "revision": item["revision"]})).status_code == 200
+    async for row in world():
+        assert row and not row.get("video_items") and one not in str(row)

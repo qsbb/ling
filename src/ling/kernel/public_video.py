@@ -64,6 +64,7 @@ async def retained(db: AsyncSession, row, records: list[dict]) -> bool:
     count = await db.scalar(sa.select(sa.func.count()).select_from(VideoObservation).join(VideoItem).where(
         VideoObservation.activity_id == row.id, VideoObservation.id.in_(ids),
         VideoItem.actor_id == row.actor_id, VideoItem.subject_id == "", VideoItem.platform == "bilibili",
+        ~VideoItem.hidden,
     ))
     return count == len(ids)
 

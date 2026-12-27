@@ -1839,7 +1839,16 @@ export interface PublicActivityReceipt {
   };
 }
 
+export interface VideoActivityLink {
+  item_id: string;
+  platform: 'bilibili' | 'douyin';
+  title: string;
+  page: number | null;
+  batches: number;
+}
+
 export interface ActivityRecord {
+  video_items?: VideoActivityLink[];
   schedule_outcome?: LifeTimelineFact['schedule_outcome'];
   simulation_name?: LifeTimelineFact['simulation_name'];
   checkpoint?: { goal?: string; outcome?: string; not_before?: string; public_searches?: PublicActivityReceipt[] };
@@ -2105,6 +2114,7 @@ export interface LifeTimelineSegment {
  * 此刻情景状态 unknown（过期或未提交），不要读成"她还在做"。
  */
 export interface LifeTimelineFact {
+  video_items?: VideoActivityLink[];
   /** 已绑定的模拟活动类别。身体动作仅在主人的实际记录里展开。 */
   simulation_name?: string | null;
   body_actions?: {occurred_at:string; description:string}[];

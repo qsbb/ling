@@ -358,3 +358,57 @@ for (const width of [1440, 390, 320]) {
     } finally { await page.close(); }
   }, 25_000);
 }
+
+for (const width of [1440, 320]) {
+  it(`从世界只查看这次活动，返回原记录 · ${width}`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 820 }, reducedMotion: 'reduce' });
+    try {
+      await fixture(page);
+      const { item, invalid } = await catalog(page);
+      const activity = { kind: 'video_browse', state: 'completed', activity_id: 'evening', origin: 'tool_receipt',
+        started_at: item.updated_at, video_items: [
+          { item_id: 'work', title: item.title, page: 2, batches: 1, platform: 'bilibili' },
+        ] };
+      page.setDefaultTimeout(5500);
+      const params: (string | null)[] = [];
+      const errors: string[] = [];
+      page.on('pageerror', err => errors.push(err.message));
+      await page.route('**/v1/life/timeline**', r => r.fulfill({ json: {
+        schema_version: 'v1', state: 'empty', plan_state: null, revision: 0, generated_at: null,
+        display_date: '2026-10-14', display_timezone: 'UTC', actor_timezone: 'UTC', plan_day: '2026-10-14',
+        display_window_start_at: '2026-10-14T00:00:00Z', display_window_end_at: '2026-10-15T00:00:00Z',
+        plan_window_start_at: '2026-10-14T00:00:00Z', plan_window_end_at: '2026-10-15T00:00:00Z',
+        unplanned: null, segments: [], facts: [], intents: [], dream: null,
+      } }));
+      await page.route('**/v1/activity', r => r.fulfill({ json: { current: null, history: [activity], can_manage: true } }));
+      await page.route('**/v1/media/videos/bilibili/items/work**', r => {
+        const id = new URL(r.request().url()).searchParams.get('activity_id');
+        params.push(id);
+        const history = ['evening', 'other'].filter(a => !id || id === a).map(a => ({
+          id: a + '-seen', activity_id: a, at: item.updated_at, can_review: true,
+          evidence: { kind: 'frames', note: a === 'evening' ? '画面里亮起了街灯。' : '又看了一段。', seen_ms: [8000] },
+        }));
+        return r.fulfill({ json: {item, history, next: null} });
+      });
+      await page.goto(origin + '/world');
+      await page.getByText('更多生活记录', { exact: true }).click();
+      const workLink = page.getByRole('button', { name: /雨天的街角.*查看 1 批/ });
+      await workLink.click();
+      await page.getByText('这次活动中看过的部分').waitFor();
+      expect(new URL(page.url()).searchParams.get('activity')).toBe('evening');
+      await page.getByText('画面里亮起了街灯。').waitFor();
+      expect(await page.getByText('又看了一段。').count()).toBe(0);
+      expect(await page.getByText('想让你看看倒影是怎么画的。').count()).toBe(0);
+      await layout(page);
+      await picture(page, 'video-activity-' + width);
+      await page.getByText('查看全部记录').click();
+      await page.getByText('又看了一段。').waitFor();
+      expect(params).toEqual(['evening', null]);
+      await page.getByText('返回世界').click();
+      await workLink.waitFor();
+      expect(new URL(page.url()).pathname).toBe('/world');
+      expect(await workLink.evaluate(button => button.closest('details')?.open)).toBe(true);
+      expect([...invalid, ...errors]).toEqual([]);
+    } finally { await page.close(); }
+  }, 25_000);
+}

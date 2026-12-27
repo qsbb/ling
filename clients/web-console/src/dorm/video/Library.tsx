@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { failure, videoApi, type Discovery, type Materials, type Mutation, type Overview } from './api';
 import { Dialog, ErrorNote, ItemButton, Original, Progress, dateLabel, evidenceLabel, filters, metadata, stamp, states, usePages } from './shared';
 import { LocalViewer } from './Discover';
+import { navigate } from '../../route';
 import { ReviewDialog } from './Review';
 
 export function Library({ data, open, revision }: {data: Overview; open: (id: string) => void; revision: string}) {
@@ -75,14 +76,20 @@ function SourceInfo({ url }: {url: string}) {
 }
 
 type DetailProps = {
+  activity: string | null;
   data: Overview; id: string; revision: string; add: (url: string) => void; busy: boolean;
   invite: (id: string, replay?: boolean) => void; changed: () => void; back: () => void;
   search: (request: Discovery) => void;
 };
 
-export function WorkDetail({ data, id, revision, invite, busy: locked, changed, back, search, add }: DetailProps) {
-  const { data: entry, busy, error, more, reload } = usePages(id, revision, (before, signal) =>
-    videoApi.detail(data.platform, id, before, signal));
+export function WorkDetail({ data, id, activity, revision, invite, busy: locked, changed, back, search, add }: DetailProps) {
+  const { data: entry, busy, error, more, reload } = usePages(JSON.stringify([id, activity]), revision, (before, signal) =>
+    videoApi.detail(data.platform, id, before, signal, activity));
+  const allRecords = () => {
+    const target = new URL(window.location.href);
+    target.searchParams.delete('activity');
+    navigate(target.pathname + target.search, { replace: true, state: window.history.state });
+  };
   const [writing, setWriting] = useState(false);
   const [actionError, setActionError] = useState('');
   const [confirm, setConfirm] = useState<number>();
@@ -106,14 +113,14 @@ export function WorkDetail({ data, id, revision, invite, busy: locked, changed, 
       reload();
     } finally { setWriting(false); setConfirm(undefined); }
   };
-  return <div className="vid-grid vid-work">
+  return <div className="vid-grid vid-work" data-activity={Boolean(activity)}>
     <div className="vid-stack">
       <div>
         <h2>{item.title}</h2>
         <p>{metadata(item)}</p>
         {!!d.tags?.length && <p>{d.tags.join(' · ')}</p>}
       </div>
-      {item.last_seen_at && <Progress item={item} />}
+      {item.last_seen_at && !activity && <Progress item={item} />}
       {d.samples && <LocalViewer key={id} item={item} />}
       <div className="vid-actions">
         {canInvite && <button className="button button--primary" disabled={disabled} onClick={() => invite(id)}>
@@ -148,7 +155,7 @@ export function WorkDetail({ data, id, revision, invite, busy: locked, changed, 
       </section>
     </div>
     <aside className="vid-stack">
-      {item.suggestions.length > 0 && <section className="vid-stack">
+      {!activity && item.suggestions.length > 0 && <section className="vid-stack">
         <h3>你递给她的建议</h3>
         {item.suggestions.map(s => <div key={s.id} className="vid-line">
           <div className="vid-between">
@@ -160,8 +167,12 @@ export function WorkDetail({ data, id, revision, invite, busy: locked, changed, 
         {item.hidden && !!pending.length && <p>已停止推荐，恢复后才会重新进入待选。</p>}
       </section>}
       {d.kind !== 'link' && <section className="vid-stack">
-        <h3>她实际看过的部分</h3>
-        {!entry.history.length && <p>还没有确认过的材料。递交建议、试排和你的预览都不计入。</p>}
+        {activity ? <div className="vid-between">
+          <h3>这次活动中看过的部分</h3>
+          <button type="button" className="button button--small" onClick={allRecords}>查看全部记录</button>
+        </div> : <h3>她实际看过的部分</h3>}
+        {!entry.history.length && <p>{activity ? '这次活动已没有可查看的片段。' :
+          '还没有确认过的材料。递交建议、试排和你的预览都不计入。'}</p>}
         {entry.history.map(({ id: observationId, at, evidence, can_review }) => <article className="vid-line" key={observationId}>
           <div className="vid-between">
             <small>{dateLabel(at)} · {evidenceLabel(evidence)}</small>

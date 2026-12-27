@@ -199,7 +199,8 @@ export default function Dorm({ mode, app, from = null, owner, memory }: {
   const active = available(app, owner) && (mode === 'room' || app !== 'desk') ? app : null;
   const query = new URLSearchParams(useLocationHref().split('?')[1]);
   const videoDetail = (active === 'bilibili' || active === 'douyin') && !!query.get('item');
-  const videoParent = videoTabs.find(t => t.key === query.get('tab'))?.label ?? '现在';
+  const videoParent = window.history.state?.videoFromWorld ? '世界' :
+    videoTabs.find(t => t.key === query.get('tab'))?.label ?? '现在';
   const id = active ?? (available(selected, owner) ? selected : fallback);
   const source = mode === 'room' && active ? deviceSource(active, from) : undefined;
   const device = mode === 'apps' && deviceLabel(id);
