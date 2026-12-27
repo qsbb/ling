@@ -90,7 +90,26 @@ QUOTA = {"can_at_all": False, "remain_at_all_count_for_group": 0, "remain_at_all
 ALBUM = GROUP | {"album_id": "album"}
 PHOTO = ALBUM | {"lloc": "photo"}
 AI = GROUP | {"character": "v1", "text": "读书时间"}
+FILESET = {"fileset_id": "set"}
+FLASH_ITEM = FILESET | {"file_name": "图.png", "file_id": "f", "size": 2}
+FLASH_URL = "https://multimedia.qfile.qq.com/download?fileid=f"
 EXAMPLES = {
+    "list_filesets": ({}, [FLASH_ITEM]),
+    "get_fileset_info": (FILESET, FILESET | {"file_list": [FLASH_ITEM]}),
+    "get_flash_file_list": (FILESET, [FLASH_ITEM]),
+    "get_flash_file_url": (FILESET | {"file_index": 1}, {"url": FLASH_URL}),
+    "get_share_link": (FILESET, "https://qfile.qq.com/q/shared"),
+    "rename_flash_file": (FILESET | {"new_name": "图片"}, None),
+    "delete_flash_file": (FILESET, None),
+    "send_flash_msg": (FILESET | GROUP, {"message_id": 0}),
+    "download_fileset": (
+        FILESET | {"file_index": 1},
+        {"url": FLASH_URL, "file_size": 2, "file_name": "图.png"},
+    ),
+    "create_flash_task": (
+        {"files": [IMAGE | {"name": "图.png"}], "name": "图集"},
+        FILESET | {"task_id": "set"},
+    ),
     "get_ai_characters": (
         GROUP,
         [{"type": "通用", "characters": [{"character_id": "v1", "character_name": "明亮"}]}],

@@ -12,7 +12,7 @@ import json
 from copy import deepcopy
 from typing import Any, TypeGuard
 
-from ling.capabilities import qq_contacts, qq_expressions
+from ling.capabilities import qq_contacts, qq_expressions, qq_flash
 from ling.capabilities import qq_snowluma_albums as albums
 from ling.capabilities import qq_snowluma_files as files
 from ling.capabilities import qq_snowluma_groups as groups
@@ -84,6 +84,7 @@ _NODE = _segment("node", {"id": "string", "nickname?": '=""', "content?": "=[]"}
 _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
     **groups.CONTRACTS,
     **files.CONTRACTS,
+    **qq_flash.CONTRACTS,
     **media.CONTRACTS,
     **albums.CONTRACTS,
     **qq_contacts.CONTRACTS,
@@ -178,6 +179,7 @@ _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
 EXCLUSIVE = {
     **groups.EXCLUSIVE,
     **files.EXCLUSIVE,
+    **qq_flash.EXCLUSIVE,
     **qq_contacts.EXCLUSIVE,
     "fetch_sys_faces": ("R", "表情.按分组浏览系统表情", "使用 emoji_ref 发原生表情"),
     "search_sys_faces": (
@@ -244,6 +246,8 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
         if not code.isascii() or not code.isdigit() or len(code) > 6:
             raise ScopeError("invalid_status_face")
         wire["face_id"] = int(code)
+    if action in qq_flash.CONTRACTS:
+        qq_flash.prepare(action, p)
     if action in media.CONTRACTS:
         media.prepare(action, p)
     if action in groups.CONTRACTS:
@@ -320,6 +324,8 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
     if action not in _CONTRACTS:
         return False
     shape = _CONTRACTS[action][1]
+    if action in qq_flash.CONTRACTS:
+        return qq_flash.valid_result(action, p, data)
     if action in media.READS:
         return media.valid_result(action, data)
     if action in albums.CONTRACTS:

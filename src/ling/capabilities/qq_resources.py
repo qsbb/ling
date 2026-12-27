@@ -218,7 +218,20 @@ async def native_segment(db: Any, c: Any, s: BoundScope, modality: str, ref: str
     import json
 
     if modality == "link":
-        v, _ = await get_ref(db, s, keybox(c), ref, {"group_share"})
+        from connectors.onebot.business import resolve_fileset
+
+        from ling.capabilities.qq_snowluma import VERSION
+
+        flash = (
+            "sl_flash_share"
+            if getattr(c, "_qq_observed_version", None) == VERSION
+            else "nc_flash_share"
+        )
+        v, row = await get_ref(db, s, keybox(c), ref, {"group_share", flash})
+        if row.kind == flash:
+            if await resolve_fileset(c, v["url"]) != v["id"]:
+                raise ScopeError("flash_share_changed")
+            v = v["url"]
         return {"type": "text", "data": {"text": v}}
     if modality == "card":
         from ling.capabilities import qq_snowluma

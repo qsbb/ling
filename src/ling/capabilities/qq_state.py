@@ -213,6 +213,15 @@ async def describe_review_refs(
     )
     box = box if box is not None else SecretBox(get_settings())
     result = {}
+    if isinstance(args.get("files"), list):
+        args = {
+            **args,
+            **{
+                f"file_{i + 1}_ref": item["resource_ref"]
+                for i, item in enumerate(args["files"])
+                if isinstance(item, dict) and "resource_ref" in item
+            },
+        }
     for k, v in args.items():
         if not k.endswith(("_ref", "_refs")):
             continue
@@ -254,7 +263,23 @@ async def describe_review_refs(
                     )
                 elif row.kind == "sl_voice":
                     result[label] = f"群 {row.target} · 朗读音色 · {value['name']}"
-                elif row.kind == "sl_asset":
+                elif row.kind in {"sl_fileset", "sl_owned_set", "nc_fileset"}:
+                    result[label] = "闪传文件集 · " + (value["label"] or "名称未提供")
+                    if "size" in value:
+                        result[label] += f" · {value['size']} 字节"
+                elif row.kind in {"sl_flash_file", "nc_flash_file"}:
+                    from ling.capabilities.qq_observation import clean
+
+                    result[label] = (
+                        f"闪传文件 · {clean(value['file']['name'])} · {value['file']['size']} 字节"
+                    )
+                elif row.kind in {"sl_flash_share", "nc_flash_share"}:
+                    result[label] = (
+                        "QQ 闪传公开分享链接 · "
+                        + (value.get("label") or "名称未提供")
+                        + "，收件人可能继续转发"
+                    )
+                elif row.kind in {"sl_asset", "nc_flash_asset"}:
                     result[label] = value["label"]
                 elif row.kind in {"sl_group_folder", "sl_group_file"}:
                     from ling.capabilities.qq_observation import clean

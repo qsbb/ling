@@ -67,6 +67,9 @@ OWNER = {
     "set_group_admin_receive_verify",
 }
 GLOBAL = {
+    "list_filesets",
+    "rename_flash_file",
+    "delete_flash_file",
     "get_friend_list",
     "get_recent_contact",
     "get_friends_with_category",
@@ -390,12 +393,14 @@ def field_plan(
 
 
 def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, Any]:
-    from ling.capabilities import qq_contacts, qq_expressions
+    from ling.capabilities import qq_contacts, qq_expressions, qq_flash
     from ling.capabilities import qq_snowluma_albums as albums
     from ling.capabilities import qq_snowluma_files as files
     from ling.capabilities import qq_snowluma_media as media
     from ling.capabilities.qq_qzone import ACTIONS, plan
 
+    if action in qq_flash.COMMON or (types.get("snowluma") and action in qq_flash.CONTRACTS):
+        return qq_flash.schema(action, sl=bool(types.get("snowluma")))
     if types.get("snowluma") and action in media.CONTRACTS:
         return media.schema(action)
     if types.get("snowluma") and action in albums.CONTRACTS:

@@ -9,6 +9,7 @@ from connectors.onebot.business import invoke
 from ling.capabilities import (
     qq_contacts,
     qq_expressions,
+    qq_flash,
     qq_qzone,
     qq_qzone_observation,
     qq_snowluma,
@@ -91,6 +92,11 @@ async def verify_effect(
     c: Any, s: BoundScope, action: str, p: dict[str, Any], target: str, *, sl: bool
 ) -> bool:
     """Use independent object/target-bound readback when the platform exposes it."""
+    if sl and action == qq_flash.RENAME:
+        return (
+            await qq_flash.renamed(c, p)
+            and await c.verified_recovery_receiver(refresh=True) == s.receiver
+        )
     if sl and action == "set_friends_category":
         categories = await invoke(c, "get_friends_with_category", {})
         if not qq_snowluma.validate_result("get_friends_with_category", {}, categories):
@@ -505,6 +511,10 @@ async def execute_onebot(
             observed: Any
             if capability == qq_contacts.LIKERS:
                 observed = await qq_contacts.likers(db, s, keybox(connector), data)
+            elif action in qq_flash.READS:
+                observed = await qq_flash.observe(
+                    db, s, keybox(connector), action, args, p, data, sl=sl, source=source
+                )
             elif sl and action in sl_media.READS:
                 observed = await sl_media.observe(db, s, keybox(connector), action, args, p, data)
             elif sl and action in sl_albums.READS:
@@ -538,6 +548,64 @@ async def execute_onebot(
             "bound_native_observation",
             "已读取当前授权范围的结果；不会因此标记聊天已读。",
             data=observed,
+        )
+    if action == qq_flash.CREATE or (sl and action == qq_flash.DOWNLOAD):
+        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+            return result("unknown", "write_account_rotated", "账号已变化，无法确认文件集。")
+        async with session_scope() as db:
+            info = await qq_flash.observe(
+                db, s, keybox(connector), action, args, p, data, sl=sl, source=source
+            )
+        if not info:
+            if (
+                not sl
+                and action == qq_flash.CREATE
+                and isinstance(data, dict)
+                and isinstance(data.get("task_id"), str)
+                and data["task_id"].strip()
+            ):
+                return result(
+                    "submitted", "flash_task_only", "平台返回上传任务号，尚无可引用的文件集。"
+                )
+            return result("unknown", "unconfirmed_file", "未核实对应的闪传文件或文件集。")
+        if action == qq_flash.CREATE:
+            return result(
+                "submitted", "flash_task_created", "平台已分配文件集，尚未证实上传完毕。", data=info
+            )
+        import hashlib
+
+        try:
+            body, _ = await connector.fetch_media(data["url"])
+        except ChannelError as ex:
+            return err(ex, False)
+        if (
+            not isinstance(body, bytes)
+            or len(body) != info["file_size"]
+            or await connector.verified_recovery_receiver(refresh=True) != receiver
+        ):
+            return result("unknown", "flash_bytes_unverified", "未能从原账号核对完整文件内容。")
+        info["content_sha256"] = hashlib.sha256(body).hexdigest()
+        return result(
+            "succeeded", "flash_bytes_verified", "已读取与声明大小匹配的文件内容。", data=info
+        )
+    if not sl and action == qq_flash.DOWNLOAD:
+        if not isinstance(data, dict) or type(data.get("result")) is not int:
+            return result("unknown", "unconfirmed_flash_download", "尚未核实闪传下载任务。")
+        return result(
+            "submitted", "flash_download_started", "平台已受理整套文件的下载，尚未核实完成。"
+        )
+    if action == qq_flash.SEND:
+        if not sl:
+            if not isinstance(data, dict) or type(data.get("errCode")) is not int:
+                return result("unknown", "unconfirmed_flash_send", "没有可信的闪传发送回执。")
+            if data["errCode"] != 0:
+                return result("failed", "negative_native_receipt", "平台拒绝了闪传分享。")
+        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+            return result(
+                "unknown", "write_account_rotated", "闪传期间账号改变，无法核准发送结果。"
+            )
+        return result(
+            "submitted", "flash_share_accepted", "平台已受理闪传分享，没有可供核对或撤回的消息号。"
         )
     if action == "send_qzone_msg":
         if await connector.verified_recovery_receiver(refresh=True) != receiver:

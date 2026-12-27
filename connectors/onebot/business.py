@@ -113,3 +113,34 @@ def decode_download_stream(raw: bytes) -> dict[str, Any]:
             size += len(block)
             h.update(block)
     return {"content_sha256": h.hexdigest(), "file_size": size}
+
+
+def qfile_code(url: Any) -> str | None:
+    """Only canonical QQ Flash Transfer public shares, never a download URL."""
+    import re
+
+    m = (
+        re.fullmatch(r"https://qfile\.qq\.com/q/([A-Za-z0-9_-]{1,256})/?", url)
+        if isinstance(url, str)
+        else None
+    )
+    return m.group(1) if m else None
+
+
+async def resolve_fileset(connector: Any, url: str) -> str | None:
+    """Internal, fixed-method locator. This service action is not callable as a tool."""
+    from ling.capabilities import qq_snowluma
+    from ling.capabilities.qq_params import VERSIONS
+
+    version = getattr(connector, "_qq_observed_version", None)
+    code = qfile_code(url)
+    if not code or version not in (*VERSIONS, "4.18.41-unattested", qq_snowluma.VERSION):
+        return None
+    token = bounded_business.set(True)
+    try:
+        data = await connector._call("get_fileset_id", {"share_code": code})
+    finally:
+        bounded_business.reset(token)
+    if not isinstance(data, dict) or not isinstance(data.get("fileset_id"), str):
+        return None
+    return data["fileset_id"]

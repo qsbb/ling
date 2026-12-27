@@ -244,6 +244,7 @@ def cdn_url(v: Any) -> bool:
                 host
                 in {
                     "multimedia.nt.qq.com",
+                    "multimedia.qfile.qq.com",
                     "gchat.qpic.cn",
                     "c2cpicdw.qpic.cn",
                     "gxh.vip.qq.com",

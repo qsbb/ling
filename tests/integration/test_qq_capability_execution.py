@@ -368,6 +368,7 @@ async def test_all_noncompound_canonical_routes_emit_typed_native_payload(
         w.origin_instance_id,
     )
     native_values = {
+        "fileset": "fixture-set",
         "group": "33333",
         "person": "22222",
         "resource": "https://gchat.qpic.cn/synthetic",
@@ -517,6 +518,27 @@ async def test_all_noncompound_canonical_routes_emit_typed_native_payload(
                 example = {"message_id": "54321"}
             if a != "get_group_member_info":
                 res[a] = example
+            if a == "get_flash_file_url":
+                res["get_flash_file_list"] = {
+                    "result": 0,
+                    "fileLists": [
+                        {
+                            "isEnd": True,
+                            "fileList": [
+                                {
+                                    "fileSetId": native_values["fileset"],
+                                    "name": "fixture.png",
+                                    "fileSize": "10",
+                                    "srvFileId": "example-file",
+                                }
+                            ],
+                        }
+                    ],
+                }
+                listing = await run(
+                    "qq_get_flash_file_list", {"fileset_ref": by_scope[sc]["fileset"]}
+                )
+                args = {"file_ref": listing["data"]["files"][0]["file_ref"]}
             before = len(calls)
             r = await run(name, args)
             candidates = [p for method, p in calls[before:] if method == a]

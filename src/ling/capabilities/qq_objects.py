@@ -72,9 +72,9 @@ async def source_value(db: Any, s: BoundScope, box: Any, ref: str, kind: str, ta
         return candidates[0]
     if kind == "media_file":
         kind = "file"
-    kinds = {kind, "sl_asset"} if kind == "resource" else {kind}
+    kinds = {kind, "sl_asset", "nc_flash_asset"} if kind == "resource" else {kind}
     v, row = await get_ref(db, s, box, ref, kinds, target=target)
-    if row.kind == "sl_asset":
+    if row.kind in {"sl_asset", "nc_flash_asset"}:
         v = v["url"]
     if kind in {"resource", "url"} and not cdn_url(v):
         raise ScopeError("unsupported_resource_origin")
@@ -108,13 +108,16 @@ async def parameters(
     types: dict[str, Any],
     op_id: str,
 ) -> tuple[dict[str, Any], str, str | None]:
-    from ling.capabilities import qq_contacts, qq_expressions
+    from ling.capabilities import qq_contacts, qq_expressions, qq_flash
     from ling.capabilities import qq_snowluma_albums as albums
     from ling.capabilities import qq_snowluma_files as files
     from ling.capabilities import qq_snowluma_groups as groups
     from ling.capabilities import qq_snowluma_media as media
     from ling.capabilities.qq_params import GROUP_ADMIN
 
+    sl = bool(types.get("snowluma"))
+    if action in qq_flash.COMMON or (sl and action in qq_flash.CONTRACTS):
+        return await qq_flash.parameters(db, c, s, action, args, sl=sl)
     if types.get("snowluma") and action in media.CONTRACTS:
         return await media.parameters(db, c, s, action, args)
     if types.get("snowluma") and action in albums.CONTRACTS:
@@ -449,7 +452,6 @@ async def parameters(
     if action == "set_group_card" and str(p.get("user_id", "")) != s.receiver:
         await require_role(c, target, s.receiver)
     if action in {
-        "send_flash_msg",
         "mark_msg_as_read",
         "mark_group_msg_as_read",
         "mark_private_msg_as_read",
