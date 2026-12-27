@@ -362,3 +362,24 @@ async def test_explicit_browse_label_is_not_a_private_window_grant(free_slot):
         window.visibility = "subject_private"
         window.connector_window_ref = "qa:private:911"
     await save(f.env, status=422)
+
+
+@pytest.mark.parametrize("change", ["disabled", "permit"])
+async def test_visit_receipt_cannot_reopen_a_closed_reader(free_slot, change):
+    f = free_slot
+    aid = await begin(f)
+    await decide(f, 0, ALBUMS, activity_id=aid)
+    await dispatch(f, activity_id=aid)
+    f.calls.clear()
+
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        obs = row.checkpoint["observation"]
+        assert await channel_actions.activity_receipt(db, f.settings, row, obs) == obs
+        if change == "disabled":
+            f.settings = replace(f.settings, autonomous_life_enabled=False)
+        else:
+            row.checkpoint = {k: v for k, v in row.checkpoint.items() if k != "visit_permit"}
+        assert await channel_actions.activity_receipt(db, f.settings, row, obs) is None
+        assert await channel_actions.activity_listing(db, f.settings, row, obs, f.resolve) is None
+    assert f.calls == []

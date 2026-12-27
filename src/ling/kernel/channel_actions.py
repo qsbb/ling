@@ -267,8 +267,10 @@ class Scope:
     permit: str | None = None
 
 
-async def _source_withdrawn(db, scope: Scope) -> bool:
-    """A later stop/recall cancels a pending external action, even after operator confirmation."""
+async def _source_readers(
+    db: AsyncSession, scope: Scope, settings: Settings
+) -> frozenset[str] | None:
+    """Reject withdrawn sources. A visit also narrows the window grant, even on receipt replay."""
     from ling.infra.models import ActivityRow, IntentRow, Turn, utcnow
 
     if scope.origin.startswith("turn:"):
@@ -283,41 +285,50 @@ async def _source_withdrawn(db, scope: Scope) -> bool:
                 "cancelled",
                 "failed",
             }:
-                return True
-            return bool(
-                await db.scalar(
-                    select(Message.id)
-                    .where(
-                        Message.turn_id == tid,
-                        Message.window_id == scope.source,
-                        Message.role == "user",
-                        Message.retracted_at.is_not(None) | Message.recalled_at.is_not(None),
-                    )
-                    .limit(1)
+                raise ScopeError("source_withdrawn")
+            if await db.scalar(
+                select(Message.id)
+                .where(
+                    Message.turn_id == tid,
+                    Message.window_id == scope.source,
+                    Message.role == "user",
+                    Message.retracted_at.is_not(None) | Message.recalled_at.is_not(None),
                 )
-            )
+                .limit(1)
+            ):
+                raise ScopeError("source_withdrawn")
     elif scope.origin.startswith("activity:"):
         from ling.domains.activity_sources import source_current
+        from ling.kernel import group_visit
 
         split = scope.origin.rsplit(":", 1)[0][len("activity:") :]
         activity = await db.get(ActivityRow, split)
         if (
             not activity
+            or not activity.intent_id
             or activity.actor_id != scope.actor
             or activity.state in {"cancelled", "failed"}
             or not await source_current(db, activity)
         ):
-            return True
+            raise ScopeError("source_withdrawn")
         intent = await db.get(IntentRow, activity.intent_id)
-        return bool(
+        if (
             not intent
             or intent.window_id != scope.source
             or intent.subject_id != scope.subject
             or intent.explicit_deadline
             and intent.expires_at
             and intent.expires_at <= utcnow()
-        )
-    return False
+        ):
+            raise ScopeError("source_withdrawn")
+        if group_visit.is_visit(intent):
+            source = await db.get(Window, scope.source)
+            if not source or not (
+                readers := await group_visit.allowed(db, settings, activity, intent, source)
+            ):
+                raise ScopeError("grant_revoked")
+            return readers
+    return None
 
 
 async def _bound(
@@ -326,9 +337,10 @@ async def _bound(
     from ling.capabilities.qq_catalog import capability_specs
     from ling.kernel.audience import AudienceSnapshot
 
-    if await _source_withdrawn(db, scope):
-        raise ScopeError("source_withdrawn")
+    visit_readers = await _source_readers(db, scope, settings)
     query = select(Window).where(Window.id == scope.source, Window.actor_id == scope.actor)
+    if visit_readers is not None:
+        query = query.execution_options(populate_existing=True)
     source = await db.scalar(query.with_for_update() if lock else query)
     if not source:
         raise ScopeError("window_not_found")
@@ -359,21 +371,8 @@ async def _bound(
     permit = _permit(settings, scope.source, target.id)
     if not permit or (scope.permit is not None and permit != scope.permit):
         raise ScopeError("emergency_stop_changed")
-    visit_readers = None
-    if scope.origin.startswith("activity:"):
-        from ling.infra.models import ActivityRow, IntentRow
-        from ling.kernel import group_visit
-
-        activity_id = scope.origin.removeprefix("activity:").rpartition(":")[0]
-        activity = await db.get(ActivityRow, activity_id)
-        intent = await db.get(IntentRow, activity.intent_id) if activity and activity.intent_id else None
-        if not activity or not intent:
-            raise ScopeError("source_withdrawn")
-        if group_visit.is_visit(intent):
-            visit_readers = await group_visit.allowed(db, settings, activity, intent, source)
-            if not visit_readers:
-                raise ScopeError("grant_revoked")
-            grant = {**grant, "tools": sorted(visit_readers)}
+    if visit_readers is not None:
+        grant = {**grant, "tools": sorted(visit_readers)}
     connector = resolve(target) if resolve else None
     if inspect.isawaitable(connector):
         connector = await connector
@@ -1203,16 +1202,15 @@ async def _current_grant(db, settings, op):
         or not _permit(settings, source.id, target.id)
     ):
         return False
-    if await _source_withdrawn(
-        db,
-        Scope(
-            op.actor_id,
-            subject_id,
-            source.id,
-            str(op.payload.get("origin", "")),
-            op.payload.get("revision", 0),
-        ),
-    ):
+    scope = Scope(
+        op.actor_id, subject_id, source.id,
+        str(op.payload.get("origin", "")), op.payload.get("revision", 0),
+    )
+    try:
+        readers = await _source_readers(db, scope, settings)
+    except ScopeError:
+        return False
+    if readers is not None and tool_id not in readers:
         return False
     grant = grant_data(source)
     if (
