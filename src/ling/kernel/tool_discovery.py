@@ -58,8 +58,10 @@ _ALIASES = {
     "qq_get_qun_album_list": "群照片 群合照 照片墙 群友存的照片 群里放照片的地方 影集 相册列表 相册目录",
     "qq_get_group_album_media_list": "翻照片 相册内容 看合照 相片 相册照片 选中相册 照片列表",
     "qq_set_group_card": "群昵称 自己在群里的名字 本群显示名 群名片",
-    "qq_set_group_name": "修改群名 群聊名称 讨论组改名 群标题 群重命名",
-    "qq_set_group_remark": "群备注 群别名 私人群备注 本地群名",
+    # The bigram 群标 in 群标记 describes a personal label. Reserve it for
+    # the account-only remark, even when only the public rename is granted.
+    "qq_set_group_name": "修改群名 群聊名称 讨论组改名 群聊标题 群重命名",
+    "qq_set_group_remark": "群备注 群别名 私人群备注 本地群名 群标记",
     "qq_set_friend_remark": "自己看到的称呼 给好友起外号 备注名 朋友别名 私人备注",
     "qq_set_qq_profile": "个人资料 本人昵称 账号名字",
     "qq_set_self_longnick": "个签 个人签名 名片上的签名 签名栏 座右铭",

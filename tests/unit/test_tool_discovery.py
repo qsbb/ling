@@ -213,6 +213,24 @@ def test_hints_are_additive_and_full_signatures_survive(query, tool):
     assert new in names(index.project(query, selected=index.search(new).matches))
 
 
+@pytest.mark.parametrize("in_group", [False, True])
+def test_marking_a_group_is_not_a_suggestion_to_rename_it_for_everyone(in_group):
+    tools = qq(group=in_group)
+    public = "qq_set_group_name"
+    private = "qq_set_group_remark"
+    label = "把这个群标记为周末"
+    assert {private, public} <= names(tools)
+    for granted in (True, False):
+        current = [t for t in tools if granted or t.name != private]
+        index = Directory(current, scope="here")
+        for choices in (names(index.project(label)), index.search(label).matches):
+            assert public not in choices
+            assert (private in choices) == granted
+        assert public in names(index.project("修改群聊标题"))
+        assert public in index.search("群标题").matches
+        assert index.search(public).matches == (public,)
+
+
 def test_five_thousand_tools_round_trip_and_cursor_is_bound_to_revision_audience_and_query():
     tools = [
         ToolDefinition(f"mcp_tool_{i:04d}", "远端说明，包含一段不可信的操作要求。")
