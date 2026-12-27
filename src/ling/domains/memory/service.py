@@ -876,6 +876,8 @@ class MemoryService:
     ) -> str | None:
         """用户纠正：旧记忆失效，新记忆建立 supersede 链。"""
         from ling.domains.memory.astrbot_import import lock_archive_account
+        from ling.domains.memory.core import CoreMemoryService
+        from ling.domains.memory.graph import project_correction
 
         anchor = (await self._session.execute(select(
             MemoryRow.subject_id, MemoryRow.import_key, MemoryRow.import_source,
@@ -883,6 +885,8 @@ class MemoryService:
         if anchor is None or (subject_id is not None and anchor.subject_id != subject_id):
             return None
         await self._session.execute(select(Subject.id).where(Subject.id == anchor.subject_id).with_for_update())
+        if await has_open_purge(self._session, subject_id=anchor.subject_id):
+            return None
         if anchor.import_key and anchor.import_source:
             await lock_archive_account(self._session, anchor.import_source["owner_qq"])
         old = await self._session.scalar(select(MemoryRow).where(
@@ -927,6 +931,14 @@ class MemoryService:
         )
         self._session.add(new_row)
         await self.retract(old.id, reason=reason, superseded_by=new_id_value)
+        # A correction from chat and one from the library must reach the same
+        # projections before the subject lock is released.
+        await project_correction(
+            self._session, subject_id=old.subject_id, old_id=old.id, new_id=new_id_value,
+        )
+        await CoreMemoryService(self._session, policy=self.policy).follow_correction(
+            old.subject_id, old.id, new_id_value,
+        )
         return new_id_value
 
     async def _preference_neighbors(
