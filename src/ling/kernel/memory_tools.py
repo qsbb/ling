@@ -4,7 +4,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.memory.entities import EntityService
+from ling.domains.memory.entities import EntityService, query_names
 from ling.domains.memory.experience import CURRENT_FACT_PREFIX, current_fact_evidence
 from ling.domains.memory.extract import ALLOWED_SLOTS
 from ling.domains.memory.recall_query import other_person_anchor, personal_fact_question
@@ -27,7 +27,7 @@ async def _fact_mismatch(
     if other_person_anchor(text):
         return True
     entities = await EntityService(session).resolve(subject_id=subject_id, text=text)
-    names = {name for e in entities if e.kind == "person" for name in (e.name, *(e.aliases or []))}
+    names = {name for e in entities if e.kind == "person" for name in query_names(e)}
     return other_person_anchor(text, known_people=names) is not None
 
 

@@ -14,7 +14,7 @@ from sqlalchemy import ColumnElement, case, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
-from ling.domains.memory.entities import EntityService
+from ling.domains.memory.entities import EntityService, query_names
 from ling.domains.memory.evidence import _jaccard, _query_like_tokens, _tokens, wants_history
 from ling.domains.memory.recall_query import (
     has_progress_topic,
@@ -149,7 +149,23 @@ def _topic_tokens(text: str) -> set[str]:
     }
 
 
+_CONFIRMATION = re.compile(r"是不是|是否|对不对|有没有|[吗嘛吧][?？。 ]*$")
+_CONFIRM_FILLER = re.compile(r"是不是|是否|对不对|有没有|(?:跟|和|与)我是?|我对|[那这](?:边|份|个|件|座|家)")
+
+
 def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
+    # Confirmation questions often have no question mark. Drop their framing
+    # only from the lexical query, keeping each clause's own subject matter.
+    if _CONFIRMATION.search(query):
+        parts = [
+            terms
+            for sentence in re.findall(r"[^\n。.!！;；?？]+[?？]?", query)
+            if _CONFIRMATION.search(sentence) or _QUESTION_CUE.search(sentence)
+            for part in _QUERY_CLAUSES.findall(sentence)
+            if (terms := _topic_tokens(_CONFIRM_FILLER.sub(" ", question_body(part))))
+        ]
+        if parts:
+            return parts
     if not explicit:
         questions = [
             terms
@@ -915,7 +931,7 @@ async def recall(
     except Exception:  # The optional entity resolver may be unavailable.
         entities = []
     entity_ids = [entity.id for entity in entities]
-    names = {name for e in entities if e.kind == "person" for name in (e.name, *(e.aliases or []))}
+    names = {name for e in entities if e.kind == "person" for name in query_names(e)}
     other = other_person_anchor(query, known_people=names) if audience else None
     rows = await _assertion_candidates(
         service, subjects, now, allowed, audience, include_history, set().union(*topics),
@@ -924,7 +940,7 @@ async def recall(
     # A person can be mentioned under a different, previously linked alias.
     person_ids = [
         e.id for e in entities if e.kind == "person" and other
-        and other in (e.name, *(e.aliases or []))
+        and other in query_names(e)
     ]
     associated = await _linked_ids(session, person_ids, "memory", rows)
     use_gists = service.policy.gist_mode == "active"

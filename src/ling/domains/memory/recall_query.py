@@ -186,8 +186,10 @@ def other_person_anchor(text: str, *, known_people: Collection[str] = ()) -> str
     if not match:
         return None
     who = match["who"]
-    if who in known_people and who not in {"我", "我们", "本人"}:
-        return who
+    if who not in {"我", "我们", "本人"}:
+        for name in (who, re.sub(r"^我们?的?", "", who)):
+            if name and name in known_people:
+                return name
     relation = _RELATION.match(who)
     if relation:
         return who[relation.end():] or re.sub(r"^(?:我们?|你)的?", "", who)

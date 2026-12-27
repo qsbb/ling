@@ -148,3 +148,41 @@ async def test_last_question_does_not_disappear_after_conversational_filler(logg
     assert "花架" in prompt and "花苑路" not in prompt
     prompt = await _ask(env, window, "风筝呢？帽子呢？")
     assert "花架" in prompt and "抽屉" in prompt
+
+
+async def test_confirmations_keep_concrete_details_and_ignore_unrelated_negation(logged_in):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "links", "我的堂妹叫沈欣"),
+            _fact(env, "tunnel", "我住在集贤巷口"),
+            _fact(env, "limit", "我不能吃生冷食物"),
+            _fact(env, "hobby", "我每天清晨做木工"),
+        ])
+    for question, match in (
+        ("沈欣跟我是亲戚吗", "堂妹"),
+        ("集贤巷那边是不是我住的地方", "巷口"),
+        ("我是不是起得早，常在清晨做手工", "木工"),
+    ):
+        prompt = await _ask(env, window, question)
+        assert match in prompt, question
+    assert "生冷食物" not in await _ask(env, window, "车库的遥控器我是不是不能碰？")
+
+
+async def test_kinship_aliases_resolve_in_queries_as_well_as_on_write(logged_in):
+    from ling.domains.memory.entities import EntityService
+
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "mother", "妈妈过生日在立秋当天"),
+            _fact(env, "self", "我的生日是元旦", slot="birthday", value="元旦"),
+        ])
+        await db.flush()
+        person = await EntityService(db).upsert(subject_id=env.subject_id, name="妈", kind="person")
+        await EntityService(db).link(memory_id="mother", entity_id=person.id)
+    for q in ("母亲的生日是哪一天？", "我母亲的生日是哪一天？"):
+        prompt = await _ask(env, window, q)
+        assert "立秋" in prompt and "元旦" not in prompt, q
