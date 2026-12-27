@@ -438,7 +438,11 @@ def test_project_only_bound_references_and_real_parameter_names():
         "count",
         "reverse_order",
     }
-    assert set(schema("set_group_portrait")["properties"]) == {"group_ref", "resource_ref"}
+    assert set(schema("set_group_portrait")["properties"]) == {
+        "group_ref",
+        "resource_ref",
+        "ordinal",
+    }
     assert set(schema("get_mini_app_ark")["properties"]) == {"card_ref"}
     assert set(schema("set_group_card")["properties"]) == {"group_ref", "person_ref", "card"}
     assert valid(schema("set_qq_profile"), {"personal_note": "午休中"})

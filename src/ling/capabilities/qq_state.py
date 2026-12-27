@@ -192,9 +192,11 @@ async def describe_review_refs(
     *,
     read_port: Any = None,
     box: SecretBox | None = None,
+    tool: str = "",
 ) -> dict[str, str]:
     """Summaries for the authenticated reviewer only: no native flag, URL, path, or callback data."""
-    from ling.capabilities.qq_objects import witnessed
+    from ling.capabilities.qq_objects import RESOURCE_KINDS, avatar_attachment, witnessed
+    from ling.capabilities.qq_params import AVATARS
     from ling.domains.conversation.service import split_window_ref
 
     parts = split_window_ref(window.connector_window_ref or "")
@@ -230,9 +232,18 @@ async def describe_review_refs(
             try:
                 if not isinstance(ref, str):
                     raise ScopeError("invalid")
+                avatar = k == "resource_ref" and tool.removeprefix("qq_") in AVATARS
                 if ref.startswith("msg_"):
                     msg, mid = await witnessed(db, scope, ref)
                     result[label] = "当前会话可见的原消息 " + mid
+                    if avatar:
+                        try:
+                            item, _ = await avatar_attachment(db, scope, msg, args.get("ordinal"))
+                        except ScopeError:
+                            result[label] = "不可核准：请用原消息中的附件序号指定一张可用图片"
+                            continue
+                        kind = "文件，执行前核对图片格式" if item.kind == "file" else "图片"
+                        result[label] += f" · 附件序号 {item.ordinal}（{kind}）"
                     if k == "jump_message_ref":
                         from ling.capabilities.qq_sharing import public_link
 
@@ -245,6 +256,9 @@ async def describe_review_refs(
                 value, _ = await get_ref(
                     db, scope, box, ref, {row.kind}, account_request=row.kind.startswith("req_")
                 )
+                if avatar and ("ordinal" in args or row.kind not in RESOURCE_KINDS):
+                    result[label] = "不可核准：请选择图片资源，只有原消息可以指定附件序号"
+                    continue
                 if row.kind.startswith("req_"):
                     if scope.group:
                         raise ScopeError("private")

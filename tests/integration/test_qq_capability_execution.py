@@ -323,6 +323,11 @@ async def test_all_noncompound_canonical_routes_emit_typed_native_payload(
     from ling.capabilities.qq_state import BoundScope, keybox, remember
 
     run, c, calls, res, w, _, tx = setup
+
+    async def fetch_image(_url):
+        return b"\x89PNG\r\n\x1a\nsynthetic", "image/png"
+
+    monkeypatch.setattr(c, "fetch_media", fetch_image)
     exceptions = {
         "set_doubt_friends_add_request",
         "delete_msg",

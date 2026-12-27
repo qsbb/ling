@@ -8,9 +8,11 @@ from typing import Any
 from sqlalchemy import select
 
 from ling.capabilities.qq_observation import NUM, cdn_url
-from ling.capabilities.qq_params import REQUESTS, field_plan
+from ling.capabilities.qq_params import AVATARS, REQUESTS, field_plan
 from ling.capabilities.qq_state import BoundScope, ScopeError, get_ref, keybox
 from ling.infra.models import Message, MessageAttachment
+
+RESOURCE_KINDS = {"resource", "sl_asset", "nc_flash_asset"}
 
 
 async def witnessed(db: Any, s: BoundScope, ref: str) -> tuple[Message, str]:
@@ -72,13 +74,50 @@ async def source_value(db: Any, s: BoundScope, box: Any, ref: str, kind: str, ta
         return candidates[0]
     if kind == "media_file":
         kind = "file"
-    kinds = {kind, "sl_asset", "nc_flash_asset"} if kind == "resource" else {kind}
+    kinds = RESOURCE_KINDS if kind == "resource" else {kind}
     v, row = await get_ref(db, s, box, ref, kinds, target=target)
     if row.kind in {"sl_asset", "nc_flash_asset"}:
         v = v["url"]
     if kind in {"resource", "url"} and not cdn_url(v):
         raise ScopeError("unsupported_resource_origin")
     return v
+
+
+async def avatar_attachment(
+    db: Any, s: BoundScope, msg: Message, ordinal: int | None
+) -> tuple[MessageAttachment, str]:
+    """Use the same attachment selection for operator review and execution."""
+    items = [a for a in await attachments(db, s, msg) if ordinal is None or a.ordinal == ordinal]
+    images = [a for a in items if a.kind in {"image", "emoji"}]
+    selected = images or [a for a in items if a.kind == "file"]
+    if len(selected) != 1:
+        raise ScopeError("no_unique_scoped_image")
+    p = selected[0].platform_ref or {}
+    url = p.get("url") or p.get("media_ref")
+    if not isinstance(url, str) or not cdn_url(url):
+        raise ScopeError("unsupported_resource_origin")
+    return selected[0], url
+
+
+async def avatar_image(
+    db: Any, c: Any, s: BoundScope, ref: str, target: str, ordinal: int | None
+) -> str:
+    """Select a witnessed picture. Untyped file handles require a content check."""
+    from ling.domains.media.image_format import sniff_image_mime
+
+    if ref.startswith("msg_"):
+        msg, _ = await witnessed(db, s, ref)
+        attachment, url = await avatar_attachment(db, s, msg, ordinal)
+        if attachment.kind != "file":
+            return url
+    else:
+        if ordinal is not None:
+            raise ScopeError("ordinal_requires_message")
+        url = await source_value(db, s, keybox(c), ref, "resource", target)
+    body, _ = await c.fetch_media(url)
+    if not isinstance(body, bytes) or not sniff_image_mime(body):
+        raise ScopeError("source_modality_mismatch")
+    return url
 
 
 def validate_resource_label(value: str) -> None:
@@ -392,7 +431,11 @@ async def parameters(
             elif key in types.get("fields", {}):
                 raise ScopeError("choose_witnessed_person")
         elif v is not None and kind:
-            if kind == "message" and action == "delete_msg":
+            if kind == "resource" and action in AVATARS:
+                p[key] = await avatar_image(db, c, s, v, target, args.get("ordinal"))
+                if v.startswith("msg_"):
+                    source = v
+            elif kind == "message" and action == "delete_msg":
                 p[key], _ = await get_ref(
                     db, s, box, v, {"own_message"}, target=target, claim=op_id
                 )

@@ -37,6 +37,7 @@ REQUESTS = {
     "qq_contacts_review_doubt": ("set_doubt_friends_add_request", "sl_doubt"),
 }
 READ_ADMIN = {"get_group_shut_list", "get_group_admin_settings", "get_group_admin_permissions"}
+AVATARS = {"set_qq_avatar", "set_group_portrait"}
 GROUP_ADMIN = READ_ADMIN | {
     "set_group_add_option",
     "set_group_ban",
@@ -553,6 +554,12 @@ def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, A
         )
     fields = field_plan(action, types)
     schema = obj({k: v[2] for k, v in fields.items()}, (k for k, v in fields.items() if v[3]))
+    if action in AVATARS:
+        schema["properties"]["ordinal"] = {
+            "type": "integer",
+            "minimum": 0,
+            "description": "原消息中图片的附件序号，从 0 开始。只有一张图片时可省略",
+        }
     if types.get("snowluma"):
         from ling.capabilities import qq_snowluma_groups as groups
 

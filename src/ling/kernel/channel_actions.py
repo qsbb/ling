@@ -506,7 +506,9 @@ def _receipt(db, op, target, state: str, evidence: dict) -> None:
     )
 
 
-async def review_objects(db, target, subject: str, args: dict, *, settings: Settings) -> dict:
+async def review_objects(
+    db, target, subject: str, args: dict, *, settings: Settings, tool: str
+) -> dict:
     if target.channel == "qqbot":
         from ling.capabilities.qq_official import describe_review_refs as official_refs
 
@@ -515,7 +517,7 @@ async def review_objects(db, target, subject: str, args: dict, *, settings: Sett
     from ling.kernel.qq_native_witness import READER
 
     return await describe_review_refs(
-        db, target, subject, args, read_port=READER, box=SecretBox(settings)
+        db, target, subject, args, read_port=READER, box=SecretBox(settings), tool=tool
     )
 
 
@@ -531,7 +533,8 @@ async def inspect_operation(db: AsyncSession, settings: Settings, op_id: str) ->
         target = await db.get(Window, op.payload["target"])
         out["objects"] = (
             await review_objects(
-                db, target, str(op.subject_id), out["arguments"], settings=settings
+                db, target, str(op.subject_id), out["arguments"], settings=settings,
+                tool=op.payload["tool"],
             )
             if target
             else {}
@@ -910,7 +913,7 @@ async def dispatch(
             await _check_direct_target(db, scope, spec, args)
             if decision == "confirm":
                 review = await review_objects(
-                    db, target, str(op.subject_id), args, settings=settings
+                    db, target, str(op.subject_id), args, settings=settings, tool=p["tool"]
                 )
                 if any(str(v).startswith("不可核准") for v in review.values()):
                     raise ScopeError("unknown_review_target")
