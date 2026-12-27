@@ -295,6 +295,7 @@ async def test_handshake_requires_header_pairing_and_no_query(wire):
     ) as anonymous:
         r = await anonymous.get(ROOT, headers={"authorization": "Bearer " + wire.token})
         assert r.status_code == 401
+        assert (await anonymous.get(ROOT + "/attention")).status_code == 401
     r = await wire.http.post(
         ROOT + "/runs",
         json=dict(
@@ -326,20 +327,61 @@ async def test_withdraw_after_ready_and_before_permit_writes_nothing(wire):
 async def test_confirm_single_use_rechecks_target_and_version(wire):
     await wire.grant(confirm_input=True)
     run = await wire.start()
+    assert (await wire.http.get(ROOT + "/attention")).json() is False
     await wire.send(wire.observation(await wire.watch()))
     await wire.recv("unwatch")
     waiting = await wire.detail(run)
     decision = waiting["decision"]["id"]
     assert waiting["decision"]["text"] == MATERIAL
+    hint = await wire.http.get(ROOT + "/attention")
+    assert hint.headers["cache-control"] == "no-store"
+    assert hint.json() is True
     key = str(uuid4())
     for _ in range(2):
         approved = await wire.command(waiting, "approve", decision_id=decision, command_id=key)
         assert approved.json()["state"] == "queued"
+    assert (await wire.http.get(ROOT + "/attention")).json() is False
     assert (await wire.command(waiting, "reject", decision_id=decision)).status_code == 409
     await wire.send(wire.observation(await wire.watch(), state="changed_by_user"))
     await wire.recv("unwatch")
     result = await wire.detail(run)
     assert (result["reason"], result["seq"]) == ("target_changed", 0)
+
+
+async def test_attention_stays_reachable_after_newer_jobs_fill_the_list(wire):
+    await wire.grant(confirm_input=True)
+    first = await wire.start()
+    await wire.send(wire.observation(await wire.watch()))
+    await wire.recv("unwatch")
+    newer = [await wire.start(goal=f"排队任务 {i}") for i in range(20)]
+    assert (await wire.http.get(ROOT + "/attention")).json() is True
+    runs = (await wire.status())["runs"]
+    assert len(runs) == 20
+    assert runs[0]["id"] == first["id"] and runs[0]["decision"]
+    focus = newer[0]["id"]
+    selected = (await wire.http.get(ROOT, params={"focus": focus})).json()["runs"]
+    assert [item["id"] for item in selected[:2]] == [focus, first["id"]]
+
+
+@pytest.mark.parametrize("case", ["owner", "admin", "expired"])
+async def test_attention_requires_current_owner_and_valid_authority(wire, case):
+    from tests.integration.test_voice_reply_acceptance import _create_and_login
+
+    await wire.grant(confirm_input=True)
+    run = await wire.start()
+    await wire.send(wire.observation(await wire.watch()))
+    await wire.recv("unwatch")
+    assert (await wire.http.get(ROOT + "/attention")).json() is True
+    if case == "expired":
+        async with session_scope() as db:
+            (await db.get(cu.Run, run["id"])).expires_at = utcnow() - timedelta(seconds=1)
+    else:
+        await _create_and_login(wire.env, role=case)
+    hint = await wire.http.get(ROOT + "/attention")
+    if case == "admin":
+        assert hint.status_code == 403
+    else:
+        assert hint.json() is False
 
 
 async def test_takeover_cancels_inference_and_requires_new_observation(wire):
