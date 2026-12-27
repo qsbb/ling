@@ -14,7 +14,7 @@ import type { UserInfo } from '../types';
 import { MemoryConflictInbox } from './MemoryConflictInbox';
 import { MemoryGraphWorkspace } from './MemoryGraphWorkspace';
 import { MemoryRecallDebugger } from './MemoryRecallDebugger';
-import { PageTabPanel } from './PageTabs';
+import { PageTabPanel, useTabFocus } from './PageTabs';
 import { SubjectDetail } from './SubjectDetail';
 import { MemoryContent } from './memory/MemoryContent';
 import { MemorySettingsTab } from './memory/MemorySettingsTab';
@@ -139,6 +139,7 @@ function MemoryWorkspace({
         ? MANAGE_SUBVIEWS
         : null;
 
+  const tabFocus = useTabFocus(tab);
   const switcher = subviews ? (
     <div className="mem-subswitch" role="tablist" aria-label="子视图切换">
       {subviews.map(({ id, label }) => {
@@ -148,6 +149,9 @@ function MemoryWorkspace({
             key={id}
             href={memoryTabHref(id)}
             role="tab"
+            {...tabFocus(id)}
+            id={`domain-tab-${id}`}
+            aria-controls={id === 'graph' || id === 'settings' ? `domain-panel-${id}` : 'mem-content'}
             aria-selected={active}
             className={`mem-subswitch__item${active ? ' mem-subswitch__item--active' : ''}`}
             data-testid={`mem-subtab-${id}`}
@@ -196,7 +200,7 @@ function MemoryWorkspace({
             return (
               <a
                 key={id}
-                id={`domain-tab-${defaultTab}`}
+                id={id === 'library' || id === 'manage' ? undefined : `domain-tab-${defaultTab}`}
                 href={memoryTabHref(defaultTab)}
                 className={`mem-tab${active ? ' mem-tab--active' : ''}`}
                 aria-current={active ? 'location' : undefined}
@@ -217,7 +221,8 @@ function MemoryWorkspace({
         {tab !== 'graph' && switcher}
       </div>
 
-      <div hidden={tab === 'settings' || tab === 'graph' || tab === 'debug' || tab === 'conflicts'}>
+      <div id="mem-content" role="tabpanel" aria-labelledby={`domain-tab-${tab}`}
+        hidden={tab === 'settings' || tab === 'graph' || tab === 'debug' || tab === 'conflicts'}>
         {scoped ? (
           subjectId ? (
             <section className="panel mem-tab-narrow" aria-label="相关记忆">
@@ -253,8 +258,8 @@ function MemoryWorkspace({
         )}
       </div>
 
-      {!scoped && graphVisited ? (
-        <div hidden={tab !== 'graph'}>
+      <div hidden={tab !== 'graph'} id="domain-panel-graph" role="tabpanel" aria-labelledby="domain-tab-graph">
+        {!scoped && graphVisited && (
           <MemoryGraphWorkspace
             user={user}
             active={tab === 'graph'}
@@ -268,8 +273,8 @@ function MemoryWorkspace({
               navigate(`/memory?tab=content&memory_id=${encodeURIComponent(id)}`);
             }}
           />
-        </div>
-      ) : null}
+        )}
+      </div>
 
       <PageTabPanel tab="conflicts" current={tab}>
         <MemoryConflictInbox />

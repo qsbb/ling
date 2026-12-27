@@ -686,6 +686,22 @@ describe('记忆工作区：独立浏览器验收', () => {
     await visible(privacyControl(page));
   }, CASE_TIMEOUT);
 
+  it('记忆子视图保留链接，空格激活焦点所在页签', async () => {
+    const { page } = await openWorkspace({ start: '学习设置' });
+    const learning = page.getByTestId('mem-subtab-settings');
+    const privacy = page.getByTestId('mem-subtab-privacy');
+    await learning.press('ArrowRight');
+    expect(await privacy.getAttribute('href')).toContain('privacy');
+    expect(await privacy.getAttribute('aria-selected')).toBe('false');
+    await page.keyboard.press('Space');
+    await page.getByRole('tabpanel', { name: '隐私与清理' }).waitFor();
+    expect(await privacy.getAttribute('aria-selected')).toBe('true');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('Enter');
+    await page.getByRole('tabpanel', { name: '学习设置' }).waitFor();
+    expect(await learning.getAttribute('aria-selected')).toBe('true');
+  });
+
   it('学习设置发布每轮带入的旧记忆条数并回显零值', async () => {
     const { page } = await openWorkspace({ start: '学习设置' });
     let published = SETTINGS.memory;

@@ -297,6 +297,43 @@ async function checkedKind(page: Page): Promise<string | null> {
 /* ------------------------------------------------------------ 用例 */
 
 describe('对话工具设置', () => {
+  it('页签方向键和首尾键只移焦，回车切换，离开后从选中页签返回', async ctx => {
+    if (skip(ctx)) return;
+    const { page, drafts } = await openDialogue();
+    const voice = page.getByTestId('dialogue-tab-voice');
+    const replies = page.getByTestId('dialogue-tab-replies');
+    const last = page.getByTestId('dialogue-tab-expressions');
+    const focused = () => page.locator('[role="tab"]:focus').getAttribute('data-testid', { timeout: 2000 });
+    const url = page.url();
+    const history = () => page.evaluate(() => window.history.length);
+    const initial = await history();
+    await voice.focus();
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe('dialogue-tab-replies');
+    await page.keyboard.press('ArrowLeft');
+    expect(await focused()).toBe('dialogue-tab-expressions');
+    await page.keyboard.press('ArrowRight');
+    expect(await focused()).toBe('dialogue-tab-replies');
+    await page.keyboard.press('End');
+    expect(await focused()).toBe('dialogue-tab-expressions');
+    expect(await last.getAttribute('aria-selected')).toBe('false');
+    expect(await voice.getAttribute('aria-selected')).toBe('true');
+    expect(page.url()).toBe(url);
+    expect(await history()).toBe(initial);
+    await page.keyboard.press('Tab');
+    expect(await page.locator('[role="tab"]:focus').count()).toBe(0);
+    await page.keyboard.press('Shift+Tab');
+    expect(await focused()).toBe('dialogue-tab-voice');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Enter');
+    await page.getByRole('tabpanel', { name: '回复规则' }).waitFor();
+    expect(await replies.getAttribute('aria-selected')).toBe('true');
+    expect(await history()).toBe(initial + 1);
+    await replies.press('Space');
+    expect(await history()).toBe(initial + 1);
+    expect(drafts).toHaveLength(0);
+  }, TIMEOUT);
+
   it('手机切换规则分区可见修改计数，放弃后回到原值且不发布', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue();
