@@ -40,7 +40,10 @@ export function ExtensionsPage({ onBack, siteUrl = '' }: ExtensionsPageProps): R
   const tab = extensionsTabFromHref(href);
   const tools = isToolsTab(tab);
   const [agentDirty, setAgentDirty] = React.useState(false);
-  React.useEffect(() => { if (!tools) setAgentDirty(false); }, [tools]);
+  const [messageDirty, setMessageDirty] = React.useState(false);
+  React.useEffect(() => {
+    if (!tools) { setAgentDirty(false); setMessageDirty(false); }
+  }, [tools]);
   const access = tab === 'access';
   const openTab = (next: ExtensionsTab) => navigate(extensionsTabHref(next));
   if (tab === 'connectors') return <section className="page settings-view extensions-page" data-testid="extensions-page">
@@ -51,15 +54,15 @@ export function ExtensionsPage({ onBack, siteUrl = '' }: ExtensionsPageProps): R
     <section className="page settings-view extensions-page" data-testid="extensions-page">
       <SectionHeader backLabel="返回系统" title={access ? '访问权限' : tools ? '工具与插件' : '渠道与设备'} onBack={onBack}>
         {!access && <PageTabs label="扩展分区" tabs={EXT_TABS.filter(({ key }) => isToolsTab(key) === tools)
-          .map(item => ({ ...item, pending: item.key === 'capabilities' && agentDirty }))}
+          .map(item => ({ ...item, pending: item.key === 'capabilities' ? agentDirty : item.key === 'message-tools' && messageDirty }))}
           current={tab} onSelect={openTab} />}
       </SectionHeader>
       {tools && <EmergencyStopBar compact />}
 
       <div className="extensions-page__body">
         {access && <ConnectorsPage onBack={onBack} embedded area="access" />}
-        <PageTabPanel tab="message-tools" current={tab}>
-          <ConnectorsPage onBack={onBack} embedded area="tools" />
+        <PageTabPanel tab="message-tools" current={tab} keepMounted={tools && messageDirty}>
+          <ConnectorsPage onBack={onBack} embedded area="tools" onDirtyChange={setMessageDirty} />
         </PageTabPanel>
         <PageTabPanel tab="rooms" current={tab}><Rooms /></PageTabPanel>
         <PageTabPanel tab="devices" current={tab}>

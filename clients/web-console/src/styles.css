@@ -3849,15 +3849,6 @@ button {
   border-color: var(--line);
 }
 
-:root[data-theme='dark'] .connector-field {
-  background: var(--paper-raised);
-  border-color: var(--line);
-}
-
-:root[data-theme='dark'] .connector-field:nth-child(odd) {
-  background: var(--paper-sunken);
-}
-
 :root[data-theme='dark'] .connector-input {
   background: var(--paper-elevated);
   border-color: var(--line-strong);

@@ -221,15 +221,6 @@
   box-shadow: inset 3px 0 0 var(--danger);
 }
 
-.connector-field:nth-child(odd) {
-  background: transparent;
-}
-
-/* 斑马纹不能盖掉"这一项错了"的底色（同特异度，靠顺序覆盖）。 */
-.connector-field--invalid:nth-child(odd) {
-  background: var(--danger-soft);
-}
-
 .connector-field__name {
   grid-column: 1;
   grid-row: 1;
@@ -361,45 +352,10 @@
   overflow-wrap: anywhere;
 }
 
-/* 开关：原生 checkbox 放大到能点（44px 热区），旁边补一句开/关。 */
-.connector-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 44px;
-  cursor: pointer;
-}
-
-.connector-switch__box {
-  appearance: none;
-  width: 36px;
-  height: 20px;
-  border-radius: 20px;
-  background: var(--line-strong);
-  position: relative;
-  transition: background 120ms;
-}
-
-.connector-switch__box::after {
-  content: '';
-  position: absolute;
-  width: 16px;
-  height: 16px;
-  top: 2px;
-  left: 2px;
-  border-radius: 50%;
-  background: var(--paper-elevated);
-  transition: transform 120ms;
-}
-
-.connector-switch__box:checked { background: var(--ok); }
-.connector-switch__box:checked::after { transform: translateX(16px); }
-.connector-switch__box:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
-.connector-switch__box:disabled { opacity: 0.5; }
-
-.connector-switch__text {
-  font-size: 13px;
-  color: var(--ink);
+.connector-field__control:has(.binary-choice) { justify-content: end; }
+.connector-field__control .binary-choice[aria-invalid=true] { outline: 1px solid var(--danger); }
+@media (max-width: 560px) {
+  .connector-field__control .binary-choice { width: 100%; }
 }
 
 .connector-field__error {
@@ -1587,12 +1543,8 @@
   color: var(--warn);
 }
 
-.connector-field--inactive .connector-field__control {
-  opacity: 0.55;
-}
-
-.connector-field--inactive .connector-field__control:focus-within {
-  opacity: 1;
+.connector-field--inactive .connector-input:not(:focus) {
+  background: var(--paper-sunken);
 }
 
 .connector-number {
@@ -1636,15 +1588,7 @@
   border-color: var(--line);
 }
 
-:root[data-theme='dark'] .connector-feature .connector-field,
-:root[data-theme='dark'] .connector-feature .connector-field:nth-child(odd) {
-  background: transparent;
-}
 
-:root[data-theme='dark'] .connector-feature .connector-field--invalid,
-:root[data-theme='dark'] .connector-feature .connector-field--invalid:nth-child(odd) {
-  background: var(--danger-soft);
-}
 
 :root[data-theme='dark'] .connector-status--warn,
 :root[data-theme='dark'] .connector-field__state--unset {

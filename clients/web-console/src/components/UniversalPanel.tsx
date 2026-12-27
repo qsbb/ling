@@ -1,3 +1,4 @@
+import { ChoiceRow } from './EditorControls';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { request } from '../api';
 import { explainError } from '../errors';
@@ -110,8 +111,9 @@ function Connection({ep,run,open}:{ep?:Endpoint;run:Run;open:(id:string)=>void})
     <label>令牌（可选）<input type="password" autoComplete="new-password" value={token} disabled={clear}
       placeholder={ep?.token_set?'已设置，留空保留':''} onChange={e=>change(e.target.value)}/></label>
     {ep?.token_set && <label><input type="checkbox" checked={clear} onChange={e=>toggle(e.target.checked)}/>清除令牌</label>}
-    <label><input type="checkbox" checked={form.enabled} onChange={e=>set({...form,enabled:e.target.checked})}/>启用连接</label>
-    <small>无令牌仅适合受信直连。更换设备、地址或校验配置后需重新授权。</small>
+    <ChoiceRow label="连接状态" options={['停用', '启用']} value={form.enabled}
+      hint="无令牌仅适合受信直连。更换设备、地址或校验配置后需重新授权。"
+      onChange={enabled => set({ ...form, enabled })} />
     <div><button className="ch-button">保存连接</button></div>
   </form>;
 }

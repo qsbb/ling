@@ -74,6 +74,7 @@ import {
   instanceFormKey,
 } from './ConnectorInstances';
 import { LiveRoomsPanel, useLiveRooms } from './LiveRooms';
+import { BinaryChoice } from './EditorControls';
 import { ChannelWorkspace, type ChannelArea } from './ChannelWorkspace';
 import { savedOneBot, TRANSPORT } from '../connectors/onebot';
 import { OneBotConnection } from './OneBotConnection';
@@ -276,6 +277,7 @@ export function renderInlineCode(text: string): ReactNode[] {
 /* ------------------------------------------------------------------ 表单控件 */
 
 export interface FieldControlProps {
+  describedBy?: string | undefined;
   field: ConnectorField;
   draft: FieldDraft | undefined;
   cleared: boolean;
@@ -286,6 +288,7 @@ export interface FieldControlProps {
 
 /** 一个字段的输入控件。密钥**只有**密码框，没有"显示原值"这条路径。 */
 export function FieldControl({
+  describedBy,
   field,
   draft,
   cleared,
@@ -299,7 +302,7 @@ export function FieldControl({
     id,
     disabled,
     'aria-invalid': invalid ? true : undefined,
-    'aria-describedby': invalid ? `${id}-error` : undefined,
+    'aria-describedby': invalid ? `${id}-error` : describedBy,
     'data-testid': `connector-input-${key}`,
   } as const;
 
@@ -350,16 +353,10 @@ export function FieldControl({
       );
     case 'switch':
       return (
-        <label className="connector-switch">
-          <input
-            {...common}
-            type="checkbox"
-            className="connector-switch__box"
-            checked={draft.value}
-            onChange={(event) => onEdit({ kind: 'switch', value: event.target.checked })}
-          />
-          <span className="connector-switch__text">{draft.value ? '开' : '关'}</span>
-        </label>
+        <BinaryChoice id={id} testId={id} labelledBy={id + '-label'} invalid={invalid}
+          describedBy={common['aria-describedby']}
+          disabled={disabled} value={draft.value} options={['关闭', '开启']}
+          onChange={value => onEdit({ kind: 'switch', value })} />
       );
     case 'list':
       return (
@@ -483,6 +480,7 @@ export function FieldRow({
   const set = isFieldSet(field);
   const preset = fieldPresetOf(key);
   const hint = inactiveNote ?? preset?.hint ?? null;
+  const Name = cleared || draft?.kind === 'switch' ? 'span' : 'label';
   return (
     <li
       className={`connector-field${invalid ? ' connector-field--invalid' : ''}${
@@ -493,16 +491,18 @@ export function FieldRow({
       data-invalid={invalid ? 'true' : undefined}
       data-inactive={inactiveNote ? 'true' : undefined}
     >
-      <label
+      <Name
         className="connector-field__name"
-        htmlFor={cleared ? undefined : id}
+        id={id + '-label'}
+        htmlFor={Name === 'label' ? id : undefined}
         title={preset && preset.label !== field.label ? `${field.label}（${key}）` : key}
       >
         {key === 'LING_ACCESS_MODE' ? '访问方式' : key === 'LING_ACCESS_GROUPS' ? '群聊名单' : key === 'LING_ACCESS_LIST' ? '发送者名单' : preset?.label ?? field.label}
-      </label>
+      </Name>
       {hint ? (
         <p
           className={`connector-field__hint${inactiveNote ? ' connector-field__hint--inactive' : ''}`}
+          id={id + '-hint'}
           data-testid={`connector-hint-${key}`}
         >
           {hint}
@@ -531,6 +531,7 @@ export function FieldRow({
       </span>
       <div className="connector-field__control">
         <FieldControl
+          describedBy={hint ? id + '-hint' : undefined}
           field={field}
           draft={draft}
           cleared={cleared}
@@ -1348,7 +1349,17 @@ export function AccessCard({
 
 /* ------------------------------------------------------------------ 页面 */
 
-/** 一个 scope 的提交状态。 */
+function fieldInArea(field: ConnectorField, area: ChannelArea) {
+  const key = connectorFieldKey(field);
+  if (isInheritedCapability(field)) return area === 'access' && hasCapabilityRestriction(field);
+  if (key === 'LING_QQBOT_ACCEPT_FULL_GROUP') return area === 'access';
+  if (key === 'LING_QQBOT_PROACTIVE' || key === 'LING_QQBOT_OWN_GROUP_RECALL') return area === 'access';
+  if (area === 'connections') return !ONEBOT_FEATURE_KEYS.includes(key);
+  if (area === 'access') return key === 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
+  if (area === 'stickers') return (ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(key);
+  return (ONEBOT_INTERACTION_KEYS as readonly string[]).includes(key) && key !== 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
+}
+
 function ConnectionFields({ connector, instanceId, form, area, enabled }: {
   connector: ConnectorView; instanceId: string; form: ConnectorFormProps; area: ChannelArea; enabled: boolean;
 }) {
@@ -1440,16 +1451,15 @@ export function ConnectorsPage({ onBack, onDirtyChange, embedded = false, area =
 
   const body = state.status === 'ready' ? state.body : null;
   const canEdit = body?.can_edit === true;
-  // 自动采集的表单按账号分开存放。离开该分区时仍需标记其他账号的草稿。
+  // 自动采集与消息工具的表单按账号分开存放。离开该分区时仍需标记其他账号的草稿。
   useEffect(() => {
-    if (!onDirtyChange || !body || area !== 'stickers') return;
+    if (!onDirtyChange || !body || (area !== 'stickers' && area !== 'tools')) return;
     const primary = body.connectors.find(view => view.id === 'onebot');
     const views = { ...instanceViews, [instanceFormKey('onebot', DEFAULT_INSTANCE_ID)]: primary };
     onDirtyChange(Object.entries(views).some(([key, view]) => {
       const form = forms[key];
       if (!form || view?.id !== 'onebot') return false;
-      const fields = view.fields.filter(field =>
-        (ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(connectorFieldKey(field)));
+      const fields = view.fields.filter(field => fieldInArea(field, area));
       return buildConnectorChange(fields, form.draft, form.clearKeys).dirty;
     }));
   }, [area, body, forms, instanceViews, onDirtyChange]);
@@ -1945,16 +1955,7 @@ export function ConnectorsPage({ onBack, onDirtyChange, embedded = false, area =
       renderAccess={() => <AccessCard compact group={body.access}
         {...formPropsFor('access', DEFAULT_INSTANCE_ID, body.access.fields, body.access.generation)} />}
       renderFields={(connector, instanceId, enabled, implicit) => {
-        const fields = connector.fields.filter((field) => {
-          const key = connectorFieldKey(field);
-          if (isInheritedCapability(field)) return area === 'access' && hasCapabilityRestriction(field);
-          if (key === 'LING_QQBOT_ACCEPT_FULL_GROUP') return area === 'access';
-          if (key === 'LING_QQBOT_PROACTIVE' || key === 'LING_QQBOT_OWN_GROUP_RECALL') return area === 'access';
-          if (area === 'connections') return !ONEBOT_FEATURE_KEYS.includes(key);
-          if (area === 'access') return key === 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
-          if (area === 'stickers') return (ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(key);
-          return (ONEBOT_INTERACTION_KEYS as readonly string[]).includes(key) && key !== 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
-        });
+        const fields = connector.fields.filter(field => fieldInArea(field, area));
         if (!fields.length) return <p className="panel__note">此账号没有可用的设置。</p>;
         const form = formPropsFor(connector.id, instanceId, fields, connector.generation, implicit);
         return <ConnectionFields key={instanceFormKey(connector.id, instanceId)}
