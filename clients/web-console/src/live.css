@@ -42,13 +42,14 @@
   color: var(--ink-soft);
 }
 
+.live-setup h2 { margin-bottom: 14px; }
 .live-plan {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.9rem 1rem;
 }
 
-.live-plan > label,
+.live-plan > label:not([hidden]),
 .live-room-select,
 .live-cue label {
   display: grid;
@@ -63,16 +64,16 @@
 }
 
 .live-room-select { max-width: 22rem; }
-.live-role { grid-column: 1 / -1; border: 0; margin: 0; padding: 0; }
-.live-role legend { margin-bottom: 0.35rem; font-size: 0.9rem; }
-.live-role label,
-.live-plan > .live-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
+.live-plan > .choice-row { grid-column: 1 / -1; padding-block: 2px; }
+.live-setup .live-facts { color: var(--ink-soft); }
+.live-setup .live-facts dd { color: var(--ink); }
+.live-setup .live-actions { gap: 8px; justify-content: flex-end; }
+.live-setup .live-actions .button { min-height: var(--control-height); }
+.live-plan__actions.live-actions { padding-top: 14px; border-top: 1px solid var(--line-hairline); }
+@container editor (max-width: 510px) {
+  .live-plan { grid-template-columns: minmax(0, 1fr); }
+  .live-plan .live-actions .button { flex: 1 1 auto; }
 }
-.live-role label { margin-inline-end: 1rem; min-height: 2.25rem; }
-.live-plan > .live-check { align-self: center; }
 .live-plan__actions { grid-column: 1 / -1; margin: 0; }
 
 .live-state {
@@ -201,7 +202,7 @@
 }
 
 :root[data-theme="dark"] .live-page :is(input:not([type="checkbox"], [type="radio"]), select) {
-  background: var(--paper-sunken);
+  background-color: var(--paper-sunken);
   color: var(--ink);
   border-color: var(--line-strong);
 }

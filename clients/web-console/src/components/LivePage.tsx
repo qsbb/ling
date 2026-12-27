@@ -6,6 +6,7 @@ import {
   type CurrentLive, type LiveConnector, type LivePlan, type LiveRole, type LiveSession, type LiveViewer,
 } from '../live';
 import { CheckIcon, RefreshIcon, SettingsIcon, StopIcon } from './Icons';
+import { ChoiceRow } from './EditorControls';
 import { LiveRoomSettingsDialog } from './LiveRooms';
 
 interface LivePageProps {
@@ -42,7 +43,9 @@ function PlanForm({ connector, connected, busy, onSave, onClear }: {
   const saved = connector.live_plan;
   const [role, setRole] = useState<LiveRole>(saved.role);
   const [automatic, setAutomatic] = useState(!!saved.autonomous_window && connector.autonomous_state !== 'started');
+  const [autoReply, setAutoReply] = useState(saved.companion_auto_reply);
   const isHost = role === 'host';
+  const showWindow = isHost && automatic && connector.obs_control;
   const stage = connector.stage_observation;
   const ready = connected && connector.enabled && connector.stage_token_set && !stage?.obs_reconnecting;
   const obsActive = stage?.obs_active === true;
@@ -59,9 +62,9 @@ function PlanForm({ connector, connected, busy, onSave, onClear }: {
       role,
       public_topic: read('public_topic'),
       host_name: isHost ? '' : read('host_name'),
-      companion_auto_reply: !isHost && fields.has('companion_auto_reply'),
+      companion_auto_reply: !isHost && autoReply,
       max_minutes: Number(read('max_minutes')),
-      autonomous_window: isHost && automatic && connector.obs_control ? {
+      autonomous_window: showWindow ? {
         starts_at: new Date(read('starts_at')).toISOString(),
         ends_at: new Date(read('ends_at')).toISOString(),
       } : null,
@@ -70,13 +73,11 @@ function PlanForm({ connector, connected, busy, onSave, onClear }: {
 
   return (
     <form className="live-plan" onSubmit={submit} data-testid="live-plan">
-      <fieldset className="live-role">
-        <legend>本场角色</legend>
-        <label><input type="radio" name="role" value="host" checked={isHost} onChange={() => setRole('host')} />主播</label>
-        <label><input type="radio" name="role" value="companion" checked={!isHost} onChange={() => setRole('companion')} />陪伴助手</label>
-      </fieldset>
+      <ChoiceRow label="本场角色" options={['主播', '陪伴助手']} value={!isHost} disabled={busy}
+        onChange={companion => setRole(companion ? 'companion' : 'host')} />
       <label>公开主题<input name="public_topic" maxLength={400} className="field__input" defaultValue={saved.public_topic} /></label>
-      {!isHost ? <label>主播称呼<input name="host_name" maxLength={64} className="field__input" defaultValue={saved.host_name} /></label> : null}
+      <label hidden={isHost}>主播称呼<input name="host_name" disabled={isHost} maxLength={64}
+        className="field__input" defaultValue={saved.host_name} /></label>
       <label>本场上限（分钟）<input name="max_minutes" type="number" min={1} max={240} required
         className="field__input" defaultValue={saved.max_minutes} /></label>
       {isHost ? (
@@ -86,15 +87,13 @@ function PlanForm({ connector, connected, busy, onSave, onClear }: {
           <option value="automatic" disabled={!connector.obs_control}>她在授权时段内决定</option>
         </select></label>
       ) : (
-        <label className="live-check"><input type="checkbox" name="companion_auto_reply"
-          defaultChecked={saved.companion_auto_reply} />允许她挑选弹幕回应</label>
+        <ChoiceRow label="挑选弹幕回应" options={['不允许', '允许']} value={autoReply}
+          disabled={busy} onChange={setAutoReply} />
       )}
-      {isHost && automatic && connector.obs_control ? <>
-        <label>授权开始<input className="field__input" name="starts_at" type="datetime-local" required
-          defaultValue={localDateTime(saved.autonomous_window?.starts_at)} /></label>
-        <label>授权结束<input className="field__input" name="ends_at" type="datetime-local" required
-          defaultValue={localDateTime(saved.autonomous_window?.ends_at)} /></label>
-      </> : null}
+      <label hidden={!showWindow}>授权开始<input className="field__input" name="starts_at" type="datetime-local"
+        disabled={!showWindow} required={showWindow} defaultValue={localDateTime(saved.autonomous_window?.starts_at)} /></label>
+      <label hidden={!showWindow}>授权结束<input className="field__input" name="ends_at" type="datetime-local"
+        disabled={!showWindow} required={showWindow} defaultValue={localDateTime(saved.autonomous_window?.ends_at)} /></label>
       <div className="live-actions live-plan__actions">
         <button type="submit" value="save" className="button button--small"
           disabled={busy || !connector.enabled}>保存计划</button>
@@ -359,7 +358,7 @@ export function LivePage({ current, statusError, refresh, onGo, onStop }: LivePa
         ) : null}
         {show.mode === 'preview' && show.stage_ready ? <p className="live-note">画面、试音和字幕在直播电脑的 OBS 中预览。</p> : null}
       </> : <>
-        <section className="live-section" aria-label="本场计划">
+        <section className="editor-panel live-setup" aria-label="本场计划">
           <h2>本场计划</h2>
           {connectors?.length ? (
             <label className="live-room-select">直播间<select className="field__input" value={connector?.id ?? ''}

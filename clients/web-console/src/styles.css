@@ -1695,7 +1695,7 @@ button {
 }
 
 .field__input:disabled {
-  background: var(--paper-sunken);
+  background-color: var(--paper-sunken);
   color: var(--ink-faint);
 }
 
@@ -3717,7 +3717,7 @@ button {
 }
 
 :root[data-theme='dark'] .field__input:disabled {
-  background: var(--paper-sunken);
+  background-color: var(--paper-sunken);
   color: var(--ink-faint);
 }
 
@@ -3729,7 +3729,7 @@ button {
 :root[data-theme='dark'] .mem-field input,
 :root[data-theme='dark'] .mem-field textarea,
 :root[data-theme='dark'] .mem-field select {
-  background: var(--paper-elevated);
+  background-color: var(--paper-elevated);
   border-color: var(--line-strong);
   color: var(--ink);
 }
