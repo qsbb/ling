@@ -778,7 +778,10 @@ async def _gist_hits(
             # Both paths check the same batches in this statement. Resolve each
             # batch before expanding its input ids into individual citations.
             readable = (
-                select(Batch.id, Batch.window_id, Batch.visibility, Batch.kind, Batch.message_ids, Batch.import_ids)
+                select(
+                    Batch.id, Batch.window_id, Batch.visibility, Batch.kind, Batch.message_ids, Batch.import_ids,
+                    Batch.version, Batch.basis["parents"].label("parents"),
+                )
                 .where(*batch_filters).cte("gist_readable_batches").prefix_with("MATERIALIZED")
             )
             # Keep membership a boolean projection. A semi-join here can

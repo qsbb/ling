@@ -9,6 +9,40 @@ from ling.infra.models import MemoryGist as Gist
 from ling.infra.models import MemoryRow, Message
 
 
+def _reviewed_pair(window_id: str, readable: CTE, event_filters: tuple[ColumnElement[bool], ...]):
+    # A replacement may omit how the owner used to refer to the old plan.
+    # Match its two reviewed summaries, but return only the replacement id.
+    # An edit to the replacement or to either parent ends this lookup.
+    versions = readable.c
+    replacements = (
+        select(
+            Gist.id, func.lower(func.concat_ws(" ", Gist.title, Gist.gist)).label("summary"),
+            versions.parents, func.jsonb_array_elements_text(Gist.evidence["events"]).label("member"),
+        )
+        .join(readable, versions.id == Gist.batch_id)
+        .where(
+            *event_filters, Gist.edited.is_(False), versions.kind == "period",
+            versions.window_id == window_id, versions.visibility == "subject_private",
+            func.cardinality(versions.import_ids) > 0,
+            Gist.evidence["relationship"].as_string().in_(("merge", "update")),
+        ).cte("gist_replacements").prefix_with("MATERIALIZED")
+    )
+    pairs = replacements.c
+    return (
+        select(
+            pairs.id, pairs.summary,
+            func.lower(func.string_agg(func.concat_ws(" ", Gist.title, Gist.gist), " ")).label("evidence"),
+        )
+        .select_from(replacements).join(Gist, Gist.id == pairs.member)
+        .join(readable, versions.id == Gist.batch_id)
+        .where(
+            Gist.muted.is_(False), versions.kind.in_(("live", "history", "archive")),
+            versions.window_id == window_id, versions.visibility == "subject_private",
+            pairs.parents[versions.id].as_integer() == versions.version,
+        ).group_by(pairs.id, pairs.summary).having(func.count(versions.id.distinct()) == 2)
+    )
+
+
 def _archive_spans(window_id: str, readable: CTE, event_filters: tuple[ColumnElement[bool], ...]):
     # A document may describe many unrelated occasions. Use only the verified
     # quotation behind this unedited event, never the whole document or a sibling.
@@ -82,7 +116,10 @@ def citation_matches(
         select(links.c.id, links.c.summary, func.string_agg(matching.c.body, " ").label("evidence"))
         .select_from(links).join(matching, matching.c.mid == links.c.mid)
         .group_by(links.c.id, links.c.summary)
-        .union_all(_archive_spans(window_id, readable, event_filters))
+        .union_all(
+            _archive_spans(window_id, readable, event_filters),
+            _reviewed_pair(window_id, readable, event_filters),
+        )
         .cte("gist_cited_fragments").prefix_with("MATERIALIZED")
     )
     # A citation can cover multiple stories. Check for two distinct anchors

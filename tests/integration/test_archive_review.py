@@ -114,7 +114,8 @@ async def test_revision_and_old_context_are_retired_after_confirmed_replacement(
     from ling.kernel.pending_reply import projections_current
 
     env, c = logged_in, logged_in.client
-    w, router, url, body = await setup(env, monkeypatch, "原先只想下班后直接回家，不打算绕道。")
+    old = "原先只想下班后乘青鸟专线直接回家，不打算绕道。"
+    w, router, url, body = await setup(env, monkeypatch, old)
     _, refs = await _compile(env, w, "还记得下班后直接回家吗？")
     assert any(ref.startswith("gist:") for ref in refs)
     assert (await c.post(url + "/review", json=body)).status_code == 200
@@ -126,8 +127,20 @@ async def test_revision_and_old_context_are_retired_after_confirmed_replacement(
     assert event["relation"] == "update" and event["kind"] == "period"
     text, _ = await _compile(env, w, "还记得下班直接回家和路灯倒影的事吗？")
     assert router.result["memories"][0]["gist"] in text, text
+    # A user can still ask by the old plan. Only the superseding account
+    # can be injected, even when it no longer mentions the bus route.
+    question = "还记得青鸟专线吗？"
+    text, _ = await _compile(env, w, question)
+    assert router.result["memories"][0]["gist"] in text and old not in text, text
     async with session_scope() as db:
         assert not await projections_current(db, sources=refs, subject_id=env.subject_id, window_id=w)
+    updated = "下班顺路看了路灯。"
+    response = await c.post(BASE + event["id"], json={
+        "action": "correct", "revision": event["revision"], "title": "看灯", "gist": updated,
+    })
+    assert response.status_code == 200, response.text
+    text, _ = await _compile(env, w, question)
+    assert old not in text and updated not in text
 
 
 async def test_debug_recall_in_real_private_window_and_aggregate_view_are_distinct(logged_in, monkeypatch):
