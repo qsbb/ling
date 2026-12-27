@@ -269,17 +269,33 @@ async def seed_corpus(spec: dict, session) -> dict[str, str]:  # noqa: ANN001
 
     # 先落 Subject（IdentityService.subject_group 会查它；不存在也不致命，
     # 但缺行会让"合并链"路径走另一条分支，测出来的不是生产形状）
-    from ling.infra.models import Subject
+    from ling.infra.models import Message, Subject, Window
 
     session.add(Subject(id=subject_id, display_name="评测用合成用户", proof_level="password"))
+    for window in corpus["windows"].values():
+        session.add(Window(
+            id=window["id"], subject_id=subject_id, actor_id="eval", persona_id="eval",
+            visibility=window["visibility"],
+        ))
     await session.flush()
 
     service = MemoryService(session, embedder=None, reranker=None)
 
+    # 生效时间按评测时钟写入。只回拨入库时间会把事实留在评测日之后。
     for index, item in enumerate(corpus.get("memories") or []):
         window_name = item.get("source_window")
         visibility = Visibility(_visibility(item.get("visibility", "subject_private")))
         source_visibility = _visibility(item.get("source_visibility", visibility.value))
+        source_id = None
+        if source_visibility == "group_scope":
+            # 群记录需要仍可见的同窗原件。每个群的合成发言只在该群对全体可读。
+            source_id = f"msg-eval-{index}"
+            session.add(Message(
+                id=source_id, window_id=windows[window_name], sender_subject_id=subject_id,
+                role="user", turn_id=f"turn-eval-{index}", sequence=index + 1, text=item["text"],
+                created_at=now - timedelta(days=int(item.get("age_days", 0))),
+            ))
+            await session.flush()
         proposal = MemoryProposal(
             proposal_id=f"probe-{index}-{item['key']}",
             kind="assertion",
@@ -293,9 +309,11 @@ async def seed_corpus(spec: dict, session) -> dict[str, str]:  # noqa: ANN001
             proposal,
             subject_id=subject_id,
             source_window_id=windows.get(window_name) if window_name else None,
+            source_message_id=source_id,
             source_visibility=source_visibility,
             turn_id=f"turn-eval-{index}",
             slot=item.get("slot"),
+            occurred_at=now - timedelta(days=int(item.get("age_days", 0))),
         )
         if memory_id:
             key_to_id[item["key"]] = memory_id
@@ -320,6 +338,7 @@ async def seed_corpus(spec: dict, session) -> dict[str, str]:  # noqa: ANN001
             subject_id=subject_id,
             turn_id=f"turn-eval-hist-{index}",
             slot=item.get("slot"),
+            occurred_at=now - timedelta(days=int(item.get("age_days", 0))),
         )
         if memory_id:
             key_to_id[item["key"]] = memory_id
@@ -379,6 +398,7 @@ async def seed_corpus(spec: dict, session) -> dict[str, str]:  # noqa: ANN001
             proposal,
             subject_id=subject_id,
             turn_id=f"turn-filler-{n}",
+            occurred_at=now - timedelta(days=age),
             slot=f"{filler.get('prefix', 'filler')}_{n:02d}",
         )
         if memory_id:
@@ -424,13 +444,20 @@ async def _backdate(
 
 async def _audience_for(session, *, subject_id: str, window: dict) -> object:  # noqa: ANN001
     """按窗口构造 AudienceSnapshot（与 kernel/context.py 同一条路径）。"""
+    from sqlalchemy import select
+
+    from ling.infra.models import Message
     from ling.kernel.audience import AudienceSnapshot
 
+    sources = frozenset()
+    if window["visibility"] == "group_scope":
+        sources = frozenset(await session.scalars(select(Message.id).where(Message.window_id == window["id"])))
     return await AudienceSnapshot.freeze(
         session,
         subject_id=subject_id,
         window_id=window["id"],
         window_visibility=window["visibility"],
+        whole_group_source_ids=sources,
     )
 
 
@@ -483,15 +510,7 @@ async def run_probes(spec: dict, session, key_to_id: dict[str, str]) -> list[Pro
                 limit=k,
                 now=now,
                 include_history=bool(probe.get("history")) or wants_history(probe["query"]),
-                source_filter=(
-                    # 显式绑定 snapshot：与 context.py 的 lambda 等价，
-                    # 但不依赖"循环变量恰好没被改写"这个隐含前提。
-                    lambda r, _snap=snapshot: (
-                        _snap.memory_row_visible(r)
-                        if hasattr(r, "kind")
-                        else _snap.episode_visible(r)
-                    )
-                ),
+                audience=snapshot,
             )
             hits = [id_to_key.get(h.memory_id, h.memory_id) for h in result.hits]
             outcomes.append(
