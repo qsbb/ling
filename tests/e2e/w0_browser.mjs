@@ -479,57 +479,19 @@ async function shot(page, name) {
 
 async function login(page) {
   await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
-  // 等**界面就绪**，不用固定延时。
-  // 实测：解析 285KB JS + React 挂载约 2.1s，固定等 600ms 会错过登录框，
-  // 于是后续 fill 全部落空、`hasComposer` 为 0 → "手机：登录成功" 假失败。
-  // 固定延时在不同视口/设备像素比下本来就会漂。
-  await page
-    .waitForFunction(
-      () =>
-        !!document.querySelector('input[type="password"]') ||
-        !!document.querySelector('textarea'),
-      { timeout: 20000 },
-    )
-    .catch(() => {});
-  await page.waitForTimeout(200);
-  const pwd = page.locator('input[type="password"]').first();
-  if (await pwd.count() && await pwd.isVisible().catch(() => false)) {
+  const password = page.locator('input[type="password"]').first();
+  await page.locator('input[type="password"], [data-testid="agent-chat-entry"]').first()
+    .waitFor({ state: 'visible', timeout: 20000 });
+  if (await password.isVisible()) {
     await page.locator('input[name="username"], input').first().fill(USER);
-    await pwd.fill(PASS);
+    await password.fill(PASS);
     await page.locator('button[type="submit"]').first().click();
-    // 等登录完成：密码框消失 或 输入框出现
-    await page.waitForFunction(
-      () => !document.querySelector('input[type="password"]'),
-      { timeout: 15000 },
-    ).catch(() => {});
-    await page.waitForTimeout(800);
   }
 
-  // 登录后默认落到「总览」（她此刻怎样），而这一组用例测的是聊天链路，
-  // 所以显式进聊天页。
-  //
-  // **用应用内导航（点 ling 标识），不要 page.goto**：goto 会整页重载，
-  // SPA 里已加载的会话列表全丢，composer 要等重新拉完才可用——实测
-  // 发送按钮 30 秒都点不到。点链接则只切路由。
-  // **不能用"有没有 textarea"判断是否在聊天页**：总览页上聊天组件仍挂在
-  // DOM 里（实测 3 个 textarea），判断会永远为假，于是停在不带发送按钮的
-  // 总览页，后续点击超时。用发送按钮本身作为信号。
-  if ((await page.locator('button[aria-label="发送消息"]').count()) === 0) {
-    const brand = page.locator('[data-testid="brand-home"]').first();
-    if (await brand.count()) await brand.click();
-    await page
-      .waitForFunction(() => !!document.querySelector('textarea'), { timeout: 20000 })
-      .catch(() => {});
-    // 等发送按钮真的可点（会话就绪之前它是 disabled）
-    await page
-      .waitForSelector('button[aria-label="发送消息"]:not([disabled])', { timeout: 20000 })
-      .catch(() => {});
-    await page.waitForTimeout(400);
-  }
-
-  const stillLogin = await page.locator('input[type="password"]').count();
-  const hasComposer = await page.locator('textarea').count();
-  return stillLogin === 0 && hasComposer > 0;
+  // 顶栏「聊天」是网页私聊入口。平台会话可能还没有任何可发送的对象。
+  await page.getByTestId('agent-chat-entry').click();
+  await page.waitForSelector('textarea[aria-label="消息输入框"]:enabled', { timeout: 15000 });
+  return new URL(page.url()).pathname.startsWith('/chat/');
 }
 
 /**
@@ -576,7 +538,7 @@ async function openSidebar(page) {
 }
 
 async function composer(page) {
-  return page.locator('textarea[aria-label="消息输入框"], textarea').first();
+  return page.getByRole('textbox', { name: '消息输入框' });
 }
 
 async function sendMessage(page, text) {
@@ -881,15 +843,17 @@ async function runMobile(browser) {
   const newBtnMobile = page.locator('[data-testid="new-session"]').first();
   const mobileCanNew = await newBtnMobile.count() > 0 && await newBtnMobile.isVisible().catch(() => false);
   record('手机：会话列表可打开且能新建', mobileCanNew);
-  const scrim = page.locator('button[aria-label="关闭会话列表"]').first();
-  if (await scrim.count()) { await scrim.click().catch(() => {}); await page.waitForTimeout(400); }
+  const panel = page.locator('.sidebar__panel');
+  await panel.getByRole('button', { name: '关闭', exact: true }).click();
+  await panel.waitFor({ state: 'hidden' });
 
-  // 输入区不被遮挡、可点击
-  const box = await composer(page);
-  const boxVisible = await box.isVisible().catch(() => false);
-  const bbox = boxVisible ? await box.boundingBox() : null;
-  const inViewport = bbox ? (bbox.y + bbox.height) <= 667 && bbox.y >= 0 : false;
-  record('手机：输入框在视口内且可交互', boxVisible && inViewport,
+  // 滑出视口的遮罩仍可能截获点击，实际点击后核对焦点。
+  const box = page.getByRole('textbox', { name: '消息输入框' });
+  await box.click();
+  const bbox = await box.boundingBox();
+  const inViewport = bbox && bbox.y >= 0 && bbox.y + bbox.height <= 667;
+  const focused = await box.evaluate(node => node === document.activeElement);
+  record('手机：输入框在视口内且可交互', Boolean(inViewport && focused && await box.isEditable()),
     bbox ? `y=${Math.round(bbox.y)} h=${Math.round(bbox.height)}` : 'no bbox');
 
   // 横向不溢出
@@ -900,110 +864,76 @@ async function runMobile(browser) {
 }
 
 async function runFailureRetry(browser) {
-  // 用一个"坏供应商"验证错误提示与重试：通过 API 发布失败配置，再在 UI 上操作。
+  // 通过 API 发布模拟故障配置，再从消息气泡的错误提示重试。
   // 结束后必须恢复原配置：这个脚本可能跑在真实模型实例上，不能把它留在测试模式。
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
   await login(page);
 
-  const cookies = await context.cookies();
-  const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-  const original = await fetch(`${BASE_URL}/v1/settings/config`, {
-    headers: { Cookie: cookieHeader },
-  }).then((r) => r.json());
-  const restore = async () => {
-    if (original && typeof original.revision === 'number') {
-      await fetch(`${BASE_URL}/v1/settings/rollback`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-        body: JSON.stringify({ to_revision: original.revision }),
-      }).catch(() => {});
-    }
-    // 校验：回滚目标本身可能是上次失败留下的污染版本
-    // （绑到 broken 会让后续所有轮次撞熔断，表现为"整页都坏了"）。
-    const now = await fetch(`${BASE_URL}/v1/settings/config`, {
-      headers: { Cookie: cookieHeader },
-    }).then((r) => r.json()).catch(() => null);
-    const stillBroken = JSON.stringify(now || {}).includes('"provider_id":"broken"')
-      && !JSON.stringify(now || {}).includes('"provider_id":"fake"');
-    if (stillBroken || !now) {
-      await fetch(`${BASE_URL}/v1/settings/draft`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-        body: JSON.stringify({
-          providers: [{ provider_id: 'fake', kind: 'fake', enabled: true }],
-          profiles: [{ profile: 'dialogue.fast', provider_id: 'fake', model_id: 'deterministic' }],
-          test_mode: true,
-        }),
-      }).catch(() => {});
-      await fetch(`${BASE_URL}/v1/settings/publish`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-        body: JSON.stringify({}),
-      }).catch(() => {});
-    }
+  // 从隔离页面发起与控制台同源的配置请求，逐步核对结果。
+  const settings = (key, method = 'GET', data) => page.evaluate(async ({ key, method, data }) => {
+    const response = await fetch('/v1/settings/' + key, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: data === undefined ? undefined : JSON.stringify(data),
+    });
+    if (!response.ok) throw new Error(method + ' settings/' + key + ' HTTP ' + response.status);
+    return method === 'POST' ? null : response.json();
+  }, { key, method, data });
+  let original = await settings('config');
+  const publish = async (data) => {
+    const draft = await settings('draft', 'PUT', data);
+    assert(typeof draft.revision === 'number', '测试配置没有取得草稿版本');
+    await settings('publish', 'POST', { revision: draft.revision });
   };
+  // 新建的隔离实例初始使用环境配置，先留下一份可回滚的发布版本。
+  if (ownsStack && original.revision === 0) {
+    await publish({ test_mode: true });
+    original = await settings('config');
+  }
+  assert(original.revision > 0, '测试配置没有可恢复的原版本');
 
   try {
-  const draft = await fetch(`${BASE_URL}/v1/settings/draft`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-    body: JSON.stringify({
+    await publish({
       providers: [
         { provider_id: 'fake', kind: 'fake', enabled: true },
         { provider_id: 'broken', kind: 'fake', enabled: true, extra: { mode: 'failing' } },
       ],
       profiles: [{ profile: 'dialogue.fast', provider_id: 'broken', model_id: 'deterministic' }],
       test_mode: true,
-    }),
-  }).then((r) => r.json());
-  await fetch(`${BASE_URL}/v1/settings/publish`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-    body: JSON.stringify({ revision: draft.revision }),
-  });
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await sendMessage(page, '再发一条消息');
+    const errorCard = page.getByTestId('message-scroll').locator('.message-error[role="alert"]').last();
+    await errorCard.waitFor({ state: 'visible', timeout: 15000 });
+    const detail = await errorCard.innerText();
+    record('桌面：模型故障有可执行提示', /失败|错误|不可用|重试/.test(detail));
+    await shot(page, 'desktop-06-failure');
 
-  await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1200);
-  await sendMessage(page, '这条应该失败');
-  await page.waitForTimeout(3000);
-  const body = await page.textContent('body');
-  const hasError = /失败|错误|不可用|重试/.test(body || '');
-  record('桌面：模型故障有可执行提示', hasError);
-  await shot(page, 'desktop-06-failure');
+    const retryBtn = errorCard.getByRole('button', { name: /重试/ });
+    const hasRetry = await retryBtn.isVisible() && await retryBtn.isEnabled();
+    record('桌面：失败后可见重试按钮', hasRetry);
 
-  const retryBtn = page.locator('button:has-text("重试")').first();
-  const hasRetry = await retryBtn.count() > 0 && await retryBtn.isVisible().catch(() => false);
-  record('桌面：失败后可见重试按钮', hasRetry);
-
-  // 恢复良好配置后重试
-  const draft2 = await fetch(`${BASE_URL}/v1/settings/draft`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-    body: JSON.stringify({
+    // 恢复可用配置后重试
+    await publish({
       profiles: [{ profile: 'dialogue.fast', provider_id: 'fake', model_id: 'deterministic' }],
-    }),
-  }).then((r) => r.json());
-  await fetch(`${BASE_URL}/v1/settings/publish`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-    body: JSON.stringify({ revision: draft2.revision }),
-  });
-
-  if (hasRetry) {
-    // 熔断器在连续失败后会冷却 20 秒（这是有意的保护：不反复打挂掉的供应商）。
-    // 恢复配置后必须等冷却结束，否则重试会立刻被判"已熔断"。
-    await page.waitForTimeout(21000);
-    await retryBtn.click();
-    const reply = await waitForReply(page, { timeout: 60000 });
-    record('桌面：重试后收到正常回复', reply.length > 10, `长度 ${reply.length}`);
-    await shot(page, 'desktop-07-retried');
-  }
+    });
+    if (hasRetry) {
+      // 熔断器在连续失败后会冷却 20 秒（这是有意的保护：不反复打挂掉的供应商）。
+      // 恢复配置后必须等冷却结束，否则重试会立刻被判"已熔断"。
+      await page.waitForTimeout(21000);
+      await retryBtn.click();
+      const reply = await waitForReply(page, { timeout: 60000 });
+      record('桌面：重试后收到正常回复', reply.length > 10, `长度 ${reply.length}`);
+      await shot(page, 'desktop-07-retried');
+    }
   } finally {
-    // 必须在 finally 里：中途任何断言失败或异常都不能把实例留在熔断状态，
-    // 否则后续跑批会集体假失败（实测踩过）。
-    await restore();
-    await context.close();
+    // 中途断言失败也要恢复测试前的配置。
+    try {
+      await settings('rollback', 'POST', { to_revision: original.revision });
+    } finally {
+      await context.close();
+    }
   }
 }
 
@@ -1028,8 +958,7 @@ async function runDashboard(browser) {
     if (payload?.sections) Object.assign(sections, payload.sections);
   });
 
-  // **不能用 login() 辅助**：它为了让后续用例能操作聊天，会在登录后点
-  // 标识跳进聊天页——落地页当场就看不到了。这里自己做一次干净登录。
+  // login() 会主动打开网页私聊。这里单独登录以核对默认落地页。
   await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
   await page
     .waitForFunction(() => !!document.querySelector('input[type="password"]'), { timeout: 20000 })
@@ -1073,6 +1002,8 @@ async function runDashboard(browser) {
   const missing = titles.filter((x) => !body.includes(x));
   record('总览：九块卡片都在', missing.length === 0, missing.join(','));
 
+  await page.getByRole('button', { name: '查看今天' }).click();
+  await page.getByTestId('dash-今天的安排').waitFor();
   const registered = page.getByTestId('dash-单独登记');
   const outline = page.getByTestId('dash-今天的安排');
   const agenda = sections.agenda;
@@ -1093,7 +1024,9 @@ async function runDashboard(browser) {
   // 同分钟的采集时间统一在页头标注。
   record('总览：标注了数据更新时间', /更新于\s*\d{1,2}:\d{2}/.test(body));
 
-  // 空态必须是"确实没有"，不能和"读不到"混成一句
+  // 展开状态详情，分别检查空数据和读取失败的提示。
+  const stateDetails = page.locator('.dash-board details').filter({ hasText: '状态详情' });
+  if (!await stateDetails.evaluate(node => node.open)) await stateDetails.locator('summary').click();
   const reported = [
     ['phone', '手机', '暂无查看记录'],
     ['affect', '情绪', '暂时没有状态记录'],
@@ -1113,14 +1046,15 @@ async function runDashboard(browser) {
   // 常见故障：整页变成错误页
   record('总览：没有整页错误', !/读取失败|无法加载/i.test(body));
 
-  // 顶栏 logo 能回到聊天（`brand-home`；`nav-chat` 只属于左导航「对话」项）
-  const brand = page.locator('[data-testid="brand-home"]').first();
-  if (await brand.count()) await brand.click();
-  await page.waitForSelector('button[aria-label="发送消息"]:not([disabled])', { timeout: 15000 }).catch(() => {});
-  record('总览：点标识能进聊天', (await page.locator('button[aria-label="发送消息"]').count()) > 0);
-
-  record('总览：无未捕获的前端异常', consoleErrors.length === 0, consoleErrors[0] || '');
   await shot(page, 'dashboard-01-overview');
+  await page.getByTestId('agent-chat-entry').click();
+  await page.waitForSelector('textarea[aria-label="消息输入框"]:enabled', { timeout: 15000 });
+  record('总览：点聊天能进网页私聊', new URL(page.url()).pathname.startsWith('/chat/'));
+
+  await page.getByTestId('brand-home').click();
+  await page.waitForURL(url => url.pathname === '/' || url.pathname.startsWith('/s/'));
+  record('总览：点标识返回平台会话', await page.getByTestId('nav-chat').getAttribute('aria-current') === 'page');
+  record('总览：无未捕获的前端异常', consoleErrors.length === 0, consoleErrors[0] || '');
   await context.close();
 }
 
@@ -1228,9 +1162,13 @@ async function runRelationshipAcceptance(browser) {
   const source = page
     .locator('[data-testid="subject-card"]')
     .filter({ hasText: 'Acceptance merge source' });
-  await source.getByTestId('merge-open').click();
-  await page.getByTestId('merge-target').selectOption('e2e-merge-target');
-  await page.getByTestId('merge-button').click();
+  await source.getByTestId('detail-open').click();
+  await page.getByTestId('subject-dossier').getByTestId('merge-open').click();
+  const dialog = page.getByTestId('merge-confirm');
+  await dialog.getByTestId('merge-candidate-search').fill('Acceptance merge target');
+  await dialog.getByTestId('merge-candidate').filter({ hasText: 'Acceptance merge target' }).click();
+  await dialog.getByTestId('merge-confirm-target').getByText('Acceptance merge target').waitFor();
+  await dialog.getByTestId('merge-confirm-ok').click();
   await page.getByTestId('identity-message').waitFor({ timeout: 15000 });
   const mergeMessage = await page.getByTestId('identity-message').innerText();
   const mergePersisted = mergeMessage.includes('数据没有搬动');
@@ -1246,7 +1184,8 @@ async function runRelationshipAcceptance(browser) {
   );
   const mergedSource = page.locator('[data-testid="subject-card"]').first();
   const persistedBadge = (await mergedSource.getByTestId('merged-badge').count()) === 1;
-  await mergedSource.getByTestId('unmerge-button').click();
+  await mergedSource.getByTestId('detail-open').click();
+  await page.getByTestId('subject-dossier').getByTestId('unmerge-button').click();
   await page.getByTestId('identity-message').waitFor({ timeout: 15000 });
   const unmergeMessage = await page.getByTestId('identity-message').innerText();
   const unmerged = unmergeMessage.includes('已拆开');
@@ -1356,6 +1295,12 @@ async function runConnectorRuntimeAcceptance(browser) {
     return;
   }
 
+  // Web 端口在表单校验阶段就会被拒绝。另占本机临时端口，实际覆盖监听失败后的回滚。
+  const listener = net.createServer(socket => socket.end());
+  await new Promise((resolve, reject) => {
+    listener.once('error', reject);
+    listener.listen(0, '127.0.0.1', resolve);
+  });
   const result = await page.evaluate(
     async ({ occupiedPort, hostSentinels, runId }) => {
       async function request(path, { method = 'GET', body = null, generation = null } = {}) {
@@ -1492,6 +1437,8 @@ async function runConnectorRuntimeAcceptance(browser) {
         generation: beforeOnebot?.generation ?? -1,
         body: {
           set: {
+            LING_ONEBOT_TRANSPORT: 'reverse_ws',
+            LING_ONEBOT_WS_LISTENER: 'dedicated',
             LING_ONEBOT_WS_HOST: '127.0.0.1',
             LING_ONEBOT_WS_PORT: String(occupiedPort),
             LING_ONEBOT_WS_TOKEN: rollbackToken,
@@ -1543,8 +1490,8 @@ async function runConnectorRuntimeAcceptance(browser) {
         generationAfter: Number(afterOnebot?.generation ?? -1),
       };
     },
-    { occupiedPort: apiPort, hostSentinels: HOST_ENV_SENTINELS, runId: RUN_ID },
-  );
+    { occupiedPort: listener.address().port, hostSentinels: HOST_ENV_SENTINELS, runId: RUN_ID },
+  ).finally(() => new Promise(resolve => listener.close(resolve)));
 
   record(
     '连接器：合成宿主 QQBot 凭据没有进入隔离 API',
@@ -1579,8 +1526,13 @@ async function runLifeTimelineAcceptance(browser) {
     await context.close();
     return;
   }
+  const expandSchedule = async () => {
+    const schedule = page.getByTestId('life-full-schedule');
+    if (!await schedule.evaluate(node => node.open)) await schedule.locator(':scope > summary').click();
+  };
   await page.getByTestId('sidenav').getByTestId('nav-world').click();
   await page.waitForURL('**/world');
+  await expandSchedule();
   await page.locator('[data-testid="life-timeline"]').waitFor({ timeout: 20000 });
   const timeline = await page.evaluate(async () => {
     const response = await fetch('/v1/life/timeline', { credentials: 'same-origin' });
@@ -1605,6 +1557,7 @@ async function runLifeTimelineAcceptance(browser) {
       return request.method() === 'POST' && new URL(candidate.url()).pathname === '/v1/life/outline-jobs';
     });
     await generate.click();
+    await page.getByTestId('tl-generate-confirm-ok').click();
     response = await submit;
   } catch (error) {
     record(
@@ -1616,16 +1569,9 @@ async function runLifeTimelineAcceptance(browser) {
     return;
   }
   const body = await response.json();
-  const status = page.locator('[data-testid="tl-generate-status"]');
-  await page.waitForFunction(
-    () => {
-      const el = document.querySelector('[data-testid="tl-generate-status"]');
-      return Boolean(el && el.getAttribute('data-tone') === 'info' && /排队|正在/.test(el.textContent ?? ''));
-    },
-    undefined,
-    { timeout: 10000 },
-  );
-  const message = await status.innerText();
+  const busy = page.locator('[data-testid="tl-generate-button"][aria-busy="true"]:disabled');
+  await busy.filter({ hasText: '正在规划' }).waitFor({ timeout: 10000 });
+  const message = await busy.innerText();
   record(
     '日程：真实提交入队后显示进行中状态，不误报完成',
     response.status() === 202 &&
@@ -1680,7 +1626,8 @@ async function runLifeTimelineAcceptance(browser) {
     .waitForFunction(
       () => {
         const element = document.querySelector('[data-testid="tl-generate-status"]');
-        return Boolean(element && !/排队|正在/.test(element.textContent ?? ''));
+        const button = document.querySelector('[data-testid="tl-generate-button"]');
+        return Boolean(element?.textContent?.trim() && button?.getAttribute('aria-busy') === 'false');
       },
       undefined,
       { timeout: 20_000 },
@@ -1697,6 +1644,7 @@ async function runLifeTimelineAcceptance(browser) {
   );
 
   await page.reload({ waitUntil: 'domcontentloaded' });
+  await expandSchedule();
   await page.locator('[data-testid="life-timeline"]').waitFor({ timeout: 20000 });
   const persisted = await page.evaluate(async (jobId) => {
     const [timelineResponse, jobResponse] = await Promise.all([
