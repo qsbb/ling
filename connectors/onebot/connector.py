@@ -1631,7 +1631,12 @@ class OneBotV11Connector(ChannelConnector):
             notice_type = str(payload.get("notice_type") or "")
             if notice_type == "notify" and payload.get("sub_type") == "poke":
                 return self._normalize_poke(payload)
-            if notice_type in {"group_admin", "group_card", "group_decrease"}:
+            if notice_type == "notify" and payload.get("sub_type") == "group_name":
+                # Re-read the name through the ordinary API rather than trusting notice text.
+                self._group_name_cache.pop(str(payload.get("group_id") or ""), None)
+            if notice_type in {"group_admin", "group_card", "group_decrease"} or (
+                notice_type == "notify" and payload.get("sub_type") == "title"
+            ):
                 self._group_member_cache.pop(
                     (str(payload.get("group_id") or ""), str(payload.get("user_id") or "")), None,
                 )
@@ -1644,7 +1649,7 @@ class OneBotV11Connector(ChannelConnector):
                     f"notice:{notice_type}:{payload.get('sub_type') or ''}",
                 )
             if notice_type in _IGNORED_NOTICE_TYPES:
-                # 已知且**按设计**不进任何链路：戳一戳、入群、群名片…
+                # 这些通知不生成聊天消息。上层另行处理可信的 QQ 环境事件。
                 # 它们在活跃群里很频繁，逐条记日志会把真正要看的东西挤出去。
                 raise ChannelError(
                     ChannelErrorKind.ignored,

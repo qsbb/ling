@@ -2879,7 +2879,23 @@ class ContextCompiler:
                 explicit_mood = reading.explicit_mood
         except Exception as exc:  # noqa: BLE001 - 状态文件不可用时仍可读取独立的情绪记录
             logger.debug("角色状态上下文不可用 type=%s", type(exc).__name__)
+        notice_contribution = None
         if not purge_in_progress and snapshot.mode.value != "sealed":
+            if (current_turn_id and not initiative and getattr(window_row, "channel", None) == "onebot"
+                    and recall_connector is not None and is_group == snapshot.is_group):
+                from ling.kernel.onebot_notices import current_notices
+
+                qq_notice_text, notice_rows = await current_notices(
+                    self._session, window_row, recall_connector, subject=subject_id,
+                    max_chars=DEFAULT_BUDGETS["world"] * 2, now=history_local_now or snapshot.frozen_at,
+                )
+                if qq_notice_text:
+                    notice_contribution = ContextContribution(
+                        lane="world", text=qq_notice_text, origin=Origin.external_observation,
+                        visibility=Visibility.group_scope if is_group else Visibility.window_private,
+                        token_budget=DEFAULT_BUDGETS["world"],
+                    )
+                    contributions.append(notice_contribution)
             tones = [explicit_mood] if explicit_mood else []
             try:
                 from ling.domains.affect.service import AffectService
@@ -2952,6 +2968,9 @@ class ContextCompiler:
         contributions = _apply_total_budget(
             contributions, compiled_meta, preserve_static=self._coalesce_system,
         )
+        if notice_contribution is not None and any(c is notice_contribution for c in contributions):
+            for notice_row in notice_rows:
+                notice_row.claimed_by = current_turn_id
         if setting:
             used = any(setting.source in c.source_event_ids for c in contributions)
             compiled_meta["relationship_setting"] = "injected" if used else "budget"

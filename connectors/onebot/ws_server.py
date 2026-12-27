@@ -47,7 +47,7 @@ from ling.kernel.group_arrivals import receive_in_order
 from ling.kernel.onebot_group_pilot import Pilot
 from ling.ports.channel import ChannelConnector
 
-from .ws_session import MAX_FRAME, WsTransport
+from .ws_session import MAX_FRAME, Session, WsTransport
 
 logger = logging.getLogger("ling.connectors.onebot.ws_server")
 
@@ -177,6 +177,7 @@ class OneBotWsServer:
     async def handle_raw(self, raw: str | bytes, *, recovery_transport_verified: bool = False,
                          recovery_connection_epoch: int | None = None,
                          qq_event_verified: bool = False,
+                         session: Session | None = None,
                          _pilot: Pilot | None = None,
                          _observation: _InboundObservation | None = None) -> dict | None:
         """解析一条原始帧并处理。坏帧只丢一条，不断连接。"""
@@ -190,6 +191,7 @@ class OneBotWsServer:
             return None
 
         from ling.kernel.inbound_intake import process_inbound_payload
+        from ling.kernel.onebot_notices import notice_kind
 
         self.received += 1
         post_type = payload.get("post_type")
@@ -224,13 +226,24 @@ class OneBotWsServer:
             connection_id=diag.digest_ref(connection) if connection else None,
         ):
             try:
+                if notice_kind(payload):
+                    # A universal socket has already matched get_login_info on this
+                    # connection. Legacy reverse sockets use token + X-Self-ID.
+                    verified = bool(
+                        session and self.transport.current is session and self.transport.ready
+                        and (session.verified or self.transport.legacy and qq_event_verified)
+                    )
+                else:
+                    verified = recovery_transport_verified or (qq_event_verified and (
+                        post_type == "request"
+                        or post_type == "notice" and payload.get("notice_type") == "group_increase"
+                    ))
                 result = await process_inbound_payload(
                     self._app,
                     self._connector,
                     payload,
                     trusted_instance_key=self._trusted_instance_key,
-                    recovery_transport_verified=(recovery_transport_verified or (qq_event_verified and (post_type == "request" or
-                        post_type == "notice" and payload.get("notice_type") == "group_increase"))),
+                    recovery_transport_verified=verified,
                     recovery_connection_epoch=recovery_connection_epoch,
                     group_pilot=replace(_pilot, group=str(payload.get("group_id", ""))) if _pilot is not None else None,
                 )
@@ -418,6 +431,7 @@ class OneBotWsServer:
                     raw, recovery_transport_verified=(recovery_verified and recovery_epoch is not None
                         and self._generation_sockets.get(ws) is recovery_peer),
                     qq_event_verified=recovery_verified,
+                    session=events,
                     recovery_connection_epoch=recovery_epoch,
                     _pilot=pilot,
                     _observation=(recovery_peer.observation

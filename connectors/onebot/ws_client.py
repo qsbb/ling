@@ -13,7 +13,7 @@ from websockets.asyncio.client import connect
 from ling.kernel.group_arrivals import receive_in_order
 from ling.ports.channel import ChannelConnector
 
-from .ws_session import MAX_FRAME, WsTransport
+from .ws_session import MAX_FRAME, Session, WsTransport
 
 
 class _DirectConnect(connect):
@@ -65,7 +65,7 @@ class OneBotWsClient:
 
     # ------------------------------------------------------------ 单条消息
 
-    async def handle_raw(self, raw: str | bytes) -> dict | None:
+    async def handle_raw(self, raw: str | bytes, *, session: Session | None = None) -> dict | None:
         """解析一条原始帧并处理。返回受理结果（非事件帧返回 None）。
 
         单独抽出来是为了能测：不需要真开 socket 就能验证"坏 JSON 不炸、
@@ -81,6 +81,7 @@ class OneBotWsClient:
             return None
 
         from ling.kernel.inbound_intake import process_inbound_payload
+        from ling.kernel.onebot_notices import notice_kind
 
         self.received += 1
         from ling.ops import diagnostics as diag
@@ -96,6 +97,10 @@ class OneBotWsClient:
                     self._connector,
                     payload,
                     trusted_instance_key=self._trusted_instance_key,
+                    recovery_transport_verified=bool(
+                        session and self.transport.current is session and self.transport.ready
+                        and session.verified and notice_kind(payload)
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
                 # 一条消息处理失败就断线重连的话，同一条坏消息会把连接打成死循环。
@@ -129,7 +134,7 @@ class OneBotWsClient:
                         if events is not None:
                             delay = self._min
                             logger.info("OneBot 正向 WS 已连接")
-                            await receive_in_order(events, self.handle_raw)
+                            await receive_in_order(events, lambda raw: self.handle_raw(raw, session=events))
             except asyncio.CancelledError:
                 self.connected = False
                 logger.info("OneBot WS 客户端已停止")

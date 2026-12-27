@@ -329,6 +329,17 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
                     "reason": "invalid_event"}
         from ling.ports.channel import ChannelErrorKind
 
+        if (exc.kind == ChannelErrorKind.ignored and not _resume and trusted_instance_key
+                and trusted_instance_key[0] == "onebot" and getattr(connector, "connector_id", None) == "onebot"):
+            # Keep native cache invalidation in normalize_inbound. These passive
+            # observations never enter Bridge, conversation scheduling or delivery.
+            from ling.kernel.onebot_notices import notice_kind, observe_notice
+
+            if kind := notice_kind(payload):
+                if not recovery_transport_verified:
+                    return {"accepted": False, "reason": "unverified_notice"}
+                return await observe_notice(app, connector, trusted_instance_key, payload, kind)
+
         # ``ignored`` 是"按设计静默丢弃"（心跳等），**不记日志**：
         # 记了会刷屏，而且它证明的"连接还活着"由连接层负责。
         # 其余（notice/request 等未实现的事件）仍然记一条，那是真信息。

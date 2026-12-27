@@ -71,7 +71,7 @@ def group_mode(*, enabled: bool, bound: bool) -> GroupMode:
 
 
 def group_event_kind(payload: Mapping[str, Any], *, resumed_group: bool = False) -> str | None:
-    """Identify inputs that can converse, not membership/privacy lifecycle notices."""
+    """Identify live group messages and context inputs subject to the intake fence."""
     if resumed_group:
         return "resume"
     kind = payload.get("post_type")
@@ -82,6 +82,11 @@ def group_event_kind(payload: Mapping[str, Any], *, resumed_group: bool = False)
     if (kind == "notice" and payload.get("notice_type") == "notify"
             and payload.get("sub_type") == "poke" and payload.get("group_id")):
         return "poke"
+    if kind == "notice" and payload.get("group_id"):
+        from ling.kernel.onebot_notices import notice_kind
+
+        if notice_kind(payload):
+            return "notice"
     return None
 
 
