@@ -16,7 +16,7 @@ from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, IntentRow
 from ling.infra.security import SecretBox, load_signing_root_key, new_id
-from ling.kernel import activity_reading, public_video
+from ling.kernel import activity_reading, public_video, video_popular, video_sessions
 from ling.kernel.behavior import request_behavior
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.private_practice import emergency_stopped
@@ -64,17 +64,22 @@ async def _self_initiated(db, row, intent) -> bool:
     return not await lineage.referenced([intent.source_ref.replace("segment:", "schedule_segment:", 1)])
 
 
-async def motive_hint(db, settings, segment) -> str | None:
+async def motive_hints(db, settings, segment, config) -> list[str]:
+    """Only name sources available to a new self-initiated activity, never their contents."""
     if emergency_stopped(settings) or await CalendarLineage(db, settings.actor_id).referenced(
         [f"schedule_segment:{segment.id}"]
     ):
-        return None
-    config = await _config(db, settings)
+        return []
+    hints = []
     sources = search_sources(config.dialogue, settings.brave_search_api_key)
-    if not sources:
-        return None
-    labels = {"browser": "网页", "brave": "Brave", "bilibili": "B 站视频简介"}
-    return "按公开兴趣或独立选题检索" + "、".join(labels[source] for source in sources)
+    if sources:
+        labels = {"browser": "网页", "brave": "Brave", "bilibili": "B 站视频简介"}
+        hints.append("按公开兴趣或独立选题检索" + "、".join(labels[source] for source in sources))
+    viewing = {"bilibili": "B 站待看列表", "douyin": "抖音待看列表", video_popular.SOURCE: "B 站热门"}
+    available = await video_sessions.offer(db, settings, config)
+    if names := [viewing[key] for key in available if key in viewing]:
+        hints.append("浏览" + "、".join(names))
+    return hints
 
 
 async def _topics(db, config) -> list[str]:

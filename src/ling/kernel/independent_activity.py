@@ -538,8 +538,8 @@ async def consider(
             clues["可用能力"].append("查阅本地共享资料")
         if await activity_creative.own_slot(session, settings.actor_id, segment.id):
             clues["可用能力"].append("保存画作或模拟拍照的私人草稿")
-        if hint := await activity_search.motive_hint(session, settings, segment):
-            clues["可用能力"].append(hint)
+        cfg = await solitude.config(session, settings)
+        clues["可用能力"].extend(await activity_search.motive_hints(session, settings, segment, cfg))
         desk = local_workshop.inspect_desk(settings.data_dir, settings.actor_id)
         if not desk.read_error:
             if desk.files:
@@ -548,7 +548,6 @@ async def consider(
                 clues["可用能力"].append("静态检查自己的 Python 作品，不运行代码")
             if not desk.write_error:
                 clues["可用能力"].append("将 Markdown 或 Python 作品保存为新版本")
-        cfg = await solitude.config(session, settings)
         options = await activity_computer.options(session, settings, cfg, now)
         if options:
             modes = {entry.mode for entry in options.values()}

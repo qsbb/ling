@@ -700,6 +700,31 @@ async def test_schedule_without_a_message_sees_current_options_and_can_rest(logg
         assert not await db.scalar(select(Operation.id).where(Operation.kind == actions.KIND))
 
 
+@pytest.mark.parametrize("state", ["waiting", "empty", "disabled"])
+async def test_quiet_video_hint_only_names_a_current_source(logged_in, monkeypatch, state):
+    from dataclasses import replace
+
+    from ling.kernel.independent_activity import consider
+    from tests.integration.test_computer_activity import Planner
+    from tests.integration.test_solitude import _start
+    from tests.integration.test_video_sessions import BV, Playback
+
+    player = Playback(logged_in, monkeypatch)
+    if state != "empty":
+        await player.enqueue([BV + "?p=2&t=4"])
+    settings = replace(player.settings, bili_watch_enabled=state != "disabled")
+    now = utcnow()
+    offer = await _start(logged_in, now, title="午后")
+    model = Planner({"action": "rest"})
+    await consider(settings, model, now=now, **offer)
+    [menu] = model.menus
+    assert ("B 站待看列表" in str(menu["可用能力"])) == (state == "waiting")
+    assert not any(text in str(menu) for text in (BV, "街角", "私下附言", "调色", "画室"))
+    assert not player.downloads
+    async with session_scope() as db:
+        assert not await db.scalar(select(ActivityRow.id).where(ActivityRow.kind == "video_browse"))
+
+
 @pytest.mark.parametrize(
     ("proposal", "selected"),
     [
