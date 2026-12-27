@@ -26,6 +26,7 @@ from ling.settings.connector_overrides import current_access_snapshot
 _KIND = "qq_notice"
 # Match the existing short-lived QQ object retention ceiling, measured from the event.
 _LIFETIME = 86400
+_PRIVATE = ("profile_like", "friend_add", "input_status", "online_file_send", "online_file_receive")
 
 
 def notice_kind(payload: Mapping[str, Any]) -> str | None:
@@ -34,8 +35,36 @@ def notice_kind(payload: Mapping[str, Any]) -> str | None:
     kind = payload.get("notice_type")
     if kind == "notify":
         sub = payload.get("sub_type")
-        return sub if sub in ("profile_like", "group_name", "title") else None
-    return kind if kind in ("group_msg_emoji_like", "group_card", "group_admin") else None
+        return (
+            sub
+            if sub in ("profile_like", "group_name", "title", "input_status", "gray_tip")
+            else None
+        )
+    if kind in ("group_increase", "group_decrease"):
+        # Our own membership changes must still reach the contact lifecycle,
+        # including when ordinary group observation is suspended.
+        if str(payload.get("user_id")) == str(payload.get("self_id")) or payload.get(
+            "sub_type"
+        ) in ("kick_me", "disband"):
+            return None
+        return kind
+    return (
+        kind
+        if kind
+        in (
+            "group_msg_emoji_like",
+            "group_card",
+            "group_admin",
+            "group_upload",
+            "group_ban",
+            "essence",
+            "friend_add",
+            "online_file_send",
+            "online_file_receive",
+            "bot_offline",
+        )
+        else None
+    )
 
 
 def _required_id(value: object, *, signed: bool = False) -> str:
@@ -62,15 +91,91 @@ def _event(payload: dict, kind: str, receiver: str) -> tuple[str, str, str | Non
         ):
             raise ScopeError("invalid_profile_like")
         return actor, actor, None, f"这位联系人给你的 QQ 资料点了 {times} 个赞。"
+    sub = payload.get("sub_type")
+    if kind in _PRIVATE:
+        online = kind in ("online_file_send", "online_file_receive")
+        peer = _required_id(payload.get("peer_id" if online else "user_id"))
+        if (
+            peer == receiver
+            or str(payload.get("group_id", 0)) != "0"
+            or str(payload.get("user_id", peer)) != peer
+        ):
+            raise ScopeError("invalid_private_notice")
+        if kind == "friend_add":
+            text = "你和这位联系人已成为 QQ 好友。"
+        elif kind == "input_status":
+            status = payload.get("event_type")
+            if type(status) is not int or status not in (1, 3):
+                raise ScopeError("invalid_input_status")
+            text = "对方当时正在输入。" if status == 1 else "对方当时正在录制语音。"
+        elif kind == "online_file_receive" and sub == "cancel":
+            text = "对方取消了向你发送在线文件。"
+        elif kind == "online_file_send" and sub in ("receive", "refuse"):
+            text = "对方接受了在线文件传输。" if sub == "receive" else "对方拒绝了在线文件传输。"
+        else:
+            raise ScopeError("invalid_online_file_status")
+        return peer, peer, None, text
+
     group = _required_id(payload.get("group_id"))
+    if kind == "group_ban" and str(payload.get("user_id")) == "0":
+        # NapCat represents a whole-group mute as user_id=0, duration=-1.
+        operator = _required_id(payload.get("operator_id"))
+        duration = payload.get("duration")
+        if type(duration) is int:
+            if sub == "ban" and (duration == -1 or duration > 0):
+                return operator, group, None, "本群开启了全员禁言。"
+            if sub == "lift_ban" and duration == 0:
+                return operator, group, None, "本群解除了全员禁言。"
+        raise ScopeError("invalid_group_ban")
+
     actor = _required_id(payload.get("user_id"))
     who = "你" if actor == receiver else "一位群成员"
+    if kind == "group_increase" and actor != receiver and sub in ("approve", "invite"):
+        return actor, group, None, "有新成员加入本群。"
+    if kind == "group_decrease" and actor != receiver and sub in ("leave", "kick"):
+        return (
+            actor,
+            group,
+            None,
+            "一位群成员退出了本群。" if sub == "leave" else "一位群成员被移出了本群。",
+        )
+    if kind == "group_ban":
+        duration = payload.get("duration")
+        if type(duration) is int:
+            if sub == "ban" and duration > 0:
+                return actor, group, None, f"{who}被禁言了 {duration} 秒。"
+            if sub == "lift_ban" and duration == 0:
+                return actor, group, None, f"{who}被解除了禁言。"
+        raise ScopeError("invalid_group_ban")
+    if kind == "group_upload":
+        file = payload.get("file")
+        if (
+            not isinstance(file, dict)
+            or not isinstance(file.get("id"), str)
+            or not file["id"].strip()
+            or type(file.get("size")) is not int
+            or file["size"] < 0
+        ):
+            raise ScopeError("invalid_group_upload")
+        return actor, group, None, f"{who}上传了一个群文件（{file['size']} 字节）。"
+    if kind == "gray_tip":
+        # This can be user-generated content disguised as a system notice.
+        _required_id(payload.get("message_id"), signed=True)
+        if not isinstance(payload.get("content"), str) or not payload["content"]:
+            raise ScopeError("invalid_gray_tip")
+        return actor, group, None, "群里出现了一条来源未核实的灰色提示。"
+    if kind == "essence":
+        if sub not in ("add", "delete") or _required_id(payload.get("sender_id")) != actor:
+            raise ScopeError("invalid_essence")
+        mid = _required_id(payload.get("message_id"), signed=True)
+        text = "{source}被设为精华。" if sub == "add" else "{source}被移出了精华。"
+        return actor, group, mid, text
     if kind == "group_msg_emoji_like":
         if actor == receiver or str(payload.get("operator_id", actor)) != actor:
             raise ScopeError("invalid_reaction_sender")
         mid = _required_id(payload.get("message_id"), signed=True)
         # NapCat uses is_add. SnowLuma uses sub_type. Counts are totals, not deltas.
-        add, sub = payload.get("is_add"), payload.get("sub_type")
+        add = payload.get("is_add")
         if "is_add" in payload and type(add) is not bool:
             raise ScopeError("invalid_reaction")
         if sub is not None:
@@ -99,7 +204,6 @@ def _event(payload: dict, kind: str, receiver: str) -> tuple[str, str, str | Non
             f"一位群成员在{{source}}上{action}了表情回应（编号 {'、'.join(emojis)}）。",
         )
     if kind == "group_admin":
-        sub = payload.get("sub_type")
         if sub not in ("set", "unset"):
             raise ScopeError("invalid_admin_change")
         return (
@@ -108,6 +212,8 @@ def _event(payload: dict, kind: str, receiver: str) -> tuple[str, str, str | Non
             None,
             who + ("成为了本群管理员。" if sub == "set" else "不再担任本群管理员。"),
         )
+    if kind not in ("group_card", "title", "group_name"):
+        raise ScopeError("invalid_group_change")
     field, change = {
         "group_card": ("card_new", f"{who}的群名片有变动。"),
         "title": ("title", f"{who}的群头衔有变动。"),
@@ -162,7 +268,7 @@ def _observable(access: Any, actor: str, scope: BoundScope) -> bool:
 
 
 async def _reaction_target(
-    db: AsyncSession, window: Window, scope: BoundScope, mid: str
+    db: AsyncSession, window: Window, scope: BoundScope, mid: str, sender: str | None = None
 ) -> tuple[str, str]:
     from ling.kernel.group_recent_speech import quoted_group_speech
     from ling.kernel.qq_native_witness import READER
@@ -179,8 +285,12 @@ async def _reaction_target(
         anchor_at=utcnow(),
     )
     if original and not own:
+        if sender is not None:
+            proof = (original.proof or "").split(":", 4)
+            if len(proof) < 4 or proof[3] != sender:
+                raise ScopeError("notice_author_mismatch")
         return original[0].id, "本群一条群友消息"
-    if own and not original:
+    if own and not original and sender in (None, scope.receiver):
         return own.message.message_id, "你发到本群的一条消息"
     raise ScopeError("reaction_target_unavailable")
 
@@ -194,16 +304,28 @@ async def observe_notice(
 ) -> dict:
     try:
         receiver = _required_id(payload.get("self_id"))
-        actor, target, mid, text = _event(payload, kind, receiver)
-        group = kind != "profile_like"
         stamp = payload.get("time")
         now = utcnow().timestamp()
         if (
             type(stamp) is not int
             or not now - _LIFETIME < stamp <= now + 30
             or receiver != connector.configured_account_id
-            or await connector.verified_recovery_receiver() != receiver
         ):
+            raise ScopeError("unverified_notice")
+        if kind == "bot_offline":
+            # Cannot require a successful login query after the reported logout.
+            # Only affect the short-lived health cache of the matching instance.
+            if (
+                _required_id(payload.get("user_id")) != receiver
+                or getattr(connector, "_ling_instance_key", instance) != instance
+                or stamp < now - connector.health_cache_seconds
+            ):
+                raise ScopeError("unverified_offline_notice")
+            connector.observe_offline()
+            return {"accepted": True, "status": "account_offline", "decision": "no_reply"}
+        actor, target, mid, text = _event(payload, kind, receiver)
+        group = kind not in _PRIVATE
+        if await connector.verified_recovery_receiver() != receiver:
             raise ScopeError("unverified_notice")
         reference = f"{connector.instance_id}:{'group' if group else 'private'}:{target}"
         settings = app.state.settings
@@ -238,8 +360,9 @@ async def observe_notice(
             ):
                 raise ScopeError("notice_binding_unavailable")
             source: str | None
+            sender = actor if kind == "essence" else None
             if mid:
-                source, label = await _reaction_target(db, window, scope, mid)
+                source, label = await _reaction_target(db, window, scope, mid, sender)
                 text = text.format(source=label)
             else:
                 source = await db.scalar(
@@ -257,14 +380,23 @@ async def observe_notice(
                 )
                 if not source:
                     raise ScopeError("notice_history_unavailable")
+            # Repeated input signals before the next message describe the same activity.
+            # Distinct same-size uploads in the same second are separate events.
+            event = [window.id, kind, target, actor, stamp, mid, text]
+            if kind == "input_status":
+                event = [window.id, kind, actor, source, text]
+            elif kind == "group_upload":
+                event.append(payload["file"]["id"])
+            elif kind == "gray_tip":
+                event.append(str(payload["message_id"]))
             await remember(
                 db,
                 scope,
                 connector._qq_ref_box,
                 kind=_KIND,
                 source_message=source,
-                value={"actor": actor, "stamp": stamp, "text": text, "mid": mid},
-                event_key=json.dumps([window.id, kind, target, actor, stamp, mid, text]),
+                value={"actor": actor, "stamp": stamp, "text": text, "mid": mid, "sender": sender},
+                event_key=json.dumps(event),
                 ttl=max(1, min(_LIFETIME, int(stamp + _LIFETIME - now))),
             )
     except ScopeError as exc:
@@ -338,7 +470,9 @@ async def current_notices(
             if not _observable(access, data["actor"], scope):
                 continue
             if data["mid"]:
-                source, _ = await _reaction_target(db, window, scope, data["mid"])
+                source, _ = await _reaction_target(
+                    db, window, scope, data["mid"], data.get("sender")
+                )
                 if source != row.source_message:
                     continue
             stamp = datetime.fromtimestamp(data["stamp"], tz=now.tzinfo)

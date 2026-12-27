@@ -148,6 +148,10 @@ _IGNORED_NOTICE_TYPES: frozenset[str] = frozenset(
         "group_ban",
         "group_upload",
         "friend_add",
+        "essence",
+        "online_file_receive",
+        "online_file_send",
+        "bot_offline",
         "group_msg_emoji_like",  # NapCat 扩展：表情回应
     }
 )
@@ -1634,7 +1638,7 @@ class OneBotV11Connector(ChannelConnector):
             if notice_type == "notify" and payload.get("sub_type") == "group_name":
                 # Re-read the name through the ordinary API rather than trusting notice text.
                 self._group_name_cache.pop(str(payload.get("group_id") or ""), None)
-            if notice_type in {"group_admin", "group_card", "group_decrease"} or (
+            if notice_type in {"group_admin", "group_card", "group_decrease", "group_increase", "group_ban"} or (
                 notice_type == "notify" and payload.get("sub_type") == "title"
             ):
                 self._group_member_cache.pop(
@@ -2238,6 +2242,14 @@ class OneBotV11Connector(ChannelConnector):
         if not ok:
             return False, reason
         return True, ""
+
+    def observe_offline(self) -> None:
+        """Reflect a verified offline event until the next ordinary health probe."""
+        self._health_cache = (
+            self._health_clock() + self.health_cache_seconds,
+            (False, "QQ 平台报告本账号已下线"),
+        )
+        self._recovery_receiver_cache = (0.0, None)
 
     async def health(self) -> tuple[bool, str]:
         """探活：``get_login_info`` 是最轻的可用性探测。
