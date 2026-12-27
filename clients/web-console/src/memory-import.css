@@ -485,3 +485,36 @@
   font-size: 11.5px;
   color: var(--ink-soft);
 }
+
+.import-format-guide, .import-handling {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  color: var(--ink-soft);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.import-format-guide p, .import-handling p { margin: 0; }
+.import-format-guide summary {
+  color: var(--ink);
+  padding-block: 8px;
+  cursor: pointer;
+}
+.import-format-guide .field { margin-block-end: 8px; }
+.import-handling {
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: 12px;
+}
+.import-handling:empty { display: none; }
+.import-handling strong { color: var(--ink); }
+.import-handling .import-caution {
+  color: var(--ink);
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--paper);
+}
+.import-source-form .field, .import-format-guide .field, .import-source-form select {
+  max-width: 100%;
+  min-width: 0;
+}

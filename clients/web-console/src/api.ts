@@ -94,7 +94,13 @@ import type {
   MemoryImportSourceChoices,
   MemoryImportSourcePair,
   MemoryListResponse,
+  ArchiveWindow,
+  ArchiveInspection,
+  ArchiveModel,
   GistDetail,
+  GistLink,
+  GistMode,
+  HistorySelection,
   GistHistory,
   GistSource,
   MemoryImportSourceFilter,
@@ -185,15 +191,26 @@ interface MemoryImportOptions {
   signal?: AbortSignal;
   source?: MemoryImportSourcePair;
   includeGroup?: boolean;
+  library?: string;
+  windowId?: string;
 }
 
-function memoryImportHeaders(source?: MemoryImportSourcePair): Record<string, string> {
+function memoryImportHeaders(source?: MemoryImportSourcePair, library?: string): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': IMPORT_CONTENT_TYPE };
   if (source) {
     headers['X-Ling-Import-Owner-QQ'] = source.owner_qq;
     headers['X-Ling-Import-Bot-QQ'] = source.bot_qq;
+    if (source.persona_id !== undefined) headers['X-Ling-Import-Persona'] = encodeURIComponent(source.persona_id);
   }
+  if (library) headers['X-Ling-Import-Library'] = encodeURIComponent(library);
   return headers;
+}
+
+function importQuery(includeGroup?: boolean, windowId?: string): string {
+  const params = new URLSearchParams();
+  if (includeGroup) params.set('include_group', 'true');
+  if (windowId) params.set('window_id', windowId);
+  return params.size ? '?' + params.toString() : '';
 }
 
 export class ApiError extends Error {
@@ -1891,12 +1908,43 @@ export const api = {
       jsonInit('POST', { ...change, revision: item.revision }));
   },
 
-  gistHistory(signal?: AbortSignal): Promise<GistHistory> {
-    return request('/v1/memory/gists/history', { cache: 'no-store', signal });
+  gistHistory(signal?: AbortSignal, windowId?: string): Promise<GistHistory> {
+    return request('/v1/memory/gists/history' + importQuery(false, windowId), { cache: 'no-store', signal });
   },
 
-  controlHistory(action: 'start' | 'pause' | 'cancel' | 'resume', run?: string): Promise<GistHistory> {
-    return request('/v1/memory/gists/history', jsonInit('POST', { action, run }));
+  inspectImport(id: string, signal: AbortSignal, windowId?: string): Promise<ArchiveInspection> {
+    return request('/v1/memory/gists/imports/' + encodeURIComponent(id) + importQuery(false, windowId),
+      { cache: 'no-store', signal });
+  },
+
+  projectImport(id: string, windowId: string, scopeRef: string, modelRef?: string): Promise<ArchiveInspection> {
+    return request('/v1/memory/gists/imports/' + encodeURIComponent(id), jsonInit('POST', {
+      window_id: windowId, scope_ref: scopeRef,
+      ...(modelRef ? { model_ref: modelRef, allow_model_transfer: true } : {}),
+    }));
+  },
+
+  gistDetail(link: GistLink, signal: AbortSignal): Promise<GistDetail> {
+    return request('/v1/memory/gists/' + encodeURIComponent(link.id) + '?revision=' + link.revision,
+      { cache: 'no-store', signal });
+  },
+
+  controlHistory(action: 'start' | 'pause' | 'cancel' | 'resume', run?: string,
+    selection: HistorySelection = {}): Promise<GistHistory> {
+    return request('/v1/memory/gists/history', jsonInit('POST', { action, run, ...selection }));
+  },
+
+  comparableGists(item: GistDetail, q: string, signal: AbortSignal):
+    Promise<{ items: (GistLink & { gist: string })[]; model: ArchiveModel | null }> {
+    const params = new URLSearchParams({ q, revision: String(item.revision), limit: '50' });
+    return request(`/v1/memory/gists/${encodeURIComponent(item.id)}/review?${params}`, { cache: 'no-store', signal });
+  },
+
+  reviewGists(item: GistDetail, other: GistLink, modelRef: string): Promise<{ state: 'reviewed' | 'pending' }> {
+    return request(`/v1/memory/gists/${encodeURIComponent(item.id)}/review`, jsonInit('POST', {
+      revision: item.revision, other_id: other.id, other_revision: other.revision,
+      model_ref: modelRef, allow_model_transfer: true,
+    }));
   },
 
   retainGist(item: GistDetail, title: string, gist: string, ticket?: string):
@@ -1966,12 +2014,12 @@ export const api = {
    * `file.text()` 会让摘要对不上，确认时必然 `preview_invalid`。
    */
   previewMemoryImport(
-    file: File, { signal, source, includeGroup }: MemoryImportOptions = {},
+    file: File, { signal, source, includeGroup, library, windowId }: MemoryImportOptions = {},
   ): Promise<MemoryImportPreview | MemoryImportSourceChoices> {
-    const path = '/v1/memory/import/preview' + (includeGroup ? '?include_group=true' : '');
+    const path = '/v1/memory/import/preview' + importQuery(includeGroup, windowId);
     return request<MemoryImportPreview | MemoryImportSourceChoices>(path, {
       method: 'POST',
-      headers: memoryImportHeaders(source),
+      headers: memoryImportHeaders(source, library),
       body: file,
       ...(signal ? { signal } : {}),
     });
@@ -1983,11 +2031,12 @@ export const api = {
    * 回包里 `imported` 可能与预览的 `accepted` 不同（确认时又到期的、并发
    * 已写入的都算重复），页面以这个值为准。
    */
-  commitMemoryImport(file: File, token: string, { signal, source, includeGroup }: MemoryImportOptions = {}): Promise<MemoryImportCommit> {
-    const path = '/v1/memory/import/commit' + (includeGroup ? '?include_group=true' : '');
+  commitMemoryImport(file: File, token: string,
+    { signal, source, includeGroup, library, windowId }: MemoryImportOptions = {}): Promise<MemoryImportCommit> {
+    const path = '/v1/memory/import/commit' + importQuery(includeGroup, windowId);
     return request<MemoryImportCommit>(path, {
       method: 'POST',
-      headers: { ...memoryImportHeaders(source), 'X-Ling-Import-Token': token },
+      headers: { ...memoryImportHeaders(source, library), 'X-Ling-Import-Token': token },
       body: file,
       ...(signal ? { signal } : {}),
     });
@@ -2412,6 +2461,10 @@ export const api = {
   /** 撤销授权，返回撤销后的那份（`decision: "revoked"`）。 */
   revokeDesktopActivity(): Promise<DesktopActivityStatus> {
     return request<DesktopActivityStatus>('/v1/desktop/autonomy', { method: 'DELETE' });
+  },
+
+  recallWindows(signal: AbortSignal): Promise<{ windows: ArchiveWindow[]; gist_mode: GistMode; budget: number }> {
+    return request('/v1/memory/recall-debug/windows', { signal, cache: 'no-store' });
   },
 
   /** `POST /v1/memory/recall-debug`：只读记忆召回透视（零副作用）。 */

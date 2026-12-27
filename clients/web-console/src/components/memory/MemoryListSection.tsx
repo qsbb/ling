@@ -615,7 +615,7 @@ export function MemoryListSection({
                 value={source ?? ''}
                 onChange={(event) => {
                   const value = event.target.value;
-                  onSourceChange(value === 'astrbot_memory_companion' ? 'astrbot_memory_companion' : null);
+                  onSourceChange(SOURCE_OPTIONS.find(option => option.value === value)?.value ?? null);
                   setSelectedId(null);
                 }}
               >
@@ -835,7 +835,9 @@ export function MemoryListSection({
                           <span>{originLabel(row.origin)}</span>
                           <span>{visibilityLabel(row.visibility)}</span>
                           {row.pinned ? <span className="mem-record__status mem-record__status--pinned">固定</span> : null}
-                          {row.import_source ? <span className="mem-record__status">AstrBot</span> : null}
+                          {row.import_source ? <span className="mem-record__status">
+                            {row.import_source.source === 'astrbot_livingmemory' ? 'LivingMemory' : 'AstrBot'}
+                          </span> : null}
                           {status ? <span className="mem-record__status">{status}</span> : null}
                         </span>
                       </button>
@@ -895,8 +897,8 @@ export function MemoryListSection({
             </button>
             <MemoryImportPanel
               onCommitted={onReload}
-              onViewImported={() => {
-                onSourceChange('astrbot_memory_companion');
+              onViewImported={(filter) => {
+                onSourceChange(filter);
                 onReload();
                 onCloseImport();
               }}

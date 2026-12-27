@@ -303,7 +303,9 @@ export function MemoryGraphInspector({
       >
         <header className="mg-inspector__head" {...sheet.gesture}>
           <div className="mg-inspector__eyebrow">
-            <span className="mg-pill mg-pill--theme">时期主题</span>
+            <span className="mg-pill mg-pill--theme">
+              {theme?.summary_origin?.startsWith('shared_') ? '相关经历' : theme?.summary_origin === 'followup' ? '后续' : '时期主题'}
+            </span>
             {theme ? (
               <span className="mg-inspector__period">
                 {formatThemePeriod(theme.period_start, theme.period_end)}
@@ -348,7 +350,7 @@ export function MemoryGraphInspector({
               onChanged={() => { onClose(); onReloadGraph(); }} />
           )}
           <div className="mg-inspector__section-head">
-            <h4>{theme?.summary_origin === 'period_gist' ? '相关经历' : '主题包含的事件'}</h4>
+            <h4>{theme?.summary_origin === 'period_gist' || theme?.summary_origin === 'followup' ? '相关经历' : '主题包含的事件'}</h4>
             {themeDetail.status === 'ok' && themeDetail.data ? (
               <span className="mg-muted">{themeDetail.data.events.length} 件</span>
             ) : null}

@@ -33,6 +33,7 @@ import {
   type StarChartModel,
 } from '../MemoryStarMap';
 import { openSourceSession, sourceSessionHref } from '../SleepReview';
+import { ArchiveInspector } from './ArchiveInspector';
 import { InlineError } from './MemoryFeedback';
 
 export function historyStatus(row: MemoryRecord): string | null {
@@ -270,7 +271,7 @@ export function MemoryInspector({
   };
 
   const forgetting = mode === 'forget';
-  const imported = row.import_source?.source === 'astrbot_memory_companion';
+  const imported = Boolean(row.import_source);
   const canForget = Boolean(row.source_message_id || imported);
   const sourceLabel = row.record_type === 'material' ? '素材依据' : '原话';
   const hasSource =
@@ -458,6 +459,9 @@ export function MemoryInspector({
       </div>
 
       {!mode && error ? <InlineError error={error} resource="list" /> : null}
+      {!mode && !status && row.import_source && row.kind === 'episode' && row.visibility === 'subject_private' && (
+        <ArchiveInspector key={row.memory_id} id={row.memory_id} text={row.text} onReload={handlers.reloadList} />
+      )}
       {!status && canAnnotate && (row.source_message_id || row.import_source || row.source_event_ids.length) ? (
         <ObjectAnnotationForm
           row={row}
@@ -578,8 +582,9 @@ export function MemoryInspector({
             <div className="mem-facts__wide" data-testid="mem-import-source">
               <dt>来自 AstrBot</dt>
               <dd>
+                <span>{row.import_source.source === 'astrbot_livingmemory' ? 'LivingMemory' : '我会牢牢记住你'}</span>
                 <span>
-                  {row.import_source.owner_qq} → {row.import_source.bot_qq}
+                  {row.import_source.owner_qq}{row.import_source.bot_qq ? ' → ' + row.import_source.bot_qq : ''}
                 </span>
                 <code>{row.import_source.record_id}</code>
               </dd>
@@ -810,6 +815,15 @@ export function MemoryInspector({
         <section className="mem-inspector__section" aria-label="在 AstrBot 里的时间" data-testid="mem-import-times">
           <h4>在 AstrBot 里的时间</h4>
           <dl className="mem-facts">
+            {(row.import_source.library || row.import_source.persona_id) && (
+              <div className="mem-facts__wide">
+                <dt>来源库与旧人格</dt>
+                <dd>{row.import_source.library || '默认库'} · {row.import_source.persona_id || '原档未标注人格'}</dd>
+              </div>
+            )}
+            {row.import_source.sayability === 'indirect' && (
+              <div><dt>提及方式</dt><dd>仅可间接提及</dd></div>
+            )}
             {row.import_source.occurred_at ? (
               <div>
                 <dt>发生时间</dt>

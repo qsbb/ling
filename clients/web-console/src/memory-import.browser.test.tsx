@@ -96,13 +96,14 @@ function preview(overrides: Record<string, unknown> = {}) {
 
 interface MockOptions {
   mobile?: boolean;
+  dark?: boolean;
   memories?: ReturnType<typeof memory>[];
   previewBody?: Record<string, unknown>;
   groupPreviewBody?: Record<string, unknown>;
   commitBody?: Record<string, unknown>;
   commitError?: { detail: string; status: number; code: string; message: string };
   previewError?: { detail: string; status: number; code: string; message: string };
-  sourceChoices?: Array<{ owner_qq: string; bot_qq: string }>;
+  sourceChoices?: Array<{ owner_qq: string; bot_qq: string; persona_id?: string }>;
   morePages?: boolean;
   waitForPage?: (offset: number) => Promise<void>;
 }
@@ -114,11 +115,13 @@ async function open(options: MockOptions = {}) {
   });
   contexts.push(context);
   const page = await context.newPage();
+  if (options.dark) await page.addInitScript(() => localStorage.setItem('ling.theme', 'dark'));
   page.setDefaultTimeout(WAIT);
   const reads: URL[] = [];
   const imports: {
     path: string; contentType: string | null; token: string | null; bytes: number; digest: string;
     ownerQq: string | null; botQq: string | null; includeGroup: boolean;
+    persona: string; library: string; window: string | null;
   }[] = [];
 
   await context.route('**/v1/**', async (route) => {
@@ -135,6 +138,9 @@ async function open(options: MockOptions = {}) {
         token: request.headers()['x-ling-import-token'] ?? null,
         ownerQq: request.headers()['x-ling-import-owner-qq'] ?? null,
         botQq: request.headers()['x-ling-import-bot-qq'] ?? null,
+        persona: decodeURIComponent(request.headers()['x-ling-import-persona'] ?? ''),
+        library: decodeURIComponent(request.headers()['x-ling-import-library'] ?? ''),
+        window: url.searchParams.get('window_id'),
         bytes: body?.length ?? 0,
         /*
          * 摘要而非"字节数相同"：两次请求同样大小、内容不同也算不同文件。
@@ -147,11 +153,14 @@ async function open(options: MockOptions = {}) {
           const e = options.previewError;
           return route.fulfill(apiError(e.code, e.message, e.status, e.detail));
         }
-        if (options.sourceChoices && !request.headers()['x-ling-import-bot-qq']) {
+        if (options.sourceChoices && !request.headers()['x-ling-import-owner-qq']) {
           return route.fulfill(json({ sources: options.sourceChoices }));
         }
-        return route.fulfill(json(preview(includeGroup && options.groupPreviewBody
-          ? options.groupPreviewBody : options.previewBody)));
+        const windowId = url.searchParams.get('window_id');
+        return route.fulfill(json(preview({
+          ...(includeGroup && options.groupPreviewBody ? options.groupPreviewBody : options.previewBody),
+          ...(windowId ? { window_id: windowId, confirmation_token: 'selected-window' } : {}),
+        })));
       }
       if (options.commitError) {
         const e = options.commitError;
@@ -178,7 +187,9 @@ async function open(options: MockOptions = {}) {
           const source = url.searchParams.get('source');
           const offset = Number(url.searchParams.get('offset') ?? 0);
           const rows = options.memories ?? [];
-          if (source && source !== SOURCE) return route.fulfill(apiError('invalid_request', '来源不支持', 422));
+          if (source && ![SOURCE, 'astrbot_livingmemory', 'astrbot'].includes(source)) {
+            return route.fulfill(apiError('invalid_request', '来源不支持', 422));
+          }
           await options.waitForPage?.(offset);
           const sliced = rows.slice(offset, offset + limit);
           const hasMore = options.morePages ? offset + limit < rows.length + limit : rows.length > offset + limit;
@@ -250,6 +261,66 @@ async function previewFile(page: Page, file: UploadFile | string = FILE) {
 }
 
 describe('导入旧记忆', () => {
+  it.each([{ mobile: true, dark: true }, { mobile: false, dark: false }])(
+    '两插件混合上传可区分人格、来源库与接续窗口 $mobile $dark', async ({ mobile, dark }) => {
+      const identity = { owner_qq: DESTINATION.qq, bot_qq: DESTINATION.bot_qq };
+      const formats = { portable: 1, livingmemory: 1 };
+      const { page, reads, imports } = await open({
+        mobile, dark, sourceChoices: [{ ...identity, persona_id: '晚风' }, { ...identity, persona_id: '春雨' }],
+        previewBody: {
+          formats, total: 6, accepted: 4, duplicates: 2, changed: 1, linked_sources: 1, withdrawn: 1,
+          source_persona: '春雨', library: '旧日笔记', experiences: 3, needs_model: 1,
+          gist_mode: 'active', can_consolidate: true, window_id: null,
+          windows: [{ id: 'chat-1', title: '日常', channel: 'web' }, { id: 'chat-2', title: '旅行', channel: 'web' }],
+        },
+        commitBody: { formats, imported: 4, queued: 3, needs_model: 1, withdrawn: 1, linked_sources: 1 },
+      });
+      const files = [
+        { name: '回忆.jsonl', mimeType: 'application/x-ndjson', buffer: Buffer.from('旧书店\r\n') },
+        { name: '生活.json', mimeType: 'application/json', buffer: Buffer.from('山雀🌿') },
+      ];
+      const manifest = { format: 'ling-astrbot-files', version: 1, sizes: files.map(f => f.buffer.length) };
+      const expected = createHash('sha256').update(JSON.stringify(manifest) + '\n')
+        .update(files[0]!.buffer).update(files[1]!.buffer).digest('hex');
+      await page.getByTestId('mem-import-entry').click();
+      await page.getByText('区分不同的来源库').click();
+      await page.getByLabel('来源库名称（可选）').fill('旧日笔记');
+      await page.getByTestId('import-file-input').setInputFiles(files);
+      await page.getByLabel('QQ 私聊来源').selectOption('1');
+      await page.getByRole('button', { name: '预览导入' }).click();
+      await page.getByLabel('接续到私聊').selectOption('chat-2');
+      await page.getByText(/3 条私聊摘要将在后台/).waitFor();
+      const panel = page.getByTestId('import-panel');
+      expect(await panel.innerText()).toContain('1 条长摘要');
+      expect(await panel.innerText()).toContain('保留当前库中的内容');
+      expect(await panel.innerText()).toContain('退出使用');
+      expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      if (process.env.LING_MEMORY_SHOTS_DIR) {
+        await panel.screenshot({ path: join(process.env.LING_MEMORY_SHOTS_DIR, 'import-' + (mobile ? 'phone' : 'desktop') + '.png') });
+      }
+      await page.getByTestId('import-confirm').click();
+      await page.getByText('3 条私聊摘要已排队。').waitFor();
+      expect(imports).toHaveLength(4);
+      expect(imports.every(i => i.digest === expected && i.library === '旧日笔记')).toBe(true);
+      expect(imports.at(-1)).toMatchObject({ window: 'chat-2', persona: '春雨', token: 'selected-window' });
+      await page.getByTestId('import-view-imported').click();
+      await expect.poll(() => reads.some(url => url.searchParams.get('source') === 'astrbot')).toBe(true);
+    }, CASE_TIMEOUT,
+  );
+
+  it('文件已导入过时可以直接定位原有记录，不重复提交', async () => {
+    const { page, reads, imports } = await open({
+      mobile: true, previewBody: { total: 2, accepted: 0, duplicates: 2, skipped: 0, skip_reasons: {},
+        confirmation_token: null, expires_at: null, sample: [], formats: { livingmemory: 1 },
+        gist_mode: 'active', can_consolidate: true },
+    });
+    await previewFile(page);
+    await page.getByRole('button', { name: '去星图整理旧记录' }).waitFor();
+    await page.getByRole('button', { name: '查看已导入记录' }).click();
+    await expect.poll(() => reads.some(url => url.searchParams.get('source') === 'astrbot')).toBe(true);
+    expect(imports).toHaveLength(1);
+  }, CASE_TIMEOUT);
+
   it('群聊经单独预览后才随同一份文件提交', async () => {
     const { page, imports } = await open({
       previewBody: { total: 2, accepted: 1, skipped: 1, skip_reasons: { group_not_selected: 1 } },
@@ -711,7 +782,7 @@ describe('导入旧记忆', () => {
           skip_reasons: {}, confirmation_token: null, expires_at: null, sample: [],
         },
         expectHeadline: '这些记忆都已经导入过了',
-        expectBody: ['直接去记忆库看即可'],
+        expectBody: ['无需重新上传', '单条整理', '批量整理'],
         notHeadline: ['跳过', '不满足导入条件'],
       },
       {
@@ -767,7 +838,7 @@ describe('导入旧记忆', () => {
   it('解析报错给出可执行的下一步，且能换文件', async () => {
     for (const [detail, expectText] of [
       ['invalid_encoding', 'UTF-8'],
-      ['unsupported_archive', 'AstrBot 导出的 .jsonl'],
+      ['unsupported_archive', 'JSONL、JSON、LivingMemory CSV 或 Ling 迁移文件'],
     ] as const) {
       const { page, imports } = await open({
         previewError: { code: 'invalid_request', status: 422, detail, message: '读不了这份文件' },

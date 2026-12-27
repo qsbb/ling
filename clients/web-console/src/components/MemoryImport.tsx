@@ -1,8 +1,9 @@
-/** 导入 AstrBot Memory Companion 迁移文件。 */
+/** 原生导出和迁移文件共用同一次预览与确认。 */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import { formatYmdHm } from '../memory/memoryHelpers';
+import { formatYmdHm, memoryTabHref } from '../memory/memoryHelpers';
+import { navigate } from '../route';
 import type {
   MemoryImportCommit,
   MemoryImportDestination,
@@ -10,8 +11,10 @@ import type {
   MemoryImportSample,
   MemoryImportSkipReason,
   MemoryImportSourcePair,
+  MemoryImportSourceFilter,
 } from '../types';
 import { AlertIcon, CheckIcon, CloseIcon } from './Icons';
+import { ArchiveWindowSelect } from './memory/ArchiveWindowSelect';
 import '../memory-import.css';
 
 /* ==================================================================== 文案 */
@@ -83,7 +86,7 @@ export function zeroAcceptedHint(
   if (preview.duplicates > 0) {
     return {
       headline: '这些记忆都已经导入过了',
-      next: '直接去记忆库看即可，不需要再导一次。',
+      next: '无需重新上传。旧摘要可从记忆库单条整理，也可以在星图中批量整理。',
     };
   }
   if (!dominant) {
@@ -113,7 +116,7 @@ export function zeroAcceptedHint(
   if (dominant.reason === 'restricted') {
     return {
       headline: '这些记忆在原插件里受来源权限限制',
-      next: '受限制的记忆不会迁移；如需保留，请在记忆库手动补记。',
+      next: '请回到原插件核对可见范围和授权状态。',
     };
   }
   return {
@@ -130,6 +133,7 @@ const IMPORT_DETAILS = new Set([
   'preview_invalid', 'qq_binding_required', 'memory_purge_in_progress',
   'destination_unavailable', 'invalid_encoding', 'unsupported_archive',
   'astrbot_source_unmatched', 'invalid_source_pair', 'content_type_required',
+  'invalid_library', 'incomplete_archive',
 ]);
 
 function explainImportError(cause: unknown): ImportError {
@@ -172,7 +176,11 @@ export function importErrorCopy(error: ImportError): ImportErrorCopy {
     case 'invalid_encoding':
       return { reason: '文件编码无法读取', hint: '请选择原始导出的 UTF-8 文件。', needsRepreview: false, needsAnotherFile: true };
     case 'unsupported_archive':
-      return { reason: '文件格式不支持', hint: '请选择 AstrBot 导出的 .jsonl 或 Ling 迁移文件。', needsRepreview: false, needsAnotherFile: true };
+      return { reason: '文件格式不支持', hint: '请选择插件导出的 JSONL、JSON、LivingMemory CSV 或 Ling 迁移文件。', needsRepreview: false, needsAnotherFile: true };
+    case 'incomplete_archive':
+      return { reason: '档案不完整', hint: '文件长度、记录数或访问规则与导出声明不符。请重新导出并选择完整文件。', needsRepreview: false, needsAnotherFile: true };
+    case 'invalid_library':
+      return { reason: '来源库名称无效', hint: '请使用 64 字以内的可见字符。', needsRepreview: true, needsAnotherFile: false };
     case 'astrbot_source_unmatched':
       return {
         reason: '没有匹配到本人 QQ 的私聊',
@@ -227,7 +235,19 @@ type ImportSelection = {
   source?: MemoryImportSourcePair;
   choices?: MemoryImportSourcePair[];
   includeGroup?: boolean;
+  windowId?: string;
+  library?: string;
 };
+
+/** Embed the original bytes without decoding, joining text or changing newlines. */
+export function importFiles(files: File[]): File {
+  const first = files[0];
+  if (!first) throw new Error('请选择导出文件');
+  if (files.length === 1) return first;
+  const manifest = JSON.stringify({ format: 'ling-astrbot-files', version: 1, sizes: files.map(f => f.size) });
+  return new File([manifest + '\n', ...files], first.name + ' 等 ' + files.length + ' 份文件',
+    { type: 'application/x-ndjson' });
+}
 
 export type ImportStep =
   | { name: 'pick' }
@@ -240,7 +260,7 @@ export interface MemoryImportPanelProps {
   /** 确认成功后的回调：让记忆库刷新，避免列表停在导入前的批次。 */
   onCommitted: () => void;
   /** 导入按钮点「查看 AstrBot 记忆」时，把记忆库切到该来源并刷新。 */
-  onViewImported: () => void;
+  onViewImported: (filter: MemoryImportSourceFilter) => void;
   /** 关闭面板（不改变已导入的数据）。 */
   onClose: () => void;
 }
@@ -254,6 +274,7 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
   const [step, setStep] = useState<ImportStep>({ name: 'pick' });
   const [error, setError] = useState<ImportError | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [library, setLibrary] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const lastSelection = useRef<ImportSelection | null>(null);
@@ -283,12 +304,14 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
     previewAbort.current?.abort();
     const controller = new AbortController();
     previewAbort.current = controller;
-    const { file, source, includeGroup } = selection;
+    const { file, source, includeGroup, windowId } = selection;
     lastSelection.current = selection;
     setError(null);
     setStep({ name: 'previewing', selection });
     try {
-      const preview = await api.previewMemoryImport(file, { signal: controller.signal, source, includeGroup });
+      const preview = await api.previewMemoryImport(file, {
+        signal: controller.signal, source, includeGroup, windowId, library: selection.library,
+      });
       if (!alive.current || controller.signal.aborted) return;
       setStep('sources' in preview
         ? { name: 'source', selection, sources: preview.sources }
@@ -311,7 +334,8 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
     try {
       const { qq, bot_qq } = preview.destination;
       const result = await api.commitMemoryImport(selection.file, preview.confirmation_token, {
-        source: { owner_qq: qq, bot_qq },
+        source: { owner_qq: qq, bot_qq, persona_id: preview.source_persona },
+        windowId: preview.window_id ?? undefined, library: preview.library ?? selection.library,
         includeGroup: selection.includeGroup,
       });
       if (!alive.current) return;
@@ -327,9 +351,9 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
     }
   }, [onCommitted]);
 
-  const pickFile = (file: File | null | undefined) => {
-    if (!file) return;
-    void runPreview({ file });
+  const pickFile = (files: FileList | null) => {
+    if (!files?.length) return;
+    void runPreview({ file: importFiles(Array.from(files)), library: library.trim() });
   };
 
   const reset = () => {
@@ -361,12 +385,15 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
           dragging={dragging}
           busy={step.name === 'previewing'}
           inputRef={inputRef}
+          library={library}
+          onLibrary={setLibrary}
           onDragState={setDragging}
           onPick={pickFile}
           error={error}
           copy={copy}
           retainedFile={lastSelection.current?.file ?? null}
-          onRepreview={() => (lastSelection.current ? void runPreview(lastSelection.current) : reset())}
+          onRepreview={() => (lastSelection.current
+            ? void runPreview({ ...lastSelection.current, library: library.trim(), windowId: undefined }) : reset())}
         />
       ) : null}
 
@@ -374,7 +401,9 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
         <NativeSourceStage
           file={step.selection.file}
           sources={step.sources}
-          onPreview={(source) => void runPreview({ ...step.selection, source, choices: step.sources })}
+          onPreview={(source) => void runPreview({
+            ...step.selection, source, choices: step.sources, windowId: undefined, includeGroup: false,
+          })}
           onChooseAnother={reset}
         />
       ) : null}
@@ -387,9 +416,13 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
           error={error}
           copy={copy}
           onConfirm={() => void runCommit(step.selection, step.preview)}
+          onClose={onClose}
+          onViewImported={() => onViewImported('astrbot')}
           onRepreview={() => void runPreview(step.selection)}
-          onIncludeGroup={step.preview.skip_reasons.group_not_selected
-            ? () => void runPreview({ ...step.selection, includeGroup: true })
+          onWindow={(windowId) => void runPreview({ ...step.selection, windowId: windowId || undefined })}
+          includeGroup={step.selection.includeGroup}
+          onIncludeGroup={step.preview.skip_reasons.group_not_selected || step.selection.includeGroup
+            ? () => void runPreview({ ...step.selection, includeGroup: !step.selection.includeGroup })
             : undefined}
           onEditSource={choices ? () => {
             setError(null);
@@ -403,7 +436,12 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
         <ResultStage
           result={step.result}
           preview={step.preview}
-          onViewImported={onViewImported}
+          onViewImported={() => {
+            const formats = step.result.formats ?? step.preview.formats;
+            const living = formats?.livingmemory || formats?.csv;
+            const companion = formats?.portable || formats?.panel || formats?.migration;
+            onViewImported(living ? (companion ? 'astrbot' : 'astrbot_livingmemory') : 'astrbot_memory_companion');
+          }}
           onClose={onClose}
         />
       ) : null}
@@ -489,12 +527,16 @@ function PickStage({
   copy,
   retainedFile,
   onRepreview,
+  library,
+  onLibrary,
 }: {
   dragging: boolean;
   busy: boolean;
   inputRef: React.RefObject<HTMLInputElement | null>;
   onDragState: (value: boolean) => void;
-  onPick: (file: File | null | undefined) => void;
+  onPick: (files: FileList | null) => void;
+  library: string;
+  onLibrary: (name: string) => void;
   error: ExplainedError | null;
   copy: ImportErrorCopy | null;
   retainedFile: File | null;
@@ -513,24 +555,38 @@ function PickStage({
         onDrop={(event) => {
           event.preventDefault();
           onDragState(false);
-          if (!busy) onPick(event.dataTransfer.files?.[0]);
+          if (!busy) onPick(event.dataTransfer.files);
         }}
       >
         <input
           ref={inputRef}
           type="file"
-          accept=".jsonl,application/x-ndjson,application/jsonl,text/plain"
+          multiple
+          accept=".jsonl,.json,.csv,application/x-ndjson,application/jsonl,application/json,text/csv,text/plain"
           aria-label="选择迁移文件"
           data-testid="import-file-input"
           disabled={busy}
           onChange={(event) => {
-            onPick(event.currentTarget.files?.[0]);
+            onPick(event.currentTarget.files);
             event.currentTarget.value = '';
           }}
         />
         <span className="import-drop__title">选择迁移文件</span>
-        <span className="import-drop__meta">.jsonl，支持 AstrBot 原生导出</span>
+        <span className="import-drop__meta">JSONL、JSON 或 CSV，可多选或拖入</span>
       </label>
+      <div className="import-format-guide">
+        <p>「我会牢牢记住你」支持完整 JSONL 和面板 JSON。LivingMemory 支持 JSON 和 CSV。</p>
+        <p>先按本人 QQ 核对来源，预览不会写入记忆或调用模型。</p>
+        <details open={!!library || undefined}>
+          <summary>区分不同的来源库</summary>
+          <label className="field">
+            <span>来源库名称（可选）</span>
+            <input className="field__input" value={library} maxLength={64} disabled={busy}
+              placeholder="默认库" onChange={e => onLibrary(e.target.value)} />
+          </label>
+          <p>同一旧库分批导出或迁到另一插件的副本请沿用同名。不同旧库请分开上传、分别命名，避免相同编号被当成重复。</p>
+        </details>
+      </div>
 
       <ImportErrorNotice error={error} copy={copy} />
 
@@ -573,7 +629,7 @@ function NativeSourceStage({ file, sources, onPreview, onChooseAnother }: {
     <form className="import-source-form" onSubmit={(event) => {
       event.preventDefault();
       const choice = new FormData(event.currentTarget).get('source');
-      const selected = sources.find(({ owner_qq, bot_qq }) => `${owner_qq}:${bot_qq}` === choice);
+      const selected = typeof choice === 'string' && choice ? sources[Number(choice)] : null;
       if (selected) onPreview(selected);
     }}>
       <p className="import-source-file">
@@ -584,8 +640,10 @@ function NativeSourceStage({ file, sources, onPreview, onChooseAnother }: {
         <span className="field__label">QQ 私聊来源</span>
         <select className="field__input" name="source" required defaultValue="">
           <option value="" disabled>选择一组私聊</option>
-          {sources.map(({ owner_qq, bot_qq }) => (
-            <option key={`${owner_qq}:${bot_qq}`} value={`${owner_qq}:${bot_qq}`}>{owner_qq} → {bot_qq}（旧 Bot）</option>
+          {sources.map(({ owner_qq, bot_qq, persona_id }, index) => (
+            <option key={index} value={index}>
+              {owner_qq} → {bot_qq ? bot_qq + '（旧 Bot）' : '未记录旧 Bot'}{persona_id ? ' · ' + persona_id : ''}
+            </option>
           ))}
         </select>
       </label>
@@ -614,7 +672,7 @@ function DestinationBlock({ destination }: { destination: MemoryImportDestinatio
         <dd className="import-pair" data-testid="import-source-pair">
           <span>{destination.qq}</span>
           <span className="import-pair__arrow" aria-hidden="true">→</span>
-          <span>{destination.bot_qq}</span>
+          <span>{destination.bot_qq || '未记录旧 Bot'}</span>
         </dd>
       </div>
     </dl>
@@ -632,9 +690,10 @@ function SampleList({ samples }: { samples: MemoryImportSample[] }): React.React
         {samples.map((sample) => {
           const when = sampleTime(sample.occurred_at) ?? sampleTime(sample.created_at);
           return (
-            <li key={sample.source_id} data-testid="import-sample">
+            <li key={sample.plugin + ':' + sample.source_id} data-testid="import-sample">
               <span className="import-sample__kind">
-                {sample.kind === 'episode' ? '经历' : '断言'}
+                {sample.plugin === 'livingmemory' ? 'LivingMemory · ' : ''}
+                {sample.kind === 'episode' ? '经历摘要' : '断言'}
                 {sample.scope === 'group' ? ' · 群聊' : ''}
               </span>
               <p className="import-sample__text">{sample.text}</p>
@@ -686,6 +745,65 @@ function SkipBlock({
   );
 }
 
+const archiveNames: Record<string, string> = {
+  portable: '我会牢牢记住你 JSONL', panel: '我会牢牢记住你面板 JSON',
+  livingmemory: 'LivingMemory JSON', csv: 'LivingMemory CSV', migration: 'Ling 迁移文件',
+};
+
+function Handling({ preview, busy, onWindow }: {
+  preview: MemoryImportPreview; busy: boolean; onWindow: (id: string) => void;
+}) {
+  const windows = preview.windows ?? [];
+  const chosen = windows.find(w => w.id === preview.window_id);
+  const canProject = (preview.experiences ?? 0) > 0;
+  const long = preview.needs_model ?? 0;
+  const formats = Object.entries(preview.formats ?? {});
+  if (!formats.length && !canProject && !long) return null;
+  return (
+    <section className="import-handling" aria-label="导入后的处理">
+      {!!formats.length && <p>{formats.map(([type, count]) =>
+        (archiveNames[type] ?? type) + (count > 1 ? ' × ' + count : '')).join(' · ')}</p>}
+      {(preview.library || preview.source_persona) && <p>
+        {[preview.library && '来源库 ' + preview.library, preview.source_persona && '旧人格 ' + preview.source_persona]
+          .filter(Boolean).join(' · ')}
+      </p>}
+      {!!(preview.formats?.livingmemory || preview.formats?.csv) &&
+        <p>LivingMemory 可能只导出了部分记录。请与原库数量核对，缺少的部分可以分批补充。</p>}
+      {!!preview.incomplete?.length &&
+        <p className="import-caution">导出声明与文件中的条数不符（{preview.incomplete.join('、')}），建议核对完整档案。</p>}
+      {!!preview.changed && <p>重复项里有 {preview.changed} 条正文不同，保留当前库中的内容。</p>}
+      {!!preview.linked_sources && <p>可以为已有记忆补充 {preview.linked_sources} 个同源编号。</p>}
+      {!!preview.withdrawn && <p className="import-caution">
+        原插件已限制或替换 {preview.withdrawn} 条已导入的记忆。确认后，这些记录和依赖它们的经历将退出使用。
+      </p>}
+      {(canProject || long > 0) && <>
+        {windows.length > 1
+          ? <ArchiveWindowSelect windows={windows} value={preview.window_id} disabled={busy} onChange={onWindow} />
+          : chosen && <p>接续到私聊 <strong>{chosen.title || '未命名私聊'} · {chosen.channel}</strong></p>}
+        {canProject && (chosen
+          ? <p>{preview.experiences} 条私聊摘要将在后台直接整理，可与同窗口经历关联。</p>
+          : <p>先保留 {preview.experiences} 条私聊摘要。{windows.length
+            ? '选择私聊后将重新预览并安排整理。' : preview.can_consolidate
+              ? '暂无可接续的本人私聊，建立私聊后可补整理。' : '学习设置中未启用整理或已暂停，可稍后补整理。'}</p>)}
+        {long > 0 && <p>{long} 条长摘要先保留原记录。在「整理旧记录」中确认接收方后才会交给模型分段处理。</p>}
+        {preview.gist_mode === 'shadow' && <p>当前仅后台整理，经历大意暂不进入星图和对话。</p>}
+      </>}
+    </section>
+  );
+}
+
+function BackfillButton({ preview, onClose, disabled }: {
+  preview: MemoryImportPreview; onClose: () => void; disabled?: boolean;
+}) {
+  const enabled = preview.gist_mode === 'active' && preview.can_consolidate;
+  return (
+    <button type="button" className="ghost-button" disabled={disabled} onClick={() => {
+      onClose();
+      navigate(memoryTabHref(enabled ? 'graph' : 'settings'));
+    }}>{enabled ? '去星图整理旧记录' : '查看学习设置'}</button>
+  );
+}
+
 function PreviewStage({
   file,
   preview,
@@ -695,8 +813,12 @@ function PreviewStage({
   onConfirm,
   onRepreview,
   onIncludeGroup,
+  includeGroup,
+  onWindow,
   onChooseAnother,
   onEditSource,
+  onViewImported,
+  onClose,
 }: {
   file: File;
   preview: MemoryImportPreview;
@@ -706,11 +828,15 @@ function PreviewStage({
   onConfirm: () => void;
   onRepreview: () => void;
   onIncludeGroup?: () => void;
+  includeGroup?: boolean;
+  onWindow: (id: string) => void;
   onChooseAnother: () => void;
   onEditSource?: () => void;
+  onViewImported: () => void;
+  onClose: () => void;
 }): React.ReactElement {
   const speakerLinks = preview.speaker_links ?? 0;
-  const empty = preview.accepted === 0 && speakerLinks === 0;
+  const empty = preview.accepted === 0 && !speakerLinks && !preview.linked_sources && !preview.withdrawn;
   const zeroHint = empty ? zeroAcceptedHint(preview) : null;
   const size = fileSizeText(file);
   return (
@@ -737,6 +863,7 @@ function PreviewStage({
       ) : null}
 
       {speakerLinks > 0 ? <p className="import-scope-counts">可补充 {speakerLinks} 条有来源的人物关联</p> : null}
+      <Handling preview={preview} busy={busy} onWindow={onWindow} />
 
       {empty && zeroHint ? (
         <div className="import-zero" data-testid="import-zero">
@@ -754,7 +881,7 @@ function PreviewStage({
       <div className="import-actions">
         {onIncludeGroup ? (
           <button type="button" className="ghost-button" disabled={busy} onClick={onIncludeGroup}>
-            将群聊加入预览
+            {includeGroup ? '从预览中移除群聊' : '将群聊加入预览'}
           </button>
         ) : null}
         {copy?.needsRepreview ? (
@@ -768,7 +895,12 @@ function PreviewStage({
           </>
         ) : empty ? (
           <>
-            <button type="button" className="button" disabled={busy} onClick={onChooseAnother}>
+            {preview.duplicates > 0 && <>
+              <button type="button" className="button" disabled={busy} onClick={onViewImported}>查看已导入记录</button>
+              {preview.gist_mode && <BackfillButton preview={preview} disabled={busy} onClose={onClose} />}
+            </>}
+            <button type="button" className={preview.duplicates ? 'ghost-button' : 'button'}
+              disabled={busy} onClick={onChooseAnother}>
               换个文件
             </button>
             <button type="button" className="ghost-button" disabled={busy} onClick={onRepreview}>
@@ -784,7 +916,8 @@ function PreviewStage({
               disabled={busy || !preview.confirmation_token}
               onClick={onConfirm}
             >
-              {busy ? '正在导入…' : preview.accepted > 0 ? `导入这 ${preview.accepted} 条` : '补充人物关联'}
+              {busy ? '正在导入…' : preview.withdrawn ? '确认导入与停用' :
+                preview.accepted > 0 ? `导入这 ${preview.accepted} 条` : preview.linked_sources ? '补充同源编号' : '补充人物关联'}
             </button>
             <button type="button" className="ghost-button" disabled={busy} onClick={onRepreview}>
               重新预览
@@ -845,6 +978,15 @@ function ResultStage({
       </div>
 
       <DestinationBlock destination={result.destination} />
+      {result.queued !== undefined && <div className="import-handling" role="status">
+        {!!result.queued && <p><strong>{result.queued} 条私聊摘要已排队。</strong>
+          {preview.gist_mode === 'active' && '可在星图查看整理结果和相关经历。'}</p>}
+        {!result.queued && !!result.experiences && <p>已保存 {result.experiences} 条私聊摘要，暂未安排整理。</p>}
+        {!!result.needs_model && <p>{result.needs_model} 条长摘要待你选择是否交给模型整理。</p>}
+        {!!result.withdrawn && <p>已停用 {result.withdrawn} 条来源受限或已被替换的记忆。</p>}
+        {!!result.linked_sources && <p>已补齐 {result.linked_sources} 个同源编号。</p>}
+        {preview.gist_mode === 'shadow' && <p>当前仅后台整理，切换使用方式后才会在星图和对话里看到大意。</p>}
+      </div>}
 
       {entries.length > 0 ? (
         <details className="import-secondary" data-testid="import-secondary">
@@ -866,7 +1008,7 @@ function ResultStage({
       {(result.speaker_links ?? 0) > 0 ? (
         <p className="import-scope-counts">已补充 {result.speaker_links} 条有来源的人物关联</p>
       ) : null}
-      {result.imported === 0 && !result.speaker_links ? (
+      {result.imported === 0 && !result.speaker_links && !result.linked_sources && !result.withdrawn ? (
         <p className="import-zero" data-testid="import-zero-result">
           这次没有新增条目。{result.skipped > 0 ? '可展开查看跳过原因。' : result.duplicates > 0 ? '这些记录已经在库里了。' : null}
         </p>
@@ -876,6 +1018,9 @@ function ResultStage({
         <button type="button" className="button" data-testid="import-view-imported" onClick={onViewImported}>
           查看 AstrBot 记忆
         </button>
+        {(!!result.experiences || !!result.needs_model) && (
+          <BackfillButton preview={preview} onClose={onClose} />
+        )}
         <button type="button" className="ghost-button" onClick={onClose}>
           关闭
         </button>

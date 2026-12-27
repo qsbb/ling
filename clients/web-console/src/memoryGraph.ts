@@ -48,6 +48,9 @@ const GRAPH_ORIGIN_LABELS: Record<string, string> = {
   source_compilation: '来源汇整',
   gist: '经历大意',
   period_gist: '阶段印象',
+  shared_topic: '共同话题',
+  shared_object: '同一对象',
+  followup: '同一件事的后续',
   topic_compilation: '时期主题汇整',
 };
 

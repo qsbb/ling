@@ -112,7 +112,9 @@ export function coreOriginLabel(originKind: string): string {
 
 export const SOURCE_OPTIONS: Array<{ value: MemoryImportSourceFilter | null; label: string }> = [
   { value: null, label: '全部来源' },
-  { value: 'astrbot_memory_companion', label: 'AstrBot 记忆' },
+  { value: 'astrbot', label: '全部 AstrBot 记忆' },
+  { value: 'astrbot_memory_companion', label: '我会牢牢记住你' },
+  { value: 'astrbot_livingmemory', label: 'LivingMemory' },
 ];
 
 export function sourceLabel(source: string | null | undefined): string {

@@ -451,6 +451,52 @@ const STAR_ROWS: MemoryRecord[] = [
 const SHOTS = process.env.LING_MEMORY_SHOTS_DIR ?? fileURLToPath(new URL('../../../docs/evidence/memory-star-map/', import.meta.url));
 
 describe('记忆工作区：独立浏览器验收', () => {
+  it('旧摘要从列表选择接续窗口，单条整理后可以来回查看本地经历', async () => {
+    const { page, writes } = await openWorkspace({
+      memories: [FAVORITE, STAR_DRAWING], mobile: true, viewport: { width: 320, height: 760 },
+    });
+    const root = '/v1/memory/gists';
+    const path = root + '/imports/' + STAR_DRAWING.memory_id;
+    const windows = [{ id: 'w1', title: '展览', channel: 'web' }, { id: 'w2', title: '旅行', channel: 'web' }];
+    const initial = { gist_mode: 'active', state: 'choose', windows, window_id: null, items: [] };
+    const record = { id: 'old', title: '领取明信片', revision: 3, kind: 'archive' };
+    const related = { id: 'recent', title: '动笔', revision: 1, kind: 'live', via: 'topic', label: '明信片' };
+    const status = { edited: false, muted: false, detail: null, source_count: 1 };
+    await page.route('**/v1/memory/graph/events/recent-r1', route => route.fulfill(json({
+      experience: { ...related, ...status, gist: '傍晚给阿禾写了明信片。' },
+    })));
+    await page.route('**/v1/memory/gists/**', route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.pathname === path && request.method() === 'POST') {
+        writes.push({ path, method: request.method(), body: request.postDataJSON() });
+        return route.fulfill(json({ ...initial, state: 'processed', window_id: 'w1', items: [record] }));
+      }
+      if (url.pathname === path) {
+        return route.fulfill(json(url.searchParams.get('window_id') === 'w1'
+          ? { ...initial, state: 'ready', window_id: 'w1', scope_ref: 'single' } : initial));
+      }
+      if (url.pathname + url.search === root + '/old?revision=3') {
+        return route.fulfill(json({ ...record, ...status, gist: STAR_DRAWING.text, related: [related] }));
+      }
+      return route.fallback();
+    });
+    await row(page, STAR_DRAWING).click();
+    const panel = detail(page).getByRole('region', { name: '经历整理' });
+    await panel.getByLabel('接续到私聊').selectOption('w1');
+    await visible(panel.getByText(/无需调用模型/));
+    expect(writes).toEqual([]);
+    await panel.getByRole('button', { name: '只整理这一条' }).click();
+    await panel.getByRole('button', { name: /查看经历与关联/ }).click();
+    expect(writes).toEqual([{ path, method: 'POST', body: { window_id: 'w1', scope_ref: 'single' } }]);
+    await panel.getByText('相关经历 · 1').click();
+    await panel.getByRole('button', { name: /共同话题.*明信片.*动笔/ }).click();
+    await visible(panel.getByText('傍晚给阿禾写了明信片。'));
+    await panel.getByRole('button', { name: '返回上一段经历' }).click();
+    await visible(panel.getByText(/沿用上面的旧摘要/));
+    await notWiderThanViewport(page, 320);
+  }, CASE_TIMEOUT);
+
   it('从记忆详情标记物件后按对象浏览，独立保留其余记录', async () => {
     const record = memory('mem_album', '阿禾把蓝封画册借给她。');
     const { page, reads, writes } = await openWorkspace({

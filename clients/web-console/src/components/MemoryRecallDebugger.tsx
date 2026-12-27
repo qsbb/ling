@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { MEMORY_SCOPE_VISIBILITY } from '../memory/memoryHelpers';
@@ -9,6 +9,7 @@ import type {
   RecallDebugHit,
 } from '../types';
 import '../memory-recall-debug.css';
+import { ArchiveWindowSelect } from './memory/ArchiveWindowSelect';
 
 const LIMIT_CHOICES = [4, 8, 12, 20] as const;
 
@@ -61,7 +62,7 @@ function groupHitsByUsage(hits: RecallDebugHit[]): Array<{ usage: string; items:
 
 export interface MemoryRecallDebuggerProps {
   onRun?: (
-    body: { query: string; scope: MemoryRecallDebugScope; include_history: boolean; limit: number },
+    body: { query: string; scope: MemoryRecallDebugScope; include_history: boolean; limit: number; window_id?: string },
     signal?: AbortSignal,
   ) => Promise<MemoryRecallDebugResponse>;
 }
@@ -71,12 +72,34 @@ export function MemoryRecallDebugger({
 }: MemoryRecallDebuggerProps = {}): React.ReactElement {
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<MemoryRecallDebugScope>('private');
+  const [windowId, setWindowId] = useState('');
+  const [access, setAccess] = useState<Awaited<ReturnType<typeof api.recallWindows>>>();
+  const [windowsError, setWindowsError] = useState('');
   const [includeHistory, setIncludeHistory] = useState(false);
   const [limit, setLimit] = useState<number>(8);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<ExplainedError | null>(null);
   const [result, setResult] = useState<MemoryRecallDebugResponse | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const load = new AbortController();
+    void api.recallWindows(load.signal).then(info => {
+      if (load.signal.aborted) return;
+      setAccess(info);
+      if (info.windows.length === 1) setWindowId(info.windows[0]!.id);
+    }).catch(err => {
+      if (!load.signal.aborted) setWindowsError(explainError(err).reason);
+    });
+    return () => { load.abort(); abortRef.current?.abort(); };
+  }, []);
+
+  function resetResult() {
+    abortRef.current?.abort();
+    setResult(null);
+    setError(null);
+    setLoading(false);
+  }
 
   async function handleSubmit(event: React.FormEvent): Promise<void> {
     event.preventDefault();
@@ -89,7 +112,8 @@ export function MemoryRecallDebugger({
     setError(null);
     try {
       const response = await onRun(
-        { query: trimmed, scope, include_history: includeHistory, limit },
+        { query: trimmed, scope, include_history: includeHistory, limit,
+          ...(scope === 'private' && windowId ? { window_id: windowId } : {}) },
         controller.signal,
       );
       if (!controller.signal.aborted) {
@@ -141,7 +165,7 @@ export function MemoryRecallDebugger({
                 className={`mem-debug__seg-btn${scope === 'private' ? ' mem-debug__seg-btn--active' : ''}`}
                 aria-pressed={scope === 'private'}
                 data-testid="recall-debug-scope-private"
-                onClick={() => setScope('private')}
+                onClick={() => { resetResult(); setScope('private'); }}
               >
                 私聊视角
               </button>
@@ -150,7 +174,7 @@ export function MemoryRecallDebugger({
                 className={`mem-debug__seg-btn${scope === 'group' ? ' mem-debug__seg-btn--active' : ''}`}
                 aria-pressed={scope === 'group'}
                 data-testid="recall-debug-scope-group"
-                onClick={() => setScope('group')}
+                onClick={() => { resetResult(); setScope('group'); }}
               >
                 群聊隔离
               </button>
@@ -179,6 +203,19 @@ export function MemoryRecallDebugger({
               </select>
             </label>
           </div>
+          {scope === 'private' && !!access?.windows.length && (
+            <div className="mem-debug__window">
+              <ArchiveWindowSelect windows={access.windows} value={windowId}
+                label="模拟私聊窗口" empty="汇总查看，不含经历大意"
+                onChange={id => { resetResult(); setWindowId(id); }} />
+              <small>{!windowId ? '选择实际窗口，检查导入经历和关联记忆。'
+                : !access.budget ? '每轮记忆上限为零，此窗口不会自动带入记忆。'
+                  : access.gist_mode !== 'active' ? '学习设置尚未启用经历大意在对话中的使用。'
+                    : `按窗口权限检索，每轮最多带入 ${access.budget} 条。实际回复还会结合近期对话去重和取舍。`}</small>
+            </div>
+          )}
+          {scope === 'private' && (windowsError || access?.windows.length === 0)
+            ? <small>暂无可模拟的私聊窗口，仅汇总查看。{windowsError}</small> : null}
         </form>
 
         {error ? (
@@ -268,7 +305,8 @@ export function MemoryRecallDebugger({
                             <li key={hit.memory_id} className="mem-debug__card">
                               <p className="mem-debug__card-text">{hit.text}</p>
                               <div className="mem-debug__card-meta">
-                                <span>{hit.kind === 'episode' ? '情节' : '断言'}</span>
+                                <span>{hit.kind === 'episode' ? '情节' : hit.kind === 'gist' ? '经历大意'
+                                  : hit.kind === 'recent' ? '近况' : '断言'}</span>
                                 <span>{ORIGIN_TEXT[hit.origin] ?? hit.origin}</span>
                                 <span>{MEMORY_SCOPE_VISIBILITY[hit.visibility] ?? hit.visibility}</span>
                                 <span>置信 {Math.round(hit.confidence * 100)}%</span>
@@ -296,7 +334,7 @@ export function MemoryRecallDebugger({
           {result.rendered_evidence ? (
             <section className="panel mem-section mem-debug__preview" data-testid="recall-debug-rendered">
               <header className="mem-debug__section-head">
-                <h2>实际带入对话的记忆参考</h2>
+                <h2>召回参考预览</h2>
               </header>
               <pre className="mem-debug__pre">{result.rendered_evidence}</pre>
             </section>

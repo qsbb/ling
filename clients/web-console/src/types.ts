@@ -500,6 +500,39 @@ export interface ValidationIssue {
 
 export type GistMode = 'off' | 'shadow' | 'active' | 'records';
 
+export interface ArchiveWindow {
+  id: string;
+  title: string;
+  channel: string;
+}
+
+export interface ArchiveModel {
+  model_id: string;
+  destination: string;
+  model_ref: string;
+}
+
+export interface ArchiveInspection {
+  gist_mode: GistMode;
+  state: 'disabled' | 'unavailable' | 'paused' | 'queued' | 'pending' | 'processed' | 'choose' | 'ready' | 'needs_model';
+  windows: ArchiveWindow[];
+  window_id: string | null;
+  items: GistLink[];
+  scope_ref?: string;
+  model?: ArchiveModel | null;
+  characters?: number;
+  cursor?: number;
+  section_length?: number;
+}
+
+export interface HistorySelection {
+  scope?: 'all' | 'messages' | 'imports';
+  window_id?: string;
+  model_ref?: string;
+  scope_ref?: string;
+  allow_model_transfer?: boolean;
+}
+
 export interface GistHistory {
   excluded?: Partial<Record<'indirect' | 'forward' | 'length' | 'no_index', number>>;
   state: 'idle' | 'running' | 'paused' | 'complete' | 'cancelled';
@@ -507,14 +540,43 @@ export interface GistHistory {
   run?: string;
   queued: number;
   skipped: number;
+  projected?: number;
+  scope?: HistorySelection['scope'];
+  messages?: number;
+  imports?: {
+    eligible: number;
+    needs_window: number;
+    needs_model: number;
+    covered: number;
+    windows: ArchiveWindow[];
+    window_id: string | null;
+    model: ArchiveModel | null;
+    model_characters: number;
+    scope_ref: string | null;
+    section_length: number;
+  };
+}
+
+export interface GistLink {
+  id: string;
+  revision: number;
+  title: string;
+  kind?: 'live' | 'history' | 'period' | 'confirmed' | 'archive';
+  mentioned_at?: string;
+  muted?: boolean;
+  via?: 'object' | 'topic' | 'followup' | 'impression';
+  label?: string;
 }
 
 export interface GistDetail {
+  archive_positions?: number[];
+  can_review?: boolean;
   time_source?: number;
-  related?: Array<Pick<GistDetail, 'id' | 'title' | 'revision'>>;
-  kind?: 'live' | 'history' | 'period' | 'confirmed';
+  related?: GistLink[];
+  kind?: GistLink['kind'];
+  mentioned_at?: string;
   since?: string | null;
-  relation?: 'merge' | 'impression' | 'update' | null;
+  relation?: 'merge' | 'impression' | 'update' | 'followup' | null;
   id: string;
   revision: number;
   title: string;
@@ -526,9 +588,13 @@ export interface GistDetail {
 }
 
 export interface GistSource {
-  role: 'user' | 'actor';
+  role: 'user' | 'actor' | 'archive';
   at: string;
   text: string;
+  memory_id?: string;
+  source?: string;
+  corrected?: boolean;
+  span?: [number, number] | null;
 }
 
 export interface MemoryPolicy {
@@ -630,6 +696,11 @@ export interface ConversationMemorySource {
  */
 export interface MemoryImportSource {
   source: string;
+  source_plugin?: string;
+  library?: string;
+  persona_id?: string;
+  export_format?: string;
+  sayability?: string;
   record_id: string;
   memory_type: string;
   platform: string;
@@ -656,7 +727,7 @@ export interface MemoryImportSource {
  * 不叫 `MemorySource`：那个名字已经是「嵌入/重排由什么提供」（binding/env），
  * 两者含义无关，同名会让调用方以为可以互换。
  */
-export type MemoryImportSourceFilter = 'astrbot_memory_companion';
+export type MemoryImportSourceFilter = 'astrbot' | 'astrbot_memory_companion' | 'astrbot_livingmemory';
 
 export type MemoryObjectKind = 'person' | 'group' | 'place' | 'item' | 'work' | 'pet' | 'topic' | 'project' | 'org';
 
@@ -816,6 +887,7 @@ export interface MemoryGraphRebuildResponse {
 export interface MemoryImportSourcePair {
   owner_qq: string;
   bot_qq: string;
+  persona_id?: string;
 }
 
 export interface MemoryImportSourceChoices {
@@ -833,6 +905,7 @@ export interface MemoryImportDestination {
 /** 预览里的真实样本（最多 12 条，文本最多 400 字）。 */
 export interface MemoryImportSample {
   source_id: string;
+  plugin?: string;
   kind: 'episode' | 'assertion';
   text: string;
   occurred_at: string | null;
@@ -863,6 +936,15 @@ export interface MemoryImportCounts {
   duplicates: number;
   skipped: number;
   speaker_links?: number;
+  formats?: Record<string, number>;
+  incomplete?: string[];
+  source_persona?: string;
+  library?: string;
+  changed?: number;
+  linked_sources?: number;
+  withdrawn?: number;
+  experiences?: number;
+  needs_model?: number;
   skip_reasons: Partial<Record<MemoryImportSkipReason, number>>;
   /** 按私聊/群聊分项；旧后端没有这个字段。 */
   scope_counts?: Partial<Record<'private' | 'group', number>>;
@@ -871,6 +953,10 @@ export interface MemoryImportCounts {
 
 export interface MemoryImportPreview extends MemoryImportCounts {
   destination: MemoryImportDestination;
+  windows?: ArchiveWindow[];
+  window_id?: string | null;
+  gist_mode?: GistMode;
+  can_consolidate?: boolean;
   accepted: number;
   sample: MemoryImportSample[];
   /** 没有可导入条目或可补人物关联时为 null。 */
@@ -882,6 +968,7 @@ export interface MemoryImportPreview extends MemoryImportCounts {
 export interface MemoryImportCommit extends MemoryImportCounts {
   destination: MemoryImportDestination;
   imported: number;
+  queued?: number;
 }
 
 export interface CoreMemoryItem {
@@ -3238,6 +3325,7 @@ export type MemoryRecallDebugScope = 'private' | 'group';
 
 export interface MemoryRecallDebugRequest {
   query: string;
+  window_id?: string;
   scope?: MemoryRecallDebugScope;
   include_history?: boolean;
   limit?: number;
@@ -3277,7 +3365,7 @@ export interface RecallDebugHit {
   visibility: string;
   confidence: number;
   score: number;
-  raw_signals: RecallRawSignals;
+  raw_signals: RecallRawSignals | null;
   valid_until: string | null;
   source_event_ids: string[];
 }
