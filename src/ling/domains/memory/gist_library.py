@@ -54,7 +54,7 @@ def brief(item: Gist, batch: Batch, zone: ZoneInfo) -> dict:
 
 def theme_projection():
     return and_(
-        Batch.kind == "period", Gist.evidence["relationship"].astext == "impression",
+        Batch.kind == "period", Gist.evidence["relationship"].astext.in_(("impression", "followup")),
         Gist.evidence.has_key("events"),
     )
 
@@ -190,6 +190,9 @@ async def related_events(
 
 async def detail(db: AsyncSession, subject: str, policy: MemoryPolicy, item: Gist, batch: Batch) -> dict:
     result = {**brief(item, batch, await display_zone(db, subject)), "gist": item.gist, "detail": item.detail}
+    if batch.import_ids:
+        result["archive_positions"] = [i for i, ref in enumerate(references(item)) if ref in batch.import_ids]
+        result["can_review"] = policy.can_consolidate and not item.muted and batch.kind == "archive"
     if timing := item.evidence.get("time_window"):
         result["time_source"] = references(item).index(timing["source"])
     if batch.kind == "period" and item.evidence.get("relationship") != "impression":
@@ -201,7 +204,7 @@ async def detail(db: AsyncSession, subject: str, policy: MemoryPolicy, item: Gis
         if links:
             zone = await display_zone(db, subject)
             result["related"] = [
-                {**brief(e, b, zone), "via": reason, "label": label} for e, b, reason, label in links
+                {**brief(link.event, link.batch, zone), "via": link.via, "label": link.label} for link in links
             ]
     return result
 

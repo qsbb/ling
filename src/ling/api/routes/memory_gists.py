@@ -160,6 +160,54 @@ async def detail(
     )
 
 
+@router.get("/{key}/review")
+async def comparison_options(
+    key: str, auth: CurrentAuth, session: DbSession, config: ConfigDep, response: Response,
+    revision: int = Query(ge=1), q: str = Query("", max_length=200), limit: int = Query(50, ge=1, le=200),
+) -> dict:
+    from ling.domains.memory.archive_review import candidates
+
+    _private(response)
+    policy = await published_memory_policy(session)
+    if policy.gist_mode != "active" or not policy.can_consolidate:
+        raise _missing()
+    options = await candidates(
+        session, auth.user.subject_id, policy.max_retention_days, key, revision, q.strip(), limit,
+    )
+    if options is None:
+        raise _missing()
+    return {"items": options, "model": archive_model.destination(await config.effective())}
+
+
+class Compare(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: int = Field(ge=1)
+    other_id: str = Field(min_length=1, max_length=64)
+    other_revision: int = Field(ge=1)
+    model_ref: str = Field(min_length=64, max_length=64)
+    allow_model_transfer: bool = False
+
+
+@router.post("/{key}/review")
+async def compare(key: str, body: Compare, auth: SameOriginWrite, session: DbSession, config: ConfigDep) -> dict:
+    from ling.domains.memory.archive_review import submit
+
+    policy = await published_memory_policy(session)
+    if policy.gist_mode != "active" or not policy.can_consolidate:
+        raise _missing()
+    await _approved(config, body.model_ref, body.allow_model_transfer)
+    result = await submit(
+        session, auth.user.subject_id, policy.max_retention_days,
+        {key: body.revision, body.other_id: body.other_revision}, body.model_ref,
+    )
+    if not result:
+        raise LingError(
+            ErrorCode.conflict, "请选择同一私聊中仍可使用、来源独立的两段经历，至少一段来自导入",
+            status_code=409,
+        )
+    return result
+
+
 @router.get("/{key}/source/{position}")
 async def original(
     key: str, position: int, auth: CurrentAuth, session: DbSession, response: Response,

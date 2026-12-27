@@ -136,18 +136,48 @@ class MemoryRecallDebugRequest(BaseModel):
 
     query: str = Field(min_length=1, max_length=500)
     scope: Literal["private", "group"] = "private"
+    window_id: str | None = Field(None, min_length=1, max_length=64)
     include_history: bool = False
     limit: int = Field(default=8, ge=1, le=20)
 
 
+@router.get("/memory/recall-debug/windows")
+async def recall_windows(auth: CurrentAuth, session: DbSession, config: ConfigDep, response: Response) -> dict:
+    from ling.domains.memory.archive_gists import destinations
+
+    response.headers["Cache-Control"] = "private, no-store"
+    policy = (await config.effective()).memory
+    return {
+        "windows": [item.public() for item in await destinations(session, auth.user.subject_id)],
+        "gist_mode": policy.gist_mode, "budget": policy.max_injected_memories,
+    }
+
+
 @router.post("/memory/recall-debug")
 async def memory_recall_debug(
-    body: MemoryRecallDebugRequest, auth: CurrentAuth, session: DbSession, config: ConfigDep,
+    body: MemoryRecallDebugRequest, auth: CurrentAuth, session: DbSession, config: ConfigDep, response: Response,
 ) -> dict:
+    from ling.domains.audience import AudienceSnapshot, visibility_set
+    from ling.domains.memory.archive_gists import choose, destinations
+    from ling.domains.memory.recall_query import current_fact_slot
+
+    response.headers["Cache-Control"] = "private, no-store"
     allowed = {Visibility.group_scope, Visibility.public}
     if body.scope == "private":
         allowed.add(Visibility.subject_private)
     effective = await config.effective()
+    audience = None
+    limit = body.limit
+    if body.window_id:
+        dest = choose(await destinations(session, auth.user.subject_id), body.window_id)
+        if body.scope != "private" or not dest:
+            raise LingError(ErrorCode.not_found, "此私聊已不可用于召回，请重新选择", status_code=404)
+        audience = await AudienceSnapshot.freeze(
+            session, subject_id=auth.user.subject_id, window_id=body.window_id,
+            window_visibility=dest.window.visibility,
+        )
+        allowed = visibility_set(audience)
+        limit = min(limit, effective.memory.max_injected_memories)
     provider_ids = {
         binding.provider_id for name in (EMBED_PROFILE, RERANK_PROFILE)
         if (binding := effective.profiles.get(name)) and binding.enabled
@@ -157,8 +187,10 @@ async def memory_recall_debug(
     history = body.include_history or wants_history(body.query)
     result = await service.recall(
         subject_id=auth.user.subject_id, query=body.query, visibility_allow=allowed,
-        source_filter=lambda row: row.source_visibility in allowed,
-        include_history=history, limit=body.limit, record_log=False, include_merged_subjects=False,
+        source_filter=None if audience else lambda row: row.source_visibility in allowed,
+        trace_window_id=body.window_id, audience=audience,
+        fact_slot=current_fact_slot(body.query) if audience else None,
+        include_history=history, limit=limit, record_log=False, include_merged_subjects=False,
     )
     conflicting_ids = find_conflicting_hit_ids(result.hits)
     return {

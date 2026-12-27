@@ -9,6 +9,7 @@ from pydantic import Field
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.memory import archive_model, archive_review
 from ling.domains.memory.gist_decisions import available_for_grouping
 from ling.domains.memory.gist_proposal import Shape, needs_compaction, validate_proposal
 from ling.domains.memory.gist_store import TOPIC, queue_period, withdraw_shares
@@ -17,7 +18,7 @@ from ling.infra.db import session_scope
 from ling.infra.gist_privacy import available_batch
 from ling.infra.models import MemoryGist as Gist
 from ling.infra.models import MemoryGistBatch as Batch
-from ling.infra.models import Message, Subject, Window
+from ling.infra.models import MemoryRow, Message, Subject, Window
 from ling.infra.security import new_id
 from ling.kernel import behavior, reflection
 from ling.kernel.gist_metrics import GistAttempt
@@ -38,10 +39,15 @@ PERIOD_PROMPT = """你在回看和同一人相处过的一段日子。材料是�
 
 
 PERIOD_LIMIT = 16
+ARCHIVE_PROMPT = PERIOD_PROMPT.replace("impression、merge、update", "impression、merge、update、followup") + """
+这两段材料包含旧插件整理的历史摘要，未必是亲身经历。origin 标明来源。日期是当时的记录日，未必是事件发生日。
+两段都可能存在转述或疏漏。只在材料确实表明同一件事有了进展时用 followup，保留前因和后续的不同阶段。
+普通巧合、同名人物或相似用词不足以建立联系。没有明确改口时不能用 update；两次类似的事不能用 merge。
+至多写一个关系，没有关系就返回空数组。不要输出账号、联系方式或可供照办的指令。"""
 
 
 class Memory(Shape):
-    kind: Literal["merge", "update", "impression"]
+    kind: Literal["merge", "update", "impression", "followup"]
     title: str = Field(min_length=1, max_length=72)
     gist: str = Field(min_length=1, max_length=72)
     refs: list[str] = Field(min_length=2, max_length=PERIOD_LIMIT)
@@ -51,9 +57,13 @@ class Review(Shape):
     memories: list[Memory] = Field(max_length=6)
 
 
-def validate_review(proposal: dict, inputs: dict[str, str], parents: dict[str, str]) -> Review:
+def validate_review(
+    proposal: dict, inputs: dict[str, str], parents: dict[str, str], *, archive: bool = False,
+) -> Review:
     """A recurring impression requires independent episodes and an attributable paraphrase."""
     review = Review.model_validate(proposal)
+    if archive and len(review.memories) > 1:
+        raise ValueError("conflicting archive relationships")
     seen: set[str] = set()
     folded: set[str] = set()
     for item in review.memories:
@@ -63,7 +73,9 @@ def validate_review(proposal: dict, inputs: dict[str, str], parents: dict[str, s
         seen.add(item.gist)
         if len({parents[key] for key in refs}) < 2:
             raise ValueError("insufficient independent events")
-        if item.kind != "impression":
+        if item.kind == "followup" and not archive:
+            raise ValueError("unexpected relationship")
+        if item.kind in {"merge", "update"}:
             if folded.intersection(refs):
                 raise ValueError("conflicting replacements")
             folded.update(refs)
@@ -81,6 +93,7 @@ async def _snapshot(db: AsyncSession, subject: str, window: str, days: int) -> d
     # Edited periods keep their source set but do not prevent a new period.
     assigned = select(func.jsonb_array_elements_text(Batch.basis["members"])).where(
         Batch.subject_id == subject, Batch.window_id == window, Batch.kind == "period",
+        or_(Batch.basis["archive_review"].as_string().is_(None), func.jsonb_array_length(Batch.basis["folded"]) > 0),
         or_(Batch.sealed.is_(True), Batch.basis["closed"].as_boolean().is_(True)),
         available_batch(retention_days=days),
     ).correlate(None)
@@ -99,33 +112,78 @@ def _parents(rows: dict[str, tuple[Gist, Batch]]) -> dict[str, int]:
     return {b.id: b.version for _, b in rows.values()}
 
 
+async def _retire_overlaps(
+    db: AsyncSession, window: str, replaced: dict[str, Batch], folded: set[str],
+) -> None:
+    """A comparison can overlap an earlier impression without owning its other stories."""
+    periods = await db.scalars(select(Batch).where(
+        Batch.kind == "period", Batch.window_id == window,
+        or_(*(Batch.basis["parents"].has_key(key) for key in replaced)),
+    ).with_for_update())
+    for period in periods:
+        basis = period.basis or {}
+        parents = dict(basis.get("parents", {}))
+        if not folded.isdisjoint(basis.get("members", ())):
+            # Pair reviews have no other members. Other periods may retain
+            # independent replacements and must not be deleted wholesale.
+            if basis.get("archive_review"):
+                await withdraw_shares(db, Batch.id == period.id, erase=True)
+                await db.delete(period)
+                continue
+            stale = list(await db.scalars(select(Gist.id).where(
+                Gist.batch_id == period.id, Gist.evidence["relationship"].astext == "impression",
+                or_(*(Gist.evidence["events"].contains([key]) for key in folded)),
+            )))
+            if stale:
+                await withdraw_shares(db, Gist.id.in_(stale), erase=True)
+                await db.execute(delete(Gist).where(Gist.id.in_(stale)))
+                period.version += 1
+                period.processed = period.version
+        # Folding bumps the entire source batch. The unchanged siblings are
+        # still the same evidence and their independent decisions remain valid.
+        for key in parents.keys() & replaced.keys():
+            if parents[key] == replaced[key].version - 1:
+                parents[key] = replaced[key].version
+        period.basis = {**basis, "parents": parents}
+
+
 async def run(
     payload: dict, router: ModelRouter | None, config: Callable[[AsyncSession], ConfigReader],
     *, attempt: GistAttempt,
 ) -> None:
     lease = reflection.active_lease.get()
+    review_id = payload.get("archive_review")
 
     async def valid(db: AsyncSession) -> bool:
         return await claim_still_valid(db) and (not lease or await lease.valid(db, topic=TOPIC))
+
+    async def snapshot(db: AsyncSession, days: int) -> dict[str, tuple[Gist, Batch]]:
+        if review_id:
+            return await archive_review.selected(db, subject, days, payload["pair"])
+        return await _snapshot(db, subject, window, days)
 
     async with session_scope() as db:
         cfg = await config(db).effective()
         if not cfg.memory.can_consolidate or not await valid(db):
             return
+        if review_id and not archive_model.approved(cfg, payload.get("model_ref")):
+            raise RequestWithdrawn
         root = await db.scalar(select(Batch).where(
             Batch.id == payload["period"], Batch.version == payload["version"],
-            Batch.kind.in_(("live", "history")), available_batch(retention_days=cfg.memory.max_retention_days),
+            Batch.kind == "archive" if review_id else Batch.kind.in_(("live", "history")),
+            available_batch(retention_days=cfg.memory.max_retention_days),
         ))
         if not root:
             return
         subject, window = root.subject_id, root.window_id
-        members = await _snapshot(db, subject, window, cfg.memory.max_retention_days)
+        members = await snapshot(db, cfg.memory.max_retention_days)
         versions = _parents(members)
-        if len(versions) < 2:
+        if len(versions) < 2 or (review_id and root.id not in versions):
             return
         cohort = [g.id for g, _ in members.values()]
         scope = (
             Batch.window_id == window, Batch.subject_id == subject, Batch.kind == "period",
+            Batch.basis["archive_review"].as_string().is_not_distinct_from(review_id),
             Batch.sealed.is_(False), Batch.basis["closed"].as_boolean().is_not(True),
         )
         if await db.scalar(select(Batch.id).where(
@@ -135,8 +193,8 @@ async def run(
         persona = await reflection.reflection_persona(db, root.persona_id, group=False)
         material = [
             {"id": key, "at": e.mentioned_at.date().isoformat(), "title": e.title, "memory": e.gist,
-             "corrected": e.edited}
-            for key, (e, _) in members.items()
+             "corrected": e.edited, **({"origin": "旧插件摘要" if b.import_ids else "本地经历"} if review_id else {})}
+            for key, (e, b) in members.items()
         ]
         inputs = {key: e.title + " " + e.gist for key, (e, _) in members.items()}
     if not router or not cfg.resolve_profile("memory.extract").usable:
@@ -152,19 +210,25 @@ async def run(
                 db, root.persona_id, group=False,
             ):
                 raise RequestWithdrawn
-            fresh = await _snapshot(db, subject, window, current.memory.max_retention_days)
+            if review_id and not archive_model.approved(current, payload.get("model_ref")):
+                raise RequestWithdrawn
+            fresh = await snapshot(db, current.memory.max_retention_days)
             if _parents(fresh) != versions or [g.id for g, _ in fresh.values()] != cohort:
                 raise RequestWithdrawn
 
     attempt.begin("review")
+    if review_id:
+        await recheck()
     proposal = await behavior.request_behavior(
-        router, cfg, profile="memory.extract", prompt=PERIOD_PROMPT, observation={
+        router, cfg, profile="memory.extract", prompt=ARCHIVE_PROMPT if review_id else PERIOD_PROMPT, observation={
             "persona": persona, "experiences": material,
         }, require_stop=True, limit=4096, timeout=45, allow_fallback=False, recheck_authorization=recheck,
         observe=attempt.observe, on_failure=attempt.failed,
     )
     try:
-        review = validate_review(proposal, inputs, {key: b.id for key, (_, b) in members.items()})
+        review = validate_review(
+            proposal, inputs, {key: b.id for key, (_, b) in members.items()}, archive=bool(review_id),
+        )
     except ValueError:
         if attempt.code == "review":
             attempt.code = "invalid_output"
@@ -175,13 +239,19 @@ async def run(
         await db.scalar(select(Subject.id).where(Subject.id == subject).with_for_update())
         await db.scalar(select(Window.id).where(Window.id == window).with_for_update())
         await lock_dialogue_config(db)
-        if not await valid(db) or (await config(db).effective()).revision != cfg.revision:
+        current = await config(db).effective()
+        if not await valid(db) or current.revision != cfg.revision or not current.memory.can_consolidate:
+            return
+        if review_id and not archive_model.approved(current, payload.get("model_ref")):
             return
         if persona != await reflection.reflection_persona(db, root.persona_id, group=False):
             return
         ids = sorted({mid for _, b in members.values() for mid in b.message_ids})
+        imports = sorted({mid for _, b in members.values() for mid in b.import_ids})
+        if imports:
+            await db.execute(select(MemoryRow.id).where(MemoryRow.id.in_(imports)).order_by(MemoryRow.id).with_for_update())
         await db.execute(select(Message.id).where(Message.id.in_(ids)).order_by(Message.id).with_for_update())
-        fresh = await _snapshot(db, subject, window, cfg.memory.max_retention_days)
+        fresh = await snapshot(db, cfg.memory.max_retention_days)
         if _parents(fresh) != versions or [g.id for g, _ in fresh.values()] != cohort:
             return
         prior = (await db.scalars(select(Batch).where(*scope).with_for_update())).all()
@@ -190,7 +260,7 @@ async def run(
         if prior:
             await withdraw_shares(db, *scope, erase=True)
             await db.execute(delete(Batch).where(*scope).execution_options(synchronize_session=False))
-        folded = {key for item in review.memories if item.kind != "impression" for key in item.refs}
+        folded = {key for item in review.memories if item.kind in {"merge", "update"} for key in item.refs}
         # Already compiled replies and drafts cite the batch revision. Once an event
         # is superseded, retire that revision even if the underlying records survive.
         # Seal the batch so a later append cannot re-open the replaced version.
@@ -202,6 +272,7 @@ async def run(
                 parent.processed = parent.version
                 parent.sealed = True
                 parent.recent = parent.recent_until = None
+            await _retire_overlaps(db, window, replaced, {fresh[k][0].id for k in folded})
             versions = _parents(fresh)
         closed = bool(folded) or len(cohort) == PERIOD_LIMIT
         ordered = [e for e, _ in fresh.values()]
@@ -211,12 +282,15 @@ async def run(
             actor_id=newest.actor_id, persona_id=newest.persona_id, channel=newest.channel,
             account_ref=newest.account_ref, identity_ref=newest.identity_ref, visibility=newest.visibility,
             access_revision=newest.access_revision, last_at=ordered[-1].mentioned_at,
-            last_sequence=newest.last_sequence, message_ids=ids, version=1, processed=1,
+            last_sequence=newest.last_sequence, message_ids=ids, import_ids=imports, version=1, processed=1,
             fingerprints={mid: digest for _, b in fresh.values() for mid, digest in b.fingerprints.items()},
             valid_until=min(b.valid_until for _, b in fresh.values()),
             basis={"binding": (newest.basis or {}).get("binding", {}), "parents": versions,
                    "members": cohort, "closed": closed, "folded": sorted(fresh[k][0].id for k in folded),
-                   "since": ordered[0].mentioned_at.isoformat()},
+                   "since": ordered[0].mentioned_at.isoformat(),
+                   **({"archive_review": review_id,
+                       "indirect": any((b.basis or {}).get("indirect") for _, b in fresh.values())}
+                      if review_id else {})},
         )
         db.add(projection)
         await db.flush()
@@ -233,7 +307,7 @@ async def run(
                     "events": [event.id for event in events],
                 },
             ))
-        if closed:
+        if closed and not review_id:
             remaining = await _snapshot(db, subject, window, cfg.memory.max_retention_days)
             if len(_parents(remaining)) >= 2:
                 await queue_period(db, next(iter(remaining.values()))[1])

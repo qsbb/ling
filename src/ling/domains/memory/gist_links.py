@@ -58,7 +58,7 @@ class Link:
         return "link_" + hashlib.sha256(f"{self.reason}|{self.label}|{ids}".encode()).hexdigest()[:32]
 
 
-async def _objects(db: AsyncSession, subject: str) -> dict[str, dict[str, str]]:
+async def _objects(db: AsyncSession, subject: str, focus: Gist | None) -> dict[str, dict[str, str]]:
     """Project an explicit label via the exact citation, not every event in its batch."""
     rows = select(MemoryEntityRow.memory_id, EntityRow.id, EntityRow.name).join(
         EntityRow, EntityRow.id == MemoryEntityRow.entity_id,
@@ -70,8 +70,17 @@ async def _objects(db: AsyncSession, subject: str) -> dict[str, dict[str, str]]:
         MemoryEntityRow.record_type == "experience", MemoryEntityRow.role == "mentioned",
         EntityRow.subject_id == subject, EntityRow.name != "",
     )
+    rows = rows.where(MemoryEntityRow.record_type == "memory")
+    if focus:
+        refs = library.references(focus)
+        # The detail and recall paths need only the objects of one experience.
+        keys = rows.where(MemoryEntityRow.memory_id.in_(refs)).with_only_columns(EntityRow.id).union(
+            local.where(MemoryEpisode.source_message_id.in_(refs)).with_only_columns(EntityRow.id),
+        )
+        rows = rows.where(EntityRow.id.in_(keys))
+        local = local.where(EntityRow.id.in_(keys))
     result: dict[str, dict[str, str]] = defaultdict(dict)
-    for ref, key, name in await db.execute(rows.where(MemoryEntityRow.record_type == "memory").union_all(local)):
+    for ref, key, name in await db.execute(rows.union_all(local)):
         if ref:
             result[ref][key] = name
     return result
@@ -120,13 +129,12 @@ async def groups(
     start: datetime | None = None, end: datetime | None = None, through: library.ListingCutoff | None = None,
 ) -> list[Link]:
     windows = select(Batch.window_id).where(Batch.subject_id == subject, Batch.kind == "archive")
-    if focus:
-        windows = windows.where(Batch.window_id == focus[1].window_id)
-    if not await db.scalar(windows.limit(1)):
+    if not focus and not await db.scalar(windows.limit(1)):
         return []
-    labels = await _objects(db, subject)
+    labels = await _objects(db, subject, focus[0] if focus else None)
     stmt = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
-        Batch.subject_id == subject, Batch.window_id.in_(windows.correlate(None)),
+        Batch.subject_id == subject,
+        Batch.window_id == focus[1].window_id if focus else Batch.window_id.in_(windows.correlate(None)),
         Batch.kind.in_(("archive", "live", "history")), Batch.visibility == "subject_private",
         Gist.muted.is_(False), available_batch(retention_days=days), not_folded(subject, days),
         available_for_grouping(),
@@ -147,17 +155,63 @@ async def groups(
             refs = [ref for ref, entities in labels.items() if keys.intersection(entities)]
             values = bindparam("linked_refs", refs, type_=ARRAY(String(64)))
             matches.extend([Batch.import_ids.overlap(values), Batch.message_ids.overlap(values)])
-        stmt = stmt.where(Batch.window_id == parent.window_id, or_(*matches))
+        stmt = stmt.where(or_(*matches))
         if parent.kind != "archive":
             stmt = stmt.where(or_(Batch.kind == "archive", Gist.id == event.id))
     items = list((await db.execute(stmt.order_by(Gist.mentioned_at, Gist.id))).tuples())
     return _group(items, labels, focus[0] if focus else None)
 
 
-async def related(db: AsyncSession, subject: str, days: int, focus: Pair) -> list[tuple[Gist, Batch, str, str]]:
-    result: dict[str, tuple[Gist, Batch, str, str]] = {}
+@dataclass(frozen=True)
+class Neighbor:
+    event: Gist
+    batch: Batch
+    via: str
+    label: str
+    review: Batch | None = None
+
+
+async def _reviewed(db: AsyncSession, subject: str, days: int, focus: Pair) -> dict[str, Neighbor]:
+    # A verified continuation may use entirely different vocabulary. Preserve
+    # both endpoints, and check both versions even when the topic index has no hit.
+    reviews = await db.execute(select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
+        Batch.subject_id == subject, Batch.window_id == focus[1].window_id,
+        Batch.kind == "period", Batch.basis.has_key("archive_review"), Gist.muted.is_(False),
+        library.theme_projection(), Gist.evidence["events"].contains([focus[0].id]),
+        available_batch(retention_days=days),
+    ).order_by(Gist.mentioned_at.desc(), Gist.id))
+    connected: dict[str, Pair] = {}
+    for entry, period in reviews:
+        parents = (period.basis or {}).get("parents", {})
+        if parents.get(focus[1].id) == focus[1].version:
+            for sibling in entry.evidence["events"]:
+                if sibling != focus[0].id:
+                    connected.setdefault(sibling, (entry, period))
+    result: dict[str, Neighbor] = {}
+    if connected:
+        for event, batch in await db.execute(select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
+            Batch.subject_id == subject, Batch.window_id == focus[1].window_id, Gist.id.in_(connected),
+            Gist.muted.is_(False), not_folded(subject, days), available_batch(retention_days=days),
+        ).order_by(Gist.mentioned_at.desc(), Gist.id)):
+            link, period = connected[event.id]
+            if (period.basis or {}).get("parents", {}).get(batch.id) == batch.version:
+                result[event.id] = Neighbor(event, batch, link.evidence["relationship"], link.title, period)
+    return result
+
+
+async def related(db: AsyncSession, subject: str, days: int, focus: Pair) -> list[Neighbor]:
+    # For local-only windows avoid compiling and running two more visibility queries.
+    base = select(Batch.id).where(Batch.subject_id == subject, Batch.window_id == focus[1].window_id)
+    archived, reviewed = (await db.execute(select(
+        base.where(Batch.kind == "archive").exists(),
+        base.where(Batch.kind == "period", Batch.basis.has_key("archive_review"),
+                   Batch.basis["members"].contains([focus[0].id])).exists(),
+    ))).one()
+    if not archived:
+        return []
+    result = await _reviewed(db, subject, days, focus) if reviewed else {}
     for link in await groups(db, subject, days, focus=focus):
         for event, batch in reversed(link.members):
             if event.id != focus[0].id and batch.id != focus[1].id:
-                result.setdefault(event.id, (event, batch, link.reason, link.label))
+                result.setdefault(event.id, Neighbor(event, batch, link.reason, link.label))
     return list(result.values())

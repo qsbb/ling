@@ -2595,7 +2595,7 @@ class ContextCompiler:
                                 }
                                 result.hits = [
                                     hit for hit in result.hits if hit.kind not in {"recent", "gist"}
-                                    or sources.isdisjoint(hit.source_event_ids)
+                                    or hit.has_archive or sources.isdisjoint(hit.source_event_ids)
                                 ]
                             result.hits = [*plans, *result.hits]
                     except SQLAlchemyError as exc:
@@ -2741,6 +2741,9 @@ class ContextCompiler:
             }
             recall.hits = [
                 h for h in recall.hits if h.kind not in {"gist", "recent"}
+                # A recent local turn cannot stand in for an independent
+                # historical summary used alongside it in an update.
+                or h.has_archive
                 or not any(r.startswith("message:") for r in h.source_event_ids)
                 or any(r.startswith("message:") and r not in seen_sources for r in h.source_event_ids)
             ]

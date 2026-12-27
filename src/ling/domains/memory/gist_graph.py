@@ -44,11 +44,14 @@ async def themes(
     if not links:
         return results
     zone = await library.display_zone(db, subject)
+    already_grouped = {frozenset(item["event_ids"]) for item in results}
     for link in links:
         ref = link.key()
         if key and ref != key:
             continue
         events = [node(library.brief(e, b, zone)) for e, b in link.members]
+        if frozenset(item["id"] for item in events) in already_grouped:
+            continue
         theme = {
             "id": ref, "node_type": "theme", "summary": link.label,
             "summary_origin": "shared_" + link.reason, "source_visibility": "subject_private",
@@ -116,7 +119,8 @@ async def _periods(
         events = [node(library.brief(e, b, zone)) for e, b in related]
         theme = {
             "id": theme_id, "node_type": "theme", "summary": entry.title,
-            "summary_origin": "period_gist", "source_visibility": batch.visibility,
+            "summary_origin": "followup" if entry.evidence.get("relationship") == "followup" else "period_gist",
+            "source_visibility": batch.visibility,
             "source_window_id": None, "period_start": events[0]["occurred_start"],
             "period_end": events[-1]["occurred_end"], "topic_terms": [], "confidence": None,
             "event_ids": [item["id"] for item in events],

@@ -74,6 +74,8 @@ class PreviewOut(importer.ImportCounts):
     expires_at: datetime | None
     windows: list[dict[str, str]]
     window_id: str | None
+    gist_mode: str
+    can_consolidate: bool
 
 
 class SourceChoicesOut(BaseModel):
@@ -283,6 +285,7 @@ async def preview(
         **result.counts.model_dump(),
         destination=target.destination,
         windows=windows, window_id=target.window_id,
+        gist_mode=effective.memory.gist_mode, can_consolidate=effective.memory.can_consolidate,
         accepted=result.accepted,
         sample=result.sample,
         confirmation_token=importer.sign_confirmation(

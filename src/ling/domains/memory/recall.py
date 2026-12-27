@@ -78,6 +78,7 @@ class MemoryHit:
     source_window_id: str | None = None
     fact_slot: str | None = None
     raw_signals: dict[str, float | bool | None] | None = None
+    has_archive: bool = False
 
 
 @dataclass
@@ -664,11 +665,14 @@ async def _gist_hits(
     )
     result: list[MemoryHit] = []
 
-    def hit(batch: Batch, key: str, kind: str, text: str, ids: list[str]) -> MemoryHit:
-        prefix = "gist_recent" if kind == "recent" else "gist"
+    def reference(batch: Batch, prefix: str = "gist") -> str:
         projection = f"{prefix}:{batch.id}:{batch.version}"
         if batch.window_id != audience.window_id:
             projection += ":" + grants[batch.window_id]
+        return projection
+
+    def hit(batch: Batch, key: str, kind: str, text: str, ids: list[str]) -> MemoryHit:
+        projection = reference(batch, "gist_recent" if kind == "recent" else "gist")
         if group:
             text = "本群成员曾提到（不一定是当前发言人）：" + text
         if batch.kind == "period":
@@ -682,6 +686,7 @@ async def _gist_hits(
             source_event_ids=[projection, *dict.fromkeys(f"message:{i}" for i in ids if i in batch.message_ids)],
             score=1.0 / (RRF_K + len(result) + 1), source_window_id=batch.window_id,
             valid_until=batch.recent_until if kind == "recent" else batch.valid_until,
+            has_archive=bool(batch.import_ids),
         )
 
     def impression(event: Gist, *, with_title: bool) -> tuple[str, list[str]]:
@@ -827,12 +832,23 @@ async def _gist_hits(
 
         if not asks_for_originals(query):
             seen = {entry.memory_id for entry in result}
-            for event, batch, via, label in await related(session, audience.subject_id, retention_days, focus):
+            for link in await related(session, audience.subject_id, retention_days, focus):
+                event, batch, label = link.event, link.batch, link.label
                 if event.id in seen:
                     continue
                 body, ids = impression(event, with_title=False)
-                reason = "同一对象" if via == "object" else "也提到"
-                result.append(hit(batch, event.id, "gist", f"{reason}「{label}」的另一段往事：{body}", ids))
+                reason = {
+                    "object": f"同一对象「{label}」的另一段往事",
+                    "topic": f"也提到「{label}」的另一段往事",
+                    "followup": "与这件事前后相关的经历", "impression": "同一段回忆中的另一件事",
+                }[link.via]
+                neighbor = hit(batch, event.id, "gist", f"{reason}：{body}", ids)
+                # Even if ranking or recent-turn dedup drops the triggering event, the
+                # relationship still depends on it and on the review that asserted it.
+                neighbor.source_event_ids.append(reference(focus[1]))
+                if link.review:
+                    neighbor.source_event_ids.append(reference(link.review))
+                result.append(neighbor)
                 diagnostics.gist_candidates += 1
                 if len(result) >= limit:
                     break
