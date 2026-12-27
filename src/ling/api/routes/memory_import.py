@@ -24,6 +24,7 @@ from ling.capabilities.channels import onebot_config
 from ling.config import Settings
 from ling.contracts.v1 import ErrorCode
 from ling.domains.identity.service import IdentityService
+from ling.domains.memory import archive_gists
 from ling.domains.memory import astrbot_import as importer
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import MemoryService
@@ -68,6 +69,8 @@ class PreviewOut(importer.ImportCounts):
     sample: list[importer.ImportSample]
     confirmation_token: str | None
     expires_at: datetime | None
+    windows: list[dict[str, str]]
+    window_id: str | None
 
 
 class SourceChoicesOut(BaseModel):
@@ -77,6 +80,23 @@ class SourceChoicesOut(BaseModel):
 class CommitOut(importer.ImportCounts):
     destination: importer.Destination
     imported: int
+    queued: int
+
+
+async def _destination(
+    session: DbSession, target: importer.ImportTarget, enabled: bool, window_id: str | None,
+) -> tuple[importer.ImportTarget, list[dict[str, str]]]:
+    from dataclasses import replace
+
+    choices = await archive_gists.destinations(
+        session, target.destination.subject_id, actor=target.actor_id, persona=target.persona_id,
+    ) if enabled else []
+    dest = archive_gists.choose(choices, window_id)
+    if window_id and not dest:
+        raise importer.ArchiveError("preview_invalid")
+    if dest:
+        target = replace(target, window_id=dest.window.id, window_stamp=dest.stamp)
+    return target, [d.public() for d in choices]
 
 
 def _public_error(exc: importer.ArchiveError) -> LingError:
@@ -177,7 +197,7 @@ async def _resolve_target(
 @router.post("/preview", response_model=PreviewOut | SourceChoicesOut, openapi_extra=_FILE_BODY)
 async def preview(
     request: Request, response: Response, auth: OwnerImport, session: DbSession, config: ConfigDep,
-    include_group: bool = False,
+    include_group: bool = False, window_id: str | None = None,
 ) -> PreviewOut | SourceChoicesOut:
     settings: Settings = request.app.state.settings
     response.headers["Cache-Control"] = "no-store"
@@ -211,6 +231,7 @@ async def preview(
                     include_group=include_group,
                 )
                 reviewed_at = utcnow().replace(microsecond=0)
+                target, windows = await _destination(session, target, effective.memory.can_consolidate, window_id)
                 retention = MemoryService(session, policy=effective.memory).write_retention_days()
             result = await importer.process_archive(
                 session, archive=archive, target=target, now=reviewed_at, retention_days=retention,
@@ -227,6 +248,7 @@ async def preview(
     return PreviewOut(
         **result.counts.model_dump(),
         destination=target.destination,
+        windows=windows, window_id=target.window_id,
         accepted=result.accepted,
         sample=result.sample,
         confirmation_token=importer.sign_confirmation(
@@ -242,7 +264,7 @@ async def preview(
 async def commit(
     request: Request, response: Response, auth: OwnerImport, session: DbSession, config: ConfigDep,
     token: Annotated[str, Header(alias="X-Ling-Import-Token")] = "",
-    include_group: bool = False,
+    include_group: bool = False, window_id: str | None = None,
 ) -> CommitOut:
     settings: Settings = request.app.state.settings
     submitted_at = utcnow()
@@ -260,6 +282,7 @@ async def commit(
                     session, auth, archive.source, await _onebot_namespaces(session, settings),
                     settings, persona_id=effective.persona_id, include_group=include_group, lock=True,
                 )
+                target, _ = await _destination(session, target, effective.memory.can_consolidate, window_id)
                 retention = MemoryService(session, policy=effective.memory).write_retention_days()
                 reviewed_at = importer.check_confirmation(
                     load_signing_root_key(settings),
@@ -300,4 +323,5 @@ async def commit(
     return CommitOut(
         **result.counts.model_dump(),
         destination=target.destination, imported=result.accepted,
+        queued=result.counts.experiences if target.window_id else 0,
     )

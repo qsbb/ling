@@ -2075,6 +2075,7 @@ class MemoryGistSweep(Base):
     run_id: Mapped[str] = mapped_column(String(64))
     state: Mapped[str] = mapped_column(String(16))
     through: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    selection: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     cursor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cursor_id: Mapped[str | None] = mapped_column(String(64))
     queued: Mapped[int] = mapped_column(Integer, default=0)
@@ -2089,6 +2090,7 @@ class MemoryGistBatch(Base, TimestampMixin):
     __table_args__ = (
         Index("ix_gist_scope", "subject_id", "window_id", "last_sequence"),
         Index("ix_gist_messages", "message_ids", postgresql_using="gin"),
+        Index("ix_gist_imports", "import_ids", postgresql_using="gin"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -2104,6 +2106,7 @@ class MemoryGistBatch(Base, TimestampMixin):
     kind: Mapped[str] = mapped_column(String(16), default="live", server_default="live")
     basis: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     message_ids: Mapped[list[str]] = mapped_column(ARRAY(String(64)))
+    import_ids: Mapped[list[str]] = mapped_column(ARRAY(String(64)), default=list, server_default="{}")
     fingerprints: Mapped[dict] = mapped_column(JSONB, default=dict)
     version: Mapped[int] = mapped_column(Integer, default=1)
     processed: Mapped[int] = mapped_column(Integer, default=0)
@@ -2119,6 +2122,9 @@ class MemoryGist(Base, TimestampMixin):
     """A revisable event. The parent records *all* inputs, including uncited context."""
 
     __tablename__ = "memory_gists"
+    __table_args__ = (Index("ix_gist_cues", "cues", postgresql_using="gin"),)
+
+    cues: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     batch_id: Mapped[str] = mapped_column(

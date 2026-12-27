@@ -44,6 +44,15 @@ async def _run(
     *, connector_for_window: Callable[[Window], Awaitable[object]] | None, attempt: GistAttempt,
 ) -> None:
     lease = reflection.active_lease.get()
+    if "imports" in payload:
+        from ling.domains.memory.archive_gists import process_import
+
+        attempt.stage = "archive"
+        async with session_scope() as db:
+            if await claim_still_valid(db) and (not lease or await lease.valid(db, topic=TOPIC)):
+                imported = await process_import(db, payload, (await config(db).effective()).memory)
+                attempt.complete(imported, "page")
+        return
     if "period" in payload:
         from ling.kernel import gist_period
 

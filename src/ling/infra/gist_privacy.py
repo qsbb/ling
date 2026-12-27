@@ -5,12 +5,25 @@ from __future__ import annotations
 from collections.abc import Collection
 from datetime import datetime, timedelta
 
-from sqlalchemy import ColumnElement, DateTime, and_, any_, cast, func, literal, or_, select, true
+from sqlalchemy import (
+    ColumnElement,
+    DateTime,
+    and_,
+    any_,
+    case,
+    cast,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+)
 
-from ling.infra.memory_privacy import active_message, open_purge_exists
+from ling.infra.memory_privacy import active_message, open_purge_exists, verified_archive
 from ling.infra.models import (
     ActorAccount,
     MemoryEpisode,
+    MemoryRow,
     Message,
     SessionPolicyRow,
     Subject,
@@ -21,6 +34,48 @@ from ling.infra.models import (
 from ling.infra.models import MemoryGistBatch as Batch
 
 PRIVATE = ("subject_private", "window_private")
+
+
+def usable_import(
+    now: datetime, *, subject: str | None = None, assertions: bool = False,
+) -> ColumnElement[bool]:
+    """Imported episodes are summaries, never a local utterance or a group grant."""
+    row = MemoryRow
+    return and_(
+        row.import_key.is_not(None), row.subject_id == (subject if subject else Batch.subject_id),
+        row.kind.in_(("episode", "assertion")) if assertions else row.kind == "episode",
+        row.visibility == "subject_private",
+        row.source_visibility == "subject_private", row.source_window_id.is_(None),
+        row.import_source["scope"].as_string() == "private",
+        row.source_message_id.is_(None), row.archived_at.is_(None), row.retracted.is_(False),
+        row.superseded_by.is_(None), row.text != "", row.created_at <= now,
+        row.created_at + func.make_interval(0, 0, 0, row.retention_days) > now,
+        or_(row.valid_from.is_(None), row.valid_from <= now),
+        or_(row.valid_until.is_(None), row.valid_until > now), verified_archive(subject),
+    )
+
+
+def archive_fingerprint():
+    # Do not include volatile fields like access count, or an individual read
+    # would invalidate every dependent experience.
+    material = func.concat_ws("|", MemoryRow.import_key, MemoryRow.source_account, MemoryRow.text)
+    return func.encode(func.sha256(func.convert_to(material, "UTF8")), "hex")
+
+
+def _archive_check(now: datetime, cutoffs: list[datetime | ColumnElement[datetime]]) -> ColumnElement[bool]:
+    count = select(func.count()).select_from(MemoryRow).where(
+        MemoryRow.id == any_(Batch.import_ids), usable_import(now),
+        *(MemoryRow.created_at > cutoff for cutoff in cutoffs),
+        archive_fingerprint() == Batch.fingerprints[MemoryRow.id].astext,
+    ).correlate(Batch).scalar_subquery()
+    size = func.cardinality(Batch.import_ids)
+    return case(
+        (size == 0, Batch.kind != "archive"),
+        else_=and_(
+            Batch.visibility == "subject_private", Batch.kind.in_(("archive", "period")),
+            count == size,
+        ),
+    )
 
 
 def _current_route(group: bool) -> ColumnElement[bool]:
@@ -112,8 +167,10 @@ def available_batch(
         *(Batch.last_at > cutoff for cutoff in cutoffs),
         select(Subject.id).where(Subject.id == Batch.subject_id, Subject.merged_into.is_(None)).correlate(Batch).exists(),
         func.coalesce(access, "per_window") != "sealed", ~open_purge_exists(Batch.subject_id),
+        func.cardinality(Batch.import_ids) == 0 if group else _archive_check(now, cutoffs),
         or_(
-            and_(Batch.kind != "confirmed", func.cardinality(Batch.message_ids) > 0),
+            and_(Batch.kind.in_(("live", "history", "period")), func.cardinality(Batch.message_ids) > 0),
+            and_(literal(not group), Batch.kind.in_(("archive", "period")), func.cardinality(Batch.import_ids) > 0),
             and_(literal(not group), Batch.kind == "confirmed", Batch.sealed.is_(True), func.cardinality(Batch.message_ids) == 0),
         ),
         count == func.cardinality(Batch.message_ids),

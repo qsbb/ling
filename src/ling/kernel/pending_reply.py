@@ -28,7 +28,7 @@ from ling.settings.service import published_memory_policy
 
 def uses_projection(sources: Collection[str]) -> bool:
     return uses_gist(sources) or any(
-        ref.startswith(("handoff:", CURRENT_FACT_PREFIX, PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
+        ref.startswith(("archive:", "handoff:", CURRENT_FACT_PREFIX, PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
         for ref in sources
     )
 
@@ -42,6 +42,14 @@ async def projections_current(
     session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
     group_sources: frozenset[str] | None = None,
 ) -> bool:
+    archives = {ref for ref in sources if ref.startswith("archive:")}
+    if archives:
+        from ling.domains.memory.archive_gists import current_sources
+
+        if group_sources is not None or not await current_sources(
+            session, subject_id, window_id, archives, await published_memory_policy(session),
+        ):
+            return False
     actions = any(ref.startswith(ACTION_PREFIX) for ref in sources)
     if actions and (group_sources is not None or not await actions_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id,
@@ -81,7 +89,7 @@ async def projections_current(
     ):
         return False
     if not uses_gist(sources):
-        return bool(authored or handoffs) or facts or speech or actions
+        return bool(authored or handoffs or archives) or facts or speech or actions
     return await gists_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=group_sources,
     )

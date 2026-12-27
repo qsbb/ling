@@ -53,7 +53,8 @@ async def impact(
         return None
     turns = {m.turn_id for m in inputs if m.id in linked} if action != "remove" else set()
     originals = tuple(m for m in inputs if m.role == "user" and m.turn_id in turns)
-    if action != "remove" and (
+    archive = action == "forget" and linked[0] in batch.import_ids
+    if action != "remove" and not archive and (
         not turns or None in turns or len(originals) != len(turns)
         or any(m.sender_subject_id not in (None, batch.subject_id) for m in originals)
         or (action == "forget" and originals[0].id != linked[0])
@@ -73,6 +74,8 @@ async def impact(
         MemoryGist.id == event.id,
         and_(Batch.kind == "period", Batch.basis["parents"].has_key(batch.id)),
     ) if action == "remove" else Batch.message_ids.overlap([m.id for m in originals])
+    if archive:
+        affected = Batch.import_ids.overlap(linked)
     changed = list(await db.execute(select(MemoryGist.id, Batch.version).join(Batch).where(
         Batch.subject_id == batch.subject_id, Batch.window_id == batch.window_id,
         available_batch(retention_days=retention_days), affected,

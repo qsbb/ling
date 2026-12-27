@@ -856,6 +856,10 @@ class MemoryService:
         row.retract_reason = reason[:500]
         row.superseded_by = superseded_by
         row.retracted_at = utcnow()
+        if row.import_key:
+            from ling.domains.memory.archive_gists import invalidate
+
+            await invalidate(self._session, [row.id])
         await self._session.flush()
         return True
 
@@ -915,6 +919,23 @@ class MemoryService:
             retention_days=self.effective_retention_days(old),
         )
         self._session.add(new_row)
+        if old.import_key:
+            from ling.domains.memory import archive_gists
+            from ling.infra.models import MemoryGistBatch
+
+            new_row.created_at = old.created_at
+            window_id = await self._session.scalar(select(MemoryGistBatch.window_id).where(
+                MemoryGistBatch.subject_id == old.subject_id, MemoryGistBatch.kind == "archive",
+                MemoryGistBatch.import_ids.contains([old.id]),
+            ).limit(1))
+            if window_id and self.policy.can_consolidate:
+                dest = archive_gists.choose(
+                    await archive_gists.destinations(self._session, old.subject_id), window_id,
+                )
+                if dest:
+                    await archive_gists.queue_import(
+                        self._session, old.subject_id, window_id, dest.stamp, [new_id_value],
+                    )
         await self.retract(old.id, reason=reason, superseded_by=new_id_value)
         return new_id_value
 

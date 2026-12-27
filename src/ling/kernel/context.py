@@ -3502,7 +3502,7 @@ class ContextCompiler:
             for ref in hit.source_event_ids:
                 if ref.startswith("message:") and hit.visibility == Visibility.group_scope:
                     context_sources.add(f"shared:{ref.removeprefix('message:')}")
-                elif ref.startswith(("message:", "knowledge:", "media:", "gist:", "gist_recent:", "gist_plan:")):
+                elif ref.startswith(("message:", "knowledge:", "media:", "gist:", "gist_recent:", "gist_plan:", "archive:")):
                     context_sources.add(ref)
         inherited: set[str] = set()
         for message in usable:

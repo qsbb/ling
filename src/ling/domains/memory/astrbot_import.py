@@ -389,6 +389,8 @@ class ImportTarget:
     persona_id: str
     instance_id: str
     include_group: bool = False
+    window_id: str | None = None
+    window_stamp: str | None = None
 
 
 def sign_confirmation(
@@ -396,10 +398,11 @@ def sign_confirmation(
     reviewed_at: int, expires: int, retention_days: int,
 ) -> str:
     payload = json.dumps([
-        "ling:astrbot-memory-import:v6", user_id, target.destination.subject_id,
+        "ling:astrbot-memory-import:v7", user_id, target.destination.subject_id,
         target.destination.qq, target.destination.bot_qq,
         target.binding_id, target.binding_revision, target.forget_generation,
         target.actor_id, target.persona_id, target.instance_id, target.include_group,
+        target.window_id, target.window_stamp,
         digest, reviewed_at, expires, retention_days,
     ], separators=(",", ":")).encode()
     signature = hmac.digest(root_key, payload, "sha256").hex()
@@ -442,6 +445,8 @@ class ImportCounts(BaseModel):
     scope_counts: dict[str, int] = Field(default_factory=dict)
     scope_skip_reasons: dict[str, dict[SkipReason, int]] = Field(default_factory=dict)
     speaker_links: int = 0
+    experiences: int = 0
+    needs_model: int = 0
 
 
 class ImportSample(BaseModel):
@@ -516,7 +521,9 @@ async def process_archive(
     skip_reasons: Counter[SkipReason] = Counter()
     scope_skip_reasons: dict[str, Counter[SkipReason]] = {}
     sample: list[ImportSample] = []
-    total = duplicates = accepted = speaker_links = 0
+    from ling.domains.memory.archive_gists import MAX_SUMMARY, queue_import
+
+    total = duplicates = accepted = speaker_links = experiences = needs_model = 0
     accepted_scopes: Counter[str] = Counter()
     with timing.stage("prepare"):
         if write:
@@ -579,9 +586,20 @@ async def process_archive(
                     candidates[existing_id] = candidates.pop(incoming_id)
         if write:
             with timing.stage("write"):
-                inserted, inserted_scopes = await _insert_memories(
+                inserted_ids, inserted_scopes = await _insert_memories(
                     session, source=archive.source, target=target, candidates=candidates,
                     retention_days=retention_days,
+                )
+            inserted = len(inserted_ids)
+            summaries = [
+                mid for mid in inserted_ids if candidates[mid].is_summary and not candidates[mid].is_group
+            ]
+            direct = [mid for mid in summaries if len(candidates[mid].content) <= MAX_SUMMARY]
+            experiences += len(direct)
+            needs_model += len(summaries) - len(direct)
+            if target.window_id and target.window_stamp:
+                await queue_import(
+                    session, target.destination.subject_id, target.window_id, target.window_stamp, direct,
                 )
             accepted += inserted
             accepted_scopes.update(inserted_scopes)
@@ -606,7 +624,13 @@ async def process_archive(
             duplicates += len(existing)
             accepted += len(fresh) - len(existing)
             for memory_id in fresh - existing:
-                accepted_scopes[candidates[memory_id].scope] += 1
+                item = candidates[memory_id]
+                accepted_scopes[item.scope] += 1
+                if item.is_summary and not item.is_group:
+                    if len(item.content) <= MAX_SUMMARY:
+                        experiences += 1
+                    else:
+                        needs_model += 1
         if has_speakers:
             with timing.stage("speaker_links"):
                 speaker_links += await _speaker_links(
@@ -627,7 +651,7 @@ async def process_archive(
             skip_reasons=dict(skip_reasons),
             scope_counts=dict(accepted_scopes),
             scope_skip_reasons={scope: dict(reasons) for scope, reasons in scope_skip_reasons.items()},
-            speaker_links=speaker_links,
+            speaker_links=speaker_links, experiences=experiences, needs_model=needs_model,
         ),
         accepted=accepted,
         sample=sample,
@@ -796,7 +820,7 @@ async def _insert_memories(
     target: ImportTarget,
     candidates: dict[str, ArchiveRecord],
     retention_days: int,
-) -> tuple[int, Counter[str]]:
+) -> tuple[list[str], Counter[str]]:
     rows = []
     ref = f"astrbot:{source.bot_qq}:{source.owner_qq}"
     from ling.domains.memory.entities import EntityService
@@ -847,6 +871,9 @@ async def _insert_memories(
             "import_key": _import_key(source, record.id),
             "import_source": {
                 "source": SOURCE,
+                "target_actor": target.actor_id,
+                "target_persona": target.persona_id,
+                "sayability": record.sayability,
                 "record_id": record.id,
                 "memory_type": record.memory_type,
                 "scope": record.scope,
@@ -882,4 +909,4 @@ async def _insert_memories(
             insert(MemoryEntityRow).on_conflict_do_nothing(),
             links,
         )
-    return len(inserted_ids), scopes
+    return inserted_ids, scopes

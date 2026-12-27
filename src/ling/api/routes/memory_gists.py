@@ -17,7 +17,7 @@ from ling.contracts.v1 import ErrorCode
 from ling.domains.memory import gist_library as library
 from ling.domains.memory.gist_proposal import validate_proposal
 from ling.infra.gist_privacy import available_batch
-from ling.infra.models import MemoryEpisode, MemoryGist, MemoryGistBatch, Message
+from ling.infra.models import MemoryEpisode, MemoryGist, MemoryGistBatch, MemoryRow, Message
 from ling.infra.security import load_signing_root_key, new_id
 from ling.kernel.forget_source import apply_source_forget, forget_source
 from ling.settings.service import published_memory_policy
@@ -96,17 +96,22 @@ class Scan(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["start", "pause", "resume", "cancel"]
     run: str | None = None
+    scope: Literal["all", "messages", "imports"] = "all"
+    window_id: str | None = Field(None, min_length=1, max_length=64)
 
 
 @router.get("/history")
-async def preview_history(auth: CurrentAuth, session: DbSession, response: Response) -> dict:
+async def preview_history(
+    auth: CurrentAuth, session: DbSession, response: Response,
+    window_id: str | None = Query(None, min_length=1, max_length=64),
+) -> dict:
     from ling.domains.memory.gist_history import preview
 
     _private(response)
     policy = await published_memory_policy(session)
     if policy.gist_mode not in {"active", "shadow"}:
         raise _missing()
-    return await preview(session, auth.user.subject_id, policy)
+    return await preview(session, auth.user.subject_id, policy, window_id)
 
 
 @router.post("/history")
@@ -115,7 +120,9 @@ async def history(body: Scan, auth: SameOriginWrite, session: DbSession) -> dict
 
     if body.action in {"start", "resume"} and not (await published_memory_policy(session)).can_consolidate:
         raise _missing()
-    result = await control(session, auth.user.subject_id, body.action, body.run)
+    result = await control(
+        session, auth.user.subject_id, body.action, body.run, scope=body.scope, window_id=body.window_id,
+    )
     if result is None:
         raise _missing()
     return result
@@ -142,6 +149,22 @@ async def original(
     refs = library.references(item)
     if not 0 <= position < len(refs):
         raise _missing()
+    if refs[position] in batch.import_ids:
+        source = await session.scalar(select(MemoryRow).join(
+            MemoryGistBatch, MemoryGistBatch.subject_id == MemoryRow.subject_id,
+        ).where(
+            MemoryRow.id == refs[position], MemoryGistBatch.id == batch.id,
+            MemoryGistBatch.version == revision, available_batch(
+                retention_days=(await published_memory_policy(session)).max_retention_days,
+            ),
+        ))
+        if not source:
+            raise _missing()
+        return {
+            "role": "archive", "text": source.text, "at": source.created_at.isoformat(),
+            "memory_id": source.id, "corrected": bool(source.supersedes),
+            "source": (source.import_source or {}).get("source"),
+        }
     message = await session.scalar(select(Message).where(
         Message.id == refs[position], Message.window_id == batch.window_id,
         available_batch(), MemoryGistBatch.id == batch.id, MemoryGistBatch.version == revision,
@@ -230,7 +253,13 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
     subject = auth.user.subject_id
     item, batch = await _current(session, subject, key, body.revision, lock=True)
     refs = library.references(item)
-    messages = {m.id: m for m in await session.scalars(select(Message).where(Message.id.in_(refs)))}
+    messages: dict[str, Message | MemoryRow] = {
+        m.id: m for m in await session.scalars(select(Message).where(Message.id.in_(set(refs) & set(batch.message_ids))))
+    }
+    if batch.import_ids:
+        messages.update({r.id: r for r in await session.scalars(select(MemoryRow).where(
+            MemoryRow.id.in_(set(refs) & set(batch.import_ids)), MemoryRow.subject_id == subject,
+        ))})
     if set(refs) != messages.keys():
         raise _missing()
     if body.action in {"forget", "remove"}:
@@ -248,6 +277,10 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
         if body.position is None or body.position >= len(refs):
             raise _invalid()
         msg = messages[refs[body.position]]
+        if isinstance(msg, MemoryRow):
+            if not await forget_source(session, subject_id=subject, memory_id=msg.id):
+                raise _missing()
+            return {"forgotten": True}
         episode = await session.scalar(select(MemoryEpisode.id).where(
             MemoryEpisode.subject_id == subject, MemoryEpisode.window_id == batch.window_id,
             MemoryEpisode.source_message_id == msg.id, MemoryEpisode.archived_at.is_(None),
@@ -256,6 +289,7 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
             raise _missing()
         return {"forgotten": True}
     from ling.domains.memory.gist_decisions import remember_decision
+    from ling.domains.memory.gist_links import cues
 
     await remember_decision(session, item, batch, body.action, refs)
     if batch.kind == "confirmed" and body.action == "correct":
@@ -283,6 +317,7 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
                 id=new_id("gist"), batch_id=batch.id, muted=item.muted,
             )
             target.title, target.gist = piece.title, piece.gist
+            target.cues = cues(piece.title, piece.gist)
             target.edited, target.detail = True, None
             target.mentioned_at = max(messages[mid].created_at for mid in ids)
             relation = item.evidence.get("relationship")

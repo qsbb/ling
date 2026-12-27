@@ -179,7 +179,7 @@ async def related_events(
         return []
     parents = (batch.basis or {}).get("parents", {})
     rows = await db.execute(select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
-        Gist.id.in_(ids), Batch.id.in_(parents), Batch.kind.in_(("live", "history")),
+        Gist.id.in_(ids), Batch.id.in_(parents), Batch.kind.in_(("live", "history", "archive")),
         Batch.window_id == batch.window_id, *visible(subject, policy),
     ).order_by(Gist.mentioned_at, Gist.id))
     zone = await display_zone(db, subject)
@@ -194,6 +194,15 @@ async def detail(db: AsyncSession, subject: str, policy: MemoryPolicy, item: Gis
         result["time_source"] = references(item).index(timing["source"])
     if batch.kind == "period" and item.evidence.get("relationship") != "impression":
         result["related"] = await related_events(db, subject, policy, item, batch)
+    if not item.muted and batch.kind in {"live", "history", "archive"}:
+        from ling.domains.memory.gist_links import related
+
+        links = await related(db, subject, policy.max_retention_days, (item, batch))
+        if links:
+            zone = await display_zone(db, subject)
+            result["related"] = [
+                {**brief(e, b, zone), "via": reason, "label": label} for e, b, reason, label in links
+            ]
     return result
 
 
@@ -207,13 +216,20 @@ def references(item: Gist) -> list[str]:
 
 
 async def prepare_history(db: AsyncSession, subject: str, policy: MemoryPolicy) -> int:
-    """Opt-in, one bounded page of retained, attributable utterances. Never trust summaries."""
+    """A bounded pass. Imported summaries have a separate path and attribution."""
+    from ling.domains.memory import archive_gists
+
     await db.scalar(select(Subject.id).where(Subject.id == subject).with_for_update())
     if await has_open_purge(db, subject_id=subject):
         return 0
     rows = (await db.execute(
         (await eligible(db, subject, policy, utcnow())).order_by(Message.created_at.desc(), Message.id).limit(32)
     )).all()
-    return await schedule_history_page(
+    queued = await schedule_history_page(
         db, rows=((msg, window) for msg, window in reversed(rows)), subject_id=subject, policy=policy,
     )
+    dest = archive_gists.choose(await archive_gists.destinations(db, subject), None)
+    if dest and queued < 32:
+        count, _ = await archive_gists.project(db, subject, dest, policy, through=utcnow(), limit=32 - queued)
+        queued += count
+    return queued

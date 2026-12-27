@@ -54,7 +54,7 @@ async def invalidate_periods(session: AsyncSession, batch: Batch) -> None:
     if batch.visibility not in PRIVATE or batch.version == 0:
         return
     await withdraw_shares(session, Batch.id == batch.id)
-    if batch.kind not in {"history", "live"}:
+    if batch.kind not in {"history", "live", "archive"}:
         return
     old = (
         Batch.window_id == batch.window_id, Batch.kind == "period",
@@ -219,6 +219,7 @@ async def apply_proposal(
     messages: dict[str, Message], previous: dict[str, MemoryGist],
 ) -> None:
     """Apply a delta. Only an explicit revision changes an earlier event."""
+    from ling.domains.memory.gist_links import cues
     from ling.domains.memory.gist_time import locate_time_window
 
     for discard in proposal.discard:
@@ -245,6 +246,7 @@ async def apply_proposal(
         item = previous[part.previous] if part.previous else MemoryGist(id=new_id("gist"), batch_id=batch.id)
         item.title = part.title.text
         item.gist = narrative
+        item.cues = cues(item.title, narrative)
         item.detail = part.detail.text if part.detail else None
         item.evidence = {
             "title": [messages[k].id for k in part.title.refs],

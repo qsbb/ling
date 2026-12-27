@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import ColumnElement, and_, func, literal, or_, select, tuple_
+from sqlalchemy import ColumnElement, and_, func, or_, select
 
 from ling.domains.conversation.service import (
     completed_actor_message,
@@ -11,18 +11,15 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.knowledge.service import PROCEDURE_SOURCE_SLOT, procedure_source_available
 from ling.domains.media.service import INBOUND_SCOPE, SEDIMENT_SLOT, readable_media_evidence
+from ling.infra.memory_privacy import verified_archive
 from ling.infra.models import (
-    ActorAccount,
     ConsentRule,
     KnowledgeItem,
     MediaEvidenceRow,
     MemoryEpisode,
-    MemoryImportForgetMarker,
     MemoryRow,
     Message,
     MessageAttachment,
-    Subject,
-    User,
     Window,
     utcnow,
 )
@@ -114,30 +111,7 @@ def active_source(
         eligible = eligible & or_(
             MemoryRow.slot.is_distinct_from("pinned_message"), MemoryRow.value.is_(None), grant & source_read,
         )
-        forgotten_import = select(MemoryImportForgetMarker.source_key).where(
-            MemoryImportForgetMarker.source_key == MemoryRow.import_key,
-        ).exists()
-        owner_has_login = select(User.id).where(User.subject_id == Subject.id).correlate(Subject).exists()
-        account_key = func.concat(ActorAccount.connector_instance, ":", ActorAccount.external_account_id)
-        owner_qq = MemoryRow.import_source["owner_qq"].as_string()
-        target = MemoryRow.subject_id if scoped_subject_id is None else literal(scoped_subject_id)
-        bindings = select(ActorAccount.external_account_id, account_key).join(
-            Subject, Subject.id == ActorAccount.subject_id,
-        ).where(
-            ActorAccount.revoked_at.is_(None),
-            ActorAccount.proof.in_(("proven", "admin")),
-            or_(Subject.id == target, (Subject.merged_into == target) & ~owner_has_login),
-        )
-        verified_import: ColumnElement[bool]
-        if scoped_subject_id is None:
-            verified_import = bindings.where(
-                ActorAccount.external_account_id == owner_qq, account_key == MemoryRow.source_account,
-            ).correlate(MemoryRow).exists()
-        else:
-            # One subject's current account pairs can be hashed once in this
-            # statement, not searched once per imported assertion. Never cache
-            # authorization between queries. Enforce the asserted scope here.
+        if scoped_subject_id is not None:
             eligible = eligible & (MemoryRow.subject_id == scoped_subject_id)
-            verified_import = tuple_(owner_qq, MemoryRow.source_account).in_(bindings)
-        eligible = eligible & or_(MemoryRow.import_key.is_(None), ~forgotten_import & verified_import)
+        eligible = eligible & or_(MemoryRow.import_key.is_(None), verified_archive(scoped_subject_id))
     return eligible

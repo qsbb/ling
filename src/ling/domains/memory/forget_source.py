@@ -101,12 +101,15 @@ async def erase_import(
     session: AsyncSession, *, source_key: str, subject_id: str, forgotten_at: datetime,
 ) -> set[str]:
     """The archive key follows its corrections across account splits."""
+    from ling.domains.memory.archive_gists import invalidate
+
     await session.execute(insert(MemoryImportForgetMarker).values(
         source_key=source_key, subject_id=subject_id, forgotten_at=forgotten_at,
     ).on_conflict_do_nothing(index_elements=[MemoryImportForgetMarker.source_key]))
     rows = (await session.execute(delete(MemoryRow).where(
         MemoryRow.import_key == source_key,
     ).returning(MemoryRow.id, MemoryRow.subject_id))).all()
+    await invalidate(session, [row.id for row in rows])
     await _delete_memory_derivatives(session, [row.id for row in rows], [])
     return {row.subject_id for row in rows}
 

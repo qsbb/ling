@@ -29,6 +29,44 @@ async def themes(
     start: datetime | None, end: datetime | None, key: str | None = None,
     through: library.ListingCutoff | None = None,
 ) -> list[dict]:
+    from ling.domains.memory import gist_links
+
+    if policy.gist_mode != "active":
+        return []
+    results = []
+    if not key or not key.startswith("link_"):
+        results = await _periods(db, subject, policy, start=start, end=end, key=key, through=through)
+        if key:
+            return results
+    links = await gist_links.groups(
+        db, subject, policy.max_retention_days, start=start, end=end, through=through,
+    )
+    if not links:
+        return results
+    zone = await library.display_zone(db, subject)
+    for link in links:
+        ref = link.key()
+        if key and ref != key:
+            continue
+        events = [node(library.brief(e, b, zone)) for e, b in link.members]
+        theme = {
+            "id": ref, "node_type": "theme", "summary": link.label,
+            "summary_origin": "shared_" + link.reason, "source_visibility": "subject_private",
+            "source_window_id": None, "period_start": events[0]["occurred_start"],
+            "period_end": events[-1]["occurred_end"], "topic_terms": [link.label], "confidence": None,
+            "event_ids": [item["id"] for item in events],
+        }
+        if key:
+            theme["events"] = [dict(item, sources=[]) for item in events]
+        results.append(theme)
+    return results
+
+
+async def _periods(
+    db: AsyncSession, subject: str, policy: MemoryPolicy, *,
+    start: datetime | None, end: datetime | None, key: str | None = None,
+    through: library.ListingCutoff | None = None,
+) -> list[dict]:
     """An impression groups its own evidence, never incidental sentences in the same batch."""
     if policy.gist_mode != "active":
         return []
@@ -52,7 +90,7 @@ async def themes(
     # off this page. Partial authorization must not expose the theme title.
     members = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
         *library.visible(subject, policy), Gist.id.in_(ids), Gist.muted.is_(False),
-        Batch.kind.in_(("live", "history")), not_folded(subject, policy.max_retention_days),
+        Batch.kind.in_(("live", "history", "archive")), not_folded(subject, policy.max_retention_days),
     )
     if through:
         members = members.where(through.includes())

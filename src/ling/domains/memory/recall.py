@@ -90,6 +90,13 @@ class RecallResult:
 
 def _assertion_hit(row: MemoryRow, score: float, signals: RawSignals | None = None) -> MemoryHit:
     kind = row.kind
+    refs = list(row.source_event_ids or [])
+    if row.import_key:
+        from ling.domains.memory.archive_gists import source_reference
+
+        # External archive identifiers (including account numbers) belong in
+        # the library, not in context metadata or the model request.
+        refs = [source_reference(row)]
     if row.slot == ACTOR_IMPRESSION_SLOT:
         kind = "impression"
     elif kind == "procedure" and row.slot != _PROCEDURE_SOURCE_SLOT:
@@ -102,7 +109,7 @@ def _assertion_hit(row: MemoryRow, score: float, signals: RawSignals | None = No
         origin=Origin(row.origin),
         visibility=Visibility(row.visibility),
         confidence=float(row.confidence),
-        source_event_ids=list(row.source_event_ids or []),
+        source_event_ids=refs,
         score=round(score, 6),
         valid_until=row.valid_until,
         turn_id=row.turn_id if row.origin == Origin.user_statement.value or kind == "impression" else None,
@@ -626,7 +633,7 @@ def _scene_topics(query: str, topics: list[set[str]]) -> list[set[str]]:
 async def _gist_hits(
     session: AsyncSession, *, audience: MemoryAudience, allowed: set[str], topics: list[set[str]],
     query: str, explicit: bool, now: datetime, retention_days: int, half_life: float,
-    diagnostics: RecallDiagnostics,
+    diagnostics: RecallDiagnostics, limit: int,
 ) -> list[MemoryHit]:
     from datetime import timedelta
 
@@ -663,10 +670,13 @@ async def _gist_hits(
             text = "本群成员曾提到（不一定是当前发言人）：" + text
         if batch.kind == "period":
             text = "那段时间的印象，可能已有变化：" + text
+        if batch.import_ids:
+            mode = "只可间接提及" if (batch.basis or {}).get("indirect") else "仅供回想"
+            text = f"旧插件摘要（{mode}，不可当作原话或当前约定）：" + text
         return MemoryHit(
             memory_id=key, kind=kind, text=text, origin=Origin.model_inference,
             visibility=Visibility(batch.visibility), confidence=0.75,
-            source_event_ids=[projection, *dict.fromkeys(f"message:{i}" for i in ids)],
+            source_event_ids=[projection, *dict.fromkeys(f"message:{i}" for i in ids if i in batch.message_ids)],
             score=1.0 / (RRF_K + len(result) + 1), source_window_id=batch.window_id,
             valid_until=batch.recent_until if kind == "recent" else batch.valid_until,
         )
@@ -782,6 +792,7 @@ async def _gist_hits(
         .order_by(weight.desc(), missing, Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
     )
     best: tuple[int, int] | None = None
+    focus = None
     for event, batch, count, omitted, cited in rows:
         detail = event.detail if not group and batch.window_id == audience.window_id else None
         scene_match = (
@@ -805,6 +816,23 @@ async def _gist_hits(
                 text = f"{text} {detail}"
                 ids.extend(event.evidence["detail"])
             result.append(hit(batch, event.id, "gist", text, ids))
+            if focus is None and batch.kind in {"archive", "live", "history"}:
+                focus = (event, batch)
+    if focus and not group and len(result) < limit:
+        from ling.domains.memory.experience import asks_for_originals
+        from ling.domains.memory.gist_links import related
+
+        if not asks_for_originals(query):
+            seen = {entry.memory_id for entry in result}
+            for event, batch, via, label in await related(session, audience.subject_id, retention_days, focus):
+                if event.id in seen:
+                    continue
+                body, ids = impression(event, with_title=False)
+                reason = "同一对象" if via == "object" else "也提到"
+                result.append(hit(batch, event.id, "gist", f"{reason}「{label}」的另一段往事：{body}", ids))
+                diagnostics.gist_candidates += 1
+                if len(result) >= limit:
+                    break
     return result
 
 
@@ -1008,6 +1036,7 @@ async def recall(
             session, audience=audience, allowed=allowed, topics=topics, query=query, explicit=explicit,
             now=now, retention_days=service.policy.max_retention_days,
             half_life=service.policy.recency_half_life_days, diagnostics=diag,
+            limit=min(limit, service.policy.max_injected_memories),
         )
         diag.recent_candidates = sum(h.kind == "recent" for h in recalled)
         eligible.extend(recalled)

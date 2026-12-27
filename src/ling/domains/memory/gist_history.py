@@ -8,6 +8,7 @@ from sqlalchemy import and_, case, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.memory import archive_gists
 from ling.domains.memory.gist_decisions import blocked_for_rebuild
 from ling.domains.memory.gist_store import MAX_SOURCE_LENGTH, TOPIC, schedule_history_page
 from ling.domains.memory.purge import current_generation, has_open_purge
@@ -78,7 +79,11 @@ async def eligible(db: AsyncSession, subject: str, policy: MemoryPolicy, through
 def status(row: Sweep | None) -> dict:
     if row is None:
         return {"state": "idle", "queued": 0, "skipped": 0}
-    return {"state": row.state, "queued": row.queued, "skipped": row.skipped, "run": row.run_id}
+    return {
+        "state": row.state, "queued": row.queued, "skipped": row.skipped, "run": row.run_id,
+        "scope": (row.selection or {}).get("scope", "messages"),
+        "projected": (row.selection or {}).get("projected", 0),
+    }
 
 
 async def _available(db: AsyncSession, subject: str) -> bool:
@@ -89,7 +94,9 @@ async def _available(db: AsyncSession, subject: str) -> bool:
     return bool(owner and not owner.merged_into) and not await has_open_purge(db, subject_id=subject)
 
 
-async def preview(db: AsyncSession, subject: str, policy: MemoryPolicy) -> dict:
+async def preview(
+    db: AsyncSession, subject: str, policy: MemoryPolicy, window_id: str | None = None,
+) -> dict:
     result = status(await db.get(Sweep, subject))
     if not await _available(db, subject):
         return {**status(None), "eligible": 0, "excluded": {}}
@@ -97,7 +104,10 @@ async def preview(db: AsyncSession, subject: str, policy: MemoryPolicy) -> dict:
     records = stmt.with_only_columns(reason.label("reason"), maintain_column_froms=True).subquery()
     rows = await db.execute(select(records.c.reason, func.count()).group_by(records.c.reason))
     counts = {reason: count for reason, count in rows}
-    result["eligible"] = counts.pop("eligible", 0)
+    imports = await archive_gists.preview(db, subject, policy, window_id)
+    result["imports"] = imports
+    result["messages"] = counts.pop("eligible", 0)
+    result["eligible"] = result["messages"] + imports["eligible"]
     result["excluded"] = counts
     return result
 
@@ -127,6 +137,7 @@ async def _queue(db: AsyncSession, row: Sweep) -> None:
 
 async def control(
     db: AsyncSession, subject: str, action: str, run: str | None,
+    *, scope: str = "all", window_id: str | None = None,
 ) -> dict | None:
     await db.scalar(select(Subject.id).where(Subject.id == subject).with_for_update())
     row = await db.get(Sweep, subject, with_for_update=True)
@@ -135,10 +146,19 @@ async def control(
             return None
         if row and row.state in {"running", "paused"}:
             return status(row)
+        dest = None
+        if scope != "messages":
+            dest = archive_gists.choose(await archive_gists.destinations(db, subject), window_id)
+            if not dest and (window_id or scope == "imports"):
+                return None
         if row is None:
             row = Sweep(subject_id=subject)
             db.add(row)
         row.run_id, row.state, row.through = new_id("scan"), "running", utcnow()
+        row.selection = {
+            "scope": scope, "window": dest.window.id if dest else None,
+            "stamp": dest.stamp if dest else None, "projected": 0,
+        }
         row.cursor_at = row.cursor_id = None
         row.step = row.queued = row.skipped = 0
     elif not row or run != row.run_id or row.state not in {"running", "paused"}:
@@ -162,6 +182,9 @@ async def advance(db: AsyncSession, payload: dict, policy: MemoryPolicy) -> int 
     if not policy.can_consolidate or not await _available(db, subject):
         row.state = "paused"
         return None
+    selection = row.selection or {}
+    if selection.get("scope") == "imports" or selection.get("messages_done"):
+        return await _advance_imports(db, row, policy)
     query = await eligible(db, subject, policy, row.through)
     if row.cursor_at is not None:
         query = query.where(tuple_(Message.created_at, Message.id) > (row.cursor_at, row.cursor_id))
@@ -176,9 +199,31 @@ async def advance(db: AsyncSession, payload: dict, policy: MemoryPolicy) -> int 
         row.skipped += len(current) - added
         last = current[-1][0]
         row.cursor_at, row.cursor_id = last.created_at, last.id
+    if len(page) <= PAGE and selection.get("window"):
+        row.selection = {**selection, "messages_done": True}
+        return added + await _advance_imports(db, row, policy)
     row.step += 1
     if len(page) <= PAGE:
         row.state = "complete"
     else:
         await _queue(db, row)
     return added
+
+
+async def _advance_imports(db: AsyncSession, row: Sweep, policy: MemoryPolicy) -> int:
+    selection = row.selection or {}
+    dest = archive_gists.choose(await archive_gists.destinations(db, row.subject_id), selection.get("window"))
+    if not dest or dest.stamp != selection.get("stamp"):
+        # Revoked sources no longer belong in this scan. A new grant needs a fresh selection.
+        row.state = "complete"
+        return 0
+    count, more = await archive_gists.project(
+        db, row.subject_id, dest, policy, through=row.through, limit=PAGE,
+    )
+    row.step += 1
+    row.selection = {**selection, "projected": selection.get("projected", 0) + count}
+    if more:
+        await _queue(db, row)
+    else:
+        row.state = "complete"
+    return count

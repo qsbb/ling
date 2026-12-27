@@ -67,7 +67,7 @@ async def _remember_members(db: AsyncSession, event: MemoryGist, batch: MemoryGi
     ids = event.evidence.get("events") or basis.get("folded" if replacement else "members", [])
     parents = basis.get("parents", {})
     rows = await db.execute(select(MemoryGist, MemoryGistBatch).join(MemoryGistBatch).where(
-        MemoryGist.id.in_(ids), MemoryGistBatch.id.in_(parents), MemoryGistBatch.kind.in_(("history", "live")),
+        MemoryGist.id.in_(ids), MemoryGistBatch.id.in_(parents), MemoryGistBatch.kind.in_(("history", "live", "archive")),
         MemoryGistBatch.subject_id == batch.subject_id, MemoryGistBatch.window_id == batch.window_id,
     ))
     members = list(rows)
@@ -95,7 +95,7 @@ async def remember_decision(
     await _store(db, Decision.model_validate({
         "event_id": event.id, "batch_id": batch.id, "subject_id": batch.subject_id, "window_id": batch.window_id,
         "through": batch.version, "action": action, "changed_at": utcnow(),
-        "sources": refs if batch.kind in {"live", "history"} else [],
+        "sources": refs if batch.kind in {"live", "history", "archive"} else [],
     }))
 
 
