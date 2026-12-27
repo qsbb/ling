@@ -360,11 +360,11 @@ async def consider(
     def moment() -> datetime:
         return now + timedelta(seconds=monotonic() - started)
 
-    async def own_work(db: AsyncSession, *, lock: bool = False, at: datetime = now) -> dict:
+    async def own_work(db: AsyncSession, *, at: datetime, lock: bool = False) -> dict:
         from ling.domains.work.plan import life_view
 
         return await life_view(
-            db, settings.actor_id, now.astimezone(zone), lock=lock,
+            db, settings.actor_id, at.astimezone(zone), lock=lock,
             private_current=lambda w: life_creation.work_current(db, settings, w, at, lock=lock),
             original_choice=creative_options.original_choice if creative_options else None,
         )
@@ -384,16 +384,32 @@ async def consider(
             and (motives is None or await life_motives.current(db, settings, motives, now=when, lock=lock))
         )
 
+    async def same_work(db: AsyncSession, *, lock: bool = False) -> bool:
+        return (
+            (await work.policy(db, settings.actor_id))[0] == work_revision
+            and await own_work(db, at=moment(), lock=lock) == initiatives
+        )
+
+    async def body_open(db: AsyncSession, *, lock: bool = False) -> bool:
+        # The proposed movement can quote a direction. Recheck it before
+        # sending the simulation request and again before recording its result.
+        if not await still_open(db, lock=lock):
+            return False
+        if not enabled or not any(initiatives.values()):
+            return True
+        if lock:
+            # Match the handoff's lock order before taking work and goal locks.
+            await work.serialize(db, "initiative:" + source_activity_id)
+            await work.serialize(db, settings.actor_id)
+        return await same_work(db, lock=lock)
+
     async def recheck() -> None:
         async with session_scope() as session:
             if not await still_open(session) or (
                 menu.prior and not await solitude.same_menu(session, settings, await solitude.config(session, settings), menu)
             ):
                 raise life_association.Withdrawn
-            if enabled and any(initiatives.values()) and (
-                (await work.policy(session, settings.actor_id))[0] != work_revision
-                or await own_work(session, at=moment()) != initiatives
-            ):
+            if enabled and any(initiatives.values()) and not await same_work(session):
                 raise life_association.Withdrawn
 
     async with session_scope() as session:
@@ -475,7 +491,7 @@ async def consider(
         if not fixed and (restricted or (autonomous and menu.prior)):
             creative_options = life_creation.options(settings, association, motives, menu, can_start=context is not None)
         if enabled:
-            initiatives = await own_work(session)
+            initiatives = await own_work(session, at=now)
             ongoing.update(initiatives)
             linked = any("当时选用的灵感" in item for item in initiatives["自己在做或做过的事"])
         can_read = (not fixed and router is not None and reflection_generation == menu.generation
@@ -575,7 +591,7 @@ async def consider(
     if choice.get("action") == "body":
         await simulated_life.perform(settings, router, segment=segment.id, activity=source_activity_id,
                                      source=source_activity_id, now=now, choice=choice, cfg=cfg,
-                                     baseline=baseline, focus=focus, observation_fence=still_open,
+                                     baseline=baseline, focus=focus, observation_fence=body_open,
                                      clock=moment, offered=offered)
         return
     async with session_scope() as session:
@@ -583,8 +599,7 @@ async def consider(
             return
     if enabled and choice.get("action") in ("reflect", "reread"):
         async with session_scope() as session:
-            if ((await work.policy(session, settings.actor_id))[0] != work_revision
-                    or await own_work(session) != initiatives):
+            if not await same_work(session):
                 return
     if can_read and router is not None and choice.get("action") in ("reflect", "reread"):
         if not ((choice["action"] == "reflect" and set(choice) <= {"action", "question"})
@@ -639,10 +654,7 @@ async def consider(
         ):
             return
         # Keep only the short handoff transaction locked, never the model call.
-        if enabled and (
-            (await work.policy(session, settings.actor_id))[0] != work_revision
-            or await own_work(session, lock=True) != initiatives
-        ):
+        if enabled and not await same_work(session, lock=True):
             return
         if action in ("rest", "simulate") or choosing or remembering:
             # A decision without a new work or intent still consumes this opportunity.

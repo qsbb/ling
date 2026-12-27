@@ -8,7 +8,8 @@ from sqlalchemy import select
 from ling.domains.goals.service import GoalsService
 from ling.domains.work.plan import LIFE_WORK_LIMIT, life_view
 from ling.infra.db import session_scope
-from ling.infra.models import GoalRow, WorkRow
+from ling.infra.models import BodyEpisode, GoalRow, WorkRow
+from ling.kernel import independent_activity
 from ling.kernel.independent_activity import consider
 from tests.integration.test_solitude import _start
 from tests.integration.test_work import Model, command, get, post
@@ -155,3 +156,67 @@ async def test_deleting_a_linked_direction_while_choosing_does_not_prioritize_th
     after = await _choose(e, Model(dict(action="resume_work", target=wid)), 2)
     assert gid not in str(after) and NOTE not in str(after)
     assert (await get(e, wid, "/events"))[-1]["kind"] == "priority"
+
+
+@pytest.mark.parametrize("stage", ["choice", "queue", "result", "unchanged"])
+async def test_body_attempt_still_depends_on_the_direction_used_to_choose_it(logged_in, stage):
+    e = logged_in
+    item = await add(e)
+
+    async def choose():
+        if stage == "choice":
+            await forget(e, item)
+        return dict(action="body", kind="drink", movement=NOTE)
+
+    async def observe():
+        if stage == "result":
+            await forget(e, item)
+        return dict(subject="self", recipient="self", outcome="done", portion=100)
+
+    class Queued(Model):
+        async def stream(self, config, **kwargs):
+            if self.inputs and stage == "queue":
+                await forget(e, item)
+                await kwargs["recheck_authorization"]()
+            async for part in super().stream(config, **kwargs):
+                yield part
+
+    model = Queued(choose, observe)
+    first = await _choose(e, model)
+    assert NOTE in str(first["长期方向"])
+    if stage in {"choice", "queue"}:
+        assert len(model.inputs) == 1
+    else:
+        assert model.inputs[1]["尝试的动作"]["movement"] == NOTE
+    async with session_scope() as db:
+        assert bool(await db.scalar(select(BodyEpisode.id))) == (stage == "unchanged")
+
+
+@pytest.mark.parametrize("stage", ["queued", "choosing", "before_deadline"])
+async def test_resume_uses_the_time_of_handoff_for_the_work_deadline(logged_in, monkeypatch, stage):
+    e = logged_in
+    await _choose(e, Model(dict(action="work", goal="试画夜雨")))
+    async with session_scope() as db:
+        work = (await db.scalars(select(WorkRow))).one()
+        work.deadline = NOW + timedelta(days=1, seconds=5)
+        wid = work.id
+
+    elapsed = 0
+    monkeypatch.setattr(independent_activity, "monotonic", lambda: elapsed)
+
+    class Delayed(Model):
+        async def stream(self, config, **kwargs):
+            nonlocal elapsed
+            if stage == "queued":
+                elapsed = 5
+                await kwargs["recheck_authorization"]()
+            elapsed = 4 if stage == "before_deadline" else 5
+            async for part in super().stream(config, **kwargs):
+                yield part
+
+    model = Delayed(dict(action="resume_work", target=wid))
+    tomorrow = NOW + timedelta(days=1)
+    await consider(e.settings, model, now=tomorrow, **await _start(e, tomorrow))
+    assert bool(model.inputs) == (stage != "queued")
+    events = await get(e, wid, "/events")
+    assert any(event["kind"] == "priority" for event in events) == (stage == "before_deadline")
