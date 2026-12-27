@@ -16,7 +16,7 @@ from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, IntentRow
 from ling.infra.security import SecretBox, load_signing_root_key, new_id
-from ling.kernel import activity_reading
+from ling.kernel import activity_reading, public_video
 from ling.kernel.behavior import request_behavior
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.private_practice import emergency_stopped
@@ -102,6 +102,12 @@ async def offer(db, settings, row, intent) -> dict:
     previous_source = previous.get("source")
     may_open = previous_source in enabled and (previous_source != "bilibili" or settings.bili_watch_enabled)
     choices = activity_reading.choices(previous, row.checkpoint.get("public_searches", [])) if may_open else {}
+    if choices and previous_source == "bilibili":
+        for number, cursor in (await public_video.cursors(db, row.actor_id, previous["items"])).items():
+            if not cursor.progress.get("more"):
+                choices.pop(number, None)
+            elif number in choices:
+                choices[number] = cursor.progress["end"]
     if not sources and not choices:
         return {}
     return {"来源": sources, "公开兴趣": [] if previous.get("query") else await _topics(db, config),
@@ -166,12 +172,13 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
 
     blocked = False
     duplicate = False
+    cursor = None
     reservation = {"step": revision, "source": source, "at": clock().isoformat()}
 
     async def authorized(selected, *, checking=False):
         from ling.kernel.activity_continuity import ready
 
-        nonlocal blocked, duplicate
+        nonlocal blocked, duplicate, cursor
         blocked = True
         async with session_scope() as db:
             fresh = await db.get(ActivityRow, row.id, with_for_update=True)
@@ -190,6 +197,11 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
                     or (previous and not await reread(db, settings, fresh, previous)) or emergency_stopped(settings)):
                 return False
             claim = fresh.checkpoint.get("public_search_pending")
+            if opening and source == "bilibili":
+                current = (await public_video.cursors(db, fresh.actor_id, previous["items"])).get(number)
+                if checking and current != cursor:
+                    return False
+                cursor = current
             if checking:
                 return claim == reservation
             if claim and claim["step"] == revision:
@@ -208,6 +220,7 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
         lease = activity_reading.VideoLease()
         if source == "bilibili":
             lease = await stack.enter_async_context(activity_reading.acquire_video(row, revision, clock()))
+            lease.cursor = cursor
 
         async def recheck():
             if not await authorized(source, checking=True):
@@ -228,7 +241,7 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
         else:
             if not await recheck():
                 return None
-            status, reading = await activity_reading.open_result(router, previous, records, number, recheck)
+            status, reading = await activity_reading.open_result(router, previous, records, number, recheck, cursor=cursor)
         if not await recheck():
             return None
         receipt = {
@@ -250,7 +263,7 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
     items = []
     if result.outcome == ToolOutcome.succeeded:
         body = json.loads(result.output)
-        items = [{k: item[k] for k in ("title", "snippet", "url") if k in item} for item in body["results"]]
+        items = [{k: item[k] for k in ("title", "snippet", "url", "author") if k in item} for item in body["results"]]
         status = "succeeded" if items else "empty"
     elif blocked:
         status = "blocked"
@@ -281,7 +294,7 @@ async def reread(db, settings, row, observation):
                            if key in observation}):
         return False
     intent = await db.get(IntentRow, row.intent_id)
-    if not await _self_initiated(db, row, intent):
+    if not await _self_initiated(db, row, intent) or not await public_video.retained(db, row, records):
         return False
     cfg = await _config(db, settings)
     if observation.get("selected_topic") and observation.get("query") not in await _topics(db, cfg):

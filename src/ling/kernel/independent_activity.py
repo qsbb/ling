@@ -1360,6 +1360,12 @@ async def step(
             if lease and (not await lease.current(session) or emergency_stopped(settings)):
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "source_changed"}, now=now)
                 return
+            if lease and obs["status"] == "succeeded" and obs.get("reading", {}).get("tracked"):
+                from ling.kernel import public_video
+
+                if not await public_video.publish(session, row, obs, lease.cursor, now):
+                    await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "source_changed"}, now=now)
+                    return
             cp.pop("public_search_pending", None)
             cp.update(step=revision + 1, observation=obs, public_searches=[*cp.get("public_searches", []), receipt])
             await svc.save_checkpoint(row.id, cp)
