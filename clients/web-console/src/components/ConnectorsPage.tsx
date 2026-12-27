@@ -74,7 +74,7 @@ import {
   instanceFormKey,
 } from './ConnectorInstances';
 import { LiveRoomsPanel, useLiveRooms } from './LiveRooms';
-import { BinaryChoice } from './EditorControls';
+import { BinaryChoice, SwitchRow } from './EditorControls';
 import { ChannelWorkspace, type ChannelArea } from './ChannelWorkspace';
 import { savedOneBot, TRANSPORT } from '../connectors/onebot';
 import { OneBotConnection } from './OneBotConnection';
@@ -131,9 +131,23 @@ function AsyncPrivateCadenceSection({
   canEdit?: boolean;
   onToggle?: (key: CadenceKey, nextValue: boolean) => void;
 }) {
-  const merge = cadencePill(cadence.status, cadence.inboundMergeEnabled);
-  const available = cadencePill(cadence.status, cadence.replyWhenAvailable);
   const interactive = canEdit && cadence.status === 'ready' && typeof onToggle === 'function';
+  const items = [
+    {
+      id: 'merge',
+      key: 'inbound_merge_enabled',
+      label: 'QQ 私聊连发合并',
+      value: cadence.inboundMergeEnabled,
+      hint: '对方连发几条时等说完（约 1–3 秒）再一起看、只回一次，网页聊天不受影响。',
+    },
+    {
+      id: 'available',
+      key: 'reply_when_available',
+      label: 'QQ 私聊有空才回',
+      value: cadence.replyWhenAvailable,
+      hint: '她在忙、休息或睡觉时先放着消息，稍后再看并决定回复。紧急求助仍立即处理。开启时会自动打开连发合并。',
+    },
+  ] as const;
 
   return (
     <section
@@ -155,65 +169,30 @@ function AsyncPrivateCadenceSection({
         </button>
       </div>
       <div className="connector-cadence__items">
-        <div className="connector-cadence__item">
-          <div className="connector-cadence__row">
-            <span className="connector-cadence__name">QQ 私聊连发合并</span>
-            {interactive ? (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={cadence.inboundMergeEnabled === true}
-                disabled={cadence.saving}
-                className={`connector-cadence__switch connector-cadence__pill connector-cadence__pill--${merge.tone}`}
-                data-testid={`connector-${scope}-cadence-merge`}
-                onClick={() => onToggle('inbound_merge_enabled', !(cadence.inboundMergeEnabled === true))}
-              >
-                <span className="connector-cadence__switch-dot" aria-hidden="true" />
-                {cadence.saving ? '保存中…' : merge.label}
-              </button>
-            ) : (
-              <span
-                className={`connector-cadence__pill connector-cadence__pill--${merge.tone}`}
-                data-testid={`connector-${scope}-cadence-merge`}
-              >
-                {merge.label}
-              </span>
-            )}
-          </div>
-          <p className="connector-cadence__desc">
-            对方连发几条时等说完（约 1–3 秒）再一起看、只回一次，网页聊天不受影响。
-          </p>
-        </div>
-        <div className="connector-cadence__item">
-          <div className="connector-cadence__row">
-            <span className="connector-cadence__name">QQ 私聊有空才回</span>
-            {interactive ? (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={cadence.replyWhenAvailable === true}
-                disabled={cadence.saving}
-                className={`connector-cadence__switch connector-cadence__pill connector-cadence__pill--${available.tone}`}
-                data-testid={`connector-${scope}-cadence-available`}
-                onClick={() => onToggle('reply_when_available', !(cadence.replyWhenAvailable === true))}
-              >
-                <span className="connector-cadence__switch-dot" aria-hidden="true" />
-                {cadence.saving ? '保存中…' : available.label}
-              </button>
-            ) : (
-              <span
-                className={`connector-cadence__pill connector-cadence__pill--${available.tone}`}
-                data-testid={`connector-${scope}-cadence-available`}
-              >
-                {available.label}
-              </span>
-            )}
-          </div>
-          <p className="connector-cadence__desc">
-            她在忙、休息或睡觉时先放着消息，稍后再看并决定回复；紧急求助仍立即处理。开启时会自动打开连发合并。
-          </p>
-        </div>
+        {items.map(({ id, key, label, value, hint }) => {
+          const testId = `connector-${scope}-cadence-${id}`;
+          const state = cadencePill(cadence.status, value);
+          return (
+            <div key={key} className="connector-cadence__item">
+              {interactive ? (
+                <SwitchRow label={label} value={value === true} hint={hint} testId={testId}
+                  disabled={cadence.saving} onChange={(next) => onToggle(key, next)} />
+              ) : (
+                <>
+                  <div className="connector-cadence__row">
+                    <span className="connector-cadence__name">{label}</span>
+                    <span className={`connector-cadence__pill connector-cadence__pill--${state.tone}`} data-testid={testId}>
+                      {state.label}
+                    </span>
+                  </div>
+                  <p className="connector-cadence__desc">{hint}</p>
+                </>
+              )}
+            </div>
+          );
+        })}
       </div>
+      {cadence.saving && <p className="connector-cadence__status" role="status">正在保存私聊节律…</p>}
       {cadence.error ? (
         <p className="connector-cadence__status connector-cadence__status--error" role="alert">
           {cadence.error}
