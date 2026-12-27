@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Any
 
 from connectors.onebot.business import invoke
@@ -504,6 +505,26 @@ async def execute_onebot(
                 and not isinstance(data, {"object": dict, "array": list, "string": str}[shape])
             ):
                 return result("unknown", "malformed_read_receipt", "没有取得可核验的读取结果。")
+        if not sl and action == "get_profile_like" and p.get("user_id") not in (None, receiver):
+            # NapCat can silently substitute the bot's UID for an unresolved contact.
+            # Only expose counts after checking the requested QQ number and native UID together.
+            uid = data.get("uid") if isinstance(data, dict) else None
+            profile = None
+            if isinstance(uid, str) and uid.strip():
+                with suppress(ChannelError):
+                    profile = await invoke(
+                        connector, "get_stranger_info", {"user_id": p["user_id"], "no_cache": True}
+                    )
+                if not await _same_account(connector, receiver):
+                    return result("denied", "read_account_rotated", "核对点赞资料时账号已变化。")
+            if (
+                not isinstance(profile, dict)
+                or str(profile.get("user_id")) != p["user_id"]
+                or profile.get("uid") != uid
+            ):
+                return result(
+                    "unknown", "like_owner_unverified", "无法确认赞数属于指定联系人，未展示统计。"
+                )
         if action == "get_online_clients" and data == []:
             # NapCat can return a constant empty list after triggering a separate device probe.
             return result("unknown", "no_client_list_evidence", "未取得可核实的在线设备列表。")
@@ -768,8 +789,6 @@ async def execute_onebot(
             wanted = [x["data"]["id"] for x in p["message"]]
             back = None
             if isinstance(fwd, str) and 0 < len(fwd) <= 512:
-                from contextlib import suppress
-
                 with suppress(ChannelError):
                     back = await invoke(connector, "get_forward_msg", {"id": fwd})
             nodes = back.get("messages") if isinstance(back, dict) else None

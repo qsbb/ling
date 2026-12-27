@@ -212,3 +212,48 @@ async def test_suspicious_request_requires_same_live_request_and_actual_approval
     assert [p for name, p in calls if name == "set_doubt_friends_add_request"] == [
         {"flag": "hidden-uid", "approve": False}
     ]
+
+
+@pytest.mark.parametrize(
+    "owner,profile_id,profile_uid,rotated,expected",
+    [
+        ("u_friend", 44444, "u_friend", False, "observed"),
+        ("u_myself", 44444, "u_friend", False, "unknown"),
+        ("u_friend", 55555, "u_friend", False, "unknown"),
+        ("u_friend", None, None, False, "unknown"),
+        ("", 44444, "", False, "unknown"),
+        ("u_friend", 44444, "u_friend", True, "denied"),
+    ],
+)
+async def test_napcat_never_attributes_own_like_counts_to_unresolved_contact(
+    setup, owner, profile_id, profile_uid, rotated, expected
+):
+    run, _, calls, res, *_ = setup
+    res.update(
+        get_version_info=NC,
+        get_friend_list=[{"user_id": 44444, "nickname": "白云"}],
+        get_profile_like={"uid": owner, "voteInfo": {"total_count": 113}},
+    )
+
+    def checked_profile(params):
+        import httpx
+
+        assert params == {"user_id": "44444", "no_cache": True}
+        if profile_id is None:
+            raise httpx.ReadTimeout("synthetic")
+        if rotated:
+            res["get_login_info"] = {"user_id": 98765}
+        return {"user_id": profile_id, "uid": profile_uid, "nickname": "private_name"}
+
+    res["get_stranger_info"] = checked_profile
+    friend = (await run("qq_get_friend_list", {}))["data"][0]["user_id_ref"]
+    own = await run("qq_get_profile_like", {})
+    assert own["status"] == "observed"
+    assert all(a != "get_stranger_info" for a, _ in calls)
+    result = await run("qq_get_profile_like", {"person_ref": friend})
+    assert result["status"] == expected
+    if expected == "observed":
+        assert result["data"] == {"voteInfo": {"total_count": 113}}
+    else:
+        assert "data" not in result
+    assert all(s not in str(result) for s in ("u_friend", "u_myself", "private_name"))
