@@ -5512,8 +5512,8 @@ class TurnCoordinator:
                     if held:
                         step_tools.difference_update(held)
                         step_messages = [ChatMessageIn("system", (
-                            "本轮标为 awaiting_confirmation 的操作还在等本人确认，尚未执行。"
-                            "它们没有返回任何资料，不能据此断定查询结果或宣称操作成功。"
+                            "本轮标记 awaiting_confirmation 的调用申请还在等本人确认。工具尚未执行，结果未知。"
+                            "回复时可说明这个进展。缺少其他可靠依据时，保留未知，不要猜测结果、声称执行或承诺后续。"
                         )), *request_messages]
                 prepare_view = partial(
                     ledger.project, definitions, config, profile, step_messages, pinned_target,

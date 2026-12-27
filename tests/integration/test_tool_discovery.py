@@ -334,6 +334,7 @@ async def test_discovered_mcp_call_still_needs_current_confirmation(
     assert "还在等本人确认" in str(third["messages"]) and "还在等本人确认" not in str(
         second["messages"]
     )
+    assert "结果未知" in third["messages"][0]["content"]
     pending = (await e.client.get(BASE)).json()["events"][0]
     assert pending["review"] and not peer.methods
     path = BASE + "/mcp/" + pending["id"]
