@@ -252,6 +252,13 @@ async def capture(
         return None
     if not page["items"] and not empty and "continuation" not in page:
         return None
+    # An empty continuation is not an empty catalogue. Preserve that distinction
+    # with the encrypted page, without retaining any request parameters.
+    if (
+        empty and not page["items"] and capability in VISIT_ROOTS
+        and set(args) <= {"file_count"} and not page.get("partial")
+    ):
+        page["empty_root"] = True
     return await remember(db, scope, box, kind=_KIND, value=page)
 
 
@@ -294,5 +301,5 @@ async def reread(
     return {
         "items": page["items"],
         "partial": page.get("partial", False),
-        **{k: page[k] for k in ("parent", "continuation", "next_start") if k in page},
+        **{k: page[k] for k in ("parent", "continuation", "next_start", "empty_root") if k in page},
     }

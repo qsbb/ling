@@ -181,7 +181,7 @@ async def _decision(
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
     discovery_scope: str = "", previous_page: dict | None = None,
     listing_view: tool_discovery.ListingView | None = None,
-    visiting: bool = False,
+    visit_readers: frozenset[str] | None = None,
 ) -> dict:
     if router is None:
         return {}
@@ -235,6 +235,8 @@ async def _decision(
     endings: list[str] = []
     observed = context.get("上一步真实结果") or {}
     if external and discovery_scope:
+        if visit_readers is not None:
+            external = tuple(t for t in external if t.name in visit_readers)
         choices = listing_view or tool_discovery.ListingView("", {}, {})
         external = tuple(choices.narrow(t) for t in external)
         # A native caller should have the same choice to stop as a text-only caller.
@@ -284,7 +286,7 @@ async def _decision(
             endings.append("finish")
         local_choices += action_choice.definitions(endings)
         context["工具"] = [*context["工具"], *endings]
-    if visiting and listing_view and listing_view.data.get("parent") and "finish" in endings:
+    if visit_readers is not None and listing_view and listing_view.data.get("parent") and "finish" in endings:
         context["此刻"] = "这次想看的内容已经看到了吗？结束浏览用 activity_finish，放弃用 activity_stop。"
     elif endings:
         context["此刻"] = (
@@ -320,7 +322,7 @@ async def _decision(
             await recheck_authorization()
         except life_association.Withdrawn:
             return {}
-    if discovery_scope and not external:
+    if discovery_scope and not external and not endings:
         prompt += _END_TEXT
     if not definitions:
         if private_draft and data.get("私稿已保存"):
@@ -1406,14 +1408,24 @@ async def step(
                 "tool": receipt.get("tool"), "status": "observed", "可重看": False,
                 "内容": "仅有读取回执，当前无法重看内容。",
             }
+    visit_readers = None
+    empty_roots: set[str] = set()
     if visiting:
         # A visit starts without a chat history. Only a verified listing can
         # supply an album, a folder or a continuation for this visit.
         usable = {key for _, key in listing_view.next_fields()} if listing_view else set()
-        action_tools = [
-            (spec, handler) for spec, handler in action_tools
-            if spec.tool_id in qq_activity.VISIT_ROOTS or qq_activity.PARENTS.get(spec.tool_id) in usable
-        ]
+        if listing and listing.get("empty_root") and receipt.get("operation_step") == revision - 1:
+            # Do not ping-pong between two empty roots. A later scheduled
+            # review or a non-empty observation opens fresh choices again.
+            empty_roots = set(row.checkpoint.get("visit_empty", ())) & qq_activity.VISIT_ROOTS.keys()
+            empty_roots.add(receipt["tool"])
+            context["进展"] = f"刚查看的{qq_activity.VISIT_ROOTS[receipt['tool']]}清单没有返回条目。"
+        visit_readers = frozenset(
+            spec.tool_id for spec, _ in action_tools
+            if spec.tool_id not in empty_roots and (
+                spec.tool_id in qq_activity.VISIT_ROOTS or qq_activity.PARENTS.get(spec.tool_id) in usable
+            )
+        )
         if listing_view and listing_view.data.get("parent"):
             context["进展"] += "已看过目录和所选条目列表。"
     if selected is not None:
@@ -1443,7 +1455,7 @@ async def step(
                 receipt.get("operation_id"), receipt.get("evidence_ref"),
                 sorted((spec.tool_id, spec.binding_revision) for spec, _ in action_tools)]),
             previous_page=row.checkpoint.get("tool_page"),
-            listing_view=listing_view, visiting=visiting,
+            listing_view=listing_view, visit_readers=visit_readers,
             recheck_authorization=recheck_listing if visiting or listing is not None else None,
         )
     elif intent.subject_id or intent.window_id:
@@ -1559,6 +1571,10 @@ async def step(
                 return
             observation["tool"] = result.get("tool_id") or decision["name"]
             observation["operation_step"] = revision
+            if empty_roots:
+                cp["visit_empty"] = sorted(empty_roots)
+            else:
+                cp.pop("visit_empty", None)
             cp.update(
                 step=revision + 1,
                 observation=observation,

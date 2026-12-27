@@ -430,3 +430,73 @@ async def test_visit_receipt_cannot_reopen_a_closed_reader(free_slot, change):
         assert await channel_actions.activity_receipt(db, f.settings, row, obs) is None
         assert await channel_actions.activity_listing(db, f.settings, row, obs, f.resolve) is None
     assert f.calls == []
+
+
+@pytest.mark.parametrize("both", [False, True])
+async def test_no_immediate_repeat_after_verified_empty_group_lists(free_slot, both):
+    from tests.integration.test_activity_tool_discovery import FILES_ROOT
+
+    f = free_slot
+    f.data["get_qun_album_list"] = {"album_list": [], "has_more": False}
+    f.data["get_group_root_files"] = {"files": [], "folders": []}
+    await save(f.env, tools=TOOLS + ([FILES_ROOT] if both else []))
+    await choose(f, BROWSE, ENTER)
+    aid = (await accepted()).handoff_ref.removeprefix("activity:")
+    await decide(f, 0, ALBUMS, activity_id=aid)
+    await dispatch(f, activity_id=aid)
+    endings = {"activity_stop", "activity_finish"}
+    if both:
+        [(_, shown)] = await decide(f, 1, FILES_ROOT, {"file_count": 10}, activity_id=aid)
+        assert shown == endings | {FILES_ROOT}
+        await dispatch(f, activity_id=aid)
+    [(m, shown)] = await decide(f, 1 + int(both), "activity_finish", activity_id=aid)
+    assert shown == endings and "没有返回条目" in m["进展"]
+    assert [n for n, _ in f.calls if n in {"get_qun_album_list", "get_group_root_files"}] == [
+        "get_qun_album_list",
+        *(["get_group_root_files"] if both else []),
+    ]
+    async with session_scope() as db:
+        assert (await db.get_one(ActivityRow, aid)).state == "completed"
+
+
+async def test_partial_or_rescheduled_view_preserves_a_fresh_read(free_slot):
+    from datetime import timedelta
+
+    from ling.kernel import activity_continuity
+
+    f = free_slot
+    aid = await begin(f)
+    f.data["get_qun_album_list"] = {"album_list": [], "has_more": True}
+    await decide(f, 0, ALBUMS, activity_id=aid)
+    await dispatch(f, activity_id=aid)
+    f.data["get_qun_album_list"] = {"album_list": [], "has_more": False}
+    [(m, shown)] = await decide(f, 1, ALBUMS, activity_id=aid)
+    assert ALBUMS in shown and m["上一步真实结果"]["data"]["partial"] is True
+    await dispatch(f, activity_id=aid)
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        due = utcnow()
+        await activity_continuity.move_work(db, row, now=due - timedelta(seconds=1), due=due)
+    f.data["get_qun_album_list"] = {"album_list": [{"album_id": "new", "album_name": "新出游"}]}
+    [(_, shown)] = await decide(f, 3, ALBUMS, activity_id=aid)
+    assert ALBUMS in shown
+    await dispatch(f, activity_id=aid)
+    [(m, shown)] = await decide(f, 4, "activity_stop", activity_id=aid)
+    assert PHOTOS in shown and "新出游" in str(m)
+
+
+async def test_nonempty_file_result_lets_a_visit_check_albums_again(free_slot):
+    from tests.integration.test_activity_tool_discovery import FILES_ROOT
+
+    f = free_slot
+    await save(f.env, tools=TOOLS + [FILES_ROOT])
+    await choose(f, BROWSE, ENTER)
+    aid = (await accepted()).handoff_ref.removeprefix("activity:")
+    f.data["get_qun_album_list"] = {"album_list": [], "has_more": False}
+    await decide(f, 0, ALBUMS, activity_id=aid)
+    await dispatch(f, activity_id=aid)
+    [(_, shown)] = await decide(f, 1, FILES_ROOT, {"file_count": 8}, activity_id=aid)
+    assert FILES_ROOT in shown and ALBUMS not in shown
+    await dispatch(f, activity_id=aid)
+    [(m, shown)] = await decide(f, 2, "activity_finish", activity_id=aid)
+    assert ALBUMS in shown and "船.txt" in str(m)
