@@ -90,6 +90,7 @@ export interface MessageReactionSummary {
 }
 
 export interface SendTurnOptions {
+  videoObservationId?: string;
   replyToMessageId?: string | null;
   attachmentEvidenceIds?: string[];
   stickerId?: string | null;

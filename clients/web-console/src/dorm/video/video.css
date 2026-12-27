@@ -81,6 +81,8 @@
   font-size: 14px; overflow-wrap: anywhere; container: editor / inline-size;
 }
 .vid-dialog::backdrop { background: #131d2959; }
+.video-review-windows { display: grid; gap: 6px; max-height: 32dvh; overflow: auto; }
+.video-review-windows button { text-align: start; justify-content: start; height: auto; overflow-wrap: anywhere; white-space: normal; }
 .vid-dialog-title { padding: 15px 0; position: sticky; top: 0; z-index: 1; background: var(--porcelain); }
 .vid-dialog .vid-check { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.65; cursor: pointer; }
 .vid-check input { flex: none; width: 18px; height: 18px; margin: 2px 0; accent-color: var(--primary-ling); }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { failure, videoApi, type Discovery, type Materials, type Mutation, type Overview } from './api';
 import { Dialog, ErrorNote, ItemButton, Original, Progress, dateLabel, evidenceLabel, filters, metadata, stamp, states, usePages } from './shared';
 import { LocalViewer } from './Discover';
+import { ReviewDialog } from './Review';
 
 export function Library({ data, open, revision }: {data: Overview; open: (id: string) => void; revision: string}) {
   const [view, setView] = useState('all');
@@ -85,6 +86,7 @@ export function WorkDetail({ data, id, revision, invite, busy: locked, changed, 
   const [writing, setWriting] = useState(false);
   const [actionError, setActionError] = useState('');
   const [confirm, setConfirm] = useState<number>();
+  const [review, setReview] = useState<string>();
   if (!entry) return error ? <ErrorNote error={error} retry={reload} /> : <p role="status">正在读取作品…</p>;
   const item = entry.item, d = item.details;
   const canRead = data.platform === 'bilibili' ? data.capabilities.read : data.capabilities.can_analyze_uploads;
@@ -160,18 +162,23 @@ export function WorkDetail({ data, id, revision, invite, busy: locked, changed, 
       {d.kind !== 'link' && <section className="vid-stack">
         <h3>她实际看过的部分</h3>
         {!entry.history.length && <p>还没有确认过的材料。递交建议、试排和你的预览都不计入。</p>}
-        {entry.history.map(({ at, evidence, activity_id }, index) => <article className="vid-line" key={activity_id + index}>
-          <small>{dateLabel(at)} · {evidenceLabel(evidence)}</small>
+        {entry.history.map(({ id: observationId, at, evidence, can_review }) => <article className="vid-line" key={observationId}>
+          <div className="vid-between">
+            <small>{dateLabel(at)} · {evidenceLabel(evidence)}</small>
+            {can_review && !item.hidden && <button type="button" className="button button--small"
+              onClick={() => setReview(observationId)}>聊聊这段</button>}
+          </div>
           <p className="vid-note">{evidence.note}</p>
         </article>)}
         <ErrorNote error={error} retry={reload} />
         {entry.next && <button className="button" disabled={busy} onClick={more}>更早的记录</button>}
       </section>}
     </aside>
+    {review && <ReviewDialog platform={data.platform} id={review} close={() => setReview(undefined)} />}
     {confirm != null && <Dialog label="移除这条记录？" close={() => setConfirm(undefined)} busy={writing}>
       <div className="vid-stack">
         <strong>{item.title}</strong>
-        <p>本地建议、收藏、观看进度、理解记录和已存画面将一并删除，无法恢复。原站内容不受影响。</p>
+        <p>本地建议、收藏、观看进度、理解记录和已存画面将一并删除，无法恢复。原站内容和已发送的聊天消息会保留。</p>
         {confirm !== item.revision && <p role="alert">内容已有更新，请关闭后重新确认。</p>}
         <div className="vid-actions">
           <button className="button" disabled={writing} onClick={() => setConfirm(undefined)}>保留</button>

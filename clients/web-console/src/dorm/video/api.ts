@@ -20,7 +20,11 @@ export type Item = {
   origin: 'owner' | 'autonomous'; saved: boolean; favorite: boolean; hidden: boolean;
   updated_at: string; last_seen_at: string | null; progress: Partial<Record<Kind, Evidence>>; suggestions: Suggestion[];
 };
-export type Observation = { at: string; activity_id: string; evidence: Evidence };
+export type Observation = { id: string; at: string; activity_id: string; evidence: Evidence; can_review: boolean };
+export type ReviewChoice = {
+  id: string; at: string; title: string; page: number | null; evidence: Evidence;
+  windows: {id: string; title: string | null}[]; can_create: boolean;
+};
 export type Detail = { item: Item; history: Observation[]; next: string | null };
 export type Session = {
   id: string; version: number; state: string; stage: 'queued' | 'paused' | 'reading' | 'choosing' | 'ended';
@@ -68,6 +72,8 @@ export const videoApi = {
   },
   detail: (platform: Platform, id: string, before?: string | null, signal?: AbortSignal) =>
     read<Detail>(itemPath(platform, id) + (before ? '?before=' + encodeURIComponent(before) : ''), signal),
+  review: (platform: Platform, id: string, signal?: AbortSignal) =>
+    read<ReviewChoice>(home(platform) + '/reviews/' + encodeURIComponent(id), signal),
   change: (item: Item, action: Mutation, suggestion_id?: string) =>
     post<{item: Item | null}>(itemPath(item.platform, item.id), { action, revision: item.revision, suggestion_id }),
   invite: (platform: Platform, request_id: string, item_id?: string, replay = false) =>

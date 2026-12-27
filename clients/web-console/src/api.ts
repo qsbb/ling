@@ -1158,6 +1158,7 @@ export const api = {
     options?: SendTurnOptions,
   ) {
     const body: Record<string, unknown> = { client_turn_id: clientTurnId, text };
+    if (options?.videoObservationId) body.video_observation_id = options.videoObservationId;
     if (options?.replyToMessageId) body.reply_to_message_id = options.replyToMessageId;
     if (options?.attachmentEvidenceIds && options.attachmentEvidenceIds.length > 0) {
       body.attachment_evidence_ids = options.attachmentEvidenceIds;

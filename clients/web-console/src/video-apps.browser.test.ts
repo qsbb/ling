@@ -39,7 +39,7 @@ async function catalog(page: Page) {
   const home: Overview = videoHome('bilibili');
   const invalid: string[] = [];
   const receipts = () => Object.values(item.progress).map(evidence =>
-    ({ at: item.last_seen_at, activity_id: 'round', evidence }));
+    ({ id: 'observation', can_review: true, at: item.last_seen_at, activity_id: 'round', evidence }));
   let conflict = false;
   await page.route('**/v1/media/videos/bilibili**', async route => {
     const request = route.request(), link = new URL(request.url());
@@ -48,6 +48,9 @@ async function catalog(page: Page) {
     if (payload) history.push({ path, payload });
     const respond = (json: unknown) => route.fulfill({ json });
     if (!path) return respond(home);
+    if (path === '/reviews/observation') return respond({
+      ...receipts()[0], title: item.title, page: 2, windows: [{ id: 'id-web', title: '画室' }], can_create: true,
+    });
     if (path === '/resolve') return respond({ results: payload.links.map((input: string, i: number) =>
       input === '错误' ? { line: i + 1, issue: '未识别链接', parts: [] } : {
         line: i + 1, title: item.title, author: item.author, details: { ...item.details, page: 1 }, start_sec: 0,
@@ -290,6 +293,68 @@ for (const width of [1440, 390, 320]) {
       await layout(page);
       expect(posts).toEqual(['resolve', 'items', 'local']);
       expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  }, 25_000);
+}
+
+for (const width of [1440, 390, 320]) {
+  it(`从一批记录进入指定网页私聊，发送和取消都只影响本次 · ${width}`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 840 }, reducedMotion: 'reduce' });
+    try {
+      const errors = await fixture(page);
+      const { item, invalid } = await catalog(page);
+      item.last_seen_at = '2026-10-14T10:30:00Z';
+      item.progress.frames = { kind: 'frames', note: '橘色的灯光倒映在街角。',
+        seen_ms: [12000, 14000, 16000, 18000], more: true };
+      const turns: Record<string, string>[] = [];
+      await page.route('**/v1/sessions{,?**}', r => r.fulfill({ json: { sessions: [{
+        session_id: 'id-web', window_id: 'id-web', channel: 'web', title: '画室', archived: false,
+        subject_id: 'owner', created_at: item.updated_at, updated_at: item.updated_at, message_count: turns.length * 2,
+      }] } }));
+      await page.route('**/v1/sessions/id-web/recall-proposals**', r => r.fulfill({ json: [] }));
+      await page.route('**/v1/sessions/id-web/messages**', r => r.fulfill({ json: { messages: [], active_turn: null } }));
+      await page.route('**/v1/sessions/id-web/turns', r => {
+        const body = r.request().postDataJSON();
+        turns.push(body);
+        const turn_id = 'turn-' + turns.length;
+        const message = { message_id: 'user-' + turns.length, turn_id, role: 'user', state: 'completed',
+          text: body.text, created_at: new Date().toISOString(), sequence: turns.length * 2, attempt: 1 };
+        const frame = (event: string, fields: object) => 'event: ' + event + '\ndata: ' +
+          JSON.stringify({ turn_id, attempt: 1, ...fields }) + '\n\n';
+        return r.fulfill({ contentType: 'text/event-stream', body: frame('turn.started', { user_message: message }) +
+          frame('turn.completed', { message: { ...message, role: 'actor', text: '嗯。', message_id: 'reply-' + turns.length,
+            sequence: message.sequence + 1 } }) });
+      });
+      page.setDefaultTimeout(5500);
+      await page.addInitScript(theme => localStorage.setItem('ling.theme', theme), width === 390 ? 'dark' : 'light');
+      await page.goto(origin + '/dashboard?view=apps&app=bilibili&tab=library&item=work');
+      await page.getByText('聊聊这段').click();
+      const dialog = page.getByRole('dialog', { name: '聊聊这段' });
+      await dialog.getByText('橘色的灯光倒映在街角。').waitFor();
+      expect(await dialog.textContent()).not.toContain('想让你看看倒影是怎么画的');
+      await layout(page);
+      await picture(page, 'video-choose-' + width);
+      await dialog.getByText('画室').click();
+      await page.waitForURL(origin + '/chat/id-web');
+      await page.getByText(/仅随下一条文字回顾/).waitFor();
+      expect(await page.evaluate(() => history.state?.videoReviewId)).toBeUndefined();
+      expect(turns).toEqual([]);
+      const input = page.getByLabel('消息输入框');
+      await input.fill('你当时看到了什么？');
+      await picture(page, 'video-chat-' + width);
+      await layout(page);
+      if (width === 320) await page.getByText('取消引用').click();
+      const send = page.getByRole('button', { name: '发送消息', exact: true });
+      await send.click();
+      await expect.poll(() => turns.length).toBe(1);
+      expect(turns[0]!.video_observation_id).toBe(width === 320 ? undefined : 'observation');
+      expect(JSON.stringify(turns)).not.toContain('橘色的灯光');
+      await page.getByText('取消引用').waitFor({ state: 'detached' });
+      await input.fill('今天怎么样？');
+      await send.click();
+      await expect.poll(() => turns.length).toBe(2);
+      expect(turns[1]!.video_observation_id).toBeUndefined();
+      expect([...invalid, ...errors]).toEqual([]);
     } finally { await page.close(); }
   }, 25_000);
 }
