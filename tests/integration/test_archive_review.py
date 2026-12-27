@@ -263,9 +263,30 @@ async def test_debug_recall_in_real_private_window_and_aggregate_view_are_distin
     inside = await c.post(DEBUG, json={**query, "window_id": w})
     assert inside.status_code == 200, inside.text
     assert len(inside.json()["hits"]) == 2 and all(h["kind"] == "gist" for h in inside.json()["hits"])
+    diag = inside.json()["diagnostics"]
+    assert diag["episode_fetched"] == 0 and diag["gist_candidates"] == 2
+    by_origin = {h["has_archive"]: h["text"] for h in inside.json()["hits"]}
+    assert "美术社" in by_origin[True] and GIST in by_origin[False]
     assert "旧插件摘要" in inside.text and GIST in inside.text and not router.calls
     async with session_scope() as db:
         assert await db.scalar(select(MemoryRow.access_count)) == 0
+
+
+async def test_direct_and_linked_match_count_the_same_experience_only_once(logged_in, monkeypatch):
+    from tests.integration.test_archive_gists import EARLY
+    from tests.integration.test_archive_processing import QUOTE
+
+    env = logged_in
+    w, _, _, _ = await setup(env, monkeypatch, EARLY)
+    await _upload(env, QUOTE, key="drawing")
+    await worker.handle_memory_gist(await _job())
+    actual = (await env.client.post(DEBUG, json={
+        "scope": "private", "window_id": w, "query": "还记得银杏树下的蓝色铅笔吗？",
+    })).json()
+    assert len(await _index(env)) == 3
+    assert len({h["memory_id"] for h in actual["hits"]}) == 3
+    assert sum(h["has_archive"] for h in actual["hits"]) == 2
+    assert actual["diagnostics"]["gist_candidates"] == 3
 
 
 async def test_later_update_retires_dependent_review_but_preserves_the_other_source(logged_in, monkeypatch):

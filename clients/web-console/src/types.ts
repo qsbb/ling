@@ -3345,6 +3345,8 @@ export interface RecallDiagnostics {
   assertion_paths: RecallPathCounts;
   episode_fetched: number;
   episode_deduped: number;
+  gist_candidates?: number;
+  recent_candidates?: number;
   filtered_out: number;
   absolute_gate_rejected: number;
   relative_floor_rejected: number;
@@ -3362,6 +3364,7 @@ export interface RecallDebugHit {
   memory_id: string;
   kind: string;
   usage: string;
+  has_archive?: boolean;
   text: string;
   origin: string;
   visibility: string;

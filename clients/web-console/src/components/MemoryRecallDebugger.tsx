@@ -16,6 +16,8 @@ const LIMIT_CHOICES = [4, 8, 12, 20] as const;
 const USAGE_META: Record<string, { label: string; tone: string }> = {
   mention: { label: '直接提及', tone: 'strong' },
   episode: { label: '曾经聊过', tone: 'episode' },
+  gist: { label: '经历大意', tone: 'episode' },
+  recent: { label: '近况', tone: 'episode' },
   tone: { label: '语气底色', tone: 'soft' },
   uncertain: { label: '模糊印象', tone: 'muted' },
   conflict: { label: '存在冲突', tone: 'warn' },
@@ -38,7 +40,7 @@ function formatSignal(value: number | null | undefined, digits = 2): string | nu
 }
 
 function groupHitsByUsage(hits: RecallDebugHit[]): Array<{ usage: string; items: RecallDebugHit[] }> {
-  const order = ['mention', 'conflict', 'episode', 'tone', 'uncertain', 'history', 'shared'];
+  const order = ['mention', 'conflict', 'recent', 'gist', 'episode', 'tone', 'uncertain', 'history', 'shared'];
   const buckets = new Map<string, RecallDebugHit[]>();
   for (const hit of hits) {
     const key = hit.usage || 'other';
@@ -132,6 +134,9 @@ export function MemoryRecallDebugger({
 
   const grouped = result ? groupHitsByUsage(result.hits) : [];
   const diag = result?.diagnostics;
+  const gists = result?.hits.filter(hit => hit.kind === 'gist') ?? [];
+  const showGists = gists.length > 0 || !!diag?.gist_candidates || !!diag?.recent_candidates
+    || (!!windowId && result?.scope === 'private' && access?.gist_mode === 'active');
 
   return (
     <div className="mem-debug" data-testid="memory-recall-debugger">
@@ -257,10 +262,19 @@ export function MemoryRecallDebugger({
               </div>
 
               <div className="mem-debug__metric-group">
-                <div className="mem-debug__metric-title">过往经历</div>
+                <div className="mem-debug__metric-title">经历与近况</div>
                 <div className="mem-debug__metric-row">
-                  <span>初选条数 <strong>{diag.episode_fetched}</strong></span>
-                  <span>合并去重 <strong>{diag.episode_deduped}</strong></span>
+                  {showGists && <>
+                    {diag.gist_candidates !== undefined && <span>大意候选 <strong>{diag.gist_candidates}</strong></span>}
+                    <span>选中大意 <strong>{gists.length}</strong></span>
+                    {gists.length > 0 && gists.every(hit => hit.has_archive !== undefined) &&
+                      <span>其中含导入 <strong>{gists.filter(hit => hit.has_archive).length}</strong></span>}
+                    {!!diag.recent_candidates && <span>近况候选 <strong>{diag.recent_candidates}</strong></span>}
+                  </>}
+                  {(!showGists || diag.episode_fetched > 0) && <>
+                    <span>原话初选 <strong>{diag.episode_fetched}</strong></span>
+                    <span>原话去重 <strong>{diag.episode_deduped}</strong></span>
+                  </>}
                 </div>
               </div>
 
@@ -305,8 +319,9 @@ export function MemoryRecallDebugger({
                             <li key={hit.memory_id} className="mem-debug__card">
                               <p className="mem-debug__card-text">{hit.text}</p>
                               <div className="mem-debug__card-meta">
-                                <span>{hit.kind === 'episode' ? '情节' : hit.kind === 'gist' ? '经历大意'
-                                  : hit.kind === 'recent' ? '近况' : '断言'}</span>
+                                {hit.has_archive && <span>含导入摘要</span>}
+                                {hit.kind !== 'gist' && hit.kind !== 'recent' &&
+                                  <span>{hit.kind === 'episode' ? '情节' : '断言'}</span>}
                                 <span>{ORIGIN_TEXT[hit.origin] ?? hit.origin}</span>
                                 <span>{MEMORY_SCOPE_VISIBILITY[hit.visibility] ?? hit.visibility}</span>
                                 <span>置信 {Math.round(hit.confidence * 100)}%</span>

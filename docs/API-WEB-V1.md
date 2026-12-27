@@ -1079,7 +1079,7 @@ function importBody(files: File[]) {
 | `POST /gists/{id}/review` | 传 `revision`、`other_id`、`other_revision` 和模型确认字段。返回 `state=pending` 或 `reviewed` |
 | `POST /gists/{id}` | 详情含 `can_unmerge=true` 时可传 `{"action":"unmerge","revision":1}` 分开保留误合并的两段经历。限导入对照产生的首次合并或更新，且两段仍可读。操作移除该合并结果，保留两段原经历 |
 | `GET /recall-debug/windows` | 返回可模拟的本人私聊、`gist_mode` 与注入条数上限 `budget` |
-| `POST /recall-debug` | `{"scope":"private","window_id":"…","query":"还记得那家旧书店吗？"}` 按所选私聊模拟召回，返回 `hits` 和 `rendered_evidence`。群聊模拟不接受私聊窗口 |
+| `POST /recall-debug` | `{"scope":"private","window_id":"…","query":"还记得那家旧书店吗？"}` 按所选私聊模拟召回，返回 `hits` 和 `rendered_evidence`。经历大意（`kind=gist`）的 `has_archive` 表示是否含导入依据。`diagnostics.gist_candidates` 为大意候选数，`episode_fetched` 单独统计原话。群聊模拟不接受私聊窗口 |
 
 长摘要和两段经历比较均需明确确认目标模型，传入预览中的 `model.model_ref` 作为 `model_ref`，并传 `allow_model_transfer: true`。批量处理长摘要还必须传对应窗口的 `imports.scope_ref`。默认不发送长摘要。未确认返回 403，接收方、来源版本或范围已经变化时重新预览。短摘要可直接整理，不传模型确认字段。
 

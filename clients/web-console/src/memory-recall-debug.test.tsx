@@ -94,4 +94,26 @@ describe('MemoryRecallDebugger', () => {
     expect(await screen.findByTestId('recall-debug-zero')).toBeTruthy();
     expect(screen.getByTestId('recall-debug-skipped')).toBeTruthy();
   });
+
+  it('分别显示大意候选、选中结果和有导入依据的经历，原话为零时不误报没有经历', async () => {
+    const sample = sampleResponse();
+    const base = { ...sample.hits[0]!, kind: 'gist', usage: 'gist' };
+    render(<MemoryRecallDebugger onRun={async () => ({
+      ...sample, diagnostics: { ...sample.diagnostics, episode_fetched: 0, episode_deduped: 0,
+        gist_candidates: 4, recent_candidates: 0 },
+      hits: [
+        { ...base, memory_id: 'a', text: '旧事里提到了银杏。', has_archive: true },
+        { ...base, memory_id: 'b', text: '也聊过旧书店的灯影。', has_archive: false },
+      ],
+    })} />);
+    fireEvent.change(screen.getByTestId('recall-debug-query'), { target: { value: '记得旧书店吗？' } });
+    fireEvent.click(screen.getByTestId('recall-debug-submit'));
+    const summary = (await screen.findByTestId('recall-debug-diagnostics')).textContent;
+    expect(summary).toContain('大意候选 4');
+    expect(summary).toContain('选中大意 2');
+    expect(summary).toContain('其中含导入 1');
+    expect(screen.getByText('经历大意 · 2')).toBeTruthy();
+    expect(screen.getByText('含导入摘要').closest('li')?.textContent).toContain('旧事里提到了银杏');
+    expect(screen.queryByText('gist · 2')).toBeNull();
+  });
 });

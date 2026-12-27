@@ -201,6 +201,7 @@ async def memory_recall_debug(
             {
                 "memory_id": hit.memory_id, "kind": hit.kind,
                 "usage": evidence_group(hit, conflicting_ids=conflicting_ids),
+                **({"has_archive": hit.has_archive} if hit.kind == "gist" else {}),
                 "text": hit.text, "origin": hit.origin, "visibility": hit.visibility,
                 "confidence": hit.confidence, "score": hit.score, "raw_signals": hit.raw_signals,
                 "valid_until": hit.valid_until, "source_event_ids": hit.source_event_ids,

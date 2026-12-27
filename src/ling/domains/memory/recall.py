@@ -806,6 +806,7 @@ async def _gist_hits(
     )
     best: tuple[int, int] | None = None
     focus = None
+    candidate_ids: set[str] = set()
     for event, batch, count, omitted, cited in rows:
         detail = event.detail if not group and batch.window_id == audience.window_id else None
         scene_match = (
@@ -814,7 +815,7 @@ async def _gist_hits(
         )
         candidate = f"{event.title} {event.gist} {detail or ''}"
         if cited or scene_match or _word_match(candidate, topics, explicit=explicit):
-            diagnostics.gist_candidates += 1
+            candidate_ids.add(event.id)
             if best is None:
                 best = (count, omitted)
             if single and (count, omitted) != best and not _word_match(candidate, topics, explicit=False):
@@ -854,9 +855,12 @@ async def _gist_hits(
                 if link.review:
                     neighbor.source_event_ids.append(reference(link.review))
                 result.append(neighbor)
-                diagnostics.gist_candidates += 1
+                # A weaker direct match may already be a candidate even
+                # when it only made the result through this association.
+                candidate_ids.add(event.id)
                 if len(result) >= limit:
                     break
+    diagnostics.gist_candidates += len(candidate_ids)
     return result
 
 
