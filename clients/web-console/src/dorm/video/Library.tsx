@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { failure, videoApi, type Discovery, type Materials, type Mutation, type Overview } from './api';
+import { failure, videoApi, type Discovery, type Evidence, type Item, type Materials, type Mutation, type Overview } from './api';
 import { Dialog, ErrorNote, ItemButton, Original, Progress, dateLabel, earlierOnly, evidenceLabel, filters, metadata, stamp, states, usePages } from './shared';
 import { LocalViewer } from './Discover';
 import { DouyinPlayer } from './DouyinPlayer';
@@ -89,6 +89,24 @@ function SourceInfo({ url, cid, add }: {url: string; cid?: number; add: (url: st
   </div>;
 }
 
+function SampleButton({ item, evidence }: { item: Item; evidence: Evidence }) {
+  const [preview, setPreview] = useState(false);
+  if (item.platform !== 'douyin' || !item.details.samples) return null;
+  const pages = evidence.kind === 'album' && evidence.page ? [evidence.page] :
+    (evidence.seen_ms ?? []).map(ms => (item.local_points_ms?.indexOf(ms) ?? -1) + 1);
+  if (!pages.length || pages.some(p => p < 1 || p > item.details.samples!)) return null;
+  return <>
+    <button className="button button--small" onClick={() => setPreview(true)}>核对画面</button>
+    {preview && <Dialog label="这次看过的画面" close={() => setPreview(false)}>
+      <div className="vid-stack">
+        <LocalViewer item={item} pages={pages} />
+        <small>{evidenceLabel(evidence)}</small>
+        <p>{evidence.note}</p>
+      </div>
+    </Dialog>}
+  </>;
+}
+
 type DetailProps = {
   activity: string | null;
   data: Overview; id: string; revision: string; add: (url: string) => void; busy: boolean;
@@ -114,6 +132,7 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
   const canInvite = !data.session && !data.other_platform && !item.hidden && d.kind !== 'link' && canRead;
   const disabled = busy || writing || locked;
   const pending = item.suggestions.filter(s => s.state === 'pending');
+  const canStart = item.can_continue !== false || !!pending.length;
   const points = d.saved_starts ?? [];
   const edit = async (action: Mutation, pick?: string, position?: number) => {
     if (disabled) return;
@@ -137,12 +156,13 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
       </div>
       {item.last_seen_at && !activity && <Progress item={item} />}
       {!activity && <FrameTrail entry={entry} add={canRead && !item.hidden ? add : undefined} />}
-      {d.samples && <LocalViewer key={id} item={item} />}
+      {d.samples && !activity && <LocalViewer key={id} item={item} />}
       <div className="vid-actions">
-        {canInvite && <button className="button button--primary" disabled={disabled} onClick={() => invite(id)}>
+        {canInvite && canStart && <button className="button button--primary" disabled={disabled} onClick={() => invite(id)}>
           {pending.length || !item.last_seen_at ? '请她现在看' : earlierOnly(item) ? '邀她补看' : '邀她继续'}
         </button>}
-        {canInvite && item.last_seen_at && <button className="button" disabled={disabled} onClick={() => invite(id, true)}>邀她重看</button>}
+        {canInvite && item.last_seen_at && <button className={canStart ? 'button' : 'button button--primary'}
+          disabled={disabled} onClick={() => invite(id, true)}>邀她重看</button>}
         {d.kind === 'bilibili' && canRead && !item.hidden && d.url && <button className="button"
           onClick={() => add(d.url!)}>另选分集或起点</button>}
         <Original url={d.url} />
@@ -207,8 +227,11 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
         {entry.history.map(({ id: observationId, at, evidence, can_review }) => <article className="vid-line" key={observationId}>
           <div className="vid-between">
             <small>{dateLabel(at)} · {evidenceLabel(evidence)}</small>
-            {can_review && !item.hidden && <button type="button" className="button button--small"
-              onClick={() => setReview(observationId)}>聊聊这段</button>}
+            <div className="vid-actions">
+              <SampleButton item={item} evidence={evidence} />
+              {can_review && !item.hidden && <button type="button" className="button button--small"
+                onClick={() => setReview(observationId)}>聊聊这段</button>}
+            </div>
           </div>
           <p className="vid-note">{evidence.note}</p>
         </article>)}

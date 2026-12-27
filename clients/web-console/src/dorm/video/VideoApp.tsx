@@ -155,6 +155,8 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
   const query = new URLSearchParams(useLocationHref().split('?')[1]);
   const tab: Tab = tabs.find(t => t.key === query.get('tab'))?.key ?? 'now';
   const item = expanded ? query.get('item') : null;
+  // Keep an existing list for back navigation. A direct activity link needs only the detail.
+  const [openedTabs, setOpenedTabs] = useState(expanded && !item);
   const [revision, refresh] = useState(0);
   const { data, error } = useOverview(platform, revision);
   const [editor, setEditor] = useState<string>();
@@ -174,6 +176,7 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
     goVideo(tab, id);
   };
   useLayoutEffect(() => {
+    if (expanded && !item) setOpenedTabs(true);
     const el = root.current?.closest('.dorm-content');
     if (!el) return;
     if (item && !previous.current) returnScroll.current = el.scrollTop;
@@ -239,7 +242,7 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
           </button>
           {data.session && (item || tab !== 'now') && <SessionButtons {...controls} />}
         </div>
-        <div hidden={!!item}>
+        {(openedTabs || !item) && <div hidden={!!item}>
           <PageTabPanel tab="now" current={tab}><Now {...controls} /></PageTabPanel>
           <PageTabPanel tab="discover" current={tab} keepMounted={bili}>
             {bili ? <SearchVideos enabled={data.capabilities.search} read={data.capabilities.read} add={edit} related={search} /> :
@@ -248,7 +251,7 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
           <PageTabPanel tab="library" current={tab}>
             <Library data={data} open={open} revision={version} />
           </PageTabPanel>
-        </div>
+        </div>}
         {item && <WorkDetail key={item} data={data} id={item} activity={query.get('activity')}
           revision={version} add={edit} busy={busy} invite={invite}
           changed={changed} back={backVideo} search={request => { setSearch(request); goVideo('discover'); }} />}

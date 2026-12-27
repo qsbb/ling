@@ -30,7 +30,7 @@ from ling.domains.world.bili_video import (
 )
 from ling.infra.models import ActivityRow, Window, WindowDialogueOverride, utcnow
 from ling.infra.video_library import VideoItem, VideoObservation, VideoSamples
-from ling.kernel import video_popular, video_review, video_sessions
+from ling.kernel import video_popular, video_reading, video_review, video_sessions
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.video_sources import resolve
 
@@ -112,7 +112,16 @@ def _can_search(config, settings) -> bool:
 async def _entries(session, items):
     picks = await library.picks_for(session, items)
     latest = await library.latest(session, items)
-    return [{**library.present(item, picks.get(item.id, [])), "latest": latest.get(item.id)} for item in items]
+    clips = [item.id for item in items if item.details["kind"] == "clip"]
+    points = dict((await session.execute(sa.select(VideoSamples.item_id, VideoSamples.positions_ms).where(
+        VideoSamples.item_id.in_(clips),
+    ))).all()) if clips else {}
+    return [
+        {**library.present(item, picks.get(item.id, [])), "latest": latest.get(item.id),
+         "can_continue": bool(video_reading.available(item, 0)),
+         **({"local_points_ms": points[item.id]} if item.id in points else {})}
+        for item in items
+    ]
 
 
 def _readable(platform, settings):
@@ -314,7 +323,7 @@ async def preview_review(
     ).order_by(Window.updated_at.desc(), Window.id))
     return {
         "id": seen.id, "title": item.title, "page": item.details.get("page"), "at": seen.created_at,
-        "evidence": {k: v for k, v in seen.evidence.items() if k not in {"digest", "samples_ms"}},
+        "evidence": library.visible_evidence(seen)["evidence"],
         "windows": [{"id": window.id, "title": window.title} for window, overrides in rows
                     if video_review.window_persona(cfg, overrides) == seen.persona_id],
         "can_create": cfg.persona_id == seen.persona_id,

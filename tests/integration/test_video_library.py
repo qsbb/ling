@@ -163,6 +163,9 @@ async def test_local_clip_keeps_the_sampled_positions_and_no_original(logged_in,
         sample = await db.get(VideoSamples, response.json()["item_id"])
         assert sample.positions_ms == [0, 2000, 4000, 6000, 8000]
         assert len(sample.frames) == 5 and all(frame[:2] == b"\xff\xd8" for frame in sample.frames)
+    detail = await logged_in.client.get(SHORT + "/items/" + response.json()["item_id"])
+    assert detail.json()["item"]["local_points_ms"] == [0, 2000, 4000, 6000, 8000]
+    assert detail.json()["item"]["can_continue"] and not detail.json()["history"]
 
 
 async def test_discover_respects_search_independently_of_watch(logged_in, monkeypatch):

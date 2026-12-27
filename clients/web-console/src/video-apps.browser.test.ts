@@ -800,3 +800,52 @@ it('接着看与补看分开，点选已确认画面只定位当前分 P', async
     expect([...errors,...invalid]).toEqual([]);
   } finally { await page.close(); }
 }, 22_000);
+
+for (const album of [true, false]) {
+  it(`按这次确认的${album ? '图集页' : '采样时刻'}核对自有画面，不能混入其他批次`, async () => {
+    const page = await browser.newPage({ viewport:{width:320,height:800}, reducedMotion:'reduce' });
+    try {
+      const errors = await fixture(page);
+      page.setDefaultTimeout(4700);
+      const item: Item = { ...work('demo'), details:{ kind:album?'album':'clip',samples:4 }, author:'',
+        platform:'douyin', title:'日暮', can_continue:false, last_seen_at:'2026-12-19T15:00:00Z', suggestions:[],
+        local_points_ms:album?undefined:[0,1010,2390,3100] };
+      const images: number[] = [];
+      await page.route('**/v1/media/videos/douyin/**', route => {
+        const req = route.request();
+        const path = new URL(req.url()).pathname;
+        if (path.endsWith('/items/demo') && req.method() === 'GET') return route.fulfill({json:{
+          item,history:[{id:'seen', activity_id:'today', at:item.last_seen_at,can_review:true,
+            evidence:{kind:album?'album':'frames',note:'天边有余晖。',more:false,...(album?
+              {page:3,total:4}:{seen_ms:[1010,3100]})}}],next:null,
+        }});
+        if (path.includes('/local/')) {
+          images.push(Number(path.split('/').at(-1)));
+          return route.fulfill({contentType:'image/png',
+            body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2NkYGBgAAAACQAB0WkkVgAAAABJRU5ErkJggg==','base64')});
+        }
+        errors.push(path);
+        return route.abort();
+      });
+      await page.goto(origin + '/dashboard?view=apps&app=douyin&tab=library&item=demo&activity=today');
+      const app = page.locator('.video-app');
+      await app.getByText('这次活动中看过的部分').waitFor();
+      expect(await app.getByText('邀她继续').count()).toBe(0);
+      expect(await app.getByText('邀她重看').count()).toBe(1);
+      expect(images).toEqual([]);
+      await app.getByText('核对画面').click();
+      const dialog = app.getByRole('dialog');
+      await dialog.getByText(album ? '对应画面 · 图集 3 / 4' : '对应画面 · 采样画面 2 / 4 · 00:01.01').waitFor();
+      await dialog.locator('img').evaluate(el => (el as HTMLImageElement).decode());
+      if (!album) {
+        await dialog.getByText('下一张').click();
+        await dialog.getByText('对应画面 · 采样画面 4 / 4 · 00:03.1').waitFor();
+        await dialog.locator('img').evaluate(el => (el as HTMLImageElement).decode());
+      }
+      await layout(page);
+      await dialog.getByText('关闭').click();
+      expect(images).toEqual(album?[3]:[2,4]);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  }, 25_000);
+}

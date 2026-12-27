@@ -21,7 +21,7 @@ export type Item = {
   id: string; platform: Platform; revision: number; title: string; author: string; details: Description;
   origin: 'owner' | 'autonomous'; saved: boolean; favorite: boolean; hidden: boolean;
   updated_at: string; last_seen_at: string | null; progress: Partial<Record<Kind, Evidence>>; suggestions: Suggestion[];
-  latest?: Observation | null;
+  latest?: Observation | null; can_continue?: boolean; local_points_ms?: number[];
 };
 export type Observation = { id: string; at: string; activity_id: string; evidence: Evidence; can_review: boolean };
 export type HistoryRow = Observation & {

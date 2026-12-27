@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SearchIcon } from '../../components/Icons';
 import { failure, videoApi, type Discovery, type Hit, type Item, type Overview } from './api';
-import { ErrorNote, metadata, Original, Progress, usePages } from './shared';
+import { ErrorNote, metadata, Original, precise, Progress, usePages } from './shared';
 import { DouyinPlayer } from './DouyinPlayer';
 
 type ResultPage = { request: Discovery; items: Hit[]; next: number | null };
@@ -149,18 +149,20 @@ export function SearchVideos({ enabled, read, add, related }: {
   </div>;
 }
 
-export function LocalViewer({ item, prev, next, selected }: {
-  item: Item; prev?: () => void; next?: () => void; selected?: boolean;
+export function LocalViewer({ item, prev, next, selected, pages }: {
+  item: Item; prev?: () => void; next?: () => void; selected?: boolean; pages?: number[];
 }) {
   const strip = useRef<HTMLDivElement>(null);
   const [index, setIndex] = useState(1);
   const [failed, setFailed] = useState(false);
   const start = useRef<{x: number; y: number} | null>(null);
-  const n = item.details.samples ?? 0;
+  const n = pages?.length ?? item.details.samples ?? 0;
+  const page = pages?.[index - 1] ?? index;
+  const position = item.local_points_ms?.[page - 1];
   const album = item.details.kind === 'album';
   function showPreview() {
     const el = strip.current;
-    const area = el?.closest('.dorm-content');
+    const area = el?.closest('dialog, .dorm-content');
     if (!area || !el) return;
     const rect = el.getBoundingClientRect(), bounds = area.getBoundingClientRect();
     if (rect.top < bounds.top) area.scrollTop += rect.top - bounds.top;
@@ -178,7 +180,8 @@ export function LocalViewer({ item, prev, next, selected }: {
     setFailed(false);
   };
   return <div className="vid-stack" ref={strip}>
-    <div className="vid-viewer" tabIndex={0} role="group" aria-label="我的预览，左右换图，上下换作品"
+    <div className="vid-viewer" tabIndex={0} role="group"
+      aria-label={'我的预览' + (n > 1 ? '，左右换图' : '') + (prev || next ? '，上下换作品' : '')}
       onKeyDown={event => {
         if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
         if (event.key === 'ArrowLeft') image(-1);
@@ -204,9 +207,11 @@ export function LocalViewer({ item, prev, next, selected }: {
         else prev?.();
       }}>
       {failed ? <span>这张画面暂时不可用</span> :
-        <img key={index} src={videoApi.sample(item.id, index)}
-          onError={() => setFailed(true)} draggable={false} alt={item.title + ' · 第 ' + index + ' 张'} />}
-      <small aria-live="polite">我的预览 · {album ? '图集' : '采样画面'} {index} / {n}</small>
+        <img key={page} src={videoApi.sample(item.id, page)}
+          onError={() => setFailed(true)} draggable={false} alt={item.title + ' · 第 ' + page + ' 张'} />}
+      <small aria-live="polite">{pages ? '对应画面' : '我的预览'} · {album ? '图集' : '采样画面'} {page} / {item.details.samples}
+        {position != null && ' · ' + precise(position / 1000)}
+      </small>
     </div>
     {n > 1 && <div className="vid-actions">
       <button className="button button--small" onClick={() => image(-1)} disabled={index <= 1}>上一张</button>

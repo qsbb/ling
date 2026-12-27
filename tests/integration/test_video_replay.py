@@ -38,6 +38,7 @@ async def test_replay_uses_a_separate_cursor_without_deleting_history(logged_in,
     await player.advance(0, "album", 1)
     detail = (await client.get(SHORT + "/items/" + item)).json()
     assert detail["item"]["progress"]["album"]["page"] == 2
+    assert detail["item"]["can_continue"] is False
     assert [r["evidence"]["page"] for r in detail["history"]] == [1, 2, 1]
     await player.advance(1, "album", 1)
     assert [s["本次图片序号"] for s in player.seen] == [1, 2, 1, 2]
