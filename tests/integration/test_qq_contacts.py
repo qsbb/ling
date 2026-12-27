@@ -257,3 +257,112 @@ async def test_napcat_never_attributes_own_like_counts_to_unresolved_contact(
     else:
         assert "data" not in result
     assert all(s not in str(result) for s in ("u_friend", "u_myself", "private_name"))
+
+
+@pytest.mark.parametrize("version", [NC, SL])
+async def test_private_profile_grants_separate_totals_visitors_and_reviewed_return_like(
+    logged_in, version
+):
+    import json
+
+    import httpx
+    from connectors.onebot.connector import OneBotV11Connector
+    from connectors.onebot.settings import OneBotConfig
+
+    from ling.infra.db import session_scope
+    from ling.kernel import channel_actions as actions
+    from tests.integration.test_qq_private_defaults import private_chat, save
+
+    settings = logged_in.app.state.settings
+    writes = []
+    nickname = "小溪"
+    stats, visitors, like, profile = (
+        "qq_get_profile_like",
+        "qq_profile_like_people",
+        "qq_send_like",
+        "qq_set_qq_profile",
+    )
+
+    def receive(request):
+        nonlocal nickname
+        method = request.url.path[1:]
+        data = {
+            "get_login_info": {"user_id": 800001},
+            "get_version_info": version,
+            "get_profile_like": {
+                "uid": "hidden-owner",
+                "time": 1,
+                "favoriteInfo": {"total_count": 10, "today_count": 1},
+                "voteInfo": {
+                    "total_count": 30,
+                    "new_count": 4,
+                    "userInfos": [
+                        {
+                            "uin": 45678,
+                            "uid": "hidden-native",
+                            "nick": "青叶",
+                            "count": 4,
+                            "latestTime": 15,
+                        }
+                    ],
+                },
+            },
+            "get_stranger_info": {"user_id": 800001, "nickname": nickname, "long_nick": ""},
+            "set_qq_profile": None if version == SL else {"result": 0},
+            "send_like": None,
+        }[method]
+        if method in {"set_qq_profile", "send_like"}:
+            params = json.loads(request.content)
+            writes.append((method, params))
+            if method == "set_qq_profile":
+                nickname = params["nickname"]
+        return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": data})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+        connector = OneBotV11Connector(
+            OneBotConfig(self_id="800001", instance_id="qa", api_base="https://synthetic.invalid"),
+            http=client,
+        )
+        project = await private_chat(logged_in, connector)
+        await save(logged_in, revision=0, tools=[stats, profile])
+        tools = await project()
+        assert set(tools) == {stats, profile}
+        totals = json.loads(await tools[stats][1]({}))
+        assert totals["data"]["favoriteInfo"]["total_count"] == 10
+        assert not any(word in str(totals) for word in ("hidden-", "45678", "青叶"))
+        renamed = json.loads(await tools[profile][1]({"nickname": "山茶"}))
+        assert renamed["state"] == "succeeded", renamed
+        assert writes == [("set_qq_profile", {"nickname": "山茶"})]
+
+        await save(logged_in, revision=1, tools=[visitors, like])
+        tools = await project()
+        assert set(tools) == {visitors, like}
+        listing = json.loads(await tools[visitors][1]({}))
+        visitor = listing["data"]["visitors"][0]
+        assert visitor["nickname"] == "青叶" and "45678" not in str(listing)
+        args = {"person_ref": visitor["person_ref"], "times": 3}
+        offer = json.loads(await tools[like][1](args))
+        assert offer["state"] == "awaiting_confirmation" and len(writes) == 1
+        async with session_scope() as db:
+            review = await actions.inspect_operation(db, settings, offer["id"])
+            assert review["can_confirm"] and "45678" in str(review["objects"])
+            assert "hidden-" not in str(review)
+
+        async def confirm(item):
+            return await actions.dispatch(
+                settings,
+                item["id"],
+                lambda w: connector,
+                decision="confirm",
+                expected_digest=item["digest"],
+                operator="operator",
+            )
+
+        assert (await confirm(offer))["state"] == "submitted"
+        assert (await confirm(offer))["state"] == "submitted"
+        more = json.loads(await tools[like][1](args | {"times": 1}))
+        await save(logged_in, revision=2, tools=[stats])
+        assert (await confirm(more))["state"] == "denied"
+        assert writes[1:] == [
+            ("send_like", {"user_id": 45678 if version == SL else "45678", "times": 3})
+        ]
