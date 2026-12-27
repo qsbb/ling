@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { failure, videoApi, type Discovery, type Materials, type Mutation, type Overview } from './api';
-import { Dialog, ErrorNote, ItemButton, Original, Progress, dateLabel, evidenceLabel, filters, metadata, stamp, states, usePages } from './shared';
+import { Dialog, ErrorNote, ItemButton, Original, Progress, dateLabel, earlierOnly, evidenceLabel, filters, metadata, stamp, states, usePages } from './shared';
 import { LocalViewer } from './Discover';
 import { DouyinPlayer } from './DouyinPlayer';
 import { History } from './History';
+import { FrameTrail } from './FrameTrail';
 import { navigate } from '../../route';
 import { ReviewDialog } from './Review';
 
@@ -135,10 +136,11 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
         {!!d.tags?.length && <p>{d.tags.join(' · ')}</p>}
       </div>
       {item.last_seen_at && !activity && <Progress item={item} />}
+      {!activity && <FrameTrail entry={entry} add={canRead && !item.hidden ? add : undefined} />}
       {d.samples && <LocalViewer key={id} item={item} />}
       <div className="vid-actions">
         {canInvite && <button className="button button--primary" disabled={disabled} onClick={() => invite(id)}>
-          {item.last_seen_at ? '邀她继续' : '请她现在看'}
+          {pending.length || !item.last_seen_at ? '请她现在看' : earlierOnly(item) ? '邀她补看' : '邀她继续'}
         </button>}
         {canInvite && item.last_seen_at && <button className="button" disabled={disabled} onClick={() => invite(id, true)}>邀她重看</button>}
         {d.kind === 'bilibili' && canRead && !item.hidden && d.url && <button className="button"

@@ -23,14 +23,23 @@ export function stamp(seconds: number) {
 export function dateLabel(s: string) {
   return new Date(s).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
+export function precise(seconds: number) {
+  const ms = Math.round(seconds * 1000);
+  return stamp(ms / 1000) + (ms % 1000 ? '.' + String(ms % 1000).padStart(3, '0').replace(/0+$/, '') : '');
+}
+
+export function earlierOnly(item: Item) {
+  const rest = Object.values(item.progress).filter(part => part.more);
+  return !!rest.length && rest.every(part => part.next_sec == null && part.earlier_sec != null);
+}
+
 export function evidenceLabel(p: Evidence) {
   switch (p.kind) {
-    case 'frames': return '采样画面 · ' + (p.seen_ms ?? []).map(ms => stamp(ms / 1000) +
-      (ms % 1000 ? '.' + String(ms % 1000).padStart(3, '0').replace(/0+$/, '') : '')).join('、');
+    case 'frames': return '采样画面 · ' + (p.seen_ms ?? []).map(ms => precise(ms / 1000)).join('、');
     case 'album': return '图集 · 第 ' + p.page + ' / ' + p.total + ' 张';
     case 'intro': return '读过作品简介';
     case 'subtitles': return '字幕 · ' + p.count + ' 句' +
-      (p.start_sec != null ? ' · 最近一批 ' + stamp(p.start_sec) + ' 至 ' + stamp(p.last_sec ?? p.start_sec) : '');
+      (p.start_sec != null ? ' · 最近一批 ' + precise(p.start_sec) + ' 至 ' + precise(p.last_sec ?? p.start_sec) : '');
   }
 }
 
@@ -47,7 +56,13 @@ export function Progress({ item }: { item: Item }) {
   const proofs = Object.values(item.progress);
   if (!proofs.length) return null;
   return <div className="vid-progress">
-    {proofs.map(p => <span key={p.kind}>{evidenceLabel(p)}</span>)}
+    {proofs.map(p => <span key={p.kind}>
+      <span>{evidenceLabel(p)}</span>
+      {(p.next_sec != null || p.earlier_sec != null) && <small className="vid-next">
+        {p.next_sec != null ? '下次可从 ' + precise(p.next_sec) + ' 接着看' +
+          (p.earlier_sec != null ? '，前面另有空缺' : '') : '余下的内容在前面，可从 ' + precise(p.earlier_sec!) + ' 补看'}
+      </small>}
+    </span>)}
   </div>;
 }
 

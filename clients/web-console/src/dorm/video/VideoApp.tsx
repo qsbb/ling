@@ -8,7 +8,7 @@ import { AddVideos } from './AddVideos';
 import { SearchVideos, ShortFeed } from './Discover';
 import { Library, WorkDetail } from './Library';
 import { failure, videoApi, type Control, type Discovery, type Item, type Overview, type Platform, type Tab } from './api';
-import { Dialog, ErrorNote, ItemButton, Progress, backVideo, dateLabel, goVideo, metadata, platformName, tabs, useOverview } from './shared';
+import { Dialog, ErrorNote, ItemButton, Progress, backVideo, dateLabel, earlierOnly, goVideo, metadata, platformName, tabs, useOverview } from './shared';
 import './video.css';
 
 const stages = { queued: '等待她选择', choosing: '她在挑选', reading: '正在读取', paused: '已暂停', ended: '本轮已结束' };
@@ -101,7 +101,7 @@ function Now(props: Controls & {compact?: boolean}) {
           {s && <SessionButtons {...props} />}
           {compact && !s && <button className="button button--primary" onClick={add}>{quickAdd}</button>}
           {!compact && canInvite && <button className="button button--primary" disabled={busy} onClick={() => invite(pending.length ? undefined : resume?.id)}>
-            {pending.length ? '请她现在看' : '邀她继续'}
+            {pending.length ? '请她现在看' : resume && earlierOnly(resume) ? '邀她补看' : '邀她继续'}
           </button>}
           {!compact && !s && !other && !front && <button className="button" onClick={() => goVideo('discover')}>去发现</button>}
           {canBrowse && <button className={canInvite ? 'button' : 'button button--primary'}

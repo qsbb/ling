@@ -762,3 +762,41 @@ for (const width of [1440, 390, 320]) {
     } finally { await page.close(); }
   }, 30_000);
 }
+
+it('接着看与补看分开，点选已确认画面只定位当前分 P', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 864 }, reducedMotion: 'reduce' });
+  try {
+    const errors = await fixture(page);
+    const { home, item, history, invalid } = await catalog(page);
+    item.suggestions = [];
+    item.last_seen_at = '2026-10-14T10:30:00Z';
+    item.progress.frames = {kind:'frames',seen_ms:[12000,16500,34000], more:true,
+      earlier_sec:0, next_sec:36.25, note:'桥下的水面映着灯光。'};
+    home.recent = [item];
+    page.setDefaultTimeout(4800);
+    await page.goto(origin + '/dashboard?view=apps&app=bilibili');
+    const app = page.locator('.video-app');
+    await app.getByText('下次可从 00:36.25 接着看，前面另有空缺').waitFor();
+    await app.getByRole('button',{name:'邀她继续'}).waitFor();
+    delete item.progress.frames.next_sec;
+    await app.getByLabel('刷新片库').click();
+    await app.getByText('余下的内容在前面，可从 00:00 补看').waitFor();
+    await app.getByRole('button',{name:'邀她补看'}).waitFor();
+    await app.getByText('查看详情').click();
+    await app.getByText('核对画面位置 · 3 个采样点').click();
+    await app.getByRole('button',{ name:'00:16.5' }).click();
+    const trail = app.locator('.vid-trail');
+    await trail.getByText('桥下的水面映着灯光。').waitFor();
+    expect(await trail.getByRole('link').getAttribute('href')).toBe(url + '?p=2&t=16');
+    expect(await app.getByRole('link', {name:/去原站/}).count()).toBe(1);
+    expect(await trail.locator('.vid-axis i[data-on=true]').count()).toBe(1);
+    await trail.getByText('从 00:16 推荐').scrollIntoViewIfNeeded();
+    await layout(page);
+    await picture(page,'video-trail-390');
+    await trail.getByText('从 00:16 推荐').click();
+    const dialog = app.getByRole('dialog');
+    expect(await dialog.getByLabel(/BV 号/).inputValue()).toBe(url + '?p=2&t=16');
+    expect(history).toEqual([]);
+    expect([...errors,...invalid]).toEqual([]);
+  } finally { await page.close(); }
+}, 22_000);

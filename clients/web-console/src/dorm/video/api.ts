@@ -5,6 +5,7 @@ export type Platform = 'bilibili' | 'douyin';
 export type Kind = 'frames' | 'album' | 'intro' | 'subtitles';
 export type Evidence = {
   kind: Kind; note: string; more: boolean; seen_ms?: number[]; total?: number; page?: number;
+  next_sec?: number; earlier_sec?: number;
   language?: string; count?: number; start_sec?: number; last_sec?: number;
 };
 export type Description = {

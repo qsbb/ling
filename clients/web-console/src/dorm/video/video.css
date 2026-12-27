@@ -46,6 +46,7 @@
 .video-app[data-compact=true] .vid-hero { padding: 16px; border-radius: 14px; }
 .vid-progress { display: grid; color: var(--primary-ling); font-size: 13px; line-height: 1.7; gap: 3px; font-variant-numeric: tabular-nums; }
 .vid-progress > span { overflow-wrap: anywhere; }
+.vid-next { display: block; }
 .video-app .vid-note { color: var(--letter); line-height: 1.75; white-space: pre-wrap; }
 .vid-body { display: grid; min-width: 0; flex: 1; gap: 3px; line-height: 1.55; }
 .dorm .video-app button.vid-row {
@@ -104,6 +105,16 @@
 .vid-tools summary { color: var(--primary-ling); padding: 12px 0; cursor: pointer; }
 .vid-tools .tool-feed { margin-top: 14px; }
 .vid-tools p + p { margin-top: 8px; }
+.vid-trail { font-variant-numeric: tabular-nums; }
+.vid-trail[open] + .vid-actions > a { display: none; }
+.vid-axis { position: relative; height: 2px; margin: 5px 7px 8px; background: var(--edge); }
+.vid-axis i {
+  position: absolute; width: 8px; height: 8px; top: 1px; transform: translate(-50%, -50%);
+  background: var(--primary-ling); border-radius: 50%;
+}
+.vid-axis i[data-on=true] {
+  z-index: 1; width: 12px; height: 12px; background: var(--video-accent); outline: 2px solid var(--porcelain);
+}
 .dorm-content:has(.vid-viewer) { container-type: size; }
 .vid-viewer {
   display: grid; place-items: center; overflow: hidden; isolation: isolate; position: relative;
