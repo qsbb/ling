@@ -35,10 +35,13 @@ class VideoLease:
 
 
 @asynccontextmanager
-async def acquire_video(row, revision, now):
+async def acquire_video(row, revision, now, *, local=False):
     """Hold the global media slot through checkpoint commit, never a DB connection."""
     async with session_scope() as db:
-        lease = await slot.acquire(db, kind=slot.KIND_BILIBILI_FEED, window_id="", actor_id=row.actor_id)
+        lease = await slot.acquire(
+            db, kind=slot.KIND_VIDEO_WATCH if local else slot.KIND_BILIBILI_FEED,
+            window_id="", actor_id=row.actor_id,
+        )
     handle = lease.handle
     if not handle:
         yield VideoLease(reason="媒体正在使用" if lease.busy else "媒体服务不可用")

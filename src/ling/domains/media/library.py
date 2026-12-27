@@ -184,6 +184,18 @@ async def record(
             raise ShelfChanged("视频采样方案已变更")
         summary["seen_ms"] = sorted(set(previous.get("seen_ms", [])) | set(evidence["seen_ms"]))
         summary["more"] = any(t not in summary["seen_ms"] for t in summary["samples_ms"])
+    if kind == "subtitles" and previous.get("digest") == evidence.get("digest"):
+        ranges: list[list[int]] = []
+        for start, end in sorted(previous.get("ranges", []) + evidence["ranges"]):
+            if ranges and start <= ranges[-1][1]:
+                ranges[-1][1] = max(ranges[-1][1], end)
+            else:
+                ranges.append([start, end])
+        summary["ranges"] = ranges
+        summary["count"] = sum(b - a for a, b in ranges)
+        summary["more"] = summary["count"] < evidence["total"]
+    if kind == "album" and previous.get("page", 0) > evidence["page"]:
+        summary = previous
     item.progress = {**item.progress, kind: summary}
     item.last_seen_at = at
     item.revision += 1

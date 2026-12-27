@@ -17,7 +17,6 @@ from ling.api.errors import LingError, forbidden, invalid, not_found
 from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteUpload
 from ling.capabilities.web_search import search_sources
 from ling.contracts.v1 import ErrorCode
-from ling.domains.consent.service import ConsentService
 from ling.domains.media import library, local_clips
 from ling.domains.media.video import MAX_FRAMES, MAX_VIDEO_BYTES, VideoReadError, ffmpeg_available
 from ling.domains.world import bili_watch
@@ -28,7 +27,10 @@ from ling.domains.world.bili_video import (
     parse_video_input,
     watch_video,
 )
+from ling.infra.models import ActivityRow, utcnow
 from ling.infra.video_library import VideoItem, VideoObservation, VideoSamples
+from ling.kernel import video_sessions
+from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.video_sources import resolve
 
 router = APIRouter(prefix="/media/videos", tags=["media"])
@@ -61,6 +63,30 @@ class Discover(Input):
     query: str = Field(default="", max_length=100)
     bvid: str = ""
     page: int = Field(default=1, strict=True, ge=1, le=2147483647)
+
+
+class Invite(Input):
+    request_id: str = Field(min_length=1, max_length=128, pattern=r"^[0-9a-zA-Z._-]+$")
+    item_id: str | None = None
+    replay: bool = False
+
+
+class Command(Input):
+    action: Literal["pause", "resume", "end"]
+    version: int = Field(strict=True, ge=0)
+
+
+async def _session_view(db, row: ActivityRow):
+    summary = video_sessions.summary(row)
+    scope = row.checkpoint[video_sessions.KEY]
+    ids = list(dict.fromkeys(q["item"] for q in scope["queue"]))
+    items = {i.id: i for i in await db.scalars(library.query_items(
+        row.actor_id, scope["subject"], scope["platform"],
+    ).where(VideoItem.id.in_(ids), ~VideoItem.hidden))}
+    summary["items"] = await _entries(db, [items[i] for i in ids if i in items])
+    if summary["current"] not in items:
+        summary["current"] = None
+    return summary
 
 
 @contextmanager
@@ -104,17 +130,62 @@ async def overview(
     )
     queued = list(await session.scalars(pending.limit(8)))
     history = list(await session.scalars(recent.limit(3)))
+    running = await video_sessions.active(session, actor)
+    active = running.checkpoint[video_sessions.KEY] if running else {}
+    own = active.get("subject") == subject
+    last = await session.scalar(sa.select(ActivityRow).where(
+        ActivityRow.actor_id == actor, ActivityRow.visibility == "actor_private",
+        ActivityRow.state.in_(("completed", "cancelled")),
+        ActivityRow.checkpoint[video_sessions.KEY]["platform"].as_string() == platform,
+        ActivityRow.checkpoint[video_sessions.KEY]["subject"].as_string() == subject,
+    ).order_by(ActivityRow.updated_at.desc()).limit(1))
     return {
         "platform": platform,
+        "session": await _session_view(session, running) if running and own and active["platform"] == platform else None,
+        "last_session": video_sessions.summary(last) if last else None,
+        "other_platform": active.get("platform") if own and active.get("platform") != platform else None,
         "capabilities": {
             "search": platform == "bilibili" and _can_search(cfg, settings),
             "read": platform == "bilibili" and settings.bili_watch_enabled,
             "local_clips": platform == "douyin" and ffmpeg_available(),
-            "can_analyze_uploads": await ConsentService(session).is_active(subject, "media.inbound"),
+            "can_analyze_uploads": bool(await video_sessions.clip_consent(session, subject, cfg)),
             "account": False,
         },
         "pending": await _entries(session, queued), "recent": await _entries(session, history),
     }
+
+
+@router.post("/{platform}/sessions")
+async def invite(
+    platform: Platform, body: Invite, auth: OwnerWrite, session: DbSession, settings: SettingsDep, config: ConfigDep,
+) -> dict:
+    _readable(platform, settings)
+    if emergency_stopped(settings):
+        raise forbidden("自主工具已暂停")
+    subject = auth.user.subject_id
+    if platform == "douyin" and not await video_sessions.clip_consent(session, subject, await config.effective()):
+        raise forbidden("请在权限与隐私中核对媒体描述和外部上传授权")
+    with shelf_errors():
+        row = await video_sessions.begin(
+            session, actor=settings.actor_id, subject=subject, platform=platform, now=utcnow(),
+            item_id=body.item_id, request_id=body.request_id, replay=body.replay,
+        )
+    return await _session_view(session, row)
+
+
+@router.post("/{platform}/sessions/{activity_id}")
+async def control(
+    platform: Platform, activity_id: str, body: Command, auth: OwnerWrite, session: DbSession, settings: SettingsDep,
+) -> dict:
+    row = await session.get(ActivityRow, activity_id, with_for_update=True)
+    if not row or row.actor_id != settings.actor_id or not video_sessions.is_session(row):
+        raise not_found()
+    scope = row.checkpoint[video_sessions.KEY]
+    if scope["platform"] != platform or scope["subject"] != auth.user.subject_id:
+        raise not_found()
+    with shelf_errors():
+        await video_sessions.command(session, row, body.action, body.version, utcnow())
+    return await _session_view(session, row)
 
 
 @router.get("/{platform}/items")
@@ -136,6 +207,7 @@ async def list_items(
         query = query.where(~VideoItem.hidden, sa.or_(
             VideoItem.progress["frames"]["more"].as_boolean(),
             VideoItem.progress["subtitles"]["more"].as_boolean(),
+            VideoItem.progress["album"]["more"].as_boolean(),
         ))
     if term := q.strip():
         query = query.where(sa.or_(

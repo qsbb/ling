@@ -41,6 +41,11 @@ async def _visible(session, row, window):
         return not bound and row.visibility in {"actor_private", "public"}
     if row.actor_id != window.actor_id:
         return False
+    if (video := row.checkpoint.get("video_session")) and row.visibility == "actor_private":
+        return bool(
+            (row.kind == "video_browse" or row.intent_id) and window.channel == "web"
+            and window.visibility == "subject_private" and window.subject_id == video.get("subject")
+        )
     if bound:
         return bool(intent.window_id == window.id and intent.subject_id == window.subject_id
                     and row.visibility in {"window_private", "subject_private", "public"}

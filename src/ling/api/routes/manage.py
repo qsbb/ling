@@ -1031,6 +1031,10 @@ async def list_activity(auth: CurrentAuth, session: DbSession, settings: Setting
     )
     visible = {}
     for key, item in views.items():
+        if (video := item.checkpoint.get("video_session")) and (
+            not isinstance(video, dict) or video.get("subject") != auth.user.subject_id
+        ):
+            continue
         if revoked.intersection(schedule_sources(item)):
             continue
         # A goal in a handed-off activity can quote the original plan or step.
@@ -1066,7 +1070,7 @@ async def transition_activity(
     service = ActivityService(session, actor_id=_actor_id(settings))
     try:
         current = await service._get(activity_id)
-        if current.intent_id:
+        if current.intent_id or current.kind == "video_browse":
             raise InvalidTransition("独立活动的状态由实际执行回执推进；请使用改期或取消入口")
         view = await service.transition(
             activity_id,
@@ -1088,7 +1092,7 @@ def _activity_dict(view, *, include_body: bool = False) -> dict:
     # A public schedule can contain a private body result. Use the same role
     # as /life/body and the timeline without hiding the public activity itself.
     private_action = outcome is not None and schedule_choice(view) == "body" and not include_body
-    if checkpoint and "inspiration" in checkpoint:
+    if checkpoint and ("inspiration" in checkpoint or "video_session" in checkpoint):
         # Only the dedicated owner read may reopen a private draft.
         checkpoint = {k: v for k, v in checkpoint.items() if k in {"step", "goal", "outcome", "not_before"}}
     return {

@@ -433,6 +433,14 @@ class ActivityService:
                     "resume_point": snapshot.get("resume_point"), "step": snapshot.get("step"),
                     "observed_ref": snapshot.get("receipt_ref"),
                 }}
+                # Supersede a pending batch before handing foreground to the next task.
+                if (previous.state == "running" and (previous.kind == "video_browse" or previous.intent_id)
+                        and (video := previous.checkpoint.get("video_session"))):
+                    video = {k: v for k, v in video.items() if k != "claim"}
+                    video.update(stage="paused", reason="已切换注意力", control=video["control"] + 1)
+                    await self.transition(previous.id, "paused", now=at, checkpoint={
+                        **previous.checkpoint, "video_session": video, "step": previous.checkpoint["step"] + 1,
+                    })
         if pointer is None:
             self._session.add(ActivityForeground(actor_id=self._actor_id, target_ref=target,
                                                  receipt_ref=receipt_ref, observed_at=at))
