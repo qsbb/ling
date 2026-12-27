@@ -727,6 +727,10 @@ class BiliVideoClient:
             data = _object(await self._api(
                 "/x/web-interface/search/type", params={"keyword": query, "search_type": "video"},
             ))
+        return self._search_hits(data)[:3]
+
+    @staticmethod
+    def _search_hits(data: dict) -> list[dict[str, str]]:
         if not isinstance(data.get("result"), list):
             if data.get("numResults") == 0:
                 return []
@@ -743,11 +747,41 @@ class BiliVideoClient:
                 "author": _string(item.get("author"))[:64],
                 "published_at": str(_int(item.get("pubdate")) or ""),
             })
-            if len(results) == 3:
-                break
         if not results and data["result"]:
             raise BiliVideoError("invalid_search")
         return results
+
+    async def discover(
+        self, *, query: str = "", page: int = 1, related: str = "",
+    ) -> tuple[list[dict[str, str]], bool]:
+        """Anonymous page, public popular list or related works. Never a personal feed."""
+        with self._time_budget():
+            if query:
+                data = _object(await self._api("/x/web-interface/search/type", params={
+                    "keyword": query, "search_type": "video", "page": page,
+                }))
+                hits = self._search_hits(data)
+                return hits, bool(hits and page < _int(data.get("numPages")))
+            if related:
+                VideoRef(bvid=related)
+                items = await self._api("/x/web-interface/archive/related", params={"bvid": related})
+                more = False
+            else:
+                data = _object(await self._api("/x/web-interface/popular", params={"pn": page, "ps": 20}))
+                items, more = data.get("list"), not data.get("no_more")
+        if not isinstance(items, list):
+            raise BiliVideoError("invalid_listing")
+        hits = []
+        for raw in _objects(items):
+            bvid = _string(raw.get("bvid"))
+            if _BVID.fullmatch(bvid) and bvid != related:
+                hits.append({
+                    "url": VideoRef(bvid=bvid).url, "title": _string(raw.get("title"))[:180],
+                    "author": _string(_object(raw.get("owner")).get("name"))[:120],
+                    "snippet": _string(raw.get("desc"))[:240],
+                    "published_at": str(_int(raw.get("pubdate")) or ""),
+                })
+        return hits, bool(hits and more)
 
     async def _mixin_key(self) -> str:
         global _wbi_cache
@@ -878,6 +912,7 @@ async def resolve_lines(client: BiliVideoClient, values: Sequence[str]) -> list[
                         "missing_part": "找不到指定分 P，请重新选集",
                         "invalid_start": "起点超出分集时长",
                         "identity_mismatch": "返回的作品与链接不一致",
+                        "rate_limited": "B 站暂时限制读取，请稍后重试",
                         "invalid_redirect": "短链未指向可识别的视频",
                     }.get(exc.reason, "暂时无法读取视频资料")
                     results[i] = ResolvedLine(i + 1, issue=issue)

@@ -1,0 +1,194 @@
+"""Video shelf. A suggestion is a request, an observation is evidence, a mark is local."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.infra.memory_privacy import has_open_purge
+from ling.infra.models import Subject
+from ling.infra.security import new_id
+from ling.infra.video_library import VideoItem, VideoObservation, VideoSuggestion
+
+
+@dataclass(frozen=True)
+class Source:
+    platform: str
+    key: str
+    title: str
+    author: str
+    details: dict
+    start_sec: int = 0
+
+    def preview(self) -> dict:
+        return {
+            "title": self.title, "author": self.author, "details": self.details,
+            "start_sec": self.start_sec,
+        }
+
+
+class ShelfChanged(Exception):
+    pass
+
+
+async def lock_shelf(db: AsyncSession, actor: str) -> None:
+    # Only serialize short writes, never provider or model I/O.
+    await db.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                     {"key": f"video-library:{actor}"})
+
+
+async def generation(db: AsyncSession, subject: str, *, expected: int | None = None) -> int:
+    query = sa.select(Subject.forget_generation).where(Subject.id == subject)
+    if expected is not None:
+        query = query.with_for_update()
+    current = await db.scalar(query)
+    if (current is None or (expected is not None and expected != current)
+            or await has_open_purge(db, subject_id=subject)):
+        raise ShelfChanged("私人资料已变更，请刷新后再操作")
+    return current
+
+
+async def find_or_create(
+    db: AsyncSession, actor: str, subject: str, source: Source,
+) -> tuple[VideoItem, bool]:
+    # Caller owns the shelf lock or the unique source's row.
+    item = await db.scalar(sa.select(VideoItem).where(
+        VideoItem.actor_id == actor, VideoItem.subject_id == subject,
+        VideoItem.platform == source.platform, VideoItem.source_key == source.key,
+    ).with_for_update())
+    if item:
+        return item, False
+    item = VideoItem(
+        id=new_id("video"), actor_id=actor, subject_id=subject, platform=source.platform,
+        source_key=source.key, title=source.title[:240], author=source.author[:120],
+        details=source.details,
+    )
+    db.add(item)
+    await db.flush()
+    return item, True
+
+
+async def add(
+    db: AsyncSession, actor: str, subject: str, source: Source, *, action: str, message: str,
+) -> tuple[VideoItem, bool]:
+    item, created = await find_or_create(db, actor, subject, source)
+    changed = False
+    if action == "suggest":
+        if item.hidden:
+            raise ShelfChanged("这条已设为不再推荐，请先在片库恢复")
+        if item.details.get("kind") == "link":
+            raise ShelfChanged("这条只能保存原站链接，尚无可以交给她的内容")
+        pick = await db.scalar(sa.select(VideoSuggestion).where(
+            VideoSuggestion.item_id == item.id, VideoSuggestion.start_sec == source.start_sec,
+        ))
+        if pick is None:
+            db.add(VideoSuggestion(
+                id=new_id("suggest"), item_id=item.id, message=message,
+                start_sec=source.start_sec, state="pending",
+            ))
+            changed = True
+        elif pick.state != "pending" or pick.message != message:
+            pick.message, pick.state = message, "pending"
+            changed = True
+    elif action == "save" and not item.saved:
+        item.saved = True
+        changed = True
+    if item.details != source.details or item.title != source.title or item.author != source.author:
+        item.details, item.title, item.author = source.details, source.title[:240], source.author[:120]
+        changed = True
+    if changed and not created:
+        item.revision += 1
+    await db.flush()
+    return item, created or changed
+
+
+def query_items(actor: str, subject: str, platform: str):
+    return sa.select(VideoItem).where(
+        VideoItem.actor_id == actor, VideoItem.platform == platform,
+        VideoItem.subject_id.in_([subject, ""]),
+    )
+
+
+def pending():
+    return sa.exists().where(VideoSuggestion.item_id == VideoItem.id, VideoSuggestion.state == "pending")
+
+
+async def picks_for(db: AsyncSession, items: list[VideoItem]) -> dict[str, list[VideoSuggestion]]:
+    if not items:
+        return {}
+    result: dict[str, list[VideoSuggestion]] = {}
+    for pick in await db.scalars(sa.select(VideoSuggestion).where(
+        VideoSuggestion.item_id.in_([i.id for i in items])
+    ).order_by(VideoSuggestion.created_at, VideoSuggestion.id)):
+        result.setdefault(pick.item_id, []).append(pick)
+    return result
+
+
+def present(item: VideoItem, picks: list[VideoSuggestion]) -> dict:
+    # Don't expose account keys, source fingerprints, candidate claims or raw vendor responses.
+    return {
+        "id": item.id, "platform": item.platform, "revision": item.revision,
+        "title": item.title, "author": item.author, "details": item.details,
+        "origin": "owner" if item.subject_id else "autonomous",
+        "saved": item.saved, "favorite": item.favorite, "hidden": item.hidden,
+        "updated_at": item.updated_at, "last_seen_at": item.last_seen_at,
+        "progress": {
+            kind: {k: v for k, v in evidence.items() if k not in {"digest", "samples_ms"}}
+            for kind, evidence in item.progress.items()
+        },
+        "suggestions": [
+            {"id": p.id, "message": p.message, "start_sec": p.start_sec, "state": p.state}
+            for p in picks
+        ],
+    }
+
+
+async def change(
+    db: AsyncSession, item: VideoItem, revision: int, action: str,
+    suggestion_id: str | None = None,
+) -> None:
+    if item.revision != revision:
+        raise ShelfChanged("另一处已经更新了这条视频，请刷新后重试")
+    if action == "remove":
+        await db.delete(item)
+        return
+    if action == "withdraw":
+        pick = await db.get(VideoSuggestion, suggestion_id) if suggestion_id else None
+        if not pick or pick.item_id != item.id or pick.state != "pending":
+            raise ShelfChanged("这条建议已处理或已撤回")
+        await db.delete(pick)
+    else:
+        field, value = {
+            "save": ("saved", True), "unsave": ("saved", False),
+            "favorite": ("favorite", True), "unfavorite": ("favorite", False),
+            "hide": ("hidden", True), "unhide": ("hidden", False),
+        }[action]
+        setattr(item, field, value)
+    item.revision += 1
+    await db.flush()
+
+
+async def record(
+    db: AsyncSession, item: VideoItem, *, receipt_id: str, activity_id: str,
+    evidence: dict, at: datetime,
+) -> None:
+    """Project the exact understood range. Never infer continuity between samples."""
+    kind = evidence["kind"]
+    summary = dict(evidence)
+    previous = item.progress.get(kind, {})
+    if kind == "frames" and previous.get("digest") == evidence.get("digest"):
+        if previous and previous.get("samples_ms") != evidence["samples_ms"]:
+            raise ShelfChanged("视频采样方案已变更")
+        summary["seen_ms"] = sorted(set(previous.get("seen_ms", [])) | set(evidence["seen_ms"]))
+        summary["more"] = any(t not in summary["seen_ms"] for t in summary["samples_ms"])
+    item.progress = {**item.progress, kind: summary}
+    item.last_seen_at = at
+    item.revision += 1
+    db.add(VideoObservation(
+        id=receipt_id, item_id=item.id, activity_id=activity_id,
+        evidence=evidence, created_at=at,
+    ))
+    await db.flush()

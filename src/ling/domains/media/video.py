@@ -253,14 +253,15 @@ async def _run_decoder(*args: str, **kwargs):
             await proc.wait()
 
 
-async def probe_duration(path: Path) -> float | None:
+async def probe_duration(path: Path, *, container: str | None = None) -> float | None:
     """用 ffprobe 取时长；取不到返回 None（按短视频处理）。"""
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
         return None
     try:
-        proc = await asyncio.create_subprocess_exec(
+        code, stdout, _ = await _run_decoder(
             ffprobe,
+            *(["-protocol_whitelist", "file", "-f", container] if container else []),
             "-v",
             "error",
             "-show_entries",
@@ -271,7 +272,8 @@ async def probe_duration(path: Path) -> float | None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT)
+        if code:
+            return None
     except (OSError, TimeoutError, ValueError):
         return None
     try:
@@ -280,7 +282,25 @@ async def probe_duration(path: Path) -> float | None:
         return None
 
 
-async def extract_frames(data: bytes, *, suffix: str = ".mp4", mp4_duration: int | None = None) -> FrameSample:
+async def _upload_duration(path: Path, ffmpeg: str, container: str) -> float | None:
+    if duration := await probe_duration(path, container=container):
+        return duration
+    # Some packages ship the decoder without ffprobe. Read its input header,
+    # never file naming, user metadata or the length of a progress bar.
+    code, _, stderr = await _run_decoder(
+        ffmpeg, "-hide_banner", "-protocol_whitelist", "file", "-f", container,
+        "-i", str(path), "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-",
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+    )
+    if code:
+        return None
+    found = re.search(rb"^  Duration: ([0-9]+):([0-9]{2}):([0-9]{2}\.[0-9]+),", stderr, re.M)
+    return int(found[1]) * 3600 + int(found[2]) * 60 + float(found[3]) if found else None
+
+
+async def extract_frames(
+    data: bytes, *, suffix: str = ".mp4", mp4_duration: int | None = None, timed_upload: bool = False,
+) -> FrameSample:
     """把视频抽成 JPEG 帧。失败一律抛 ``VideoReadError``（调用方转成"没看成"）。
 
     安全：ffmpeg 用**参数数组**调用（``create_subprocess_exec``），不经过
@@ -297,13 +317,18 @@ async def extract_frames(data: bytes, *, suffix: str = ".mp4", mp4_duration: int
     with tempfile.TemporaryDirectory(prefix="ling-video-") as tmp:
         source = Path(tmp) / f"input{suffix}"
         source.write_bytes(data)
-        timed_mp4 = mp4_duration is not None
-        duration = mp4_duration if timed_mp4 else await probe_duration(source)
+        timed = mp4_duration is not None or timed_upload
+        container = "matroska" if timed_upload and suffix == ".webm" else "mov"
+        duration: float | None = mp4_duration
+        if timed_upload:
+            duration = await _upload_duration(source, ffmpeg, container)
+        elif not timed:
+            duration = await probe_duration(source)
+        if timed and (not duration or not math.isfinite(duration) or duration <= 0 or duration * 1000 > 2147483647):
+            raise VideoReadError("无法确认视频时长")
         fps, long_video = plan_sampling(duration)
         sample_filter = f"fps={fps:.6f}"
-        if timed_mp4:
-            if not duration or not math.isfinite(duration) or duration <= 0:
-                raise VideoReadError("无法确认视频时长")
+        if timed and duration:
             # Keep actual frame PTS. The usual fps filter can synthesize duplicate frames.
             fps = min(TARGET_FPS, MAX_FRAMES / duration)
             sample_filter = f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{1/fps:.6f})'"
@@ -313,14 +338,14 @@ async def extract_frames(data: bytes, *, suffix: str = ".mp4", mp4_duration: int
             "-hide_banner",
             "-loglevel",
             "error",
-            *(["-protocol_whitelist", "file", "-f", "mov"] if timed_mp4 else []),
+            *(["-protocol_whitelist", "file", "-f", container] if timed else []),
             "-i",
             str(source),
             # 长边 ≤512：视频模型按帧计费，缩到这个尺寸仍然看得清"在做什么"
             "-vf",
             f"{sample_filter},scale='min({LONG_SIDE},iw)':'min({LONG_SIDE},ih)'"
             ":force_original_aspect_ratio=decrease",
-            *(["-fps_mode", "vfr", "-enc_time_base", "1:1000", "-frame_pts", "1"] if timed_mp4 else []),
+            *(["-fps_mode", "vfr", "-enc_time_base", "1:1000", "-frame_pts", "1"] if timed else []),
             "-frames:v",
             str(MAX_FRAMES),
             "-q:v",
@@ -339,8 +364,8 @@ async def extract_frames(data: bytes, *, suffix: str = ".mp4", mp4_duration: int
             )
         paths = sorted(Path(tmp).glob("frame*.jpg"))
         frames = [path.read_bytes() for path in paths]
-        positions = tuple(int(p.stem.removeprefix("frame")) for p in paths) if timed_mp4 else ()
-        if timed_mp4 and any(t < 0 or t >= (duration or 0) * 1000 for t in positions):
+        positions = tuple(int(p.stem.removeprefix("frame")) for p in paths) if timed else ()
+        if timed and any(t < 0 or t >= (duration or 0) * 1000 for t in positions):
             raise VideoReadError("帧时间戳不在视频范围内")
     if not frames:
         raise VideoReadError("抽不出任何画面")

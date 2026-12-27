@@ -1727,3 +1727,24 @@ def test_computer_upgrade_keeps_pair_and_never_converts_old_grants() -> None:
         with pytest.raises(RuntimeError, match="仍有电脑授权"):
             _run_alembic("downgrade", url, previous)
         assert asyncio.run(_fetch(url, "SELECT id FROM computer_grants")) == [("g",)]
+
+
+def test_video_downgrade_preserves_existing_library() -> None:
+    with _temporary_database() as url:
+        before, current = "0183_import_aliases", "0184_video_library"
+        _run_alembic("upgrade", url, before)
+        _run_alembic("upgrade", url, current)
+        asyncio.run(_execute(url, """
+            INSERT INTO video_items (id, actor_id, subject_id, platform, source_key, title, author, details,
+                saved, favorite, hidden, revision, progress, created_at, updated_at)
+            VALUES ('test', 'actor', 'owner', 'bilibili', 'part', '街角', '作者', '{}',
+                    true, false, false, 1, '{}', now(), now())
+        """))
+        with pytest.raises(RuntimeError, match="片库"):
+            _run_alembic("downgrade", url, before)
+        assert _current_version(url) == current
+        assert asyncio.run(_fetch(url, "SELECT title FROM video_items"))[0][0] == "街角"
+        asyncio.run(_execute(url, "DELETE FROM video_items"))
+        _run_alembic("downgrade", url, before)
+        _run_alembic("upgrade", url, current)
+        assert _current_version(url) == current

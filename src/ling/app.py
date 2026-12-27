@@ -665,6 +665,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.routes import tool_activity as tool_activity_routes
     from ling.api.routes import tool_plugins as tool_plugins_routes
     from ling.api.routes import version as version_routes
+    from ling.api.routes import video_library as video_library_routes
     from ling.api.routes import window_policy as window_policy_routes
     from ling.api.routes import world_extras as world_extras_routes
 
@@ -753,6 +754,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(persona_routes.router, prefix="/v1")
     app.include_router(persona_profile_routes.router, prefix="/v1")
     app.include_router(media_feed_routes.router, prefix="/v1")
+    app.include_router(video_library_routes.router, prefix="/v1")
     app.include_router(role_inheritance_routes.router, prefix="/v1")
     app.include_router(version_routes.router, prefix="/v1")
     app.include_router(sync_routes.router, prefix="/v1")
