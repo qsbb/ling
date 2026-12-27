@@ -12,6 +12,9 @@ from ling.capabilities.qq_state import BoundScope, ScopeError, get_ref, keybox
 # SnowLuma 2.4.2 uses integer UINs and individual TIDs, not NapCat's native feed_ref.
 # This is the subset of each wire shape constructed by the resolver below.
 _SL_FIELDS: dict[str, dict[str, Any]] = {
+    "get_qzone_home_feeds": {"target_uin?": "integer", "cursor?": "string"},
+    "get_qzone_feed_detail": {"tid": "string"},
+    "get_qzone_share_ark": {"feed": "map"},
     "get_qzone_profile": {"target_uin?": "integer"},
     "set_qzone_profile": {"name?": "string", "description?": "string"},
     "set_qzone_ban": {"user_id": "integer", "enable": "boolean"},
@@ -68,7 +71,7 @@ _SL_FIELDS: dict[str, dict[str, Any]] = {
 }
 SL_TYPES = {name: {"fields": fields} for name, fields in _SL_FIELDS.items()}
 ACTIONS = frozenset(SL_TYPES) | {"get_qzone_comment_list", "get_qzone_comment_replies"}
-LISTS = {"get_qzone_msg_list", "get_qzone_feeds", "get_qzone_public_feeds"}
+LISTS = {"get_qzone_msg_list", "get_qzone_feeds", "get_qzone_public_feeds", "get_qzone_home_feeds"}
 RIGHT = {
     "type": "integer",
     "enum": [1, 4, 16, 64, 128],
@@ -78,6 +81,8 @@ RIGHT = {
 
 def plan(action: str, types: dict[str, Any]) -> dict[str, Any]:
     fields = types["fields"]
+    if action == "get_qzone_feed_detail":
+        return {**obj({"feed_ref": REF, "tid_ref": REF}), "minProperties": 1, "maxProperties": 1}
     if action == "get_qzone_profile":
         return obj({"person_ref": REF})
     if action == "set_qzone_profile":
@@ -106,7 +111,7 @@ def plan(action: str, types: dict[str, Any]) -> dict[str, Any]:
     if action == "get_qzone_public_capabilities":
         return obj({})
     props = {}
-    if action == "get_qzone_msg_list":
+    if action in {"get_qzone_msg_list", "get_qzone_home_feeds"}:
         props["person_ref"] = REF
     required = []
     if action not in LISTS:
@@ -183,6 +188,23 @@ async def parameters(
         post, _ = await get_ref(db, s, box, args["tid_ref"], {kind}, target=s.target)
         # Earlier NapCat publication receipts contained just the TID.
         p["tid"] = post["value"] if isinstance(post, dict) else post
+    if action == "get_qzone_feed_detail":
+        import re
+
+        if "feed_ref" in args:
+            item, _ = await get_ref(db, s, box, args["feed_ref"], {"sl_zone_feed"}, target=s.target)
+            p["tid"] = item["value"]["tid"]
+        if not isinstance(p.get("tid"), str) or not re.fullmatch("[0-9a-fA-F]{24}", p["tid"]):
+            raise ScopeError("invalid_qzone_detail_id")
+        return p
+    if action == "get_qzone_share_ark":
+        entry, _ = await get_ref(
+            db, s, box, args["feed_ref"], {"sl_zone_full", "sl_public_feed"}, target=s.target
+        )
+        feed = entry["value"]
+        if not can_share(feed):
+            raise ScopeError("qzone_feed_not_shareable")
+        return {"feed": feed}
     if not sl and action in {"get_qzone_feeds", "get_qzone_msg_list"}:
         p["format"] = "native"
     public = "_public_" in action
@@ -245,3 +267,33 @@ async def parameters(
         if isinstance(decoded, list):
             raise ScopeError("qzone_plain_text_required")
     return p
+
+
+def can_share(feed: dict[str, Any]) -> bool:
+    common, operation = feed.get("cell_common"), feed.get("cell_operation")
+    if not isinstance(common, dict) or not isinstance(operation, dict):
+        return False
+    mask = common.get("operate_mask", 0)
+    outside = operation.get("share_outside")
+    if (
+        type(mask) is not int
+        or not 0 <= mask < 2**53
+        or mask & (1 << 17)
+        or not isinstance(outside, dict)
+    ):
+        return False
+    resource = outside.get("share_access_resource")
+    union = common.get("union_id")
+    return (
+        isinstance(resource, dict)
+        and isinstance(union, dict)
+        and all(
+            isinstance(x, str) and x.strip()
+            for x in (
+                resource.get("busi_id"),
+                resource.get("resource_id"),
+                feed.get("cell_feed_transfer"),
+                union.get("feed_id"),
+            )
+        )
+    )

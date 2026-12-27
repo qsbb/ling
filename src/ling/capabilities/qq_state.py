@@ -242,6 +242,8 @@ async def describe_review_refs(
                         + "，发起人："
                         + str(value["applicant"])
                     )
+                elif row.kind == "sl_zone_card":
+                    result[label] = "空间分享卡片 · " + value["label"] + " · " + value["notice"]
                 elif row.kind == "post" or row.kind.startswith(
                     ("nc_zone_", "sl_zone_", "nc_public_", "sl_public_")
                 ):
@@ -250,6 +252,7 @@ async def describe_review_refs(
                     description = {
                         "post": "本账号的说说",
                         "feed": "动态",
+                        "full": "可创建公开分享链接的动态",
                         "comment": "评论",
                         "reply": "回复",
                         "cursor": "翻页位置",

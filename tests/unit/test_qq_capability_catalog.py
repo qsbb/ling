@@ -86,7 +86,11 @@ def test_no_unbound_or_privileged_fallback():
 
 
 def test_napcat_space_access_is_private_and_writes_need_confirmation():
-    rows = [row for row in onebot_rows() if "qzone" in (row["action"] or "")]
+    rows = [
+        row
+        for row in onebot_rows()
+        if "qzone" in (row["action"] or "") and "4.18.42" in row["versions"]
+    ]
     assert len(rows) == 28
     for row in rows:
         read = row["action"].startswith("get_")

@@ -46,7 +46,12 @@ async def test_complete_granted_projection_is_private_and_writes_require_review(
     res["get_version_info"] = SL if version == qq_snowluma.VERSION else NC
     rows = [r for r in onebot_rows() if "qzone" in (r["action"] or "")]
     assert {r["action"] for r in rows} == qq_qzone.ACTIONS
-    allowed = set(qq_qzone.SL_TYPES) if version == qq_snowluma.VERSION else qq_qzone.ACTIONS
+    allowed = (
+        set(qq_qzone.SL_TYPES)
+        if version == qq_snowluma.VERSION
+        else {r["action"] for r in rows if version in r["versions"]}
+    )
+    assert len(allowed) == (29 if version == qq_snowluma.VERSION else 28)
     grants = frozenset(r["grant_key"] for r in rows)
 
     def specs():
@@ -54,7 +59,9 @@ async def test_complete_granted_projection_is_private_and_writes_require_review(
 
     assert {row_for(spec.tool_id)["action"] for spec in specs()} == allowed
     for spec in specs():
-        assert spec.requires_confirmation == (not spec.tool_id.startswith("qq_get_"))
+        assert spec.requires_confirmation == (
+            not spec.tool_id.startswith("qq_get_") or spec.tool_id == "qq_get_qzone_share_ark"
+        )
         assert not set(spec.input_schema["properties"]) & {
             "tid",
             "target_uin",
@@ -414,3 +421,106 @@ async def test_proposal_rechecks_grants_and_repeated_approval_never_reposts(logg
         await save(logged_in, revision=1, tools=[])
         assert (await confirm(revoke))["state"] == "denied"
         assert writes == [("like_qzone", {"tid": "hidden-post", "target_uin": 200001})]
+
+
+async def test_snowluma_home_detail_to_card_and_exact_reviewed_delivery(setup):
+    from ling.capabilities.qq_state import describe_review_refs
+
+    run, c, calls, res, w, _, tx = setup
+    res["get_version_info"] = SL
+    tid = "fbc112341111aaaa22220000"
+    item = FEED | {
+        "cell_common": {"union_id": {"feed_id": tid}, "operate_mask": 0},
+        "cell_feed_transfer": "hidden-transfer",
+        "cell_operation": {
+            "share_outside": {
+                "share_access_resource": {
+                    "busi_id": "qzone_feed",
+                    "resource_id": "hidden-resource",
+                }
+            }
+        },
+    }
+    raw = '{ "app": "com.tencent.tuwen.lua", "config": {"token":"hidden-card"} }'
+    res.update(
+        get_qzone_home_feeds={"feeds": [item], "has_more": True, "next_cursor": "hidden-page"},
+        get_qzone_msg_list={"msglist": [{"tid": tid, "uin": 11111, "content": "四季"}], "total": 1},
+        get_qzone_feed_detail={"feed": item, "attach_info": None},
+        get_qzone_share_ark={
+            "ark": raw,
+            "notice": "分享后所有人可见",
+            "requires_confirmation": True,
+        },
+    )
+    home = assert_safe(await run("qq_get_qzone_home_feeds", {}))
+    assert home["feeds"][0]["shareable"] is True
+    assert_safe(await run("qq_get_qzone_home_feeds", {"cursor_ref": home["cursor_ref"]}))
+    assert ("get_qzone_home_feeds", {"cursor": "hidden-page"}) in calls
+    assert (await run("qq_get_qzone_feeds", {"cursor_ref": home["cursor_ref"]}))[
+        "status"
+    ] == "denied"
+    post = assert_safe(await run("qq_get_qzone_msg_list", {}))["msglist"][0]
+    for kind in ("feed_ref", "tid_ref"):
+        detail = assert_safe(await run("qq_get_qzone_feed_detail", {kind: post[kind]}))
+        assert detail["shareable"] and "公园" in detail["content"]
+        assert ("get_qzone_feed_detail", {"tid": tid}) in calls
+    assert (await run("qq_get_qzone_share_ark", {"feed_ref": post["feed_ref"]}))[
+        "status"
+    ] == "denied"
+    prepared = await run("qq_get_qzone_share_ark", {"feed_ref": detail["feed_ref"]})
+    assert prepared["status"] == "succeeded" and "hidden-" not in json.dumps(prepared)
+    assert ("get_qzone_share_ark", {"feed": item}) in calls
+    assert not any(k == "send_msg" for k, _ in calls)
+    ready = assert_safe(await run("qq_get_qzone_home_feeds", {}))["feeds"][0]
+    ref = prepared["data"]["card_ref"]
+    assert ready["card_ref"] == ref and "所有人可见" in ready["share_notice"]
+    assert sum(k == "get_qzone_share_ark" for k, _ in calls) == 1
+    args = {"modality": "card", "resource_ref": ref}
+    async with tx() as db:
+        preview = str(await describe_review_refs(db, w, "s1", args, box=c._qq_ref_box))
+        assert "所有人可见" in preview and "公园" in preview and "hidden-" not in preview
+    w.id = "other"
+    assert (await run("qq_messages_send_attachment", args))["status"] == "denied"
+    w.id = "w1"
+    res["get_version_info"] = NC
+    assert (await run("qq_messages_send_attachment", args))["status"] == "denied"
+    assert (await run("qq_get_qzone_home_feeds", {}))["status"] == "unsupported"
+    res.update(get_version_info=SL, send_msg={"message_id": -162})
+    assert (await run("qq_messages_send_attachment", args))["status"] == "succeeded"
+    assert [d for k, d in calls if k == "send_msg"] == [
+        {"user_id": 22222, "message": [{"type": "json", "data": {"data": raw}}]}
+    ]
+
+
+async def test_snowluma_share_rejects_restricted_feed_and_invalid_card(setup):
+    run, _, calls, res, _, *_ = setup
+    res["get_version_info"] = SL
+    item = FEED | {
+        "cell_feed_transfer": "hidden",
+        "cell_operation": {
+            "share_outside": {"share_access_resource": {"busi_id": "b", "resource_id": "r"}}
+        },
+    }
+    masked = item | {"cell_common": item["cell_common"] | {"operate_mask": 1 << 17}}
+    res["get_qzone_public_feeds"] = {"feeds": [masked, item], "has_more": False}
+    masked_ref, allowed_ref = assert_safe(await run("qq_get_qzone_public_feeds", {}))["feeds"]
+    assert not masked_ref["shareable"] and allowed_ref["shareable"]
+    assert (await run("qq_get_qzone_share_ark", {"feed_ref": masked_ref["feed_ref"]}))[
+        "status"
+    ] == "denied"
+    assert not any(k == "get_qzone_share_ark" for k, _ in calls)
+    raw = json.dumps({"app": "com.tencent.tuwen.lua"})
+    for bad in (
+        {"ark": raw, "notice": None, "requires_confirmation": True},
+        {"ark": "{}", "notice": None, "requires_confirmation": False},
+        {"ark": raw, "notice": "https://invalid.example/private", "requires_confirmation": True},
+    ):
+        res["get_qzone_share_ark"] = bad
+        result = await run("qq_get_qzone_share_ark", {"feed_ref": allowed_ref["feed_ref"]})
+        assert result["status"] == "unknown" and "data" not in result
+    res["get_qzone_msg_list"] = {"msglist": [{"tid": "f" * 24, "uin": 11111}], "total": 1}
+    post = assert_safe(await run("qq_get_qzone_msg_list", {}))["msglist"][0]
+    res["get_qzone_feed_detail"] = {"feed": item, "attach_info": None}
+    assert (await run("qq_get_qzone_feed_detail", {"feed_ref": post["feed_ref"]}))[
+        "status"
+    ] == "unknown"

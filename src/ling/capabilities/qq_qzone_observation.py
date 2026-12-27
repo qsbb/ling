@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ling.capabilities.qq_observation import NUM, clean
-from ling.capabilities.qq_qzone import LISTS, chain, ref_prefix
+from ling.capabilities.qq_qzone import LISTS, can_share, chain, ref_prefix
 from ling.capabilities.qq_state import BoundScope, ScopeError, remember
 
 
@@ -130,6 +130,38 @@ async def observe(
             extra = {"feed_ref": data["feed_ref"]} if "feed_ref" in p else {}
             await bind(out, "cursor", cursor, chain=chain(next_action, args), **extra)
 
+    # Confirmation returns to the reviewer. When the role next reads that same
+    # feed, it can retrieve the generated card without creating a second link.
+    cards = (
+        await _cards(db, s, box)
+        if sl
+        and action
+        in {
+            "get_qzone_home_feeds",
+            "get_qzone_feed_detail",
+            "get_qzone_public_feeds",
+        }
+        else {}
+    )
+
+    async def full(info: dict[str, Any], item: dict[str, Any]) -> None:
+        info["shareable"] = can_share(item)
+        if not info["shareable"]:
+            return
+        if not public:
+            await bind(info, "full", item)
+            if "full_ref" in info:
+                info["feed_ref"] = info.pop("full_ref")
+        info.update(cards.get(item["cell_common"]["union_id"]["feed_id"], {}))
+
+    if action == "get_qzone_feed_detail":
+        feed = _obj(data.get("feed"))
+        tid = _obj(_obj(feed.get("cell_common")).get("union_id")).get("feed_id")
+        if not isinstance(tid, str) or tid.lower() != p["tid"].lower():
+            return None
+        out.update(_summary(feed))
+        await full(out, feed)
+        return out
     if action == "get_qzone_profile":
         if all(isinstance(data.get(k), str) for k in ("name", "description")):
             return {k: clean(data[k]) for k in ("name", "description")}
@@ -166,10 +198,15 @@ async def observe(
         items = []
         for item in records[:25]:
             info = _summary(item)
-            if public:
+            if public or action == "get_qzone_home_feeds":
                 common = _obj(item.get("cell_common"))
                 if _matches(common, common):
-                    await bind(info, "feed", item)
+                    if public:
+                        await bind(info, "feed", item)
+                    if sl:
+                        await full(info, item)
+                elif action == "get_qzone_home_feeds":
+                    return None
             else:
                 tid = item.get("tid")
                 author = str(
@@ -284,3 +321,67 @@ async def observe(
         out["truncated"] = True
     out["replies" if is_reply else "comments"] = items
     return out
+
+
+async def _cards(db: Any, s: BoundScope, box: Any) -> dict[str, dict[str, Any]]:
+    from sqlalchemy import select
+
+    from ling.capabilities.qq_state import QQBoundReference as Ref
+    from ling.capabilities.qq_state import ScopeError, get_ref
+    from ling.infra.models import utcnow
+
+    cards = {}
+    for ref in await db.scalars(
+        select(Ref.id)
+        .where(
+            Ref.actor == s.actor,
+            Ref.instance == s.db_instance,
+            Ref.receiver == s.receiver,
+            Ref.window_id == s.window_id,
+            Ref.subject == s.subject,
+            Ref.kind == "sl_zone_card",
+            Ref.expires > utcnow(),
+            Ref.target == s.target,
+        )
+        .order_by(Ref.expires)
+    ):
+        try:
+            value, _ = await get_ref(db, s, box, ref, {"sl_zone_card"}, target=s.target)
+        except ScopeError:
+            continue
+        cards[value["feed_id"]] = {"card_ref": ref, "share_notice": value["notice"]}
+    return cards
+
+
+async def share_card(
+    db: Any, s: BoundScope, box: Any, feed: dict[str, Any], data: Any
+) -> dict[str, Any] | None:
+    from ling.capabilities.qq_resources import validate_zone_card
+
+    if not isinstance(data, dict) or type(data.get("requires_confirmation")) is not bool:
+        return None
+    raw = data.get("ark")
+    notice = data.get("notice")
+    if not validate_zone_card(raw) or notice is not None and not isinstance(notice, str):
+        return None
+    # Never truncate or discard a required warning and still issue a sendable card.
+    if data["requires_confirmation"] and (
+        not notice or not notice.strip() or clean(notice) != notice
+    ):
+        return None
+    warning = "分享后可能公开动态内容和作者 QQ 号。" + (clean(notice) if notice else "")
+    info = _summary(feed)
+    label = " · ".join(str(info[k]) for k in ("nickname", "content") if k in info)
+    ref = await remember(
+        db,
+        s,
+        box,
+        kind="sl_zone_card",
+        value={
+            "value": raw,
+            "feed_id": feed["cell_common"]["union_id"]["feed_id"],
+            "label": label[:160],
+            "notice": warning,
+        },
+    )
+    return {"card_ref": ref, "share_notice": warning, "requires_confirmation": True}

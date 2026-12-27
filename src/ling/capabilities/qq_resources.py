@@ -192,6 +192,27 @@ async def published_directory_items(db: Any, c: Any, s: BoundScope) -> list[dict
     return rows
 
 
+def validate_zone_card(raw: Any) -> bool:
+    import json
+    import re
+
+    if not isinstance(raw, str) or not 0 < len(raw) <= 8000:
+        return False
+    try:
+        card = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(card, dict)
+        and card.get("app") == "com.tencent.tuwen.lua"
+        and not re.search(
+            r"(?:rkey|access_token|authorization|cookie|Bearer |base64://|file://)",
+            json.dumps(card),
+            re.I,
+        )
+    )
+
+
 async def native_segment(db: Any, c: Any, s: BoundScope, modality: str, ref: str) -> dict[str, Any]:
     """One stated modality, no silent text fallback and no protected source URL in a recipient's chat."""
     import json
@@ -200,7 +221,16 @@ async def native_segment(db: Any, c: Any, s: BoundScope, modality: str, ref: str
         v, _ = await get_ref(db, s, keybox(c), ref, {"group_share"})
         return {"type": "text", "data": {"text": v}}
     if modality == "card":
-        v, _ = await get_ref(db, s, keybox(c), ref, {"share_card"})
+        from ling.capabilities import qq_snowluma
+
+        kinds = {"share_card"}
+        if not s.group and getattr(c, "_qq_observed_version", None) == qq_snowluma.VERSION:
+            kinds.add("sl_zone_card")
+        v, row = await get_ref(db, s, keybox(c), ref, kinds)
+        if row.kind == "sl_zone_card":
+            if not validate_zone_card(v["value"]):
+                raise ScopeError("unsafe_share_card")
+            return {"type": "json", "data": {"data": v["value"]}}
         if isinstance(v, str):
             try:
                 v = json.loads(v)

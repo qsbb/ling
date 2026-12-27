@@ -9,11 +9,17 @@ bounded_business: ContextVar[bool] = ContextVar("onebot_bound_business", default
 
 
 async def invoke(connector: Any, action: str, params: dict[str, Any]) -> Any:
+    from ling.capabilities import qq_snowluma
     from ling.capabilities.qq_catalog import lock
     from ling.capabilities.qq_params import NON_BUSINESS
 
     record = lock()["actions"].get(action)
-    if (
+    exclusive = (
+        getattr(connector, "_qq_observed_version", None) == qq_snowluma.VERSION
+        and action in qq_snowluma.EXCLUSIVE
+        and action in qq_snowluma.ACTIONS
+    )
+    if not exclusive and (
         not record
         or record.get("upstream_stub")
         or (record["kind"] in NON_BUSINESS and action not in {"get_version_info", "get_login_info"})

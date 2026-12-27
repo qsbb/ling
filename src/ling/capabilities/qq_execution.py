@@ -391,6 +391,16 @@ async def execute_onebot(
         (type(data.get("result")) is int and data["result"] != 0) or data.get("ok") is False
     ):
         return result("failed", "negative_native_receipt", "平台明确返回失败。")
+    if action == "get_qzone_share_ark":
+        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+            return result("unknown", "write_account_rotated", "账号已变动，未提供分享卡片。")
+        async with session_scope() as db:
+            card = await qq_qzone_observation.share_card(db, s, keybox(connector), p["feed"], data)
+        if not card:
+            return result("unknown", "invalid_share_card", "卡片或分享提示不完整，无法继续发送。")
+        return result(
+            "succeeded", "qzone_share_card", "已生成空间分享卡片。发送前须确认可见范围。", data=card
+        )
     if (sl and not zone and not qq_snowluma.validate_result(action, p, data)) or (
         zone
         and row["effect"] != "read_only"

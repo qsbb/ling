@@ -113,7 +113,11 @@ def version_allowed(row: dict[str, Any], version: str | None, window: Any) -> bo
 
 def onebot_rows() -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for action, data in lock()["actions"].items():
+    exclusive = {
+        action: {"kind": kind, "label": label, "criterion": evidence, "versions": {}}
+        for action, (kind, label, evidence) in qq_snowluma.EXCLUSIVE.items()
+    }
+    for action, data in (lock()["actions"] | exclusive).items():
         kind = data["kind"]
         exposed = kind not in NON_BUSINESS and not data.get("upstream_stub")
         name = (
@@ -163,6 +167,8 @@ def onebot_rows() -> list[dict[str, Any]]:
                 if action == "set_doubt_friends_add_request"
                 else "upstream_constant_result"
                 if action in {"check_url_safely", "_get_model_show"}
+                else "snowluma"
+                if action in exclusive
                 else "napcat"
             ),
             upstream_static=True,

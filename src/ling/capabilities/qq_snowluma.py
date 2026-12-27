@@ -147,6 +147,16 @@ _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
     "get_group_file_system_info": (_GROUP, "storage"),
     "get_group_root_files": (_GROUP, "files"),
 }
+# Actions absent from the NapCat lock need their own product and evidence labels.
+EXCLUSIVE = {
+    "get_qzone_home_feeds": ("R", "QQ 空间.浏览本人或好友的空间主页", "只读原主页及其分页"),
+    "get_qzone_feed_detail": ("R", "QQ 空间.读取用于分享的完整动态", "按原说说编号核实动态"),
+    "get_qzone_share_ark": (
+        "P",
+        "QQ 空间.创建动态分享卡片，可能产生公开链接并显示作者账号",
+        "确认生成后重读原动态取得卡片引用。另行确认发送",
+    ),
+}
 ACTIONS = frozenset(_CONTRACTS) | frozenset(SL_TYPES)
 
 
