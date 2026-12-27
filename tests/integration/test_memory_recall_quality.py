@@ -371,3 +371,17 @@ async def test_semantic_lookup_cannot_substitute_the_speakers_birthday_for_a_col
     endpoint.requests.clear()
     await _web_reply(logged_in, text="你还记得同事阿星的生日是哪一天吗？")
     assert "三月十五日" not in _tool_payload(endpoint)["data"]
+
+
+@pytest.mark.parametrize("question", ["我生日是几号？", "我的同事方晴住在哪里？", "方晴住在哪里？"])
+async def test_model_cannot_replace_an_explicit_field_or_person(logged_in, endpoint, question):
+    from ling.domains.memory.entities import EntityService
+
+    await _bind_model(logged_in, enabled=True)
+    async with session_scope() as session:
+        session.add(_fact(logged_in, "home", HOME_TEXT, slot="lives_in", value="青岑里七号楼"))
+        await EntityService(session).upsert(subject_id=logged_in.subject_id, name="方晴", kind="person")
+    endpoint.tool_name = MEMORY_CURRENT_FACT_TOOL_ID
+    endpoint.arguments = {"slot": "lives_in"}
+    await _web_reply(logged_in, text=question)
+    assert "青岑里" not in _tool_payload(endpoint)["data"]

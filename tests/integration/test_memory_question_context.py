@@ -112,3 +112,39 @@ async def test_multiple_projects_do_not_cancel_or_replace_each_other(logged_in):
     prompt = await _ask(env, window, "我现在在做什么项目？")
     assert "风铃志" in prompt and "小雨曲" in prompt
     assert "第一人称指用户" in prompt
+
+
+async def test_name_only_and_mixed_questions_keep_the_right_candidates(logged_in):
+    from ling.domains.memory.entities import EntityService
+
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "mine", "用户的生日是十一月初七", slot="birthday", value="十一月初七"),
+            _fact(env, "theirs", "方晴的生日在一月六日"),
+            _fact(env, "journal", "我在给晨风校刊改稿"),
+        ])
+        await db.flush()
+        person = await EntityService(db).upsert(subject_id=env.subject_id, name="方晴", kind="person")
+        await EntityService(db).link(memory_id="theirs", entity_id=person.id)
+    prompt = await _ask(env, window, "还记得方晴的生日吗？")
+    assert "一月六日" in prompt and "十一月初七" not in prompt
+    both = await _ask(env, window, "你还记得方晴和我的生日吗？")
+    assert "十一月初七" in both and "一月六日" in both
+    assert "晨风校刊" in await _ask(env, window, "还记得我正在给哪本校刊改稿吗？")
+
+
+async def test_last_question_does_not_disappear_after_conversational_filler(logged_in):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "book", "旧书店在花苑路"),
+            _fact(env, "kite", "风筝还在花架上"),
+            _fact(env, "hat", "帽子在抽屉里"),
+        ])
+    prompt = await _ask(env, window, "旧书店那件事已经解决了。风筝还在吗？")
+    assert "花架" in prompt and "花苑路" not in prompt
+    prompt = await _ask(env, window, "风筝呢？帽子呢？")
+    assert "花架" in prompt and "抽屉" in prompt

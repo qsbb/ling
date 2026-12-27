@@ -154,11 +154,11 @@ def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
         questions = [
             terms
             for part in _QUERY_CLAUSES.findall(query)
-            if _QUESTION_CUE.search(part) and (terms := _topic_tokens(part))
+            if _QUESTION_CUE.search(part) and (terms := _topic_tokens(question_body(part)))
         ]
         if questions:
             return questions
-    return [_topic_tokens(query)]
+    return [_topic_tokens(question_body(query) if query.rstrip().endswith(("?", "？")) else query)]
 
 
 def _word_match(text: str, topics: list[set[str]], *, explicit: bool) -> bool:
@@ -909,14 +909,14 @@ async def recall(
 
     explicit = bool(_EXPLICIT_RECALL.search(query)) or wants_history(query) or needs_recent_topic(query.rsplit("\n", 1)[-1])
     # Keep the actual turn intact for embeddings, traces, and source lookup.
-    lexical = question_body(query) if query.rstrip().endswith(("?", "？")) else query
-    topics = _query_topics(lexical, explicit=explicit)
-    other = other_person_anchor(query) if audience else None
+    topics = _query_topics(query, explicit=explicit)
     try:
         entities = await EntityService(session).resolve(subject_id=subject_id, text=query)
     except Exception:  # The optional entity resolver may be unavailable.
         entities = []
     entity_ids = [entity.id for entity in entities]
+    names = {name for e in entities if e.kind == "person" for name in (e.name, *(e.aliases or []))}
+    other = other_person_anchor(query, known_people=names) if audience else None
     rows = await _assertion_candidates(
         service, subjects, now, allowed, audience, include_history, set().union(*topics),
         entity_ids, diag.assertion_paths,

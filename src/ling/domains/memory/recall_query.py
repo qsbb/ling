@@ -1,6 +1,7 @@
 """对话上下文的自动召回准入。"""
 
 import re
+from collections.abc import Collection
 from typing import NamedTuple
 from unicodedata import normalize
 
@@ -121,8 +122,7 @@ _PERSONAL = {
         r"家那只(?:宠物|毛孩子)(?:是什么|是什么动物)?"
     ),
     "ongoing_project": re.compile(
-        r"(?:正在|在|手头在|最近在)(?:做|忙|跟进)(?:的)?(?:什么|哪[个项份])(?:项目|工程|工作)|"
-        r"(?:正在|在|手头在|最近在)(?:给|帮)?哪[本份家](?:校刊|刊物|学校刊物|杂志|报纸)(?:改稿|审稿|润色文章)"
+        r"(?:正在|在|手头在|最近在)(?:做|忙|跟进)(?:的)?(?:什么|哪[个项份])(?:项目|工程)"
     ),
 }
 
@@ -168,14 +168,14 @@ def current_fact_slot(text: str) -> str | None:
 
 
 _OTHER_QUESTION = re.compile(
-    r"(?P<who>[^,。！？?\s的]+?)(?:现在|正在|目前|最近|以前|当年|之前)?"
+    r"(?P<who>(?:(?:我们?|你)的)?[^,。！？?\s的]+?)(?:现在|正在|目前|最近|以前|当年|之前)?"
     r"(?:的(?!话|意思)|生日|住哪|住在哪|叫什么|养了?什么|养的|哪(?:儿|里)工作|"
-    r"在哪|给哪|做哪|和[^,。！？?\s]+常去).*"
+    r"在哪|给哪|做哪|和[^,。！？?\s和]+常去).*"
 )
 _RELATION = re.compile(r"^(?:我们?的?|你(?:的)?)?(?:同事|同学|朋友|室友|邻居|老师|表姐|哥哥|妹妹|弟弟|姐姐)")
 
 
-def other_person_anchor(text: str) -> str | None:
+def other_person_anchor(text: str, *, known_people: Collection[str] = ()) -> str | None:
     """Identify a single non-speaker question, never an identity or a grant."""
     if not re.search(r"[?？]|哪|什么|几号|几月|啥|记得|吗", text):
         return None
@@ -186,9 +186,11 @@ def other_person_anchor(text: str) -> str | None:
     if not match:
         return None
     who = match["who"]
+    if who in known_people and who not in {"我", "我们", "本人"}:
+        return who
     relation = _RELATION.match(who)
     if relation:
-        return who[relation.end():] or who.removeprefix("我")
+        return who[relation.end():] or re.sub(r"^(?:我们?|你)的?", "", who)
     if who in {"她", "他", "你", "对方"}:
         return who
     if who.startswith(("小", "老", "阿")) and len(who) in (2, 3):
