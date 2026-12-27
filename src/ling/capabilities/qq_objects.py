@@ -180,7 +180,14 @@ async def parameters(
             p[k] = args[k]
         return p, item["group"] or item["applicant"], None
 
+    if sl and action == "get_forward_msg" and args["forward_ref"].startswith("qr_"):
+        from ling.capabilities.qq_sharing import forward_id
+
+        native, _ = await forward_id(db, s, box, args["forward_ref"])
+        return {"id": native}, s.target, None
     if action in {
+        "send_tuwen_ark",
+        "upload_forward_msg",
         "send_msg",
         "send_forward_msg",
         "forward_group_single_msg",
@@ -200,7 +207,12 @@ async def parameters(
         ):
             raise ScopeError("wrong_destination")
         p = {"group_id" if dest_kind == "group" else "user_id": target}
-        if name == "qq_messages_send_attachment":
+        if action == "send_tuwen_ark":
+            from ling.capabilities.qq_sharing import card_fields
+
+            p.update(await card_fields(db, s, args))
+            source = args["jump_message_ref"]
+        elif name == "qq_messages_send_attachment":
             from ling.capabilities.qq_resources import native_segment
 
             p["message"] = [await native_segment(db, c, s, args["modality"], args["resource_ref"])]
@@ -213,7 +225,9 @@ async def parameters(
             source = m.id
         elif action == "send_msg":
             p["message"] = [{"type": "text", "data": {"text": args["text"]}}]
-        elif action == "send_forward_msg":
+        elif action in {"send_forward_msg", "upload_forward_msg"}:
+            if action == "upload_forward_msg" and not s.group:
+                p = {}
             mids = [await witnessed(db, s, ref) for ref in args["source_message_refs"]]
             # The installed TypeBox schema requires nickname/content even for an original-ID
             # node. Its native implementation ignores these empty fields when ID is present.

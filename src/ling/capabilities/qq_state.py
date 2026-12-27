@@ -231,8 +231,13 @@ async def describe_review_refs(
                 if not isinstance(ref, str):
                     raise ScopeError("invalid")
                 if ref.startswith("msg_"):
-                    _, mid = await witnessed(db, scope, ref)
+                    msg, mid = await witnessed(db, scope, ref)
                     result[label] = "当前会话可见的原消息 " + mid
+                    if k == "jump_message_ref":
+                        from ling.capabilities.qq_sharing import public_link
+
+                        _, host = public_link(msg.text or "", args.get("link_index"))
+                        result[label] += " · 图文卡片将跳转至 " + host
                     continue
                 row = await db.get(QQBoundReference, ref)
                 if not row:

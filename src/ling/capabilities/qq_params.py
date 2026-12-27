@@ -487,6 +487,31 @@ def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, A
         return obj({"source_message_ref": REF, "text": TEXT}, ("source_message_ref", "text"))
     if action == "send_msg":
         return obj({"text": TEXT, "destination_ref": REF}, ("text",))
+    if action == "upload_forward_msg":
+        return obj({"source_message_refs": arr(REF)}, ("source_message_refs",))
+    if action == "send_tuwen_ark":
+        return obj(
+            {
+                "jump_message_ref": {
+                    **REF,
+                    "description": "原消息中的公开 HTTPS 链接，不带查询参数和片段",
+                },
+                "link_index": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "原消息包含多条可用链接时按出现顺序选择，从 1 开始",
+                },
+                "title": TEXT,
+                "desc": TEXT,
+                "summary": TEXT,
+                "preview_image_ref": {
+                    **REF,
+                    "description": "仅含一张图片的原消息，封面将随卡片发出",
+                },
+                "destination_ref": REF,
+            },
+            ("jump_message_ref", "title", "desc"),
+        )
     if action == "send_forward_msg":
         return obj(
             {"source_message_refs": arr(REF), "destination_ref": REF}, ("source_message_refs",)

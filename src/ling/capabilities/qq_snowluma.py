@@ -12,7 +12,7 @@ import json
 from copy import deepcopy
 from typing import Any, TypeGuard
 
-from ling.capabilities import qq_contacts, qq_expressions, qq_flash
+from ling.capabilities import qq_contacts, qq_expressions, qq_flash, qq_sharing
 from ling.capabilities import qq_snowluma_albums as albums
 from ling.capabilities import qq_snowluma_files as files
 from ling.capabilities import qq_snowluma_groups as groups
@@ -152,6 +152,18 @@ _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
         "button",
     ),
     "send_msg": (_DEST | {"message": [_SEGMENTS]}, "sent"),
+    qq_sharing.UPLOAD: ({"group_id?": "string", "message": [_NODE]}, "uploaded_forward"),
+    qq_sharing.CARD: (
+        _DEST
+        | {
+            "title": "string",
+            "desc": "string",
+            "summary?": "string",
+            "preview_url?": "string",
+            "jump_url": "string",
+        },
+        "null",
+    ),
     "send_forward_msg": (_DEST | {"message": [_NODE]}, "forwarded"),
     "forward_friend_single_msg": (_USER | _MESSAGE, "sent"),
     "forward_group_single_msg": (_GROUP | _MESSAGE, "sent"),
@@ -180,6 +192,16 @@ EXCLUSIVE = {
     **groups.EXCLUSIVE,
     **files.EXCLUSIVE,
     **qq_flash.EXCLUSIVE,
+    qq_sharing.UPLOAD: (
+        "P",
+        "消息.仅上传合并转发资源",
+        "原会话的原始节点，返回资源引用，不发送消息",
+    ),
+    qq_sharing.CARD: (
+        "P",
+        "消息.发送图文分享卡片",
+        "核实原链接、封面和目标，平台没有可撤回的消息号",
+    ),
     **qq_contacts.EXCLUSIVE,
     "fetch_sys_faces": ("R", "表情.按分组浏览系统表情", "使用 emoji_ref 发原生表情"),
     "search_sys_faces": (
@@ -261,8 +283,17 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
         wire["return_type"] = "id"
     if action in {"get_friend_msg_history", "get_group_msg_history"}:
         wire.pop("disable_get_url", None)
-    if action in {"send_msg", "send_forward_msg"}:
-        if ("group_id" in p) == ("user_id" in p) or not p["message"]:
+    if action == qq_sharing.CARD:
+        if ("group_id" in p) == ("user_id" in p) or not p["title"].strip() or not p["desc"].strip():
+            raise ScopeError("invalid_link_card")
+        if qq_sharing.public_link(p["jump_url"])[0] != p["jump_url"] or (
+            "preview_url" in p and not cdn_url(p["preview_url"])
+        ):
+            raise ScopeError("invalid_link_card_source")
+    if action in {"send_msg", "send_forward_msg", qq_sharing.UPLOAD}:
+        if (action != qq_sharing.UPLOAD and ("group_id" in p) == ("user_id" in p)) or not p[
+            "message"
+        ]:
             raise ScopeError("missing_or_ambiguous_send_target")
         for segment in p["message"]:
             data = segment["data"]
@@ -270,7 +301,7 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
                 _number(data["id"], message=True)
             if "file" in data and not data["file"].startswith("base64://"):
                 raise ScopeError("unsupported_attachment_origin")
-        if action == "send_forward_msg":
+        if action in {"send_forward_msg", qq_sharing.UPLOAD}:
             # SL resolves an original by ID. Empty anonymous custom nodes are not originals.
             wire["message"] = [
                 {"type": "node", "data": {"id": node["data"]["id"]}} for node in p["message"]
@@ -338,6 +369,8 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
         return groups.valid_result(shape, p, data)
     if shape == "expression":
         return qq_expressions.valid_result(action, p, data)
+    if action == qq_sharing.UPLOAD:
+        return qq_sharing.valid_upload(p, data)
     if shape == "null":
         return data is None
     if shape == "empty":

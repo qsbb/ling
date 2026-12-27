@@ -12,6 +12,7 @@ from ling.capabilities import (
     qq_flash,
     qq_qzone,
     qq_qzone_observation,
+    qq_sharing,
     qq_snowluma,
 )
 from ling.capabilities import qq_snowluma_albums as sl_albums
@@ -511,6 +512,22 @@ async def execute_onebot(
             observed: Any
             if capability == qq_contacts.LIKERS:
                 observed = await qq_contacts.likers(db, s, keybox(connector), data)
+            elif action == "get_forward_msg":
+                expected = None
+                try:
+                    if sl and args["forward_ref"].startswith("qr_"):
+                        native, expected = await qq_sharing.forward_id(
+                            db, s, keybox(connector), args["forward_ref"]
+                        )
+                        if native != p["id"]:
+                            raise ScopeError("forward_changed")
+                    elif source:
+                        from ling.capabilities.qq_objects import witnessed
+
+                        await witnessed(db, s, source)
+                    observed = qq_sharing.forward_contents(data, expected)
+                except ScopeError:
+                    observed = None
             elif action in qq_flash.READS:
                 observed = await qq_flash.observe(
                     db, s, keybox(connector), action, args, p, data, sl=sl, source=source
@@ -548,6 +565,26 @@ async def execute_onebot(
             "bound_native_observation",
             "已读取当前授权范围的结果；不会因此标记聊天已读。",
             data=observed,
+        )
+    if sl and action in {qq_sharing.CARD, qq_sharing.UPLOAD}:
+        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+            return result("unknown", "write_account_rotated", "账号已变化，无法核对本次操作。")
+        if action == qq_sharing.CARD:
+            return result(
+                "submitted", "link_card_accepted", "平台受理了图文分享，没有可核验或撤回的消息号。"
+            )
+        try:
+            async with session_scope() as db:
+                handle = await qq_sharing.uploaded(db, s, keybox(connector), args, p, data)
+        except ScopeError:
+            return result(
+                "unknown", "forward_source_changed", "资源已提交，但原消息已变化，未提供引用。"
+            )
+        return result(
+            "succeeded",
+            "uploaded_forward_resource",
+            "已取得合并转发资源，可查看内容。没有向会话发送消息。",
+            data={"forward_ref": handle},
         )
     if action == qq_flash.CREATE or (sl and action == qq_flash.DOWNLOAD):
         if await connector.verified_recovery_receiver(refresh=True) != receiver:

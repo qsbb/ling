@@ -282,6 +282,14 @@ EXAMPLES = {
         },
     ),
     "send_msg": (GROUP | {"message": [REPLY, TEXT]}, SENT),
+    "send_tuwen_ark": (
+        USER | {"title": "标题", "desc": "示例", "jump_url": "https://example.com/read"},
+        None,
+    ),
+    "upload_forward_msg": (
+        GROUP | {"message": [NODE]},
+        {"group_id": 23456, "res_id": "resource", "forward_id": "resource", "message_id": 0},
+    ),
     "send_forward_msg": (USER | {"message": [NODE]}, SENT | {"forward_id": "a", "res_id": "a"}),
     "forward_friend_single_msg": (USER | MESSAGE, SENT),
     "forward_group_single_msg": (GROUP | MESSAGE, SENT),
