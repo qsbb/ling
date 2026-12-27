@@ -301,3 +301,30 @@ async def test_no_advance_with_changed_bytes_or_forged_action(logged_in, monkeyp
     assert len(player.downloads) == 2 and len(player.seen) == 1
     result = await logged_in.client.get(BILI + "/items/" + item)
     assert len(result.json()["history"]) == 1
+
+
+@pytest.mark.parametrize("role", ["life.action", "perception.video"])
+async def test_provider_outage_is_not_reported_as_missing_material(logged_in, monkeypatch, role):
+    from ling.ports.model import ModelError, ModelErrorKind
+
+    player = Playback(logged_in, monkeypatch)
+    (item,) = await player.enqueue([BV])
+    await player.start("outage", item)
+    original = player.stream
+
+    async def unavailable(*args, **kw):
+        if kw["profile"] == role:
+            raise ModelError(ModelErrorKind.unavailable, "upstream failure", http_status=502)
+        async for chunk in original(*args, **kw):
+            yield chunk
+
+    monkeypatch.setattr(player, "stream", unavailable)
+    row = await player.advance(0, "frames", 1)
+    summary = row.checkpoint["video_session"]
+    assert "模型服务不可用" in summary["reason"] and "upstream" not in str(summary)
+    assert summary["count"] == 0
+    assert not (await logged_in.client.get(BILI)).json()["recent"]
+    if role == "life.action":
+        assert row.state == "paused" and player.downloads == []
+    else:
+        assert summary["tried"] == [[1, "frames"]]

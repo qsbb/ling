@@ -217,10 +217,12 @@ async def _decide(settings, router, turn: Turn, clock, check) -> tuple[int, str]
     if not router:
         raise Changed("当前没有可用的决策模型")
     await check()
+    failures: list[str] = []
     response = await request_behavior(
         router, turn.config, profile="life.action", prompt=PROMPT, observation=turn.context,
-        require_stop=True, recheck_authorization=check,
+        require_stop=True, recheck_authorization=check, on_failure=failures.append,
     )
+    video_reading.check_model(failures, "选片")
     number = response.get("number")
     action = response.get("action")
     async with session_scope() as db:
@@ -327,5 +329,5 @@ async def step(settings, router, *, activity_id: str, revision: int, clock) -> N
             except video_reading.CannotRead as exc:
                 proof, reason = None, str(exc)
             await _commit(settings, turn, number, action, proof, reason, media, clock())
-    except (Changed, library.ShelfChanged) as exc:
+    except (Changed, library.ShelfChanged, video_reading.CannotRead) as exc:
         await _stop(settings, turn, clock(), str(exc))
