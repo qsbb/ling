@@ -13,6 +13,7 @@ import os
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
@@ -20,8 +21,17 @@ from sqlalchemy.engine import make_url
 
 from ling.contracts.v1 import Origin
 from ling.domains.goals.service import GoalsService
+from ling.domains.proactive.service import ProactivityService
+from ling.domains.proactive.sources import REASON_COMMITMENT_DUE
 from ling.infra.db import session_scope
-from ling.infra.models import CommitmentRow, Message, ProactiveOpportunity, Window
+from ling.infra.models import (
+    CommitmentRow,
+    Message,
+    Operation,
+    OutboxEvent,
+    ProactiveOpportunity,
+    Window,
+)
 
 # Fixtures live under tests/integration.  Import them into this module so
 # pytest can discover them for this root-level test file, but do not use
@@ -96,8 +106,8 @@ class _FixedRouter:
         from ling.models.router import StreamOutcome
         from ling.ports.model import ModelChunk
 
-        assert profile == "dialogue.fast"
         self.calls.append(list(messages))
+        assert profile == "dialogue.fast"
         yield ModelChunk(delta=DRAFT_TEXT), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=DRAFT_TEXT)
 
@@ -123,11 +133,13 @@ class _TestConfig:
         )
 
 
-async def _synthetic_window(subject_id: str) -> None:
+async def _synthetic_window(
+    subject_id: str, window_id: str = SYNTHETIC_WINDOW_ID, last_message_at: datetime = FROZEN_NOW,
+) -> None:
     async with session_scope() as session:
         session.add(
             Window(
-                id=SYNTHETIC_WINDOW_ID,
+                id=window_id,
                 actor_id=ACTOR,
                 persona_id="persona_ling",
                 subject_id=subject_id,
@@ -135,34 +147,29 @@ async def _synthetic_window(subject_id: str) -> None:
                 channel="web",
                 visibility="subject_private",
                 archived=False,
-                last_message_at=FROZEN_NOW,
+                last_message_at=last_message_at,
             )
         )
 
 
-async def _messages_for_synthetic_window() -> list[Message]:
+async def _messages_for_synthetic_window(window_id: str = SYNTHETIC_WINDOW_ID) -> list[Message]:
     async with session_scope() as session:
         return list(
             (
                 await session.execute(
                     select(Message)
-                    .where(Message.window_id == SYNTHETIC_WINDOW_ID)
+                    .where(Message.window_id == window_id)
                     .order_by(Message.sequence)
                 )
             ).scalars()
         )
 
 
-async def test_due_commitment_collects_drafts_and_dispatches_to_web(
-    logged_in: TestEnv,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Exercise worker collect -> draft -> dispatch on a schema-isolated fixture."""
-    env = logged_in
+def _install_worker(env: TestEnv, monkeypatch: pytest.MonkeyPatch) -> _FixedRouter:
     import ling.domains.goals.service as goals_module
     import ling.domains.proactive.draft as draft_module
     import ling.domains.proactive.service as proactive_module
+    import ling.kernel.proactive.bound_draft as bound_draft
     import ling.kernel.proactive.dispatch as dispatch_module
     import ling.settings.service as settings_module
     from ling import worker
@@ -173,6 +180,7 @@ async def test_due_commitment_collects_drafts_and_dispatches_to_web(
     monkeypatch.setattr(proactive_module, "utcnow", lambda: FROZEN_NOW)
     monkeypatch.setattr(proactive_module, "datetime", _FrozenDateTime)
     monkeypatch.setattr(draft_module, "utcnow", lambda: FROZEN_NOW)
+    monkeypatch.setattr(bound_draft, "utcnow", lambda: FROZEN_NOW)
     monkeypatch.setattr(dispatch_module, "utcnow", lambda: FROZEN_NOW)
     monkeypatch.setattr(worker, "utcnow", lambda: FROZEN_NOW)
     test_settings = replace(env.settings, user_timezone="Asia/Shanghai")
@@ -185,44 +193,98 @@ async def test_due_commitment_collects_drafts_and_dispatches_to_web(
     monkeypatch.setattr(settings_module, "ConfigService", lambda *_a, **_k: _TestConfig())
     router = _FixedRouter()
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    monkeypatch.setattr(worker, "refresh_memory_router_if_stale", AsyncMock())
+    return router
 
-    subject_id = env.subject_id
-    await _synthetic_window(subject_id)
+
+@pytest.mark.parametrize("duration_minutes", [None, 0])
+async def test_due_commitment_dispatches_once_to_original_web_window(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, duration_minutes: int | None,
+) -> None:
+    """The clock owns delivery, even if the old collector also sees a legacy promise."""
+    from ling import worker
+
+    router = _install_worker(logged_in, monkeypatch)
+    subject_id = logged_in.subject_id
+    await _synthetic_window(subject_id, last_message_at=FROZEN_NOW - timedelta(minutes=5))
+    text = f"{SYNTHETIC_SUBJECT_TAG}: synthetic due reminder"
     async with session_scope() as session:
         created_commitment = await GoalsService(session, actor_id=ACTOR).create_commitment(
             subject_id=subject_id,
             window_id=SYNTHETIC_WINDOW_ID,
-            text=f"{SYNTHETIC_SUBJECT_TAG}: synthetic due reminder",
+            text=text,
             due_at=FROZEN_NOW - timedelta(minutes=1),
             timezone="Asia/Shanghai",
+            duration_minutes=duration_minutes,
         )
         commitment_id = created_commitment.commitment_id
-        commitment_row = await session.get(CommitmentRow, commitment_id)
-        assert commitment_row is not None
-        # Domain-generated IDs are retained for relationship integrity; the
-        # synthetic marker remains in the private test record's text and window.
+        commitment = await session.get_one(CommitmentRow, commitment_id)
+        event = await session.get_one(OutboxEvent, commitment.reminder_event_id)
+        assert event.topic == "commitment.dispatch" and event.available_at == commitment.due_at
+        assert event.payload == {"commitment_id": commitment_id, "event_id": event.id}
 
-    # Trace the exact ID returned by the goals domain through collection and
-    # delivery; never seed an opportunity directly in this flow.
+    newer_window = SYNTHETIC_WINDOW_ID + "_newer"
+    await _synthetic_window(subject_id, newer_window)
+    candidates = select(ProactiveOpportunity).where(
+        ProactiveOpportunity.source_event_id == f"commitment:{commitment_id}"
+    )
+    await worker.handle_proactive_collect({})
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    async with session_scope() as session:
+        rows = list(await session.scalars(candidates))
+        if duration_minutes is None:
+            prior, = rows
+            assert prior.state == "candidate" and prior.draft_text is None and prior.sent_at is None
+        else:
+            assert not rows
+    assert not router.calls and not await _messages_for_synthetic_window()
+
+    assert await worker.drain_outbox(only_topic="commitment.dispatch") == 1
+    message, = await _messages_for_synthetic_window()
+    assert (message.role, message.text, message.origin) == ("actor", text, Origin.simulated.value)
+    async with session_scope() as session:
+        sent = await session.get_one(CommitmentRow, commitment_id)
+        assert sent.state == "delivered" and sent.delivery_operation_id
+        op = await session.get_one(Operation, sent.delivery_operation_id)
+        assert op.actor_id == ACTOR and op.subject_id == subject_id
+        assert op.kind == "delivery.local" and op.state == "succeeded"
+        assert op.payload == {"source": "commitment", "commitment_id": commitment_id, "message_id": message.id}
+        if duration_minutes is None:
+            retired, = (await session.scalars(candidates)).all()
+            assert retired.id == prior.id and retired.state == "rejected"
+            assert not retired.draft_text and not retired.sent_at
+
+    await worker.handle_commitment_dispatch(event.payload)
+    await worker.handle_commitment_dispatch({})
+    await worker.handle_proactive_collect({})
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    assert not router.calls
+    assert [m.id for m in await _messages_for_synthetic_window()] == [message.id]
+    assert not await _messages_for_synthetic_window(newer_window)
+    async with session_scope() as session:
+        assert (await session.get_one(CommitmentRow, commitment_id)).delivery_operation_id == op.id
+        assert list(await session.scalars(select(Operation.id).where(Operation.kind == "delivery.local"))) == [op.id]
+
+
+async def test_unlinked_legacy_reminder_still_drafts_and_dispatches_to_web(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Older, unlinked reminders have no commitment clock and retain their draft receipt."""
+    from ling import worker
+
+    router = _install_worker(logged_in, monkeypatch)
+    await _synthetic_window(logged_in.subject_id)
+    async with session_scope() as session:
+        candidate = await ProactivityService(session, actor_id=ACTOR).propose(
+            subject_id=logged_in.subject_id, kind="reach_out", reason=SYNTHETIC_SUBJECT_TAG,
+            reason_code=REASON_COMMITMENT_DUE,
+        )
+        assert candidate is not None
+        opportunity_id = candidate.opportunity_id
 
     with caplog.at_level(logging.INFO):
-        await worker.handle_proactive_collect({})
-        async with session_scope() as session:
-            opportunities = list(
-                (
-                    await session.execute(
-                        select(ProactiveOpportunity).where(
-                            ProactiveOpportunity.source_event_id
-                            == f"commitment:{commitment_id}"
-                        )
-                    )
-                ).scalars()
-            )
-        assert len(opportunities) == 1, "合成到期承诺应只产生一个机会"
-        opportunity_id = opportunities[0].id
-        assert opportunities[0].state == "candidate"
-        assert opportunities[0].draft_text is None
-
         await worker.handle_proactive_draft({})
         async with session_scope() as session:
             drafted = await session.get(ProactiveOpportunity, opportunity_id)
@@ -266,11 +328,9 @@ async def test_due_commitment_collects_drafts_and_dispatches_to_web(
 
     async with session_scope() as session:
         sent = await session.get(ProactiveOpportunity, opportunity_id)
-        commitment = await session.get(CommitmentRow, commitment_id)
     assert sent is not None and sent.state == "sent"
     assert sent.created_at == FROZEN_NOW, "机会创建时钟未被冻结"
     assert sent.sent_at == FROZEN_NOW, "送达时钟未被冻结"
-    assert commitment is not None and commitment.text.startswith(SYNTHETIC_SUBJECT_TAG)
     actor_messages = [
         message
         for message in await _messages_for_synthetic_window()
@@ -282,9 +342,7 @@ async def test_due_commitment_collects_drafts_and_dispatches_to_web(
     assert actor_message.text == DRAFT_TEXT
     assert actor_message.origin == Origin.simulated.value
 
-    # Repeating every stage is idempotent: the due commitment is already
-    # represented, the candidate is already drafted/sent, and no second actor
-    # message may be written.
+    # Repeating every stage must not write a second actor message.
     await worker.handle_proactive_collect({})
     await worker.handle_proactive_draft({})
     await worker.handle_proactive_dispatch({})
