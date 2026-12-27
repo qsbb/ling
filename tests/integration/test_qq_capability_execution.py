@@ -807,6 +807,9 @@ async def test_compound_asset_actions_dont_accept_paths_or_unguarded_callbacks(
     res["send_online_file"] = None
     res["add_custom_face"] = None
     res["set_custom_face_desc"] = {"result": 0}
+    res["fetch_custom_face_detail"] = [
+        {"emoId": 2, "resId": "face1", "md5": "f" * 32, "desc": "fixture"}
+    ]
     res["delete_custom_face"] = None
     res["get_mini_app_ark"] = {"data": {"app": "com.tencent.miniapp_01", "desc": "fixture"}}
     for a, args in [

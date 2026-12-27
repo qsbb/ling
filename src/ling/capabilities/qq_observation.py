@@ -286,6 +286,31 @@ async def request_items(db: Any, scope: BoundScope, box: Any) -> list[dict[str, 
     return result
 
 
+def napcat_favorite(item: Any) -> dict[str, str] | None:
+    """Resolve the native emoId returned by fetchFavEmojiList, including mapped spellings."""
+    if not isinstance(item, dict):
+        return None
+    ids = [item[k] for k in ("emoId", "emojiId", "emoji_id") if k in item]
+    resources = [item[k] for k in ("resId", "res_id") if k in item]
+    checksum = item.get("md5")
+    if (
+        not ids
+        or not resources
+        or not all(type(x) in (int, str) and re.fullmatch(r"[0-9]{1,16}", str(x)) for x in ids)
+        or len({str(x) for x in ids}) != 1
+        or int(ids[0]) > 2**53 - 1
+        or not all(
+            isinstance(x, str) and x.isprintable() and x.strip() and len(x) <= 512
+            for x in resources
+        )
+        or len(set(resources)) != 1
+        or not isinstance(checksum, str)
+        or not re.fullmatch(r"[A-Fa-f0-9]{32}", checksum)
+    ):
+        return None
+    return {"md5": checksum, "res_id": resources[0], "emoji_id": str(ids[0])}
+
+
 async def observe_data(
     db: Any,
     scope: BoundScope,
@@ -358,18 +383,14 @@ async def observe_data(
                         out["buttons"] = buttons
                 return out
             if action == "fetch_custom_face_detail":
-                md5 = x.get("md5")
-                emoji = x.get("emojiId", x.get("emoji_id"))
-                native = x.get("resId", x.get("res_id"))
-                if (
-                    isinstance(md5, str)
-                    and re.fullmatch(r"[A-Fa-f0-9]{32}", md5)
-                    and native
-                    and emoji is not None
-                ):
-                    out["face_ref"] = await ref(
-                        "face_metadata", {"md5": md5, "res_id": str(native), "emoji_id": str(emoji)}
-                    )
+                # Favorite IDs have no meaning as global system emoji or contact IDs.
+                label = clean(x["desc"]) if isinstance(x.get("desc"), str) else ""
+                out["desc"] = label
+                if face := napcat_favorite(x):
+                    out["face_ref"] = await ref("face_metadata", face | {"label": label})
+                if cdn_url(x.get("url")):
+                    out["resource_ref"] = await ref("resource", x["url"])
+                return out
             for k, v in x.items():
                 if scope.group and k in {
                     "remark",

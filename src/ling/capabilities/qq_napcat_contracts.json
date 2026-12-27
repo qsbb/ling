@@ -1036,7 +1036,7 @@
    }
   },
   "forward_friend_single_msg": {
-   "criterion": "指定源与目标私窗的投递回执",
+   "criterion": "只转发指定原消息。平台未返回目标私聊消息号时无法确认投递",
    "kind": "P",
    "label": "转发.单条至好友",
    "versions": {
@@ -1059,7 +1059,7 @@
    }
   },
   "forward_group_single_msg": {
-   "criterion": "指定源与目标群的投递回执",
+   "criterion": "只转发指定原消息。平台未返回目标群消息号时无法确认投递",
    "kind": "P",
    "label": "转发.单条至群",
    "versions": {
@@ -3316,7 +3316,7 @@
    }
   },
   "set_custom_face_desc": {
-   "criterion": "本人选中条目读回",
+   "criterion": "选择收藏详情中的表情，改备注后按原资源和新内容核对",
    "kind": "W",
    "label": "表情.设收藏描述",
    "versions": {
@@ -3339,7 +3339,7 @@
    }
   },
   "set_diy_online_status": {
-   "criterion": "本人展示状态读回",
+   "criterion": "提交本账号的状态图标和文字，无法独立核实最终展示",
    "kind": "W",
    "label": "资料.设自定义在线状态",
    "versions": {
@@ -3741,7 +3741,7 @@
    }
   },
   "set_group_portrait": {
-   "criterion": "已授权原图与目标群资料",
+   "criterion": "确认目标群和原消息图片，多图时指定附件序号。平台受理后无法读回新群头像",
    "kind": "A",
    "label": "群设置.换群头像",
    "versions": {
@@ -3994,7 +3994,7 @@
    }
   },
   "set_qq_avatar": {
-   "criterion": "原图授权与自己资料读回",
+   "criterion": "选择原消息的图片，多图时指定附件序号。只能核实平台受理，无法读回新头像",
    "kind": "W",
    "label": "资料.更换本人头像",
    "versions": {

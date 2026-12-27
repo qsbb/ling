@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from tests.integration.test_qq_snowluma_execution import (
     IMAGE,
     SOURCE,
@@ -148,3 +150,113 @@ async def test_reactions_are_scoped_to_original_group_message_and_emoji(snow):
         "fetch_emoji_like",
         {"message_id": -456, "emojiId": "74", "cookie": "1", "count": 1},
     ) in calls
+
+
+@pytest.mark.parametrize("key", ["emoId", "emojiId", "emoji_id"])
+async def test_napcat_favorite_detail_binds_real_identity_and_reads_back_only_that_face(setup, key):
+    from ling.capabilities.qq_state import describe_review_refs, keybox
+    from tests.integration.test_qq_qzone import NC
+
+    run, c, calls, res, w, _, tx = setup
+    res["get_version_info"] = NC
+    native = {
+        "resId": "hidden-resource",
+        key: 0,
+        "md5": "a" * 32,
+        "desc": "一朵花",
+        "emoPath": "/hidden-private/local",
+        "thumbPath": "/hidden-private/thumb",
+        "uin": "87654321",
+        "ocrWord": "hidden-private",
+        "url": IMAGE + "?rkey=hidden-private",
+    }
+    res["fetch_custom_face_detail"] = [native]
+    res["set_custom_face_desc"] = {"result": 0}
+    res["delete_custom_face"] = {"result": 0}
+    out = await run("qq_fetch_custom_face_detail", {"count": 10})
+    assert out["status"] == "observed", out
+    item = out["data"][0]
+    assert item["desc"] == "一朵花" and item["resource_ref"].startswith("qr_")
+    assert item["face_ref"].startswith("qr_")
+    assert set(item) == {"desc", "resource_ref", "face_ref"}
+    assert not any(raw in json.dumps(out) for raw in ("hidden", "87654321", "qpic.cn", "a" * 32))
+    arg = {"face_ref": item["face_ref"]}
+    async with tx() as db:
+        review = await describe_review_refs(db, w, w.subject_id, arg, box=keybox(c))
+        assert "一朵花" in str(review) and "hidden" not in str(review)
+    desired = arg | {"desc": "小花"}
+    res["fetch_custom_face_detail"] = [native | {"desc": "小花"}]
+    actual = await run("qq_set_custom_face_desc", desired)
+    assert (actual["status"], actual["evidence_type"]) == ("succeeded", "native_state_readback")
+    assert (
+        "set_custom_face_desc",
+        {"emoji_id": "0", "res_id": "hidden-resource", "md5": "a" * 32, "desc": "小花"},
+    ) in calls
+    original = native | {"desc": "小花"}
+    for stale in (
+        [native],
+        [original | {"resId": "other"}],
+        [original | {key: 1}],
+        [original | {"md5": "b" * 32}],
+        [original, original],
+        [],
+    ):
+        res["fetch_custom_face_detail"] = stale
+        assert (await run("qq_set_custom_face_desc", desired))["status"] == "submitted"
+    assert (await run("qq_delete_custom_face", arg))["status"] == "submitted"
+    assert ("delete_custom_face", {"res_id": "hidden-resource", "md5": "a" * 32}) in calls
+    w.id = "another"
+    assert (await run("qq_set_custom_face_desc", desired))["status"] == "denied"
+    assert sum(a == "set_custom_face_desc" for a, _ in calls) == 7
+
+
+async def test_napcat_conflicting_or_incomplete_favorite_identity_is_not_actionable(setup):
+    run, _, calls, res, *_ = setup
+    native = {"resId": "resource", "emoId": 2, "md5": "f" * 32, "desc": "一朵花"}
+    res["fetch_custom_face_detail"] = [
+        native | bad
+        for bad in [
+            {"emoId": False},
+            {"emoId": 2**53 + 1},
+            {"emoId": "not-an-id"},
+            {"emoji_id": "3"},
+            {"res_id": "different"},
+            {"md5": "wrong"},
+            {"resId": ""},
+        ]
+    ]
+    out = await run("qq_fetch_custom_face_detail", {"count": 10})
+    assert out["status"] == "observed"
+    assert "face_ref" not in str(out) and "emoji_id_ref" not in str(out)
+    assert (await run("qq_delete_custom_face", {"face_ref": "resource"}))["status"] == "denied"
+    assert not any(a == "delete_custom_face" for a, _ in calls)
+
+
+async def test_snowluma_modified_description_requires_unique_readback_on_same_account(snow):
+    run, _, calls, res, *_ = snow
+    native = {"resId": "hidden-id", "emoji_id": "hidden-id", "desc": "原名"}
+    res["fetch_custom_face_detail"] = [native]
+    res["modify_custom_face"] = None
+    out = await run("qq_fetch_custom_face_detail", {})
+    arg = {"face_ref": out["data"]["faces"][0]["face_ref"], "desc": "新的描述"}
+    updated = native | {"desc": arg["desc"]}
+    for stale in (
+        [native],
+        [updated | {"resId": "other", "emoji_id": "other"}],
+        [updated, updated],
+    ):
+        res["fetch_custom_face_detail"] = stale
+        assert (await run("qq_modify_custom_face", arg))["status"] == "submitted"
+    res["fetch_custom_face_detail"] = [updated]
+    assert (await run("qq_modify_custom_face", arg))["status"] == "succeeded"
+    res["fetch_custom_face_detail"] = [native | {"desc": ""}]
+    # The upstream substitutes an empty string if the details service omits this record.
+    assert (await run("qq_modify_custom_face", arg | {"desc": ""}))["status"] == "submitted"
+
+    def rotated(_):
+        res["get_login_info"] = {"user_id": 22222}
+        return [updated]
+
+    res["fetch_custom_face_detail"] = rotated
+    assert (await run("qq_modify_custom_face", arg))["status"] == "unknown"
+    assert sum(method == "modify_custom_face" for method, _ in calls) == 6

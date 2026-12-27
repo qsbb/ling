@@ -1,10 +1,10 @@
-"""SnowLuma expression directory, personal favorites, and per-message reactions."""
+"""QQ expression directory, personal favorites, and per-message reactions."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from ling.capabilities.qq_observation import NUM, cdn_url, clean
+from ling.capabilities.qq_observation import NUM, cdn_url, clean, napcat_favorite
 from ling.capabilities.qq_params import REF, TEXT, obj
 from ling.capabilities.qq_state import BoundScope, ScopeError, get_ref, keybox, remember
 
@@ -197,6 +197,27 @@ def valid_result(action: str, p: dict[str, Any], data: Any) -> bool:
     if action == "add_custom_face":
         return isinstance(data, dict) and _id(data.get("emoji_id"))
     return False
+
+
+def description_matches(data: Any, p: dict[str, Any], *, sl: bool) -> bool:
+    """Only the selected favorite can attest to the requested description."""
+    if not isinstance(data, list):
+        return False
+    if sl:
+        if not valid_result("fetch_custom_face_detail", {}, data):
+            return False
+        matches = [item for item in data if item["emoji_id"] == p["emoji_id"]]
+    else:
+        matches = [
+            item
+            for item in data
+            if isinstance(item, dict) and p["res_id"] in (item.get("resId"), item.get("res_id"))
+        ]
+        if len(matches) != 1 or not (face := napcat_favorite(matches[0])):
+            return False
+        if face["emoji_id"] != p["emoji_id"] or face["md5"].lower() != p["md5"].lower():
+            return False
+    return len(matches) == 1 and matches[0].get("desc") == p["desc"]
 
 
 async def observe(

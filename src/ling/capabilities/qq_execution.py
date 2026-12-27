@@ -103,6 +103,13 @@ async def verify_effect(
     c: Any, s: BoundScope, action: str, p: dict[str, Any], target: str, *, sl: bool
 ) -> bool:
     """Use independent object/target-bound readback when the platform exposes it."""
+    if action in {"set_custom_face_desc", "modify_custom_face"}:
+        # SL synthesizes an empty desc for an omitted record. It cannot prove removal.
+        if not p["desc"] or not await _same_account(c, s.receiver):
+            return False
+        # Both native detail methods default to the most recent 48 favorites.
+        items = await invoke(c, "fetch_custom_face_detail", {"count": 48})
+        return qq_expressions.description_matches(items, p, sl=sl)
     if sl and action == qq_flash.RENAME:
         return await qq_flash.renamed(c, p)
     if sl and action == "set_friends_category":
