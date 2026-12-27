@@ -52,6 +52,7 @@ _UPDATE_WRITES = {
 }
 
 _OWNER_READS = {
+    "/v1/desktop/computer/attention",
     "/v1/desktop/computer/grants/{key}/readings",
     "/v1/relationship/reflections",
     "/v1/relationship/reflections/{scope_id}",

@@ -15,6 +15,7 @@ from ling.domains.media.describe import VIDEO_PROFILE
 from ling.domains.media.video import MAX_VIDEO_BYTES, VideoReadError, extract_frames
 from ling.domains.world.bili_video import BiliVideoClient, BiliVideoError, parse_video_url
 from ling.infra.db import session_scope
+from ling.kernel import public_video
 from ling.kernel.behavior import request_behavior
 from ling.ports.model import ImagePart
 
@@ -29,16 +30,21 @@ class VideoLease:
     handle: slot.SlotHandle | None = None
     reason: str = ""
     completed: bool = False
+    cursor: public_video.Cursor | None = None
+    persona_id: str | None = None
 
     async def current(self, db):
         return not self.handle or await slot.fence_ok(db, self.handle)
 
 
 @asynccontextmanager
-async def acquire_video(row, revision, now):
+async def acquire_video(row, revision, now, *, local=False):
     """Hold the global media slot through checkpoint commit, never a DB connection."""
     async with session_scope() as db:
-        lease = await slot.acquire(db, kind=slot.KIND_BILIBILI_FEED, window_id="", actor_id=row.actor_id)
+        lease = await slot.acquire(
+            db, kind=slot.KIND_VIDEO_WATCH if local else slot.KIND_BILIBILI_FEED,
+            window_id="", actor_id=row.actor_id,
+        )
     handle = lease.handle
     if not handle:
         yield VideoLease(reason="媒体正在使用" if lease.busy else "媒体服务不可用")
@@ -120,6 +126,8 @@ async def _video(item, previous, records):
         raise ValueError("视频编号不可用")
     async with BiliVideoClient(max_body_bytes=MAX_VIDEO_BYTES) as client:
         part, data = await client.public_mp4(ref)
+    if part.page != (ref.page or 1) or part.cid <= 0:
+        raise ValueError("返回了其他分集")
     digest = sha256(data).hexdigest()
     start = _offset(previous, ref.url, digest, records)
     sample = await extract_frames(data, mp4_duration=part.duration_sec)
@@ -135,15 +143,16 @@ async def _video(item, previous, records):
     return {
         "kind": "frames", "url": ref.url, "digest": digest, "start": start, "end": end,
         "more": end < sample.count, "cid": part.cid, "samples_ms": positions,
-        "seen_ms": positions[start:end],
+        "seen_ms": positions[start:end], "tracked": True,
+        "duration_sec": part.duration_sec, "part_title": part.title[:180],
     }, {"外部视频采样帧位置（毫秒）": positions[start:end]}, tuple(ImagePart.from_bytes(frame) for frame in frames)
 
 
-async def open_result(router, observation, records, number, recheck):
+async def open_result(router, observation, records, number, recheck, *, cursor=None):
     """Raw web text, frames and CDN tokens never become durable working state."""
     item = observation["items"][number - 1]
     url = item["url"]
-    previous = _last(records, url)
+    previous = cursor.progress if cursor else _last(records, url)
     video = observation["source"] == "bilibili"
     attempt = {"hit": url, "result": number, "kind": "frames" if video else "text"}
     try:

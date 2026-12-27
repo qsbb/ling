@@ -948,11 +948,12 @@ function sameTaskIds(a: readonly DesktopTask[], b: readonly DesktopTask[]): bool
 
 export interface DesktopPageProps {
   pairingOnly?: boolean;
+  pending?: boolean;
   /** 应用壳层给出的站点根地址，用于拼启动命令里的 `--url`。 */
   siteUrl: string;
 }
 
-export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.ReactElement {
+export function DesktopPage({ siteUrl, pairingOnly, pending }: DesktopPageProps): React.ReactElement {
   const location = useLocationHref();
   const query = new URLSearchParams(location.split('?')[1]);
   const tab = query.get('tab');
@@ -1312,7 +1313,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
       {pairingOnly ? <button type="button" className="ghost-button" onClick={() => navigate('/desktop')}>前往桌面任务</button> : <>
       <PageTabs label="桌面任务类型" current={section} onSelect={next => navigate('/desktop?tab=' + next)}
         tabs={[
-          { key: 'computer', label: '电脑操作' + (computer?.runs.some(r => r.decision) ? ' · 待确认' : ''), testid: 'desktop-computer' },
+          { key: 'computer', label: '电脑操作' + (pending || computer?.runs.some(r => r.decision) ? ' · 待确认' : ''), testid: 'desktop-computer' },
           { key: 'notepad', label: '记事本' + (activeTaskOf(status.tasks) ? ' · 进行中' : ''), testid: 'desktop-notepad' },
         ]} />
       <div className="cu-tab" id="domain-panel-computer" role="tabpanel" aria-labelledby="domain-tab-computer" hidden={section !== 'computer'}>

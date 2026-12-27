@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ling.domains.persona.service import TopicPreference, normalize_topic
-from ling.domains.world.service import BiliVideoClient, VideoInfo
+from ling.domains.world.service import BiliVideoClient, VideoTarget
 from ling.models.behavior import BehaviorResponse
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn
@@ -34,8 +34,14 @@ class FeedReceipt:
     excerpt: str = ""
 
 
-def feed_candidate(info: VideoInfo) -> FeedCandidate:
-    return FeedCandidate(info.bvid, info.title[:180], tuple(
+def feed_candidate(target: VideoTarget) -> FeedCandidate:
+    info, part = target.info, target.part
+    title = info.title[:180]
+    if len(info.pages) > 1 or part.page != 1:
+        title += f" · 第 {part.page} P {part.title[:80]}"
+    if target.start_sec:
+        title += f" · 从 {target.start_sec} 秒开始"
+    return FeedCandidate(target.selection_id, title, tuple(
         dict.fromkeys(term[:80] for term in (*info.tags[:24], info.category) if term.strip()),
     ))
 
@@ -88,14 +94,13 @@ async def choose_video(*, ranked: list[RankedCandidate], persona: str, router, c
     return selected if selected == "skip" or any(item.candidate.video_id == selected for item in allowed) else None
 
 
-async def read_candidate(client: BiliVideoClient, info: VideoInfo) -> FeedReceipt:
+async def read_candidate(client: BiliVideoClient, target: VideoTarget) -> FeedReceipt:
     """Return a reading receipt only for content actually obtained for this video."""
-    if not info.pages:
-        return FeedReceipt(info.bvid, "unavailable")
-    track = await client.subtitles(info.bvid, info.pages[0].cid)
+    track = await client.subtitles(target.bvid, target.part.cid)
     if track is None or not track.cues:
-        return FeedReceipt(info.bvid, "unavailable")
-    excerpt = "\n".join(cue.text for cue in track.cues[:40])[:2000].strip()
+        return FeedReceipt(target.selection_id, "unavailable")
+    cues = [cue for cue in track.cues if cue.start_sec >= target.start_sec]
+    excerpt = "\n".join(cue.text for cue in cues[:40])[:2000].strip()
     if not excerpt:
-        return FeedReceipt(info.bvid, "unavailable")
-    return FeedReceipt(info.bvid, "read", excerpt)
+        return FeedReceipt(target.selection_id, "unavailable")
+    return FeedReceipt(target.selection_id, "read", excerpt)

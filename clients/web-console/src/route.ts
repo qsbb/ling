@@ -198,7 +198,9 @@ export function onNavigationAttempt(guard: (proceed: () => void) => void, allowT
   };
 }
 
-export function navigate(path: string, options: { replace?: boolean } = {}): void {
+type VisitOptions = { replace?: boolean; state?: Record<string, string> };
+
+export function navigate(path: string, options: VisitOptions = {}): void {
   const proceed = () => visit(path, options);
   if (allowSamePage && new URL(path, window.location.href).pathname === window.location.pathname) {
     proceed();
@@ -209,11 +211,11 @@ export function navigate(path: string, options: { replace?: boolean } = {}): voi
   if (window.dispatchEvent(event)) proceed();
 }
 
-function visit(path: string, options: { replace?: boolean }) {
+function visit(path: string, options: VisitOptions) {
   if (options.replace) {
-    window.history.replaceState(null, '', path);
+    window.history.replaceState(options.state ?? null, '', path);
   } else {
-    window.history.pushState(null, '', path);
+    window.history.pushState(options.state ?? null, '', path);
   }
   window.dispatchEvent(new PopStateEvent('popstate'));
 }

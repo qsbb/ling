@@ -9,7 +9,8 @@ from ipaddress import ip_address
 
 from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.routing import APIRoute
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import defer
 
 from ling.api.deps import DbSession, SettingsDep
 from ling.api.errors import not_found
@@ -91,6 +92,44 @@ async def notify(request: Request, db: DbSession) -> None:
         wake.set()
 
 
+def _awaiting_decision():
+    return and_(
+        cu.Run.state == "waiting",
+        cu.Run.decision.is_not(None),
+        cu.Run.decision["approved"].as_boolean().is_not(True),
+        or_(cu.Run.expires_at.is_(None), cu.Run.expires_at > utcnow()),
+    )
+
+
+@router.get("/computer/attention")
+async def attention(
+    response: Response, db: DbSession, auth: OwnerAuth, settings: SettingsDep
+) -> bool:
+    """Navigation only needs a hint. Never project task text or decision previews here."""
+    response.headers["Cache-Control"] = "no-store"
+    candidates = await db.execute(
+        select(cu.Run, cu.Grant)
+        .join(cu.Grant)
+        .options(defer(cu.Run.decision), defer(cu.Run.evidence))
+        .where(
+            cu.Run.actor_id == settings.actor_id,
+            _awaiting_decision(),
+            cu.Grant.owner == auth.user.id,
+        )
+    )
+    rows = candidates.all()
+    if not rows:
+        return False
+    device = await db.get(cu.Device, settings.actor_id)
+    if not device:
+        return False
+    cfg = await solitude.config(db, settings)
+    for run, grant in rows:
+        if not await computer_use.problem(db, settings, device, run, grant, cfg, allow_paused=True):
+            return True
+    return False
+
+
 @router.get("/computer")
 async def status(
     request: Request,
@@ -120,6 +159,7 @@ async def status(
         .order_by(
             (cu.Run.id == focus).desc(),
             (cu.Run.id == releasing).desc(),
+            _awaiting_decision().desc(),
             cu.Run.state == "ended",
             cu.Run.created_at.desc(),
         )

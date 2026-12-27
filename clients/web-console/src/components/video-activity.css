@@ -1,0 +1,19 @@
+.life-video-links {
+  display: flex;
+  gap: 6px;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  padding-block: 4px;
+  min-width: 0;
+}
+.life-video-links .button {
+  max-width: 100%;
+  gap: 10px;
+  justify-content: space-between;
+  text-align: left;
+}
+.life-video-links .button span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.life-video-links .button span:last-child { flex: none; color: var(--primary-ling); }
+@media (max-width: 620px) {
+  .life-video-links .button { min-height: 44px; width: 100%; }
+}

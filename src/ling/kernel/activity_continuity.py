@@ -44,6 +44,9 @@ async def pause_stranded_activities(db, *, actor: str, now: datetime) -> None:
     callbacks and work waiting for confirmation keep their own lifecycle.
     Never replay an action or infer a completion from elapsed time.
     """
+    from ling.kernel import video_sessions
+
+    await video_sessions.recover(db, actor, now)
     service = ActivityService(db, actor_id=actor)
     finished = await db.execute(
         select(ActivityRow, OutboxEvent.payload)
@@ -89,6 +92,13 @@ async def move_work(db, row, *, now, due=None, cancel=False):
         return
     if row.state not in {"proposed", "paused", "running"}:
         raise InvalidTransition("活动已结束或设备正在执行；不能把已执行的部分改回未执行")
+    if "video_session" in cp:
+        from ling.kernel import video_sessions
+
+        if cancel:
+            await video_sessions.end(db, row, now, "你结束了本轮", cancelled=True)
+            return
+        raise InvalidTransition("请在视频应用里暂停或继续这轮浏览")
     svc = ActivityService(db, actor_id=row.actor_id)
     if cp.get("computer_pending"):
         from ling.kernel import activity_computer

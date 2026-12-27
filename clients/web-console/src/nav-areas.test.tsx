@@ -88,3 +88,42 @@ it('禁止网页存储仍可切换，未保存提醒取消时不改变页面与�
   click('daily');
   expect(path()).toBe('/world?tab=rhythm');
 });
+
+it.each([
+  ['/dashboard?view=apps', 'apps'],
+  ['/dashboard?view=apps&app=bilibili', 'apps'],
+  ['/dashboard?view=room&app=phone', 'dashboard'],
+  ['/dashboard?view=room&app=bilibili&from=phone', 'dashboard'],
+  ['/live', 'apps'],
+  ['/desktop?tab=computer', 'apps'],
+])('日常分区恢复 %s 并高亮正确入口', (href, active) => {
+  history.replaceState(null, '', href);
+  render(<Menu />);
+  click('system');
+  click('daily');
+  expect(path()).toBe(href);
+  expect(screen.getByTestId('nav-' + active).getAttribute('aria-current')).toBe('page');
+  click('apps');
+  expect(path()).toBe('/dashboard?view=apps');
+  click('dashboard');
+  expect(path()).toBe('/dashboard');
+  expect(screen.getByTestId('nav-dashboard').getAttribute('aria-current')).toBe('page');
+});
+
+it.each([
+  ['/live', '/dashboard'],
+  ['/desktop?tab=computer', '/dashboard'],
+  ['/dashboard?view=apps&app=bilibili', '/dashboard?view=apps'],
+  ['/dashboard?view=apps&app=private-word', '/dashboard?view=apps'],
+  ['/dashboard?view=room&app=desktop', '/dashboard?view=room'],
+  ['/dashboard?view=apps&app=qq&from=phone', '/dashboard?view=apps&app=qq'],
+  ['/dashboard?view=room&app=qq&from=phone', '/dashboard?view=room&app=qq&from=phone'],
+  ['/dashboard?view=room&app=qq&from=private-word', '/dashboard?view=room&app=qq'],
+  ['/dashboard?view=room&app=web&from=phone', '/dashboard?view=room&app=web'],
+])('成员切换分区只保留有权访问的应用子页 %s', (href, allowed) => {
+  history.replaceState(null, '', '/settings');
+  sessionStorage.setItem('ling.nav.a.member.daily', href);
+  render(<Menu role="member" />);
+  click('daily');
+  expect(path()).toBe(allowed);
+});

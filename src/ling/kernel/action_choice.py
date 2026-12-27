@@ -32,6 +32,7 @@ _ACTION_FIELDS = {
     "search": {"query": field(minLength=1, maxLength=200)},
     "public_search": {"source": field(minLength=1, maxLength=24), "topic": field("integer", minimum=0)},
     "public_open": {"result": field("integer", minimum=1)},
+    "video_library": {"platform": field(enum=["bilibili", "douyin", "bilibili_popular"])},
     "write": {},
     "computer_use": {
         "scope_ref": field(minLength=1, maxLength=64),
@@ -57,6 +58,7 @@ _LABELS = {
     "search": "检索获准的本地资料",
     "public_search": "从本次可用来源中选择一项，按公开兴趣编号检索。0 表示独立选题或沿用上次的公开词。",
     "public_open": "按已返回的结果编号打开或继续，读下一段正文或查看下一组视频采样帧。",
+    "video_library": "选择已列出的片库来源或 bilibili_popular 公开热门。打开后再决定看什么。",
     "write": "提交当前已授权的桌面写作任务",
     "computer_use": "用已授权的电脑做这一步。scope_ref 从自用范围中选择，goal 写目的。explore 是探索，review 请本人验收，copy 仅核对副本出现，artifact 核对原件、导出并请本人验收",
     "rest": "维持原状",

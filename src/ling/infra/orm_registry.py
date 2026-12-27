@@ -18,6 +18,7 @@ def import_all_models() -> None:
         role_inheritance,
         solitude,
         sticker_candidates,
+        video_library,
         work_trial,
         worldbook_scope,
     )

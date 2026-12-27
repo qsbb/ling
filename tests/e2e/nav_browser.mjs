@@ -368,8 +368,7 @@ const dailyRoutes = [
   ['nav-dialogue', '/settings/dialogue'],
   ['nav-relationships', '/relationships'],
   ['nav-world', '/world'],
-  ['nav-live', '/live'],
-  ['nav-desktop', '/desktop'],
+  ['nav-apps', '/dashboard?view=apps'],
 ];
 const systemRoutes = [
   ['nav-logs', '/logs'],
@@ -576,6 +575,10 @@ async function runDesktop(browser) {
     const current = await currentNav(page);
     assert(current.count === 1, `${testid}：aria-current="page" 应恰好 1 个，实际 ${current.count}`);
     assert(current.testid === testid, `${testid}：当前项标成了 ${current.testid}`);
+    if (testid === 'nav-apps') {
+      await page.locator('.dorm-drawer [data-app="desktop"]').waitFor({ timeout: 10_000 });
+      await page.locator('.dorm-detail .tool-feed').waitFor({ timeout: 10_000 });
+    }
     const dims = await overflow(page);
     assert(dims.scrollWidth <= dims.innerWidth, `${href} 出现横向滚动：${dims.scrollWidth}/${dims.innerWidth}`);
     if (testid === 'nav-logs') {
@@ -922,7 +925,7 @@ async function runMobile(browser) {
   ok('窄屏：点 scrim 关闭抽屉');
 
   /*
-   * 抽屉里的两个分区都可达（含对所有者恒在的「直播」）+ 路由切换自动关闭 + 当前项高亮。
+   * 抽屉里的两个分区都可达（含「应用」）+ 路由切换自动关闭 + 当前项高亮。
    *
    * 窄屏没有常驻导航，当前项只能在抽屉里看——所以每一步都「开抽屉 → 断言当前项
    * 唯一且对得上 → 点目标 → 断言地址与自动关闭 → 再开一次确认高亮已经跟过来」。
@@ -944,7 +947,7 @@ async function runMobile(browser) {
     if (section !== targetSection) {
       section = targetSection;
       await switchSection(page, drawerRoot, section);
-      const restored = section === 'system' ? '/logs' : '/desktop';
+      const restored = section === 'system' ? '/logs' : '/dashboard?view=apps';
       assert(await waitPath(page, restored), `抽屉切换分区应到 ${restored}`);
       await auditShellTouchTargets(page, `窄屏 375（${section}）`);
     }
@@ -970,6 +973,10 @@ async function runMobile(browser) {
     await page.keyboard.press('Escape');
     await waitUntil(async () => (await page.locator('[data-testid="nav-drawer"]').count()) === 0, 'Escape 关闭抽屉', 5_000);
 
+    if (testid === 'nav-apps') {
+      await page.locator('.dorm-drawer [data-app="desktop"]').waitFor({ timeout: 10_000 });
+      await shot(page, 'mobile-apps');
+    }
     const dims = await overflow(page);
     assert(dims.scrollWidth <= dims.innerWidth + 1, `${href} 出现横向滚动：${dims.scrollWidth}/${dims.innerWidth}`);
   }

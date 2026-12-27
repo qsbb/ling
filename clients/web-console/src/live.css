@@ -124,9 +124,6 @@
 .live-nav-dot[data-tone='live'] { background: var(--ok); }
 [data-tone='attention'] .live-dot,
 .live-nav-dot[data-tone='attention'] { background: var(--warn); }
-.live-nav-dot { margin-inline-start: auto; }
-.sidenav[data-expanded='false'] .live-nav-dot { position: absolute; right: 4px; top: 4px; }
-.sidenav__item[data-testid='nav-live'] { position: relative; }
 
 .live-facts { margin: 0.65rem 0 1rem; }
 .live-facts > div {

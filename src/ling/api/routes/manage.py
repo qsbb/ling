@@ -986,7 +986,9 @@ async def list_activity(auth: CurrentAuth, session: DbSession, settings: Setting
     from ling.api.routes.life_timeline import viewer_is_owner
     from ling.domains.activity_sources import source_current
     from ling.domains.evidence_kinds import schedule_sources
+    from ling.domains.media.library import activity_links
     from ling.infra.agenda_source_refs import stale_schedule_observations
+    from ling.infra.video_library import VideoItem, VideoObservation
     from ling.kernel.calendar_lineage import CalendarLineage
     from ling.settings.user_preferences import owner_subject_id
 
@@ -1008,6 +1010,10 @@ async def list_activity(auth: CurrentAuth, session: DbSession, settings: Setting
     )
     visible = {}
     for key, item in views.items():
+        if (video := (item.checkpoint or {}).get("video_session")) and (
+            auth.user.role != "owner" or not isinstance(video, dict) or video.get("subject") != auth.user.subject_id
+        ):
+            continue
         if revoked.intersection(schedule_sources(item)):
             continue
         # A goal in a handed-off activity can quote the original plan or step.
@@ -1018,6 +1024,32 @@ async def list_activity(auth: CurrentAuth, session: DbSession, settings: Setting
         if linked and not await source_current(session, await service._get(key), now=now):
             continue
         visible[key] = _activity_dict(item, include_body=auth.user.role == "owner")
+    if auth.user.role == "owner":
+        links = await activity_links(
+            session, actor=actor_id, subject=auth.user.subject_id, activities=list(visible),
+        )
+        for key, entries in links.items():
+            visible[key]["video_items"] = entries
+    # Older public reading receipts have no shelf entry. Preserve those. New tracked
+    # observations cannot be reconstructed from the checkpoint after removal or hiding.
+    tracked = {
+        receipt["receipt_ref"] for item_view in visible.values()
+        for receipt in (item_view["checkpoint"] or {}).get("public_searches", [])
+        if (receipt.get("reading") or {}).get("tracked")
+    }
+    if tracked:
+        retained = set(await session.execute(select(VideoObservation.activity_id, VideoObservation.id)
+            .join(VideoItem).where(
+                VideoObservation.id.in_(tracked), VideoObservation.activity_id.in_(list(visible)),
+                VideoItem.actor_id == actor_id, VideoItem.subject_id == "", ~VideoItem.hidden,
+            ))) if auth.user.role == "owner" else set()
+        for key, item_view in visible.items():
+            checkpoint = item_view["checkpoint"] or {}
+            if receipts := checkpoint.get("public_searches"):
+                item_view["checkpoint"] = {**checkpoint, "public_searches": [
+                    entry for entry in receipts
+                    if entry.get("receipt_ref") not in tracked or (key, entry["receipt_ref"]) in retained
+                ]}
     return {
         "current": visible.get(current.activity_id) if current else None,
         "history": [visible[a.activity_id] for a in history if a.activity_id in visible],
@@ -1043,7 +1075,7 @@ async def transition_activity(
     service = ActivityService(session, actor_id=_actor_id(settings))
     try:
         current = await service._get(activity_id)
-        if current.intent_id:
+        if current.intent_id or current.kind == "video_browse":
             raise InvalidTransition("独立活动的状态由实际执行回执推进；请使用改期或取消入口")
         view = await service.transition(
             activity_id,
@@ -1065,7 +1097,7 @@ def _activity_dict(view, *, include_body: bool = False) -> dict:
     # A public schedule can contain a private body result. Use the same role
     # as /life/body and the timeline without hiding the public activity itself.
     private_action = outcome is not None and schedule_choice(view) == "body" and not include_body
-    if checkpoint and "inspiration" in checkpoint:
+    if checkpoint and ("inspiration" in checkpoint or "video_session" in checkpoint):
         # Only the dedicated owner read may reopen a private draft.
         checkpoint = {k: v for k, v in checkpoint.items() if k in {"step", "goal", "outcome", "not_before"}}
     return {

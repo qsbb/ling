@@ -901,7 +901,7 @@ export function DashboardPage(props: DashboardPageProps) {
   if (view === 'room' || view === 'apps') {
     return (
       <Suspense fallback={<div className="page__loading" role="status">正在打开…</div>}>
-        <Dorm memory={props.roomMemory} owner={!!props.owner} mode={view} app={query.get('app')} />
+        <Dorm memory={props.roomMemory} owner={!!props.owner} mode={view} app={query.get('app')} from={query.get('from')} />
       </Suspense>
     );
   }

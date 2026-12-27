@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { api } from '../api';
 import { copyPlainText } from '../clipboard';
 import { bubbleText } from '../displayText';
+import { useVideoReview } from '../dorm/video/Review';
 import { formatClock, formatDuration } from '../format';
 import { localRecognizer } from '../nativeCall';
 import { usePersonaName } from '../personaName';
@@ -187,6 +188,7 @@ export function ChatPage({
   const noPlatformSession = platform && !chat.currentId;
   const readerSession = !platform && session?.channel === 'web' && !session.archived && !session.receive_only
     ? session.session_id : undefined;
+  const videoReview = useVideoReview(user.role === 'owner' && mode === 'agent' ? sessionId : null, readerSession);
   const invitationFor = useInvitations(user.role === 'owner' ? readerSession : undefined, chat.messages);
   useEffect(() => {
     if (!session && inspectorTab === 'overview') setInspectorTab(null);
@@ -518,9 +520,14 @@ export function ChatPage({
       isNearBottomRef.current = true;
       setIsNearBottom(true);
       setUnreadWhileScrolledUp(0);
-      chat.send(text, options);
+      if (videoReview.id && !options?.voiceCall && text.trim()) {
+        chat.send(text, { ...options, videoObservationId: videoReview.id });
+        videoReview.remove();
+      } else {
+        chat.send(text, options);
+      }
     },
-    [chat],
+    [chat, videoReview],
   );
 
   const handleLoadOlder = useCallback(() => {
@@ -945,6 +952,7 @@ export function ChatPage({
             </div>
           ) : null}
 
+          {!selectionMode && videoReview.chip}
           {noPlatformSession ? null : session?.receive_only && !selectionMode ? (
             <p className="chat-receive-only" role="status">仅接收和查看，本会话不会回复 QQ 消息。</p>
           ) : sendUnavailable && !session?.archived && !selectionMode ? (
@@ -957,7 +965,7 @@ export function ChatPage({
               busy={busy}
               stopping={stopping}
               checking={checking}
-              disabled={!chat.currentId || chat.bootstrapping || Boolean(mode && chat.currentId !== sessionId)}
+              disabled={videoReview.pending || !chat.currentId || chat.bootstrapping || Boolean(mode && chat.currentId !== sessionId)}
               sessionId={chat.currentId}
               onSend={handleSend}
               onStop={() => void chat.stop()}

@@ -1785,9 +1785,11 @@ export function useChat(
       const replyToMessageId = options?.replyToMessageId?.trim() || null;
       const hasPayload = Boolean(text) || evidenceIds.length > 0 || Boolean(stickerId);
       if (!hasPayload || !sessionId || liveRef.current || (mode && sessionId !== routeSessionId)) return;
+      const review = mode === 'agent' && text && !options?.voiceCall && options?.videoObservationId;
       const normalizedOptions: SendTurnOptions | undefined =
-        replyToMessageId || evidenceIds.length > 0 || stickerId || options?.voiceCall
+        replyToMessageId || evidenceIds.length > 0 || stickerId || options?.voiceCall || review
           ? {
+              ...(review ? { videoObservationId: review } : {}),
               ...(options?.voiceCall ? { voiceCall: true } : {}),
               ...(replyToMessageId ? { replyToMessageId } : {}),
               ...(evidenceIds.length > 0 ? { attachmentEvidenceIds: evidenceIds } : {}),

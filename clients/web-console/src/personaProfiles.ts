@@ -100,6 +100,7 @@ export interface FeedSelection {
   persona_id: string;
   revision: number | null;
   selected_video_id?: string;
+  issues?: { line: number; reason: string }[];
   receipt?: { video_id: string; excerpt: string };
   candidates: { candidate: { video_id: string; title: string }; score: number; blocked: boolean }[];
 }

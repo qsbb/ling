@@ -10,6 +10,7 @@
 | 源码与镜像部署、接入 QQ、备份、恢复或排障 | [部署手册](DEPLOYMENT.md) |
 | 手动升级、旧检出迁移和网页更新 | [升级与自动更新](UPDATES.md) |
 | 查环境变量、界面设置或安全报告方式 | [环境变量示例](../deploy/env.example) · [设置分类](SETTINGS-TAXONOMY.md) · [安全报告](../SECURITY.md) |
+| 推荐视频、预览 B 站和抖音作品、回顾她看过的片段 | [视频应用与片库](VIDEO-APPS.md) |
 
 ## 开发与接口
 

@@ -380,7 +380,7 @@ export function serverNowMsFromResponse(response: Response): number | null {
   return Number.isNaN(parsed) ? null : parsed;
 }
 
-function jsonInit(method: string, body: unknown): RequestInit {
+export function jsonInit(method: string, body: unknown): RequestInit {
   return {
     method,
     headers: { 'Content-Type': 'application/json' },
@@ -1175,6 +1175,7 @@ export const api = {
     options?: SendTurnOptions,
   ) {
     const body: Record<string, unknown> = { client_turn_id: clientTurnId, text };
+    if (options?.videoObservationId) body.video_observation_id = options.videoObservationId;
     if (options?.replyToMessageId) body.reply_to_message_id = options.replyToMessageId;
     if (options?.attachmentEvidenceIds && options.attachmentEvidenceIds.length > 0) {
       body.attachment_evidence_ids = options.attachmentEvidenceIds;

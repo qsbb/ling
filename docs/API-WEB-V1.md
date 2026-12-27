@@ -72,6 +72,8 @@ OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对�
 请求：`{ "client_turn_id": "uuid", "text": "在吗" }`（`client_turn_id` 是幂等键；
 相同 id 重复提交返回同一轮次，不重复扣费）
 
+所有者在自己同人设的网页私聊里发送文字时，可附 `video_observation_id` 引用一批已确认的视频记录。引用只对这一轮生效。不能与语音、设备验收或遗忘指令合用。来源、授权或人设不再匹配时需重新选择。片段选择见第 5.3.1 节。
+
 响应为 `text/event-stream`。以下列出常见事件，完成和失败为不同终态。自主撤回的无正文终态见 §3A.1。
 
 ```
@@ -709,7 +711,31 @@ boundaries?, scenario_prompts?, typing_chars_per_second?}`。`persona_id` **由�
 | POST | `/v1/persona-profiles/drafts/{id}/publish` | 提交 `expected_revision` 并发布修订。新建的人设可通过既有 activate 接口启用 |
 | GET | `/v1/persona-profiles/{id}/versions` | 列出历史修订及作者可撤回的来源 |
 | POST | `/v1/persona-profiles/{id}/versions/{revision}/restore` | 带当前 `expected_revision` 将历史档案恢复为一个新修订 |
-| POST | `/v1/media/feed/select` | 为最多八个 B 站候选按兴趣排序。传 `preview: true` 可只看排序。读取成功时回执带被选中的视频 ID |
+| POST | `/v1/media/feed/select` | 为最多八个 B 站候选按兴趣排序，保留分集和起点。传 `preview: true` 可只看排序。单次字幕读取与下方的片库浏览独立 |
+
+#### 5.3.1 视频应用与片库
+
+以下均限所有者。路径相对 `/v1/media/videos`，`{platform}` 取 `bilibili` 或 `douyin`。读取列表、历史、缩略图和当前状态只访问本地数据。涉及原站、提交建议或邀请的操作由显式 POST 发起。使用流程见[视频应用与片库](VIDEO-APPS.md)。
+
+| 方法 | 相对路径 | 用途 |
+| --- | --- | --- |
+| GET | `/{platform}` | 当前及上一轮、跨平台占用、待选、最近记录和来源能力 |
+| POST | `/{platform}/resolve` | `links` 为一至八条。按输入行返回作品和可选分集，或给出该行的 `issue`。解析抖音链接不会访问原站 |
+| POST | `/{platform}/items` | 提交 `links` 与 `action`。`suggest` 附可选 `message`，`save` 为本地保存。抖音链接仅可保存。B 站可传与输入逐行对应的 `expected_cids`，分集变更时该行不写入 |
+| GET | `/{platform}/items` | `view` 可选 `all`、`pending`、`continue`、`saved`、`favorite`、`history`、`hidden`。抖音还可选 `feed`、`links`、`local`。支持 `q`、`limit`、`before` |
+| GET | `/{platform}/items/{id}` | 作品、累计进度及分批记录。可传 `activity_id` 限定历史，`before` 继续向前翻页 |
+| POST | `/{platform}/items/{id}` | 传 `revision` 和 `action`。支持 `save`、`unsave`、`favorite`、`unfavorite`、`hide`、`unhide`、`withdraw`、`remove`。撤回指定 `suggestion_id`，移除单个稍后看起点指定 `start_sec` |
+| GET | `/{platform}/history` | 按批次倒序查询。`kind` 取 `frames`、`subtitles`、`intro` 或 `album`。`source` 取 `owner`、`autonomous` 或 `popular`。`start`、`end` 使用带时区的时间，含开始、不含结束。支持 `q`、`limit`、`before` |
+| GET | `/{platform}/reviews/{observation_id}` | 核对片段、同人设的可用网页私聊窗口和新建资格。此请求不发送消息 |
+| POST | `/{platform}/sessions` | 用 `request_id` 去重。可指定 `item_id`、`replay`，对保留的 B 站分集起点可加 `start_sec`。单独传 `popular_page` 邀请她浏览一页 B 站公开热门 |
+| POST | `/{platform}/sessions/{activity_id}` | 传活动控制 `version` 和 `action`，支持 `pause`、`resume`、`end`。状态变更冲突时刷新后再操作 |
+| POST | `/bilibili/discover` | `source` 取 `search`、`popular`、`related`，分别使用 `query`、页码 `page` 或 `bvid`。返回候选及下一页 |
+| POST | `/bilibili/materials` | `links` 传单条作品，可附 `expected_cid`。取得允许读取的简介、字幕、评论和弹幕摘要 |
+| POST | `/douyin/items/{id}/preview` | 只核对已保存的公开视频或短链接，返回官方预览所需的作品编号、标题及画幅。前端按编号构造播放器地址 |
+| POST | `/douyin/local` | `multipart/form-data` 上传 `files`、`title`、`authorized` 和可选 `message`。要求有权提供和分析。一次一段短片或最多 16 张图，合计不超过 20 MiB |
+| GET | `/douyin/local/{id}/{index}` | 自有素材对应的 JPEG 样本，序号从 1 开始 |
+
+写入建议后按 `results` 逐行核对 `line`、`item_id`、`changed` 或 `issue`。列表的 `next` 返回下一次请求的 `before`。`latest` 对应最近一批，`progress` 按材料类型累计，`seen_ms` 只表示已确认的离散位置。`next_sec` 和 `earlier_sec` 分别指向后续材料与更早的空缺。平台列表、资料页和用户自己的预览不会生成她的观看回执。
 
 ### 5.4 时间线
 

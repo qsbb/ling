@@ -76,6 +76,7 @@ from ling.contracts.v1 import (
     ScheduleAction,
     TimelineState,
     TodayOutlineItem,
+    VideoActivityLink,
 )
 from ling.domains.activity_phrasing import simulation_category
 from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
@@ -677,6 +678,7 @@ async def _load_facts(
     is_owner: bool,
     segments: Sequence[ScheduleSegmentRow] = (),
     include_body: bool = False,
+    video_subject: str | None = None,
 ) -> tuple[tuple[LifeTimelineFact, ...], int]:
     """已发生活动的投影 + 被受众隐藏的条数。
 
@@ -766,6 +768,13 @@ async def _load_facts(
         segment_ids=[key for row in rows for key in schedule_sources(row)],
     )
     handoffs = await _receipt_segments(session, actor_id, rows) if is_owner else {}
+    from ling.domains.media.library import activity_links
+
+    videos = await activity_links(
+        session, actor=actor_id, subject=video_subject, activities=[
+            row.id for row in rows if row.kind in {"independent", "video_browse"}
+        ],
+    ) if is_owner and video_subject else {}
     actions = await load_body_actions(
         session, rows, actor_id=actor_id, visible=visible, now=now,
         window_start=window_start, window_end=window_end,
@@ -773,6 +782,9 @@ async def _load_facts(
     for row in rows:
         if not visible_to(row.visibility, is_owner=is_owner):
             hidden += 1
+            continue
+        scope = (row.checkpoint or {}).get("video_session")
+        if scope and (not isinstance(scope, dict) or scope.get("subject") != video_subject or not video_subject):
             continue
         stale = bool(revoked.intersection(schedule_sources(row)))
         if not is_owner and (stale or any(key not in visible for key in schedule_sources(row))):
@@ -800,6 +812,7 @@ async def _load_facts(
                 schedule_segment_id=linked if not stale and linked in visible else None,
                 simulation_name=None if stale else simulation_category(row),
                 body_actions=actions.get(row.id, []) if not stale else [],
+                video_items=[VideoActivityLink.model_validate(v) for v in videos.get(row.id, [])] if not stale else [],
                 schedule_outcome=outcome,
                 kind=row.kind,
                 state=str(row.state),
@@ -1238,6 +1251,7 @@ async def get_life_timeline(
             is_owner=is_owner,
             segments=available,
             include_body=auth.user.role == "owner",
+            video_subject=auth.user.subject_id if auth.user.role == "owner" else None,
         )
         periods = await load_rest_periods(
             session, available, actor_id=actor_id, subject_id=auth.user.subject_id, now=now,

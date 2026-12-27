@@ -11,6 +11,23 @@ describe('正式系统目录和搜索', () => {
     expect(searchPages(false, false, '和 Ling 聊天')[0]?.path).toBe('/chat');
   });
 
+  it('应用中心可搜索，只有所有者能直达直播、桌面和视频筛选', () => {
+    expect(searchPages(false, false, '应用中心')[0]?.path).toBe('/dashboard?view=apps');
+    const bilibili = '/dashboard?view=apps&app=bilibili';
+    for (const [term, path] of Object.entries({
+      '直播': '/live', '桌面': '/desktop', '哔哩哔哩': bilibili, 'B站': bilibili,
+      '抖音': '/dashboard?view=apps&app=douyin', '短视频': '/dashboard?view=apps&app=douyin',
+      'B 站': bilibili, 'bilibili': bilibili, '视频筛选': bilibili, '选视频': bilibili,
+    })) {
+      expect(searchPages(true, false, term)[0]?.path, term).toBe(path);
+      expect(activeNavId(parseRoute(path), false, path)).toBe('apps');
+      expect(searchPages(false, false, term)).toEqual([]);
+      expect(searchPages(false, true, term)).toEqual([]);
+    }
+    expect(searchPages(true, false, '直播间设置')[0]?.path).toBe('/extensions?tab=rooms');
+    expect(searchPages(true, false, '读取字幕')[0]?.path).toBe('/extensions?tab=capabilities');
+  });
+
   it('系统各项都可以由地址回到原分类', () => {
     const pages = allowedPages(true, false);
     expect(pages.find(p => p.id === 'dialogue')).toMatchObject({ group: 'character', access: 'owner' });
@@ -46,7 +63,7 @@ describe('正式系统目录和搜索', () => {
       '免打扰时段': '/settings/dialogue?section=contact',
       '直入处理': '/settings/dialogue?section=debug',
       '表情包': '/settings/dialogue?tab=expressions',
-      'B站': '/extensions?tab=capabilities', 'QQ 授权': '/extensions?tab=qq', MCP: '/extensions?tab=mcp',
+      'QQ 授权': '/extensions?tab=qq', MCP: '/extensions?tab=mcp',
     })) {
       expect(searchPages(true, false, term)[0]?.path).toBe(path);
       expect(searchPages(false, false, term)).toEqual([]);

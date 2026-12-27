@@ -59,3 +59,29 @@ async def test_anonymous_bili_results_rebuild_links_from_valid_ids():
         row, = await client.search_videos("入门")
     assert row["url"] == "https://www.bilibili.com/video/BV1aA411T7Qf"
     assert row["title"] == "入门教程"
+
+
+async def test_discovery_uses_requested_page_and_only_returns_canonical_public_urls():
+    bv = "BV1aA411T7Qf"
+    def handle(request):
+        assert "cookie" not in request.headers
+        item = {"bvid": bv, "title": "绘画", "owner": {"name": "画室"}, "url": "https://example.org/"}
+        path = request.url.path
+        if path.endswith("/popular"):
+            assert request.url.params["pn"] == "2"
+            data = {"list": [item], "no_more": True}
+        elif path.endswith("/related"):
+            assert request.url.params["bvid"] == "BV1AAAAAAAAA"
+            data = [item, {"bvid": "BV1AAAAAAAAA"}]
+        else:
+            assert request.url.params["page"] == "3"
+            data = {"result": [item], "numPages": 4}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    async with BiliVideoClient(transport=httpx.MockTransport(handle)) as client:
+        popular, end = await client.discover(page=2)
+        related, last = await client.discover(related="BV1AAAAAAAAA")
+        hits, more = await client.discover(query="绘画", page=3)
+    assert not end and not last and more
+    assert related == popular and len(related) == 1 and popular[0]["author"] == "画室"
+    assert hits[0]["url"] == related[0]["url"] == f"https://www.bilibili.com/video/{bv}"

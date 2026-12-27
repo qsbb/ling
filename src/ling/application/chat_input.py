@@ -59,6 +59,7 @@ class WebInput:
     attachment_evidence_ids: tuple[str, ...] = ()
     sticker_id: str | None = None
     verify_device: Callable[[AsyncSession], Awaitable[None]] | None = None
+    video_observation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,6 +603,20 @@ async def receive_input(
 
     # --- 接话决策：确定性硬规则优先，模型只在弹性区间参与 ---
     forget = parse_forget_request(text) if window.visibility in {"subject_private", "window_private"} else None
+    review = None
+    if body.video_observation_id:
+        from ling.domains.media.library import ShelfChanged
+        from ling.kernel.video_review import excerpt
+
+        if voice or body.verify_device or body.voice_call or forget is not None or not body.text.strip():
+            raise LingError(ErrorCode.invalid_request, "请用网页私聊的文字消息回顾视频", status_code=422)
+        try:
+            review = await excerpt(
+                conversation.session, window=window, subject=subject_id, persona=str(persona_id),
+                observation_id=body.video_observation_id, watch=settings.bili_watch_enabled,
+            )
+        except ShelfChanged as exc:
+            raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
     if body.verify_device and (forget is not None or text.lstrip().startswith("/")):
         raise LingError(ErrorCode.forbidden, "设备输入仅用于对话", status_code=403)
     quotes_work_invitation = False
@@ -656,6 +671,21 @@ async def receive_input(
         await _confirm_transcription(
             conversation.session, voice, actor_id=settings.actor_id, window_id=window.id,
         )
+    if review and body.video_observation_id:
+        from ling.infra.video_library import VideoReview
+
+        try:
+            fresh = await excerpt(
+                conversation.session, window=window, subject=subject_id, persona=str(persona_id),
+                observation_id=body.video_observation_id, watch=settings.bili_watch_enabled, lock=True,
+            )
+        except ShelfChanged as exc:
+            raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+        if review != fresh:
+            raise LingError(ErrorCode.conflict, "这段记录已更新，请重新选择", status_code=409)
+        conversation.session.add(VideoReview(
+            turn_id=turn.id, observation_id=body.video_observation_id, subject_id=subject_id, stamp=review.stamp,
+        ))
     turn.speech_endpoint = effective.speech_endpoint
     if forget is None:
         await calls.save(turn.id, attempt=turn.attempt)

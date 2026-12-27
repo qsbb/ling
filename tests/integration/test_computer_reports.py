@@ -117,6 +117,7 @@ async def test_compare_two_tables_shows_only_requested_excerpts_in_owner_review(
         names = {t["function"]["name"] for t in endpoint.requests[-1]["tools"]}
         assert "computer_report" in names and "computer_finish" not in names
         assert (await wire.status())["runs"][0]["decision"] is None
+        assert (await wire.http.get(ROOT + "/attention")).json() is True
         assert (await start(wire, request_id=token))["decision"] is None
         detail = await wire.http.get(ROOT, params={"focus": run["id"]})
         assert detail.json()["runs"][0]["decision"] == result["decision"]
@@ -132,6 +133,7 @@ async def test_compare_two_tables_shows_only_requested_excerpts_in_owner_review(
         wire.http.headers["Accept"] = c.V2_MEDIA
         accepted = await wire.command(result, "approve", decision_id=key)
         assert accepted.status_code == 200 and accepted.json()["reason"] == "reviewed"
+        assert (await wire.http.get(ROOT + "/attention")).json() is False
         assert (await wire.detail(run))["decision"] is None
         async with session_scope() as db:
             row = await db.get(cu.Run, run["id"])

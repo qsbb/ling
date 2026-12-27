@@ -806,8 +806,8 @@ async def get_dashboard(
         # 会话标识，透出去等于告诉用户"她在跟谁说话"。
         same_subject = str(holder.get("subject_id") or "") == str(subject_id)
         data: dict[str, object] = {
-            "kind": holder.get("kind"),
-            "started_at": _iso_or_none(holder.get("started_at")),
+            "kind": holder.get("kind") if same_subject or allow_actor_private else "busy",
+            "started_at": _iso_or_none(holder.get("started_at")) if same_subject else None,
             # 是否发生在"我这个人"的会话里：前端据此决定能不能说
             # "她正在看那个视频"。false 时只能说"她正忙着"。
             "in_my_session": same_subject,
