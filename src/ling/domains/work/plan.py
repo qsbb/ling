@@ -560,7 +560,7 @@ async def _life_goals(db, actor, linked, now, *, lock):
         .limit(LIFE_WORK_LIMIT)
     )
     if lock:
-        query = query.with_for_update(of=GoalRow)
+        query = query.with_for_update(of=GoalRow).execution_options(populate_existing=True)
     return list(await db.scalars(query))
 
 
@@ -582,7 +582,9 @@ async def life_view(db, actor, now, *, lock=False, private_current=None, origina
         .limit(LIFE_WORK_LIMIT)
     )
     if lock:
-        work_query = work_query.with_for_update(read=True)
+        # A row lock alone does not refresh an instance retained by this session.
+        # Re-read both work and direction state for the final handoff.
+        work_query = work_query.with_for_update(read=True).execution_options(populate_existing=True)
     rows = await db.scalars(work_query)
     own = []
     linked = {}

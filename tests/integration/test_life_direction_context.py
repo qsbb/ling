@@ -8,7 +8,7 @@ from sqlalchemy import select
 from ling.domains.goals.service import GoalsService
 from ling.domains.work.plan import LIFE_WORK_LIMIT, life_view
 from ling.infra.db import session_scope
-from ling.infra.models import WorkRow
+from ling.infra.models import GoalRow, WorkRow
 from ling.kernel.independent_activity import consider
 from tests.integration.test_solitude import _start
 from tests.integration.test_work import Model, command, get, post
@@ -118,3 +118,40 @@ async def test_queued_direction_is_rechecked_before_the_model_receives_it(logged
     assert attempts == ["queued"]
     async with session_scope() as db:
         assert await db.scalar(select(WorkRow.id)) is None
+
+
+async def test_handoff_reloads_direction_and_work_after_concurrent_edits(logged_in):
+    e = logged_in
+    initial = await add(e)
+    gid = initial["goal_id"]
+    await _choose(e, Model(dict(action="work", goal="试画夜雨", goal_id=gid)))
+    async with session_scope() as db:
+        previous = await db.get_one(GoalRow, gid)
+        work = (await db.scalars(select(WorkRow))).one()
+        await change(e, initial, note="换成日出")
+        await command(e, work.id, "pause")
+        menu = await life_view(db, e.settings.actor_id, NOW, lock=True)
+        [goal] = menu["长期方向"]
+        [item] = menu["自己在做或做过的事"]
+        assert goal["id"] == previous.id and goal["note"] == "换成日出"
+        assert item["id"] == work.id and not item["可继续"] and item["state"] == "paused"
+
+
+async def test_deleting_a_linked_direction_while_choosing_does_not_prioritize_the_work(logged_in):
+    e = logged_in
+    item = await add(e)
+    gid = item["goal_id"]
+    await _choose(e, Model(dict(action="work", goal="试画夜雨", goal_id=gid)))
+    [work] = (await e.client.get("/v1/work")).json()
+    wid = work["id"]
+
+    async def stale():
+        await forget(e, item)
+        return dict(action="resume_work", target=wid)
+
+    during = await _choose(e, Model(stale), 1)
+    assert during["自己在做或做过的事"][0]["goal_id"] == gid
+    assert not any(event["kind"] == "priority" for event in await get(e, wid, "/events"))
+    after = await _choose(e, Model(dict(action="resume_work", target=wid)), 2)
+    assert gid not in str(after) and NOTE not in str(after)
+    assert (await get(e, wid, "/events"))[-1]["kind"] == "priority"
