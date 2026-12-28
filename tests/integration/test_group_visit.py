@@ -114,6 +114,7 @@ async def test_free_slot_can_reach_an_album_then_finish_without_sending(free_slo
     assert await choose(f, BROWSE, ENTER) == []
     [(m, shown)] = await decide(f, 0, ALBUMS, activity_id=aid)
     assert shown == {ALBUMS, "activity_stop"}
+    assert "群文件" not in m["最初目的"]
     assert PHOTOS not in str(m)
     assert "私人的傍晚练习" not in str(m)
     await dispatch(f, activity_id=aid)
@@ -210,8 +211,9 @@ async def test_visit_offers_folder_reads_only_with_a_current_folder(free_slot):
         "files": [{"file_id": "mock-old", "file_name": "海风.txt"}],
         "folders": [],
     }
-    [(_, shown)] = await decide(f, 0, FILES_ROOT, {"file_count": 10}, activity_id=aid)
+    [(initial, shown)] = await decide(f, 0, FILES_ROOT, {"file_count": 10}, activity_id=aid)
     assert shown == {"activity_stop", ALBUMS, FILES_ROOT}
+    assert "相册或群文件" in initial["最初目的"] and "先挑一份" in initial["最初目的"]
     await dispatch(f, activity_id=aid)
     [(m, shown)] = await decide(
         f, 1, folder, {"folder_ref": "folder_2", "file_count": 10}, activity_id=aid
