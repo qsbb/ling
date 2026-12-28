@@ -126,6 +126,7 @@ async def test_ending_tonights_activity_keeps_independent_facts_and_the_roles_im
 @pytest.mark.parametrize(("text", "proposal"), [
     ("戏里叫我阿宁。私下可以叫我阿宁，当众别叫我阿宁。", "叫我阿宁"),
     ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以叫我“阿宁”；当众别叫我“阿宁”。"),
+    ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以称呼为“阿宁”，当众别称呼为“阿宁”"),
 ])
 async def test_extraction_separates_a_script_and_two_real_uses_of_the_same_name(
     logged_in: TestEnv, extractor: Router, text: str, proposal: str,

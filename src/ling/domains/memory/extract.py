@@ -425,7 +425,7 @@ def _boundary_clauses(cand: Candidate, statement: str) -> list[str] | None:
     return qualified or [cand.value]
 
 
-def _quoted_address_parts(value: str) -> list[str]:
+def _quoted_address_parts(value: str, text: str) -> list[str]:
     """An extraction can quote the name in each clause, just as the speaker did."""
     if not QUOTED_TEXT.search(value):
         return []
@@ -434,16 +434,28 @@ def _quoted_address_parts(value: str) -> list[str]:
         clause = clause.strip()
         if not clause:
             continue
-        intro = _TERM_INTRO["boundary"].match(clause)
-        literal = QUOTED_TEXT.fullmatch(clause, intro.end()) if intro else None
-        if not intro or not literal or not _LITERAL_TERM.fullmatch(literal[0][1:-1]):
+        literal = QUOTED_TEXT.search(clause)
+        if not literal or literal.end() != len(clause):
             return []
-        parts.append(intro[0] + literal[0][1:-1])
+        intro, term = clause[:literal.start()], literal[0][1:-1]
+        if not _LITERAL_TERM.fullmatch(term):
+            return []
+        if intro.endswith("称呼为"):
+            # A summary may use “称呼为” for “就叫我”. Look up the original
+            # verb, retaining the exact qualifier. The speaker and quote
+            # checks below still have to verify the complete statement.
+            scope = re.escape(intro.removesuffix("称呼为"))
+            original = re.search(scope + r'就?(?:叫|喊|称呼)我(?=[「『“‘"]?' + re.escape(term) + r')', text)
+            if original:
+                intro = original[0]
+        if not _TERM_INTRO["boundary"].fullmatch(intro):
+            return []
+        parts.append(intro + term)
     return parts
 
 
 def _checked_candidate(cand: Candidate, text: str, masked: str, is_group: bool) -> Candidate | str:
-    parts = _quoted_address_parts(cand.value) if cand.slot == "boundary" else []
+    parts = _quoted_address_parts(cand.value, text) if cand.slot == "boundary" else []
     values: list[str] = []
     for value in parts or [cand.value]:
         part = replace(cand, value=value) if parts else cand
