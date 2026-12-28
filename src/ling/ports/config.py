@@ -425,6 +425,9 @@ class DialoguePolicy:
     的默认值，会让"配错了"和"没配"在用户那里长得一模一样。
     """
 
+    call_voices: dict[str, str] = field(default_factory=dict)
+    """通话专用。人设 ID 指向已试听的本地声线版本，永不存储上游 ID。"""
+
     @property
     def quiet_start(self) -> tuple[int, int]:
         return divmod(self.quiet_start_minute, 60)

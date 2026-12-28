@@ -233,6 +233,7 @@ class DialoguePolicyIn(BaseModel):
     # 音色。**必须有这一行**：pydantic 默认丢掉未声明的字段，于是前端把
     # `dialogue.voice` 传上来会静默消失，表现成"填了音色、保存成功、还是降级"。
     voice: VoiceIn | None = None
+    call_voices: dict[str, str] | None = None
 
 
 class DraftBody(BaseModel):
@@ -524,6 +525,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -
             # 第二批——加字段时必须同时补读接口，否则前端拿不到就显示"未配置"。
             "voice_preference": effective.dialogue.voice_preference if auth.user.role == "owner" else "",
             "voice_willingness": effective.dialogue.voice_willingness,
+            "call_voices": dict(effective.dialogue.call_voices) if auth.user.role == "owner" else {},
             "voice": {
                 "kind": effective.dialogue.voice.kind,
                 "voice_id": effective.dialogue.voice.voice_id,
@@ -2040,7 +2042,9 @@ async def probe_provider(
     effective = await config.effective()
     started = time.monotonic()
     provider = effective.providers.get(provider_id)
-    if provider and provider.kind in {
+    if provider and provider.kind == ProviderKind.dashscope_call.value:
+        result = await _probe_voice_call(provider, config)
+    elif provider and provider.kind in {
         ProviderKind.dashscope_asr.value,
         ProviderKind.siliconflow_asr.value,
     }:
@@ -2088,6 +2092,8 @@ async def probe_provider_model(
     model_id = body.model_id.strip()
     if provider is None:
         result = ProbeResult(ok=False, detail="供应商不存在")
+    elif provider.kind == ProviderKind.dashscope_call.value:
+        result = await _probe_voice_call(provider, config)
     elif not any(model.model_id == model_id for model in provider.models):
         result = ProbeResult(ok=False, detail="该模型不在已保存的模型清单中")
     elif provider.kind in {
@@ -2197,6 +2203,22 @@ async def _probe_specialized_model(
     return ProbeResult(
         ok=ok, detail="模型已成功响应" if ok else "模型未返回有效结果",
         latency_ms=int((time.monotonic() - started) * 1000),
+    )
+
+
+async def _probe_voice_call(provider, config) -> ProbeResult:
+    from ling.models.bailian_call import workspace
+    from ling.ports.speech import SpeechError
+
+    try:
+        workspace(provider.base_url)
+    except SpeechError as exc:
+        return ProbeResult(ok=False, detail=exc.message)
+    if not await config.read_secret(provider.provider_id):
+        return ProbeResult(ok=False, detail="供应商尚未保存可用密钥")
+    return ProbeResult(
+        ok=False, inconclusive=True,
+        detail="地址和密钥已配置。请到对话设置中试听通话声线，确认合成权限。麦克风识别在通话时检查。",
     )
 
 

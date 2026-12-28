@@ -168,7 +168,7 @@ export function VoiceSettings({
 
       {/* ---------------------------------------------------------- 音色 */}
       <section className="voice-form__block" data-testid="voice-voice">
-        <h2 className="voice-form__title">她用谁的声音</h2>
+        <h2 className="voice-form__title">语音消息音色</h2>
         {kind !== null && <p className="voice-form__intro">切换服务会重置专属参数，请核对音色。</p>}
 
         <div className="voice-form__choices voice-form__choices--kinds" role="radiogroup" aria-label="音色类型">
@@ -188,7 +188,7 @@ export function VoiceSettings({
             <span className="voice-form__choice-body">
               <span className="voice-form__choice-label">不使用音色</span>
               {kind === null && <span className="voice-form__choice-detail" role="status"
-                data-testid="voice-not-configured">当前只发文字</span>}
+                data-testid="voice-not-configured">普通消息使用文字，通话声线单独设置</span>}
             </span>
           </label>
           {VOICE_KIND_OPTIONS.map((option) => (

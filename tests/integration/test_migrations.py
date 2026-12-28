@@ -1775,3 +1775,32 @@ def test_video_review_upgrade_preserves_unattributed_observations() -> None:
             _run_alembic("downgrade", url, before)
         assert _current_version(url) == current
         assert asyncio.run(_fetch(url, "SELECT count(*) FROM video_observations WHERE persona_id='persona'"))[0][0] == 1
+
+
+@pytest.mark.parametrize("start", ["0175_voice_calls", "0185_video_review"])
+def test_voice_video_merge_keeps_existing_records(start: str) -> None:
+    with _temporary_database() as url:
+        _run_alembic("upgrade", url, start)
+        if start == "0175_voice_calls":
+            asyncio.run(_execute(url, """
+                INSERT INTO call_voice_versions (id, actor_id, provider_id, workspace, target_model, source_kind,
+                    alias, sealed_voice_id, verified_revision, authorized_by, created_at)
+                VALUES ('sample', 'actor', 'provider', 'default', 'model', 'custom',
+                        '清晨', 'sealed', '1', 'owner', now())
+            """))
+            query = "SELECT alias FROM call_voice_versions WHERE id = 'sample'"
+        else:
+            asyncio.run(_execute(url, """
+                INSERT INTO video_items (id, actor_id, subject_id, platform, source_key, title, author, details,
+                    saved, favorite, hidden, revision, progress, created_at, updated_at)
+                VALUES ('clip', 'actor', 'owner', 'bilibili', 'part', '清晨', '作者', '{}',
+                        true, false, false, 1, '{}', now(), now())
+            """))
+            query = "SELECT title FROM video_items WHERE id = 'clip'"
+
+        for _ in range(2):
+            _run_alembic("upgrade", url, "head")
+            assert _current_version(url) == _chain().head
+            assert asyncio.run(_fetch(url, query)) == [("清晨",)]
+            tables = asyncio.run(_fetch(url, "SELECT to_regclass('call_voice_versions'), to_regclass('video_reviews')"))
+            assert tuple(tables[0]) == ("call_voice_versions", "video_reviews")

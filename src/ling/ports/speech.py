@@ -9,13 +9,13 @@
 的音频数据。所以这里没有 httpx、没有 SDK 类型——把厂商 SDK 类型泄漏到领域层，
 等于让领域依赖某个供应商的发版节奏。
 
-## 第一阶段只做文件闭环，不假装有实时能力
+## 文件语音和实时通话分开声明能力
 
 - TTS 始终 ``TtsStart → TtsChunk* → TtsEnd``，**至少一个非空 chunk 才算成功**。
   即使供应商一次性返回完整音频，也可以只发一个 chunk——但**不能因此标榜
   "低延迟流式"**：供应商流式、ling 的客户端流式、平台语音条发送是三件事。
 - ``TtsEnd`` 只说明**上游生成完成**，不说明已持久化、已投递或已播放。
-- 实时（麦克风双向）是后续阶段的可选 Protocol，第一阶段不伪装具备它。
+- 通话使用独立的 ``CallAudio`` 端口，实时麦克风通过 ``StreamingAsrProvider`` 上行。
 
 ## 与旧接口的关系
 
@@ -438,6 +438,9 @@ class AsrEvent:
     text: str
     is_final: bool
     """本句稳态，**不等于**整个麦克风会话结束。"""
+    begin_ms: int | None = None
+    end_ms: int | None = None
+    """相对本次上行起点的音频时标。未收到有效时标时保持为空。"""
 
 
 @dataclass(frozen=True)
@@ -480,7 +483,7 @@ class FileStreamingAsrProvider(Protocol):
 
 @runtime_checkable
 class StreamingAsrProvider(Protocol):
-    """实时麦克风识别（后续阶段）。第一阶段不实现，也不伪装具备。"""
+    """按一条已授权的麦克风流连续识别。静音和换路开始新的流。"""
 
     provider_id: str
 

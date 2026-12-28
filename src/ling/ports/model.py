@@ -42,6 +42,7 @@ class ProviderKind(StrEnum):
     openai_rerank = "openai_rerank"
     siliconflow_asr = "siliconflow_asr"
     dashscope_asr = "dashscope_asr"
+    dashscope_call = "dashscope_call"
     # ---------------------------------------------------- 语音合成（TTS）
     #
     # 三家**真实厂商**，各自一套 wire 协议，不能靠换 base_url 顶替：
@@ -99,6 +100,7 @@ class ModelCapability(StrEnum):
     embed = "embed"
     rerank = "rerank"
     tts = "tts"
+    voice_call = "voice_call"
     asr = "asr"
 
 
@@ -129,6 +131,8 @@ PROVIDER_CAPABILITIES: dict[ProviderKind, frozenset[ModelCapability]] = {
     ProviderKind.openai_rerank: frozenset({ModelCapability.rerank}),
     ProviderKind.siliconflow_asr: frozenset({ModelCapability.asr}),
     ProviderKind.dashscope_asr: frozenset({ModelCapability.asr}),
+    # 只用于通话，不能用文件识别、语音条或普通聊天模型入口绕过授权。
+    ProviderKind.dashscope_call: frozenset({ModelCapability.voice_call}),
     # 三家 TTS：能力都**只有** tts。一个 kind 声明两种能力会破坏绑定闸门
     # （见 `ProviderKind.mimo_chat` 的长注释）。
     ProviderKind.minimax_tts: frozenset({ModelCapability.tts}),

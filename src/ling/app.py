@@ -60,10 +60,11 @@ async def _recover_dangling_turns() -> None:
     """
     from datetime import timedelta
 
-    from sqlalchemy import update
+    from sqlalchemy import exists, update
 
     from ling.capabilities.voice_reply import recover_synthesis_jobs
     from ling.infra.models import Turn, utcnow
+    from ling.infra.voice_calls import CallOutput
 
     cutoff = utcnow() - timedelta(minutes=DANGLING_TURN_MINUTES)
     async with session_scope() as session:
@@ -73,6 +74,13 @@ async def _recover_dangling_turns() -> None:
             .where(
                 Turn.state.in_(["pending", "streaming", "stopping"]),
                 Turn.updated_at < cutoff,
+                # A call can spend the entire interval playing validated speech.
+                # Its lease owner or the prefix recovery worker will settle it.
+                ~exists().where(
+                    CallOutput.turn_id == Turn.id,
+                    CallOutput.attempt == Turn.attempt,
+                    CallOutput.state == "open",
+                ),
             )
             .values(
                 state="failed",
@@ -208,6 +216,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         get_session_factory(), timezone=quota_timezone
     )
     app.state.router = ModelRouter(app.state.registry, app.state.quota)
+    app.state.voice_calls = {}
 
     async def contact_continuation(selection) -> None:
         from ling.capabilities.channels import connector_for_instance
@@ -565,9 +574,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from ling.ops import diagnostics as diag
     from ling.ops.event_archive import archive_events
     from ling.universal.runtime import links
+    from ling.voice_calls.recovery import recover_calls
 
     try:
-        async with archive_events("api"), publish_backup_health(settings), links(app):
+        async with (
+            archive_events("api"), publish_backup_health(settings), links(app),
+            recover_calls(app.state.secret_box, settings.actor_id),
+        ):
             diag.record("service", "startup", "succeeded", stage="ready")
             try:
                 yield
@@ -646,6 +659,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         onebot,
         ops,
         sessions,
+        voice_calls,
     )
     from ling.api.routes import emergency_stop as emergency_stop_routes
     from ling.api.routes import external_plugins as external_plugins_routes
@@ -737,6 +751,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 它只读本项目自己的表与本地媒体目录，没有外部依赖。
     app.include_router(media.router, prefix="/v1")
     app.include_router(settings_routes.router, prefix="/v1")
+    app.include_router(voice_calls.router, prefix="/v1")
     app.include_router(tool_activity_routes.router, prefix="/v1")
     app.include_router(tool_plugins_routes.router, prefix="/v1")
     app.include_router(emergency_stop_routes.router, prefix="/v1")

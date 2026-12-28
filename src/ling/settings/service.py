@@ -22,6 +22,7 @@ from ling.contracts.v1 import ErrorCode, ModelRole
 from ling.infra.group_limits import GroupLimit, valid_limit
 from ling.infra.models import ConfigRevision, ProviderCredential, utcnow
 from ling.infra.security import SecretBox, new_id
+from ling.models.bailian_call import workspace
 from ling.models.registry import bootstrap_config
 from ling.ports.config import (
     MAX_INJECTED_MEMORIES,
@@ -54,6 +55,7 @@ from ling.ports.model import (
     slot_for_profile,
 )
 from ling.ports.model_routing import DEFAULT_TEXT_ROLES, ModelRouting, SpeechChoice
+from ling.ports.speech import SpeechError
 
 # 可用的供应商协议：**从 `ProviderKind` 推导**，不在这里再抄一份。
 #
@@ -186,6 +188,12 @@ def _provider_shape_issues(pid: str, cfg: dict) -> list[ValidationIssue]:
         return issues
     capabilities = provider_capabilities(kind)
     base_url = str(cfg.get("base_url") or "").strip()
+
+    if ModelCapability.voice_call in capabilities:
+        try:
+            workspace(base_url)
+        except SpeechError as exc:
+            issues.append(ValidationIssue(f"providers.{pid}.base_url", exc.message))
 
     if ModelCapability.chat in capabilities or ModelCapability.rerank in capabilities:
         # 提示语按能力分开写："兼容接口"是 chat 的说法，套在重排供应商上
@@ -501,7 +509,8 @@ class ConfigService:
         # ``None`` = 读 `Settings.persona_id`（即 ``LING_PERSONA_ID``）。
         # 默认值不再写字面量 ``"persona_ling"``：那会让"环境变量里换了人格"
         # 在没发布过修订的部署上静默失效。
-        persona_id: str | None = None, log_denials_default: bool = True
+        persona_id: str | None = None, log_denials_default: bool = True,
+        actor_id: str | None = None,
     ) -> None:
         self._session = session
         self._box = secret_box
@@ -515,6 +524,7 @@ class ConfigService:
 
             persona_id = get_settings().persona_id
         self._persona_id = persona_id
+        self._actor_id = actor_id
         # `LING_LOG_ACCESS_DENIALS`。只在"没有已发布修订"或"修订里没有这个键"
         # （旧修订）时兜底；发布过带该键的修订之后以修订为准。
         self._log_denials_default = log_denials_default
@@ -526,6 +536,7 @@ class ConfigService:
             self._box,
             test_mode_default=self._test_mode_default,
             persona_id=self._persona_id,
+            actor_id=self._actor_id,
             log_denials_default=self._log_denials_default,
         )
 
@@ -968,6 +979,15 @@ class ConfigService:
                 )
             )
 
+        dialogue = payload.get("dialogue")
+        if isinstance(dialogue, dict) and "call_voices" in dialogue:
+            from ling.config import get_settings
+            from ling.settings.call_voices import binding_issues
+
+            issues.extend(await binding_issues(
+                self._session, self._actor_id or get_settings().actor_id,
+                dialogue["call_voices"], providers,
+            ))
         issues.extend(_voice_issues(payload.get("dialogue"), providers))
         issues.extend(_dialogue_issues(payload.get("dialogue")))
         issues.extend(_slot_issues(payload, providers))
@@ -2022,6 +2042,9 @@ def _merge_dialogue(current: object, patch: dict) -> dict:
     if "private_reply_preference" in patch and patch["private_reply_preference"] is not None:
         # 清空手写文字后不恢复旧的必回建议。
         merged["private_may_stay_silent"] = True
+    if isinstance(patch.get("call_voices"), dict):
+        # Replace the full mapping. {} explicitly unbinds every persona.
+        merged["call_voices"] = dict(patch["call_voices"])
     if "voice" in patch:
         base = current if isinstance(current, dict) else {}
         merged["voice"] = _merge_voice(base.get("voice"), patch["voice"])
@@ -2162,6 +2185,10 @@ def _dialogue_policy(raw: object) -> DialoguePolicy:
         ),
         voice_willingness=_voice_willingness(data.get("voice_willingness"), d.voice_willingness),
         voice=_voice_setting(data.get("voice")),
+        call_voices=(
+            {k: v for k, v in data["call_voices"].items() if isinstance(k, str) and isinstance(v, str)}
+            if isinstance(data.get("call_voices"), dict) else {}
+        ),
     )
 
 
@@ -2317,4 +2344,5 @@ def _dialogue_to_dict(policy: DialoguePolicy) -> dict[str, object]:
         "voice_preference": policy.voice_preference,
         "voice_willingness": policy.voice_willingness,
         "voice": _voice_to_dict(policy.voice),
+        "call_voices": dict(policy.call_voices),
     }

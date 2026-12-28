@@ -24,6 +24,7 @@ from ling.infra.asr_jobs import AsrJob
 from ling.infra.group_limits import GroupLimit, period
 from ling.infra.models import ActorEvent, Message, Turn, User, Window
 from ling.kernel.autonomy import ModelStatus, TurnChoice
+from ling.kernel.call_delivery import LiveReply
 from ling.kernel.decision import GroupBudgetRegistry, TurnDecision
 from ling.kernel.forget_source import forget_from_conversation
 from ling.kernel.turn import ActorSequencer, TurnCoordinator, TurnStreamEvent
@@ -60,6 +61,7 @@ class WebInput:
     sticker_id: str | None = None
     verify_device: Callable[[AsyncSession], Awaitable[None]] | None = None
     video_observation_id: str | None = None
+    live_reply: LiveReply | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +106,7 @@ _observers: set[asyncio.Task[None]] = set()
 def _observe(
     runtime: ChatRuntime, *, turn_id: str, window_id: str, visibility: str,
     source: asyncio.Queue[TurnStreamEvent | None],
+    origin: str,
     updates: asyncio.Queue[TurnStreamEvent | None] | None,
 ) -> asyncio.Task[None]:
     async def consume() -> None:
@@ -129,7 +132,7 @@ def _observe(
                 attributes={
                     "turn_id": turn_id,
                     "outcome": ("delivered" if produced else "no_text") if outcome == "completed" else outcome,
-                    "source": "web",
+                    "source": origin,
                     "duration_ms": round((time.perf_counter() - started_at) * 1000, 1),
                 },
             )
@@ -401,12 +404,20 @@ async def receive_input(
     if window.channel != "web":
         raise LingError(ErrorCode.conflict, "平台会话使用渠道发送，不能启动网页对话轮次", status_code=409)
 
+    if body.live_reply is not None:
+        if not body.voice_call or not body.verify_device or not body.client_turn_id.startswith("call:"):
+            raise LingError(ErrorCode.invalid_request, "通话输入需要绑定有效连接", status_code=422)
+        await body.verify_device(conversation.session)
+    elif body.client_turn_id.startswith("call:"):
+        raise LingError(ErrorCode.invalid_request, "通话请求只能由原接听端提交", status_code=422)
     if not body.verify_device and body.client_turn_id.startswith("device:"):
         raise LingError(ErrorCode.invalid_request, "设备请求需要独立的输入许可", status_code=422)
     if not voice and body.client_turn_id.startswith("asr:"):
         raise LingError(ErrorCode.conflict, "语音任务标识不能用于网页发送", status_code=409)
 
     async def replay_existing(existing: Turn) -> AcceptedTurn:
+        if body.live_reply is not None:
+            return AcceptedTurn(existing.id, int(existing.attempt), ())
         if voice:
             source_row = await conversation.session.get(Message, voice.message_id, populate_existing=True)
             if source_row is None or source_row.turn_id != existing.id:
@@ -618,7 +629,12 @@ async def receive_input(
         except ShelfChanged as exc:
             raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
     if body.verify_device and (forget is not None or text.lstrip().startswith("/")):
-        raise LingError(ErrorCode.forbidden, "设备输入仅用于对话", status_code=403)
+        raise LingError(
+            ErrorCode.forbidden,
+            "设备输入仅用于对话",
+            status_code=403,
+            detail="private_chat_required" if body.live_reply is not None else None,
+        )
     quotes_work_invitation = False
     if forget is None:
         from ling.kernel.private_interaction import can_share_dialogue
@@ -687,6 +703,8 @@ async def receive_input(
             turn_id=turn.id, observation_id=body.video_observation_id, subject_id=subject_id, stamp=review.stamp,
         ))
     turn.speech_endpoint = effective.speech_endpoint
+    if body.live_reply is not None:
+        await body.live_reply.attach(conversation.session, turn.id, int(turn.attempt))
     if forget is None:
         await calls.save(turn.id, attempt=turn.attempt)
     user_msg = await conversation.adopt_input(
@@ -754,6 +772,7 @@ async def receive_input(
         # Only the fact of registration belongs to the current reply.
         reader_followup_recorded = quotes_work_invitation and registered is not None
 
+    origin_name = "voice_call" if body.live_reply else "universal" if body.verify_device else "web"
     emit_event(
         logger,
         logging.INFO,
@@ -763,7 +782,7 @@ async def receive_input(
             "turn_id": turn.id,
             "window_id": window.id,
             "is_group": getattr(window, "visibility", "") == "group_scope",
-            "source": "universal" if body.verify_device else "web",
+            "source": origin_name,
             "config_revision": effective.revision,
         },
     )
@@ -781,7 +800,7 @@ async def receive_input(
             # 机器可读的「为什么」，与日志里的同一套枚举
             "skip_code": decision.skip_code,
             "hard_rule": decision.hard,
-            "source": "web",
+            "source": origin_name,
             # 与连接器路径字段对齐：同一个查询要看得出群聊还是私聊
             "is_group": getattr(window, "visibility", "") == "group_scope",
             "model_status": getattr(decision.model_status, "value", ""),
@@ -902,6 +921,7 @@ async def receive_input(
         reader_followup_recorded=reader_followup_recorded,
         direct_inbound_debug=effective.dialogue.direct_inbound_debug,
         choose_in_reply=decision.choose_in_reply,
+        live_reply=body.live_reply,
     )
     started = TurnStreamEvent(
         "turn.started",
@@ -926,5 +946,6 @@ async def receive_input(
     completion = _observe(
         runtime, turn_id=turn.id, window_id=window.id, visibility=window.visibility,
         source=queue, updates=updates,
+        origin=origin_name,
     )
     return AcceptedTurn(turn.id, turn.attempt, (started,), updates, completion)

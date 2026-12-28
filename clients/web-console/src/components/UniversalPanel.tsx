@@ -1,5 +1,6 @@
 import { ChoiceRow } from './EditorControls';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { callApi, type Grant } from '../calls/api';
 import { request } from '../api';
 import { explainError } from '../errors';
 
@@ -153,6 +154,8 @@ export function UniversalPanel({id,links,open,back}:{id:string;links:ReturnType<
         <label>来源会话或场次<select value={source} onChange={e=>select(e.target.value)}>
           {!source && <option value="" disabled>{data?.sources.length?'请重新选择来源':'先创建本人对话或开启直播场次'}</option>}
           {data?.sources.map(w=><option key={w.id} value={w.id}>{w.name} · {w.channel} · {w.id.slice(-6)}</option>)}</select></label>
+        {inbound && <CallPermission key={[ep.id,ep.version,ep.ready,ep.catalog.resource,source].join('/')}
+          ep={ep} source={source} web={data?.sources.some(s=>s.id===source&&s.channel==='web')??false} lookup={lookup} />}
         {!ep.ready && <p>连接后可核对设备声明。已有授权可随时撤销。</p>}
         {ep.ready&&!Object.keys(ep.catalog.items??{}).length&&<p>对端尚未声明能力。</p>}
         {Object.values(ep.catalog.items??{}).map(item=>{
@@ -178,4 +181,65 @@ export function UniversalPanel({id,links,open,back}:{id:string;links:ReturnType<
         <button className="ch-text" onClick={()=>ask(false)}>保留</button></>:<button className="ch-text" onClick={()=>ask(true)}>删除连接</button>}</div>
     </>}
   </fieldset>;
+}
+
+function CallPermission({ ep, source, web, lookup }: {
+  ep: Endpoint; source: string; web: boolean; lookup: (key: string) => string;
+}) {
+  const [view, setView] = useState<Grant>();
+  const [captions, setCaptions] = useState(false);
+  const [note, setNote] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [revision, refresh] = useState(0);
+  useEffect(() => {
+    const ac = new AbortController();
+    void callApi.grant(ep.id, web ? source : '', ac.signal).then(result => {
+      if (ac.signal.aborted || typeof result?.revision !== 'number') return;
+      setView(result);
+      setCaptions(result.enabled && result.source === source && result.captions);
+      setNote('');
+    }).catch(e => {
+      if (!ac.signal.aborted) setNote(e instanceof Error ? e.message : '读取权限失败。');
+    });
+    return () => ac.abort();
+  }, [ep.id, source, web, revision]);
+
+  const update = async (enable: boolean) => {
+    if (saving || !view) return;
+    setSaving(true);
+    try {
+      await callApi.setGrant(ep.id, view, enable ? { source, resource: ep.catalog.resource!, captions } : undefined);
+      setView(undefined);
+      refresh(v => v + 1);
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : '更新通话权限失败。');
+    } finally { setSaving(false); }
+  };
+  const profile = web ? view?.profile : undefined;
+  const same = view?.enabled && source === view.source;
+  return <div className="uc-row" data-testid="universal-call-grant">
+    <div>
+      <strong>角色语音通话</strong>
+      <small>{view?.enabled && view.source ? '已授权 · ' + lookup(view.source) + (view.captions ? ' · 含字幕' : ' · 不含字幕') :
+        view ? '未授权' : '正在核对通话权限'}</small>
+      {!web && <small>请选择本人的网页私聊。授权后设备可拨号、发送语音或文字并接收回复。</small>}
+      {profile?.available ? <>
+        <small>允许此设备使用「{lookup(source)}」的私聊上下文向 {profile.recipient_label} 拨号，接收「{profile.voice_alias}」语音。
+          动作和表情需另行授权。</small>
+        <small>{profile.destinations.join('。')}。{profile.retention}</small>
+        <label><input type="checkbox" checked={captions} disabled={saving}
+          onChange={e => setCaptions(e.target.checked)} /> 允许设备请求实时字幕</label>
+      </> : <small>{profile?.reason}</small>}
+      {note && <small role="alert">{note}</small>}
+    </div>
+    <div className="uc-controls">
+      {profile?.available && ep.ready && ep.catalog.resource &&
+        <button type="button" className="ch-button"
+          disabled={saving || (same && view?.valid && captions === view.captions)}
+          onClick={() => void update(true)}>{view?.enabled ? same ? '更新通话授权' : '改用此私聊' : '允许通话'}</button>}
+      {view?.enabled && <button type="button" className="ch-text" disabled={saving}
+        onClick={() => void update(false)}>撤销通话</button>}
+      {note && <button type="button" className="ch-text" onClick={() => refresh(v => v + 1)}>重新读取</button>}
+    </div>
+  </div>;
 }

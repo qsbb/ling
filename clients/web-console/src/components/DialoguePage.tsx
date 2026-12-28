@@ -25,6 +25,7 @@ import { PageTabPanel, PageTabs, SectionHeader, type PageTabSpec } from './PageT
 import { ConnectorsPage } from './ConnectorsPage';
 import { StickerExpressionPanel } from './StickerExpressionPanel';
 import { VoiceSettings } from './VoiceSettings';
+import { CallVoiceSettings } from './CallVoiceSettings';
 
 interface DialoguePageProps {
   onBack: () => void;
@@ -126,9 +127,17 @@ function VoicePolicy({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyCha
   });
   const [initial, setInitial] = useState(voice);
   const [uploading, setUploading] = useState(false);
+  const [published, setPublished] = useState<SettingsConfig>();
+  const [bindings, setBindings] = useState<Record<string, string>>();
+  const [previewing, setPreviewing] = useState(false);
   const voiceChanged = JSON.stringify(voice.draft) !== JSON.stringify(initial.draft);
   const preferenceChanged = voice.preference !== initial.preference;
-  const changed = !voice.error && voice.loaded && (uploading || preferenceChanged || voiceChanged);
+  const originalBindings = published?.dialogue?.call_voices ?? {};
+  const bindingsChanged = bindings !== undefined && (
+    Object.keys(bindings).length !== Object.keys(originalBindings).length ||
+    Object.entries(bindings).some(([id, version]) => originalBindings[id] !== version)
+  );
+  const changed = !voice.error && voice.loaded && (uploading || preferenceChanged || voiceChanged || bindingsChanged);
   /** 字段级错误（音色）：键是短名。 */
   const [fieldIssues, setFieldIssues] = useState<ReadonlyMap<VoiceField | 'kind', string>>(
     new Map(),
@@ -138,6 +147,8 @@ function VoicePolicy({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyCha
     try {
       const dialogue = config.dialogue ?? {};
       const legacy = normalizeWillingness(dialogue.voice_willingness);
+      setPublished(config);
+      setBindings(undefined);
       const loaded = {
         loaded: true,
         preference: dialogue.voice_preference || (legacy === 'natural' ? ''
@@ -222,7 +233,7 @@ function VoicePolicy({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyCha
   }, []);
 
   /**
-   * 交给 `PolicyForm` 的附加请求体：`voice` 与 `voice_preference`。
+   * 只提交改过的语音消息、表达偏好或通话声线绑定，保留其他分区的配置。
    *
    * **这是"值真的送到后端"的那一处接线**：`PolicyForm` 每次保存前调它，
    * 结果并进同一次 `PUT /v1/settings/draft`。
@@ -233,8 +244,9 @@ function VoicePolicy({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyCha
     return {
       ...(voiceChanged && { voice: voicePayloadFrom(current.draft) }),
       ...(preferenceChanged && { voice_preference: current.preference }),
+      ...(bindingsChanged && { call_voices: bindings }),
     };
-  }, [voiceChanged, preferenceChanged]);
+  }, [voiceChanged, preferenceChanged, bindingsChanged, bindings]);
 
   const issuesForPanel = useMemo(() => new Map<string, string>(fieldIssues), [fieldIssues]);
 
@@ -253,7 +265,8 @@ function VoicePolicy({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyCha
       onDraftIssues={collectDraftIssues}
       onSaveError={collectErrorIssue}
       onConfigLoaded={handleConfigLoaded}
-      busy={uploading}
+      busy={uploading || previewing}
+      busyLabel={previewing ? '声线处理中…' : undefined}
       sections={({ saving, issues }) => {
         const merged = new Map<VoiceField | 'kind', string>();
         for (const [key, value] of [...issuesForPanel, ...issues]) {
@@ -282,6 +295,12 @@ function VoicePolicy({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyCha
         }
         return (
           <>
+            {published && <CallVoiceSettings
+              providers={published.providers ?? []}
+              bindings={bindings ?? published.dialogue?.call_voices ?? {}}
+              onBindings={setBindings} saving={saving || uploading}
+              onBusy={setPreviewing} issue={issues.get('call_voices')}
+            />}
             <VoiceSettings
               preference={voice.preference}
               onPreference={(next) => setVoice((current) => ({ ...current, preference: next }))}

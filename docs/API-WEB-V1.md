@@ -1,6 +1,6 @@
 # Web API v1（W0 冻结）
 
-浏览器只调这些受权 API。所有响应体 `Content-Type: application/json`，除 SSE 端点。
+浏览器只调这些受权 API。常规 JSON 响应使用 `Content-Type: application/json`。SSE 和 WebSocket 采用各自的流式协议。
 错误统一为 `ErrorResponse`：
 
 ```json
@@ -380,6 +380,10 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 **预算**：不检查、不预留 `behavior_model_calls`，也不记录 `actual_tokens`。
 所以 `budget_denied` 目前只有定义、没有写入方；媒体并发固定为 1 就是在没有
 持久账本时唯一可靠的额度上限。读侧再开放（哪条结果能进上下文）也在第 4 步。
+
+## 3C. 实时语音通话
+
+所有者通过 `/v1/sessions/{window_id}/voice-calls` 查询拨号信息并申请邀请，通过 `/v1/settings/speech/call-voices` 管理声线。已授权设备使用 `/v1/universal/{key}/voice-calls`，媒体统一走 `/v1/voice-calls/media`。邀请在首个控制帧中绑定，票据不能放在 URL。详见 [ling.call.v1 握手、音频和播放确认](../contracts/voice-calls/README.md)。
 
 ## 4. 模型设置
 

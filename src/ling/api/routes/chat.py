@@ -944,6 +944,8 @@ async def retry_turn(
     expected = turn.attempt if attempt is None else attempt
     if expected != turn.attempt:
         raise LingError(ErrorCode.conflict, "该次尝试已结束，请刷新后查看", status_code=409)
+    if turn.client_turn_id.startswith("call:"):
+        raise LingError(ErrorCode.conflict, "通话不会重复播放，请在当前会话中重新发言", status_code=409)
     if turn.state == TurnState.completed.value:
         raise LingError(ErrorCode.conflict, "该轮次已完成，不能重试", status_code=409)
     if turn.state in {TurnState.pending.value, TurnState.streaming.value}:

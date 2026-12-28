@@ -82,6 +82,7 @@ interface PolicyFormProps {
    * "已上传"——两边不一致，且没有任何报错。
    */
   busy?: boolean;
+  busyLabel?: string;
   /** 与当前表单同批发布的附加字段，例如语音意愿与音色。 */
   extraValues?: () => Record<string, unknown>;
   /**
@@ -149,6 +150,7 @@ export function PolicyForm({
   sections,
   beforeSave,
   busy = false,
+  busyLabel = '上传中…',
   extraValues,
   onDraftIssues,
   onSaveError,
@@ -334,7 +336,7 @@ export function PolicyForm({
         放弃修改
       </button>}
       <button type="submit" className="button button--primary" disabled={disabled || blockedByEditor}>
-        {busy ? '上传中…' : saving ? '发布中…' : '保存并发布'}
+        {busy ? busyLabel : saving ? '发布中…' : '保存并发布'}
       </button>
     </div>
   );

@@ -60,7 +60,7 @@ const PROVIDER_FILTERS = [
   { label: '全部', capabilities: [] },
   { label: '对话', capabilities: ['chat'] },
   { label: '记忆', capabilities: ['embed', 'rerank'] },
-  { label: '语音', capabilities: ['asr', 'tts'] },
+  { label: '语音', capabilities: ['asr', 'tts', 'voice_call'] },
 ] as const;
 
 function blockingErrors(issues: ValidationIssue[]): ValidationIssue[] {

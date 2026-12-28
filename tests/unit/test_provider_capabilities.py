@@ -164,7 +164,14 @@ def test_reflection_requires_text_generation() -> None:
 
 def test_capability_values_are_plain_words() -> None:
     """能力值是前端直接比较的字符串，必须与枚举名一致且稳定。"""
-    assert {c.value for c in ModelCapability} == {"chat", "embed", "rerank", "tts", "asr"}
+    assert {c.value for c in ModelCapability} == {
+        "chat", "embed", "rerank", "tts", "asr", "voice_call"
+    }
+
+
+def test_live_audio_is_not_a_chat_or_file_provider() -> None:
+    assert provider_capabilities("dashscope_call") == {ModelCapability.voice_call}
+    assert not any(kind_supports_profile("dashscope_call", role) for role in PROFILE_CAPABILITIES)
 
 
 # --------------------------------------------------------------------------- #

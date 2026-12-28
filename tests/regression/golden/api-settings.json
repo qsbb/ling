@@ -165,6 +165,9 @@
       "dialogue": {
         "bilibili_search_enabled": "boolean",
         "browser_search_enabled": "boolean",
+        "call_voices": {
+          "$map": []
+        },
         "direct_inbound_debug": "boolean",
         "group_attention_deferred": "boolean",
         "group_mention_requires_reply": "boolean",
@@ -203,6 +206,9 @@
           "string"
         ],
         "dashscope_asr": [
+          "string"
+        ],
+        "dashscope_call": [
           "string"
         ],
         "fake": [

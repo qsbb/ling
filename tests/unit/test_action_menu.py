@@ -251,3 +251,29 @@ def test_contact_continuation_is_an_offered_exact_action_not_an_ordinary_reply()
     )
     legacy.issue([])
     assert legacy.parse(f"<<动作 {legacy.code} 续接事项 c1>>").rejected
+
+def test_call_choices_require_this_menu_a_real_body_and_a_current_alias():
+    private = ActionMenu()
+    private.offer_call({"g1": "点头", "wrong": "忽略"})
+    assert "轻笑" in private.issue([]) and "忽略" not in private.prompt
+
+    def select(line, text="在呢。"):
+        return private.parse(f"<<动作 {private.code} {line}>>\n{text}")
+
+    chosen = select("语气 轻声 | 叹气 | 做 g1")
+    assert chosen.body == "在呢。" and chosen.first("语气").target == "轻声"
+    assert chosen.first("做").target == "g1" and chosen.first("气声").target == "sighing"
+    assert select("做 g1", "").first("做")
+    pause = select("语气 轻声 | 安静后再想 12").first("安静后再想")
+    assert pause and pause.target == "12"
+    assert select("安静后再想 1", "").rejected
+    for invalid in ("-1", "0", "1.5", "3601", "5 分钟", "1 | 安静后再想 2"):
+        assert select(f"安静后再想 {invalid}").rejected
+    assert select("叹气", "").rejected
+    for invalid in ("语气 [标签]", "语气 笑 | 语气 哭", "轻笑 | 叹气", "做 g2", "做 wrong"):
+        assert select(invalid).rejected
+    assert not private.parse(f"在呢。\n<<动作 {private.code} 做 g1>>").actions
+    group = ActionMenu(group=True)
+    group.offer_call({"g1": "点头"})
+    assert not group.call and not group.choices
+    assert not ActionMenu().parse(f"<<动作 {private.code} 轻笑>>\n在呢。").actions

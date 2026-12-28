@@ -132,6 +132,12 @@ export function ProviderFields({
             value={provider.enabled} onChange={(enabled) => onPatch({ enabled })} />
         ) : null}
       </div>
+      {provider.kind === 'dashscope_call' && (
+        <p className="ms-muted ms-field--wide">
+          填入北京工作空间地址，保存密钥并启用连接。通话使用 Fun-ASR 和 Qwen 实时合成，
+          无需分配普通语音模型。发布后到「对话设置 → 语音」添加声线。
+        </p>
+      )}
       {provider.kind === 'cloudflare_embedding' ? (
         <label className="ms-field ms-field--wide">
           <span className="ms-field__label">Cloudflare Account ID</span>

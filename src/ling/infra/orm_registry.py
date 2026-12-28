@@ -19,6 +19,7 @@ def import_all_models() -> None:
         solitude,
         sticker_candidates,
         video_library,
+        voice_calls,
         work_trial,
         worldbook_scope,
     )
