@@ -41,7 +41,8 @@ class Executor:
         self.runtime = runtime
         self.runtime.chain = []
         self.runtime.shapes = {}
-        self.accepted: dict[str, Any] = {}
+        self.accepted = ""
+        self.offer = source.root / "checked-plan.json"
         self.plan_id: str | None = None
         self.config = config
         self.status = Path(config["status"])
@@ -107,12 +108,16 @@ class Executor:
             self.url = url
         self.auto_prepare = saved.get("enabled") is True and saved.get("scope") == self._scope()
 
-    def start(self) -> None:
+    def start(self, *, preserve_queued: bool = False) -> None:
         record = protocol.read_json_file(self.record)
         if not record or not protocol.is_full_commit(record.get("current")):
             raise Refused("runtime")
         old = protocol.read_json_file(self.status / channel.STATE) or {}
-        interrupted = old.get("state") in channel.ACTIVE or os.path.lexists(self.request)
+        pending = os.path.lexists(self.request)
+        interrupted = old.get("state") in channel.ACTIVE or pending
+        # Do not advertise the prior owner's view while startup is rechecking
+        # the installation. Remove stale requests before publishing a new view.
+        protocol.remove_file(self.status / channel.HEARTBEAT)
         self._settings()
         self.runtime.managed = True
         self.guard = record.pop("guard", {})
@@ -123,11 +128,35 @@ class Executor:
         if os.path.lexists(self.transition.path):
             if not self.guard:
                 self.runtime.shapes = dict(self.config.get("approved_shapes", {}))
+            if pending:
+                protocol.remove_file(self.request)
             with protocol.FileLock(self.lock, blocking=False):
                 self._recover()
-            protocol.remove_file(self.request)
             self.heartbeat()
             return
+        if (
+            preserve_queued
+            and old.get("state") not in channel.ACTIVE
+            and old.get("current") == record["current"]
+            and old.get("branch") == self.source.branch
+            and old.get("source_url") == self.url
+            and pending
+        ):
+            # Only a queued request can retain its original generation. The
+            # private plan digest is compared to a fresh decision at execution.
+            self.view = {**old, **record, "instance": self.instance}
+            offer = protocol.read_json_file(self.offer) or {}
+            if offer.get("plan_id") and offer["plan_id"] == old.get("plan_id"):
+                self.plan_id = offer["plan_id"]
+                self.accepted = offer["decision"]
+            request = protocol.read_json_file(self.request) or {}
+            if request.get("generation") == old.get("task_id") and old.get("task_id"):
+                protocol.remove_file(self.request)  # Already executed. Keep the receipt.
+            protocol.atomic_write_json(self.status / channel.STATE, self.view)
+            self.heartbeat()
+            return
+        if pending:
+            protocol.remove_file(self.request)
         try:
             self.runtime.verify(record["current"])
         except Exception:
@@ -137,8 +166,6 @@ class Executor:
                 "interrupted" if interrupted else "idle",
                 reason="interrupted" if interrupted else None,
             )
-        # Never replay work that was pending when the host process stopped.
-        protocol.remove_file(self.request)
         self.heartbeat()
 
     def _recover(self) -> None:
@@ -229,6 +256,10 @@ class Executor:
             self._settings()
             if not self.guard.get("bridge") and self.guard.get("cluster"):
                 self.view = record
+                pending = protocol.read_json_file(self.transition.path) or {}
+                self.view.update(
+                    task_id=pending.get("task"), action=pending.get("action"), target=target
+                )
                 self.runtime.managed = self.runtime.guarded = True
                 if resume:
                     self.transition.resume(target)
@@ -304,6 +335,8 @@ class Executor:
         }
         private = {**data, "guard": self.guard} if self.guard else data
         protocol.atomic_write_json(self.record, private, mode=0o600)
+        if self.config.get("managed_layout"):
+            self.runtime.publish(current, self.guard, data["active_entry"].get("version", ""))
         self.view.update(data)
 
     def _plan(
@@ -370,7 +403,8 @@ class Executor:
         print("同源分支", self.source.branch, self.source.branch_tip())
         for tag, commit in self.source.stable_tags().items():
             print(tag, commit)
-        print("仅查询远端。使用 --retarget 完整提交号 时将核实数据兼容性。")
+        command = "ling resume " + job["task"] + " " if self.config.get("managed_layout") else ""
+        print(f"仅查询远端。使用 {command}--retarget 完整提交号 时将核实数据兼容性。")
 
     def _token(self, kind: str, info: dict[str, Any]) -> str:
         data = json.dumps(self._decision(kind, info), sort_keys=True).encode()
@@ -554,9 +588,12 @@ class Executor:
         }
 
     def _accept(self, kind: str, info: dict[str, Any]) -> None:
-        decision = self._decision(kind, info)
+        decision = self._token(kind, info)
         if decision != self.accepted:
             self.plan_id = protocol.new_request_id()
+            protocol.atomic_write_json(
+                self.offer, {"plan_id": self.plan_id, "decision": decision}, mode=0o600
+            )
         self.accepted = decision
         self.view["plan_id"] = self.plan_id
 
@@ -722,6 +759,10 @@ class Executor:
         with protocol.FileLock(self.lock, blocking=False):
             if os.path.lexists(self.transition.path):
                 raise Refused("maintenance")
+            if action not in ("check", "catalog", "inspect") and os.path.lexists(
+                self.lock.parent / ".ling-maintenance.json"
+            ):
+                raise Refused("busy")
             if action != "preparation":
                 self.view.update(
                     task_id=body["generation"],
@@ -759,7 +800,7 @@ class Executor:
                 self.runtime.verify(old)
                 protocol.atomic_write_json(self.settings_file, {"url": url}, mode=0o600)
                 self.source.select(url)
-                self.accepted = {}
+                self.accepted = ""
                 protocol.remove_file(self.consent)
                 self.url = url
                 self.auto_prepare = False
@@ -889,6 +930,7 @@ class Executor:
                     self.tool_tree = (
                         git_supervisor.available(self.source.root, candidate)
                         if self.source.remote == git_repository.DEFAULT
+                        and not self.config.get("managed_layout")
                         and not self.guard.get("bridge")
                         else ""
                     )
@@ -901,7 +943,7 @@ class Executor:
                 if kind in ("checks_required", "checks_failed", "checks_pending"):
                     self.view.update(info)
                     raise Refused(kind)
-                if self.accepted != self._decision(kind, info):
+                if self.accepted != self._token(kind, info):
                     raise Refused("changed")
                 if (action, kind) not in (
                     ("apply", "fast"),
@@ -910,7 +952,7 @@ class Executor:
                 ):
                     raise Refused(kind if kind in channel.REASONS else "request")
                 self._prepare(old, target, info)
-                if self.runtime.graph and self._decision(kind, info) != self.accepted:
+                if self.runtime.graph and self._token(kind, info) != self.accepted:
                     raise Refused("changed")
                 if self._same_output(old, target, info):
                     return
@@ -1141,6 +1183,20 @@ def main() -> None:
         parser.error("provide the full ordered list of absolute Compose file paths")
     if not protocol.is_full_commit(config["initial_commit"]):
         parser.error("initial_commit requires a full commit ID")
+    runtime_owner = (
+        protocol.read_json_file(Path(config["env_file"]).parent / ".ling-runtime.json") or {}
+    )
+    if runtime_owner.get("maintainer") and not (args.find_repair or args.retarget or args.resume):
+        parser.error("此实例由维护容器接管，请使用 ling 管理命令")
+    if runtime_owner.get("maintainer"):
+        config.update(
+            compose_files=[
+                p for p in runtime_owner["files"] if p != runtime_owner.get("git_overlay")
+            ],
+            managed_layout=runtime_owner["layout"],
+        )
+    elif runtime_owner.get("restore"):
+        config["compose_files"] = runtime_owner["files"]
     with protocol.FileLock(root / "executor.lock", blocking=False):
         source = GitSource(
             root,

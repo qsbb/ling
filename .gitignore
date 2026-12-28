@@ -28,6 +28,18 @@ logs/
 .run/
 # install.sh 的跨 release 安装锁（运行期文件；可能在 deploy/ 或共享 .env 目录）
 .ling-install.lock
+# 实例部署状态、恢复卷配置与备份可能含凭据和用户数据。
+.ling-runtime.json
+.ling-maintenance.json
+.ling-last-operation.json
+.ling-maintainer.json
+.ling-handoff.json
+.ling-maintainer.lock
+.ling-layouts/
+.ling-restores/
+.ling-git/
+.ling-packages/
+*.ling-backup
 # 旧版 install.sh 的回退目录。新版本改用 .run/home / .run/docker，不再创建它们；
 # 保留忽略规则只为不让历史目录把 checkout 弄脏（脚本不删不搬）。
 /.home/

@@ -134,7 +134,7 @@ class RecoveryPoint:
         self.inputs = [
             Path(cfg["env_file"]),
             *(Path(f) for f in cfg["compose_files"]),
-            runtime.source.root / f"{current}.compose.json",
+            runtime.overlay(current),
             runtime.source.root / "deployment.json",
         ]
         self.hashes = [_digest(path) for path in self.inputs]
@@ -419,7 +419,8 @@ class RecoveryPoint:
 def run_migration(
     image: str, project: str, container: str, step: Path, location: str, settings: dict[str, Any]
 ) -> None:
-    """Run the same isolated tool during release verification, rehearsal and installation."""
+    """Stream the installed script. Its container path need not exist on the Docker host."""
+    tool = Path(schema.__file__).read_bytes()
     subprocess.run(
         [
             "docker",
@@ -440,17 +441,17 @@ def run_migration(
             "--entrypoint",
             "python",
             "-v",
-            f"{Path(schema.__file__).resolve()}:/migrate.py:ro",
-            "-v",
             f"{step}:{location}:ro",
             image,
             "-I",
             "-B",
-            "/migrate.py",
+            "-c",
+            "import sys; exec(compile(sys.stdin.buffer.read(int(sys.argv[1])), '/migrate.py', 'exec'))",
+            str(len(tool)),
         ],
         check=True,
         timeout=600,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        input=json.dumps(settings).encode(),
+        input=tool + json.dumps(settings).encode(),
     )

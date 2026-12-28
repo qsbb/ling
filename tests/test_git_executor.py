@@ -1075,3 +1075,57 @@ def test_operator_can_unpin_a_target_even_if_the_remote_is_offline(inst):
     assert inst.worker.once()
     inst.worker.clear_plan()
     assert not inst.worker._approval(inst.base) and inst.runtime.live == inst.base
+
+
+def test_handoff_rechecks_previously_accepted_update_and_executes_it_once(inst):
+    target = inst.commit("src/app.py", "queued")
+    offer = inst.step("check", "available")
+    channel.submit(inst.requests, inst.body("apply"))
+    resumed = Executor(inst.config, inst.source, inst.runtime)
+    resumed.start(preserve_queued=True)
+    assert inst.view()["online"] and inst.view()["queued"]
+    assert resumed.once() and not resumed.once()
+    assert inst.view()["task_id"] == offer["generation"]
+    assert inst.runtime.switches == [inst.base, target]
+
+
+def test_publishing_a_new_generation_cannot_erase_a_new_request(inst, monkeypatch):
+    resumed = Executor(inst.config, inst.source, inst.runtime)
+    original = resumed.emit
+
+    def submit_after_publish(*args, **kwargs):
+        original(*args, **kwargs)
+        resumed.heartbeat()
+        channel.submit(inst.requests, inst.body("check"))
+
+    monkeypatch.setattr(resumed, "emit", submit_after_publish)
+    resumed.start(preserve_queued=True)
+    monkeypatch.setattr(resumed, "emit", original)
+    assert resumed.once() and inst.view()["state"] == "current"
+
+
+def test_handoff_rejects_a_different_or_missing_private_plan(inst):
+    inst.commit("src/app.py", "queued")
+    inst.step("check", "available")
+    channel.submit(inst.requests, inst.body("apply"))
+    inst.worker.offer.unlink()
+    resumed = Executor(inst.config, inst.source, inst.runtime)
+    resumed.start(preserve_queued=True)
+    assert resumed.once()
+    assert resumed.view["reason"] == "changed"
+    assert inst.runtime.switches == [inst.base]
+
+
+def test_completed_receipt_survives_handoff_before_queue_file_removed(inst):
+    target = inst.commit("src/app.py", "queued")
+    inst.step("check", "available")
+    request = inst.body("apply")
+    inst.step("apply", "succeeded")
+    # Death after publishing success and before unlinking the old queue item.
+    channel.submit(inst.requests, request)
+    resumed = Executor(inst.config, inst.source, inst.runtime)
+    resumed.start(preserve_queued=True)
+    assert not resumed.once()
+    assert inst.view()["state"] == "succeeded"
+    assert inst.view()["task_id"] == request["generation"]
+    assert inst.runtime.switches == [inst.base, target]

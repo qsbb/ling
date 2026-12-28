@@ -47,6 +47,17 @@ class Journal:
                 f"已有维护任务 {data['id']}（{data['action']}，{data['phase']}），请先核对进度"
             )
 
+        if os.path.lexists(self.root / ".ling-handoff.json"):
+            raise PendingOperation("维护容器正在交接，请使用 ling repair 继续")
+        runtime = protocol.read_json_file(self.root / ".ling-runtime.json") or {}
+        if runtime.get("git_root"):
+            transition = Path(runtime["git_root"]) / "transition.json"
+            if os.path.lexists(transition):
+                job = protocol.read_json_file(transition) or {}
+                raise PendingOperation(
+                    f"Git 更新 {job.get('task', '')} 处于 {job.get('phase', '待核对')} 阶段，请先核对原任务"
+                )
+
     def begin(self, project: str, action: str, task: str, **facts: Any) -> None:
         self.require_idle()
         self.record = dict(

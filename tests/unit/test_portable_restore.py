@@ -190,3 +190,30 @@ def test_interrupted_backup_only_starts_prior_running_containers(tmp_path, monke
     rf.resume_maintenance(deployed, "backup")
     assert calls == [("start", "same")]
     assert not record.inspect()
+
+
+def test_restore_preserves_private_onebot_directory_and_key(tmp_path):
+    import subprocess
+    import sys
+    import tarfile
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "run").mkdir(mode=0o700)
+    key = source / "root.key"
+    key.write_text("example")
+    key.chmod(0o600)
+    archive = tmp_path / "data.tar"
+    with tarfile.open(archive, "w") as out:
+        out.add(source, arcname=".")
+    data = tmp_path / "data"
+    data.mkdir()
+    with archive.open("rb") as stream:
+        subprocess.run(
+            [sys.executable, "-I", "-c", rf.UNPACK.replace("'/data'", repr(str(data)))],
+            stdin=stream,
+            check=True,
+        )
+    assert (data / "run").stat().st_mode & 0o777 == 0o700
+    assert (data / "root.key").stat().st_mode & 0o777 == 0o600
+    assert (data / "root.key").read_text() == "example"

@@ -241,7 +241,7 @@ class Transition:
             self.job["steps"] = [step["revision"] for step in chain]
         if h.accepted:
             self.job["plan_id"] = h.plan_id
-            self.job["confirmation"] = h._token(h.accepted["kind"], h.accepted["info"])
+            self.job["confirmation"] = h.accepted
         self._save("stopping")
         try:
             self._grant(old, previous, "closed")

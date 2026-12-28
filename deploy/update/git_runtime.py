@@ -54,7 +54,45 @@ class ComposeRuntime:
         self.next_commit = ""
         self.boot = source.root / "startup"
         self.initial = Path(config["initial_snapshot"])
-        self.api_url = f"http://127.0.0.1:{int(config['port'])}"
+        self.api_url = config.get("api_url") or f"http://127.0.0.1:{int(config['port'])}"
+        self.layout = config.get("managed_layout")
+        self.services = ("app",) if self.layout == "combined" else ("api", "worker")
+
+    def overlay(self, rev: str) -> Path:
+        suffix = "-" + self.layout if self.layout else ""
+        return self.source.root / (rev + suffix + ".compose.json")
+
+    def publish(self, rev: str, guard: dict, version: str) -> None:
+        from deploy.maintenance.installation import read_runtime, runtime_file
+        from deploy.maintenance.layout import layout_permit
+
+        env = Path(self.config["env_file"])
+        runtime = read_runtime(env, self.config["project"])
+        if (
+            not runtime
+            or runtime.get("git_root") != str(self.source.root)
+            or runtime.get("layout") != self.layout
+        ):
+            raise Refused("deployment")
+        overlay = str(self.overlay(rev))
+        runtime.update(
+            commit=rev,
+            guard=guard,
+            migration=guard["schema"],
+            version=version or runtime["version"],
+            files=[*self.config["compose_files"], overlay],
+            git_overlay=overlay,
+            app_image=self._container("api")["Image"],
+        )
+        protocol.atomic_write_json(runtime_file(env), runtime, mode=0o600)
+        layout_permit(runtime, "open")
+
+    def _service(self, role: str) -> str:
+        return "app" if self.layout == "combined" and role in ("api", "worker") else role
+
+    def _exec(self, container: str, *args: str) -> str:
+        user = ["--user", "10001:10001"] if self.layout == "combined" else []
+        return run("docker", "exec", *user, container, *args)
 
     def deployment_id(self, *, images: bool = False) -> str:
         identity = hashlib.sha256(self.config["project"].encode())
@@ -62,7 +100,7 @@ class ComposeRuntime:
             identity.update(
                 os.fsencode(name) + b"\0" + hashlib.sha256(Path(name).read_bytes()).digest()
             )
-        for role in ("api", "worker", "db"):
+        for role in (*self.services, "db"):
             live = self._container(role)
             if images:
                 identity.update(live["Image"].encode())
@@ -84,7 +122,7 @@ class ComposeRuntime:
         snap = self.source.path(rev)
         environment = git_environment.record(self.source, rev)
         overrides = {}
-        for role in ("api", "worker"):
+        for role in self.services:
             service: dict[str, Any] = {
                 "working_dir": "/app",
                 "labels": {"local.ling.source.commit": rev},
@@ -98,10 +136,11 @@ class ComposeRuntime:
             if environment:
                 service["image"] = environment["image"]
             if self.guarded:
-                service["entrypoint"] = ["python", "-I", "-B", "/run/ling-boot/git_boot.py"]
-                service["command"] = [role]
+                if not self.layout:
+                    service["entrypoint"] = ["python", "-I", "-B", "/run/ling-boot/git_boot.py"]
+                    service["command"] = [role]
                 service["volumes"].append(f"{self.boot}:/run/ling-boot:ro")
-            if role == "api":
+            if role in ("api", "app"):
                 service["environment"].update(
                     LING_GIT_UPDATE_ENABLED="1",
                     LING_WEB_DIST="/app/web",
@@ -117,14 +156,14 @@ class ComposeRuntime:
                     ]
                 )
             overrides[role] = service
-        overlay = self.source.root / (rev + ".compose.json")
+        overlay = self.overlay(rev)
         protocol.atomic_write_json(overlay, {"services": overrides}, mode=0o600)
         return [*self.base, "-f", str(overlay)]
 
     def _container(self, role: str) -> dict[str, Any]:
         # A failed candidate is intentionally stopped. Inspect its identity
         # and mounts as well. Callers that require health check State explicitly.
-        ids = run(*self.base, "ps", "-a", "-q", role).splitlines()
+        ids = run(*self.base, "ps", "-a", "-q", self._service(role)).splitlines()
         if len(ids) != 1:
             raise Refused("runtime")
         return json.loads(run("docker", "inspect", ids[0]))[0]
@@ -146,7 +185,7 @@ class ComposeRuntime:
         # Compose resolution can depend on the environment and file locations.
         # A changed image/volume or service configuration must be reviewed separately.
         plan = json.loads(run(*self.plan(rev), "config", "--format", "json"))
-        for role in ("api", "worker"):
+        for role in self.services:
             live = self._container(role)
             spec = plan["services"][role]
             data = next(m for m in spec["volumes"] if m["target"] == "/data")
@@ -161,12 +200,17 @@ class ComposeRuntime:
                 or run("docker", "image", "inspect", "--format", "{{.Id}}", spec["image"])
                 != (env["image"] if env else live["Image"])
                 or (not attaching and spec["entrypoint"] != live["Config"]["Entrypoint"])
-                or (not attaching and spec["command"] != live["Config"]["Cmd"])
+                or (not attaching and (spec.get("command") or []) != (live["Config"]["Cmd"] or []))
             ):
                 raise Refused("incompatible")
             if self.guarded and (
-                spec["entrypoint"] != ["python", "-I", "-B", "/run/ling-boot/git_boot.py"]
-                or spec["command"] != [role]
+                (
+                    not self.layout
+                    and (
+                        spec["entrypoint"] != ["python", "-I", "-B", "/run/ling-boot/git_boot.py"]
+                        or spec["command"] != [role]
+                    )
+                )
                 or not any(
                     v["target"] == "/run/ling-boot"
                     and v.get("read_only")
@@ -175,7 +219,7 @@ class ComposeRuntime:
                 )
             ):
                 raise Refused("bridge")
-            if role == "api":
+            if role in ("api", "app"):
                 planned = {(int(p["published"]), int(p["target"])) for p in spec["ports"]}
                 bound = {
                     (int(binding["HostPort"]), int(key.split("/")[0]))
@@ -207,7 +251,7 @@ class ComposeRuntime:
 
     def switch(self, rev: str) -> None:
         plan = self.plan(rev)
-        run(*plan, "stop", "--timeout", "60", "api", "worker", timeout=150)
+        run(*plan, "stop", "--timeout", "75" if self.layout else "60", *self.services, timeout=150)
         run(
             *plan,
             "up",
@@ -217,17 +261,23 @@ class ComposeRuntime:
             "--pull",
             "never",
             "--force-recreate",
-            "api",
-            "worker",
+            *self.services,
             timeout=150,
         )
 
     def stop_writers(self) -> None:
-        run(*self.base, "stop", "--timeout", "60", "api", "worker", timeout=150)
+        run(
+            *self.base,
+            "stop",
+            "--timeout",
+            "75" if self.layout else "60",
+            *self.services,
+            timeout=150,
+        )
         self.check_stopped()
 
     def check_stopped(self, *, require_clean_exit: bool = True) -> None:
-        for role in ("api", "worker"):
+        for role in self.services:
             ids = run(*self.base, "ps", "-a", "-q", role).splitlines()
             if len(ids) != 1:
                 raise Refused("stopped")
@@ -278,15 +328,13 @@ class ComposeRuntime:
             rev,
             manifest(snap),
         ]
-        for role in ("api", "worker"):
+        for role in self.services:
             c = self._container(role)
             if env and c["Image"] != env["image"]:
                 raise Refused("dependencies")
             if (
                 env.get("version")
-                and run(
-                    "docker",
-                    "exec",
+                and self._exec(
                     c["Id"],
                     "python",
                     "-c",
@@ -302,7 +350,7 @@ class ComposeRuntime:
                 for m in c["Mounts"]
             ):
                 raise Refused("runtime")
-            if json.loads(run("docker", "exec", c["Id"], "python", "-c", PROBE)) != expected:
+            if json.loads(self._exec(c["Id"], "python", "-c", PROBE)) != expected:
                 raise Refused("runtime")
             if not self._initial_mount(rev):
                 if self.guarded and not any(
@@ -314,7 +362,7 @@ class ComposeRuntime:
                     raise Refused("bridge")
                 if c["Config"]["Labels"].get("local.ling.source.commit") != rev:
                     raise Refused("runtime")
-                if role == "api":
+                if role in ("api", "app"):
                     for key, rw in (("status", False), ("requests", True)):
                         if not any(
                             m["Destination"] == "/run/ling-update/" + key
@@ -323,7 +371,20 @@ class ComposeRuntime:
                             for m in c["Mounts"]
                         ):
                             raise Refused("runtime")
-                    run("docker", "exec", c["Id"], "python", "-c", CHANNEL_PROBE)
+                    if self.layout == "combined":
+                        run(
+                            "docker",
+                            "exec",
+                            c["Id"],
+                            "python",
+                            "-I",
+                            "-S",
+                            "-c",
+                            "import os; os.setgroups(list(map(int,os.environ['LING_PROCESS_API_GROUPS'].split(',')))); "
+                            "os.setgid(10001); os.setuid(10001); " + CHANNEL_PROBE,
+                        )
+                    else:
+                        run("docker", "exec", c["Id"], "python", "-c", CHANNEL_PROBE)
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with client.open(self.api_url + "/readyz", timeout=4) as response:
             if response.status != 200:
@@ -340,6 +401,13 @@ class ComposeRuntime:
         """Require this worker's startup event, not just its database health check."""
         worker = self._container("worker")
         started = protocol.parse_iso_timestamp(worker["State"].get("StartedAt"))
+        if self.layout == "combined":
+            detail = json.loads(
+                run("docker", "exec", worker["Id"], "cat", "/run/ling-state/state.json")
+            )["roles"]["worker"]
+            if not detail.get("pid") or detail.get("stopping"):
+                return False
+            started = protocol.parse_iso_timestamp(detail.get("started_at"))
         if not started or not worker["State"]["Running"]:
             return False
         query = f"""SELECT EXISTS (SELECT FROM public.console_events

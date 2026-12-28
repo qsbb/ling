@@ -77,7 +77,9 @@ READY = (
     "urllib.request.urlopen('http://127.0.0.1:6520/readyz', timeout=3).close()"
 )
 UNPACK = (
-    "import sys,tarfile; "
+    # tarfile's data filter discards directory permissions. Keep the private
+    # socket directory owner-only, otherwise OneBot cannot bind after restore.
+    "import os,sys,tarfile; os.umask(0o077); "
     "archive=tarfile.open(fileobj=sys.stdin.buffer, mode='r|*'); "
     "archive.extractall('/data', filter='data')"
 )
@@ -173,7 +175,7 @@ class Stack:
         writers = {name: c for name, c in containers.items() if name in {"api", "worker", "app"}}
         running = [name for name, c in writers.items() if c["State"]["Running"]]
         if running:
-            self.run("stop", "--timeout", "60", *running, timeout=150)
+            self.run("stop", "--timeout", "75" if "app" in running else "60", *running, timeout=160)
         for name, old in writers.items():
             ids = self.run("ps", "-a", "-q", name).split()
             if len(ids) != 1:
@@ -230,7 +232,7 @@ def application_settings(values: dict[str, str]) -> dict[str, str]:
         for key, value in values.items()
         if key.startswith("LING_")
         and key not in HOST_SETTINGS
-        and not key.startswith(("LING_UPDATE_", "LING_RESTORE_"))
+        and not key.startswith(("LING_UPDATE_", "LING_RESTORE_", "LING_PROCESS_"))
     }
 
 
@@ -278,7 +280,10 @@ def verify_rollback_target(stack: Stack, original: dict[str, Any]) -> None:
 
 
 def running_version(stack: Stack, role: str = "api") -> dict[str, str]:
-    output = stack.run("exec", "-T", role, "python", "-c", CONTAINER_VERSION_PROBE, timeout=20)
+    user = ("--user", "10001:10001") if role == "app" else ()
+    output = stack.run(
+        "exec", "-T", *user, role, "python", "-c", CONTAINER_VERSION_PROBE, timeout=20
+    )
     return json.loads(output.strip().splitlines()[-1])
 
 
@@ -863,7 +868,7 @@ def prepare_database(
 
 def verify_deployment(stack: Stack, manifest: dict[str, Any], role: str = "api") -> None:
     wait_for(
-        lambda: stack.run("exec", "-T", role, "python", "-c", READY, timeout=6),
+        lambda: stack.run("exec", "-T", role, "python", "-I", "-S", "-c", READY, timeout=6),
         "恢复版本未通过就绪检查",
     )
     observed = running_version(stack, role)
@@ -1087,7 +1092,9 @@ def recovery_overlay(
                 },
                 volumes=[f"{program}:/app:ro", f"{directory}/startup:/run/ling-boot:ro"],
             )
-            if name != "app":
+            if name != "app" and not (
+                original and read_runtime(env, stack.group.project).get("launcher")
+            ):
                 options.update(
                     entrypoint=["python", "-I", "-B", "/run/ling-boot/git_boot.py"], command=[name]
                 )
@@ -1243,6 +1250,10 @@ def promote(env: Path, journal: Journal, *, reviewed_gap: bool = False) -> dict[
         if task["program"]:
             prepare_git_boot(task, root, opening=False)
         previous = read_runtime(env, task["project"])
+        if previous.get("launcher"):
+            from deploy.maintenance.layout import layout_permit
+
+            layout_permit(previous, "closed")
         for key in ("files", "project", "env", "source", "layout", "restore", "git_root"):
             previous.pop(key, None)
         save_runtime(
@@ -1272,14 +1283,31 @@ def promote(env: Path, journal: Journal, *, reviewed_gap: bool = False) -> dict[
     db = matching(target, task, ("db",))["db"]
     if database_guard(db["Id"], task["migration"], bool(task["program"])) != task["guard"]:
         raise BackupError("恢复数据库与离线验证的集群、修订或结构不一致")
+    runtime = read_runtime(env, task["project"])
+    if runtime.get("launcher"):
+        from deploy.maintenance.layout import layout_permit
+
+        runtime.update(
+            guard=task["guard"],
+            app_image=task["images"][role],
+            database=db["Id"],
+            **{k: task[k] for k in ("version", "commit", "migration", "volumes")},
+        )
+        protocol.atomic_write_json(runtime_file(env), runtime, mode=0o600)
     # This is the commit point even if the next Docker command loses its reply.
     journal.save("opening", opened=True)
     if task["program"]:
         prepare_git_boot(task, root, opening=True)
+    if runtime.get("launcher"):
+        layout_permit(runtime, "open")
     target.run("up", "-d", "--no-build", "--pull", "never", "--no-deps", *roles, timeout=180)
     matching(target, task, roles)
     verify_deployment(target, task, role)
-    if "worker" in roles:
+    if runtime.get("launcher"):
+        from deploy.maintenance.layout import require_roles
+
+        wait_for(lambda: require_roles(target, runtime), "恢复后仍有业务进程未就绪")
+    elif "worker" in roles:
         wait_for(lambda: check_worker(target, task), "Worker 未启动")
     journal.finish(verified_at=protocol.iso_now())
     return dict(

@@ -80,7 +80,10 @@ def host(tmp_path, monkeypatch):
         commands.append(args)
         if args[:2] == ["docker", "run"]:
             assert "container:db-container" in args and "image-id" in args
-            assert "postgresql" not in str(args) and json.loads(kw["input"])["cluster"] == "cluster"
+            length = int(args[-1])
+            assert kw["input"][:length] == Path(git_schema.__file__).read_bytes()
+            assert "postgresql" not in str(args)
+            assert json.loads(kw["input"][length:])["cluster"] == "cluster"
             return
         cfg = kw["env"]
         compose = Path(cfg["LING_COMPOSE_FILE"])
