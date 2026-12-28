@@ -16,6 +16,7 @@ from typing import Any
 from zipfile import BadZipFile, ZipFile
 
 FORMAT = "ling-backup/1"
+PORTABLE = "ling-backup/2"
 SUFFIX = ".ling-backup"
 FILES = {"database.dump", "data.tar", "images.tar", "settings.json"}
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -42,13 +43,41 @@ def read_manifest(bundle: ZipFile) -> dict[str, Any]:
         manifest = json.loads(bundle.read(entry))
     except (KeyError, ValueError, BadZipFile, OSError) as exc:
         raise BackupError("无法读取备份清单") from exc
-    if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
+    if not isinstance(manifest, dict) or manifest.get("format") not in (FORMAT, PORTABLE):
         raise BackupError("备份格式不受支持")
     files = manifest.get("files")
     images = manifest.get("images")
-    if not isinstance(files, dict) or not isinstance(images, dict) or set(images) != set(SERVICES):
+    expected_images = set(SERVICES)
+    allowed = (FILES, FILES | {"web.tar"})
+    if manifest["format"] == PORTABLE:
+        source = manifest.get("source")
+        layout = manifest.get("layout")
+        if source not in ("git", "image", "source") or layout not in ("split", "combined"):
+            raise BackupError("备份缺少安装来源或布局")
+        if layout == "combined":
+            expected_images = {"app", "db", "maintainer"}
+        required = FILES | {"deployment.json", "recovery.tar"}
+        if source == "git":
+            if not re.fullmatch(r"[a-f0-9]{40}", str(manifest.get("commit", ""))):
+                raise BackupError("Git 快照缺少完整提交")
+            required.add("snapshot.tar")
+        elif source == "source":
+            required.add("web.tar")
+        allowed = (required,)
+        try:
+            cutoff = datetime.fromisoformat(manifest["data_cutoff_at"])
+            created = datetime.fromisoformat(manifest["created_at"])
+            if cutoff.tzinfo is None or created.tzinfo is None or cutoff > created:
+                raise ValueError
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BackupError("备份数据截止时间无效") from exc
+    if (
+        not isinstance(files, dict)
+        or not isinstance(images, dict)
+        or set(images) != expected_images
+    ):
         raise BackupError("备份清单缺少文件或服务信息")
-    if set(files) not in (FILES, FILES | {"web.tar"}):
+    if set(files) not in allowed:
         raise BackupError("备份包的文件清单不完整")
     if sorted(bundle.namelist()) != sorted([*files, "manifest.json"]):
         raise BackupError("备份包的文件与清单不一致")
@@ -63,6 +92,11 @@ def read_manifest(bundle: ZipFile) -> dict[str, Any]:
     return manifest
 
 
+def archive_identity(manifest: dict[str, Any]) -> str:
+    """Hash the frozen member checksums, version, source and timestamps together."""
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
 def backup_details(path: Path) -> dict[str, Any]:
     try:
         with ZipFile(path) as bundle:
@@ -71,6 +105,11 @@ def backup_details(path: Path) -> dict[str, Any]:
         raise BackupError("无法打开备份包") from exc
     return {
         **{key: manifest[key] for key in ("version", "commit", "migration", "created_at")},
+        "format": manifest["format"],
+        "archive_id": archive_identity(manifest),
+        "data_cutoff_at": manifest["data_cutoff_at"] if manifest["format"] == PORTABLE else None,
+        "source": manifest["source"] if manifest["format"] == PORTABLE else None,
+        "layout": manifest["layout"] if manifest["format"] == PORTABLE else "split",
         "release_image": manifest.get("release_image"),
         "name": path.name,
         "bytes": path.stat().st_size,
@@ -93,9 +132,23 @@ def write_channel_json(path: Path, value: dict[str, Any]) -> None:
             os.fchmod(stream.fileno(), 0o660)
             json.dump(value, stream, ensure_ascii=False)
             stream.flush()
+            os.fsync(stream.fileno())
             os.replace(temporary, path)
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def worker_state(channel: Path) -> dict[str, Any]:
+    try:
+        info = json.loads((channel / "worker.json").read_bytes())
+        return info if isinstance(info, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def worker_available(channel: Path) -> bool:
@@ -154,6 +207,12 @@ def queue_scheduled_backup(channel: Path, now: datetime) -> None:
             continue
         if isinstance(record, dict) and record.get("status") in {"queued", "running"}:
             return
-    write_channel_json(job, {
-        "id": job_id, "action": "create", "name": None, "status": "queued",
-    })
+    write_channel_json(
+        job,
+        {
+            "id": job_id,
+            "action": "create",
+            "name": None,
+            "status": "queued",
+        },
+    )

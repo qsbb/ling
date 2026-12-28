@@ -1,0 +1,192 @@
+"""Functional coverage for portable backups, interruption and loss of original state."""
+
+import hashlib
+import json
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+from deploy.backup import restore_full as rf
+from deploy.backup.backup_restore_executor import run_job
+from deploy.cli.ling import ComposeGroup
+from deploy.maintenance.journal import Journal, PendingOperation
+
+from ling.backup_restore import FILES, FORMAT, PORTABLE, BackupError, backup_details
+
+
+def archive(
+    tmp_path: Path, *, source="git", layout="split", legacy=False, missing=None, **overrides
+):
+    names = set(FILES)
+    services = ["api", "worker", "db"]
+    extra = {}
+    if not legacy:
+        names.update(("deployment.json", "recovery.tar"))
+        if source == "git":
+            names.add("snapshot.tar")
+        if source == "source":
+            names.add("web.tar")
+        if layout == "combined":
+            services = ["db", "app", "maintainer"]
+        extra.update(source=source, layout=layout, data_cutoff_at="2026-01-01T00:00:00Z")
+    names.discard(missing)
+    members = {name: name.encode() for name in names}
+    members["settings.json"] = json.dumps(
+        dict(
+            app={"LING_GIT_UPDATE_ENABLED": "1"} if source == "git" else {},
+            postgres=dict(POSTGRES_PASSWORD="fixture", PGDATA=rf.DB_PATH),
+        )
+    ).encode()
+    doc = dict(
+        format=FORMAT if legacy else PORTABLE,
+        files={name: hashlib.sha256(data).hexdigest() for name, data in members.items()},
+        images=dict.fromkeys(services, "sha256:" + "a" * 64),
+        version="1.0",
+        commit="b" * 40,
+        migration="0186_merge_voice_video",
+        created_at="2026-01-01T00:10:00Z",
+        **extra,
+    )
+    file = tmp_path / "portable.ling-backup"
+    with ZipFile(file, "w") as z:
+        for name, data in members.items():
+            z.writestr(name, data)
+        z.writestr("manifest.json", json.dumps({**doc, **overrides}))
+    return file
+
+
+@pytest.mark.parametrize("source", ["source", "image", "git"])
+@pytest.mark.parametrize("layout", ["split", "combined"])
+def test_archive_identifies_actual_deployment_and_two_independent_times(tmp_path, source, layout):
+    path = archive(tmp_path, source=source, layout=layout)
+    info = backup_details(path)
+    assert (info["source"], info["layout"]) == (source, layout)
+    assert info["data_cutoff_at"] < info["created_at"]
+    assert not info.get("verified_at")
+    assert backup_details(path)["archive_id"] == info["archive_id"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(missing="snapshot.tar"),
+        dict(missing="recovery.tar"),
+        dict(data_cutoff_at="2026-01-01T00:20:00Z"),
+        dict(data_cutoff_at="2026-01-01T00:01:00"),
+        dict(source="other"),
+        dict(layout="other"),
+        dict(commit="short"),
+    ],
+)
+def test_malformed_new_snapshot_cannot_be_treated_as_legacy(tmp_path, change):
+    with pytest.raises(BackupError):
+        backup_details(archive(tmp_path, **change))
+
+
+def stack(tmp_path):
+    return rf.Stack(ComposeGroup("example", (), tmp_path / ".env"))
+
+
+def test_legacy_git_package_can_be_extracted_without_running_its_image(tmp_path, monkeypatch):
+    path = archive(tmp_path, legacy=True)
+    deployed = stack(tmp_path)
+    deployed.group.env_file.touch()
+    monkeypatch.setattr(rf, "docker", lambda *_args, **_kwargs: pytest.fail("must not load images"))
+    assert backup_details(path)["data_cutoff_at"] is None
+    with pytest.raises(BackupError, match="旧 Git"):
+        rf.restore_snapshot(deployed, path)
+    data = tmp_path / "offline"
+    rf.extract_data(path, data)
+    assert set(p.name for p in data.iterdir()) == {"settings.json", "database.dump", "data.tar"}
+    assert (data / "database.dump").read_bytes() == b"database.dump"
+
+
+def test_existing_volume_is_not_an_empty_installation(tmp_path, monkeypatch):
+    monkeypatch.setattr(rf, "docker", lambda *args: "" if args[0] == "ps" else "example_db-data")
+    with pytest.raises(BackupError, match="数据卷"):
+        rf.is_empty(stack(tmp_path))
+
+
+def test_only_the_confirmed_maintenance_container_can_remain(tmp_path, monkeypatch):
+    service = {
+        "com.docker.compose.service": "maintainer",
+        "local.ling.maintenance": str((tmp_path / ".env").resolve()),
+    }
+    monkeypatch.setattr(rf, "docker", lambda *args: "container" if args[0] == "ps" else "")
+    monkeypatch.setattr(rf, "inspect_container", lambda _: {"Config": {"Labels": service}})
+    assert rf.is_empty(stack(tmp_path))
+    service["local.ling.maintenance"] = "/unrelated"
+    with pytest.raises(BackupError, match="已有容器"):
+        rf.is_empty(stack(tmp_path))
+
+
+def test_resume_rejects_a_different_job_and_never_resets_opened(tmp_path):
+    journal = Journal(tmp_path / ".env")
+    journal.begin("example", "restore", "original")
+    journal.save("opening", opened=True)
+    restarted = Journal(tmp_path / ".env")
+    with pytest.raises(PendingOperation):
+        restarted.resume("example", "restore", "wrong")
+    with pytest.raises(PendingOperation):
+        restarted.begin("example", "restore", "second")
+    assert restarted.resume("example", "restore", "original")["opened"]
+    with pytest.raises(PendingOperation):
+        restarted.save("restore", opened=False)
+    assert journal.inspect()["opened"]
+    restarted.finish()
+    assert not journal.inspect()
+
+
+def test_missing_revocation_window_does_not_open_without_acknowledgment(tmp_path, monkeypatch):
+    Journal(tmp_path / ".env").begin("example", "restore", "task", fresh=True, restart=[])
+    record = Journal(tmp_path / ".env")
+    record.resume("example", "restore", "task")
+    record.save("review_data")
+    monkeypatch.setattr(rf, "docker", lambda *args, **kw: pytest.fail("must remain closed"))
+    with pytest.raises(BackupError, match="回执"):
+        rf.resume_maintenance(stack(tmp_path), "task")
+    assert not record.inspect()["opened"]
+
+
+def test_duplicate_archive_name_is_bound_to_its_validated_manifest(tmp_path, monkeypatch):
+    deployed = stack(tmp_path)
+    deployed.group.env_file.touch()
+    archive_id = backup_details(archive(tmp_path))["archive_id"]
+    replacement = archive(tmp_path, commit="e" * 40)
+    monkeypatch.setattr(
+        rf, "docker", lambda *args, **kw: pytest.fail("no Docker mutation expected")
+    )
+    with pytest.raises(BackupError, match="确认后"):
+        rf.restore_snapshot(deployed, replacement, archive_id=archive_id)
+
+
+def test_restore_cannot_claim_another_job_filename(tmp_path):
+    job = tmp_path / ("b" * 32 + ".json")
+    job.write_text(json.dumps({"id": "a" * 32, "action": "create", "status": "queued"}))
+    run_job(stack(tmp_path), job, tmp_path)
+    assert json.loads(job.read_text())["status"] == "failed"
+    assert not Journal(tmp_path / ".env").inspect()
+
+
+def test_interrupted_backup_only_starts_prior_running_containers(tmp_path, monkeypatch):
+    deployed = stack(tmp_path)
+    record = Journal(tmp_path / ".env")
+    record.begin(
+        "example",
+        "backup",
+        "backup",
+        restart=["api"],
+        containers={"api": "same", "worker": "stopped"},
+    )
+    record.save("backing_up")
+    calls = []
+    monkeypatch.setattr(rf.Stack, "run", lambda self, *args: "id")
+    monkeypatch.setattr(rf, "inspect_container", lambda _: {"Id": "other"})
+    monkeypatch.setattr(rf, "docker", lambda *args, **kw: calls.append(args))
+    with pytest.raises(BackupError):
+        rf.resume_maintenance(deployed, "backup")
+    assert not calls
+    monkeypatch.setattr(rf, "inspect_container", lambda _: {"Id": "same"})
+    rf.resume_maintenance(deployed, "backup")
+    assert calls == [("start", "same")]
+    assert not record.inspect()

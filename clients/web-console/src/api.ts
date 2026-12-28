@@ -734,6 +734,12 @@ export interface InstanceDialoguePolicyPreview {
 
 export interface BackupArchive {
   name: string;
+  archive_id?: string;
+  format?: string;
+  data_cutoff_at?: string | null;
+  source?: 'git' | 'image' | 'source' | null;
+  layout?: 'split' | 'combined';
+  verified_at?: string;
   version: string;
   commit: string;
   migration: string;
@@ -749,6 +755,8 @@ export interface BackupSchedule {
 
 export interface BackupStatus {
   available: boolean;
+  protocol?: number;
+  maintenance?: {id: string; action: string; phase: string; updated_at: string};
   archives: BackupArchive[];
   jobs: {
     id: string;
@@ -819,8 +827,8 @@ export const api = {
     });
   },
 
-  queueBackup(action: 'create' | 'restore', name?: string): Promise<{ id: string }> {
-    return request('/v1/backup-restore/jobs', jsonInit('POST', { action, name }));
+  queueBackup(action: 'create' | 'restore', name?: string, request_id?: string, archive_id?: string): Promise<{ id: string }> {
+    return request('/v1/backup-restore/jobs', jsonInit('POST', { action, name, request_id, archive_id }));
   },
   customConnectors(signal?: AbortSignal): Promise<{ connectors: LiveConnector[] }> {
     return request('/v1/settings/custom-connectors', { signal });

@@ -189,3 +189,42 @@ describe('每日备份日程', () => {
     expect(scheduleSaves(calls)).toHaveLength(0);
   });
 });
+
+
+describe('恢复前核对数据截止时间与验证记录', () => {
+  const archive = {
+    name: 'demo.ling-backup', version: '0.6.0', commit: 'a'.repeat(40), migration: '0186',
+    bytes: 2000, created_at: '2026-01-01T00:10:00Z',
+  };
+  it('旧整包只知道打包时间', async () => {
+    installFetch({ status: () => status({ archives: [archive] }) });
+    render(<BackupRestorePage onBack={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', {name: '恢复'}));
+    const box = within(await screen.findByRole('region', {name: '确认恢复'}));
+    expect(box.getByText(/没有精确的数据截止时间/)).toBeTruthy();
+    expect(box.getByText(/本机暂无恢复验证记录/)).toBeTruthy();
+    expect(box.queryByText(/数据截止于/)).toBeNull();
+  });
+
+  it('新整包按停止写入时间告知缺口，提交时绑定包和请求编号', async () => {
+    const entry = {...archive, archive_id: 'c'.repeat(64), data_cutoff_at: '2026-01-01T00:00:00Z',
+      source: 'git' as const, verified_at: '2026-01-01T00:18:00Z'};
+    const calls = installFetch({status: () => status({protocol: 2, archives: [entry]})});
+    render(<BackupRestorePage onBack={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', {name: '恢复'}));
+    const box = within(await screen.findByRole('region', {name: '确认恢复'}));
+    expect(box.getByText(/恢复并启动成功/)).toBeTruthy();
+    expect(box.getByText(/数据截止于/).textContent).toContain(
+      new Date(entry.data_cutoff_at).toLocaleString('zh-CN', {hour12: false}));
+    fireEvent.click(box.getByRole('button', {name: '确认恢复'}));
+    const jobs = () => calls.filter(call => call.url.endsWith('/jobs'));
+    await waitFor(() => expect(jobs()).toHaveLength(1));
+    expect(jobs()[0]?.body).toMatchObject({action: 'restore', name: entry.name,
+      archive_id: entry.archive_id, request_id: expect.stringMatching(/^[a-f0-9]{32}$/)});
+    // The mock loses the queue receipt. Explicit retry must keep the same ID.
+    await screen.findByRole('alert');
+    fireEvent.click(box.getByRole('button', {name: '确认恢复'}));
+    await waitFor(() => expect(jobs()).toHaveLength(2));
+    expect(jobs()[1]?.body).toEqual(jobs()[0]?.body);
+  });
+});

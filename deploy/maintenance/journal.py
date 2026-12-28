@@ -1,0 +1,82 @@
+"""Small persistent operation record next to the installation lock.
+
+The caller owns the installation lock. Inspect never acquires it. No database
+credentials, console inputs or raw log lines belong in the record.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+from typing import Any
+
+from ling.updates import protocol
+
+
+class PendingOperation(ValueError):
+    pass
+
+
+def digest_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+class Journal:
+    def __init__(self, env: Path):
+        self.root = env.resolve().parent
+        self.active = self.root / ".ling-maintenance.json"
+        self.last = self.root / ".ling-last-operation.json"
+        self.record: dict[str, Any] = {}
+
+    def inspect(self) -> dict[str, Any]:
+        if not os.path.lexists(self.active):
+            return {}
+        data = protocol.read_json_file(self.active)
+        if not data or not all(
+            isinstance(data.get(k), str) and data[k]
+            for k in ("id", "project", "action", "phase", "updated_at")
+        ):
+            raise PendingOperation(f"无法读取维护记录，请核对 {self.active}")
+        return data
+
+    def require_idle(self) -> None:
+        if data := self.inspect():
+            raise PendingOperation(
+                f"已有维护任务 {data['id']}（{data['action']}，{data['phase']}），请先核对进度"
+            )
+
+    def begin(self, project: str, action: str, task: str, **facts: Any) -> None:
+        self.require_idle()
+        self.record = dict(
+            id=task,
+            project=project,
+            action=action,
+            opened=False,
+            started_at=protocol.iso_now(),
+            **facts,
+        )
+        self.save("preparing")
+
+    def resume(self, project: str, action: str, task: str) -> dict[str, Any]:
+        data = self.inspect()
+        if (data.get("project"), data.get("action"), data.get("id")) != (project, action, task):
+            raise PendingOperation("指定实例或任务与待恢复记录不一致")
+        self.record = data
+        return data
+
+    def save(self, phase: str, **facts: Any) -> None:
+        if not self.record or (self.record.get("opened") and facts.get("opened") is False):
+            raise PendingOperation("维护任务无法回到开放前")
+        self.record.update(phase=phase, updated_at=protocol.iso_now(), **facts)
+        protocol.atomic_write_json(self.active, self.record, mode=0o600)
+
+    def finish(self, phase: str = "succeeded", **facts: Any) -> None:
+        self.save(phase, **facts)
+        os.replace(self.active, self.last)
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)

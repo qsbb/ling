@@ -19,9 +19,31 @@ const jobLabels = {
   failed: '失败',
 };
 
-function archiveTime(archive: BackupArchive): string {
-  return new Date(archive.created_at).toLocaleString('zh-CN', { hour12: false });
+function localTime(time: string): string {
+  return new Date(time).toLocaleString('zh-CN', { hour12: false });
 }
+
+function archiveTime(archive: BackupArchive): string {
+  return localTime(archive.created_at);
+}
+
+function archiveType(archive: BackupArchive): string {
+  if (!archive.source) return '旧版整包';
+  return {git: 'Git 快照整包', image: '镜像整包', source: '源码整包'}[archive.source];
+}
+
+function archiveProof(archive: BackupArchive): string {
+  return archive.verified_at
+    ? `本机于 ${localTime(archive.verified_at)} 恢复并启动成功`
+    : '本机暂无恢复验证记录';
+}
+
+const phaseNames: Record<string, string> = {
+  preparing: '准备中', stopping: '正在停写', backing_up: '正在备份数据',
+  starting: '正在恢复服务', packaging: '服务已启动，正在打包', reconciling: '正在核对撤回与回执',
+  verified: '已核对恢复卷', switching: '正在切换数据卷', opening: '正在检查新服务',
+  review_data: '等待核对数据缺口', held: '等待核对原任务', returning: '正在恢复原服务',
+};
 
 export function BackupRestorePage({ onBack }: { onBack: () => void }) {
   const [status, setStatus] = useState<BackupStatus | null>(null);
@@ -33,6 +55,28 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const pending = useRef<{ action: string; id: string } | null>(null);
+
+  const queue = async (archive?: BackupArchive) => {
+    const action = archive ? 'restore' : 'create';
+    if (status?.protocol !== 2) return api.queueBackup(action, archive?.name);
+    const key = archive ? archive.name + archive.archive_id : action;
+    if (pending.current?.action !== key) {
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), value =>
+        value.toString(16).padStart(2, '0')).join('');
+      pending.current = { action: key, id };
+    }
+    const id = pending.current.id;
+    try {
+      return await api.queueBackup(action, archive?.name, id, archive?.archive_id);
+    } catch (error) {
+      const latest = await api.backupStatus();
+      const original = latest.jobs.find(job => job.id === id);
+      if (!original) throw error;
+      setStatus(latest);
+      return original;
+    }
+  };
 
   const working = Boolean(
     status?.jobs.some((job) => job.status === 'queued' || job.status === 'running'),
@@ -56,7 +100,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
   }, []);
 
   useEffect(() => {
-    if (!working) return;
+    if (!working && !status?.maintenance) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
@@ -83,7 +127,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [working]);
+  }, [working, status?.maintenance?.id]);
 
   const run = async (action: () => Promise<unknown>) => {
     setBusy(true);
@@ -91,6 +135,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
     try {
       await action();
       setStatus(await api.backupStatus());
+      pending.current = null;
     } catch (cause) {
       setActionError(explainError(cause).reason);
     } finally {
@@ -123,7 +168,8 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
   };
 
   const last = status?.jobs[0];
-  const disabled = busy || working || !status?.available;
+  const active = status?.maintenance;
+  const disabled = busy || working || !!active || !status?.available;
 
   return (
     <section className="page page--narrow backup-page" data-testid="backup-restore-page">
@@ -143,14 +189,14 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
               <Link to="/settings/about">检查更新服务 →</Link>
             </p>
           ) : null}
-          {status?.available && !working && <p className="backup-page__status">{status.archives.length ? '最近备份于 ' + archiveTime([...status.archives].sort((a,b) => Date.parse(b.created_at)-Date.parse(a.created_at))[0]!) : '备份服务可用。'}</p>}
+          {status?.available && !working && <p className="backup-page__status">{status.archives.length ? '最近打包于 ' + archiveTime([...status.archives].sort((a,b) => Date.parse(b.created_at)-Date.parse(a.created_at))[0]!) : '备份服务可用。'}</p>}
           {status?.available && <div className="backup-page__actions">
             <button
               type="button"
               className="button button--primary"
               disabled={disabled}
               onClick={() => {
-                void run(() => api.queueBackup('create'));
+                void run(() => queue());
               }}
             >
               创建完整备份
@@ -180,7 +226,11 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
               }}
             />
           </div>}
-          {last ? (
+          {active ? (
+            <p className="backup-page__status" role="status">
+              {phaseNames[active.phase] ?? '正在维护'} · 任务 {active.id.slice(0, 8)} · {localTime(active.updated_at)}
+            </p>
+          ) : last ? (
             <p className="backup-page__status" role="status">
               {last.action === 'create' ? '备份' : '恢复'} · {jobLabels[last.status]}
               {last.error ? <> · {last.error}</> : null}
@@ -252,7 +302,17 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
           <section className="card backup-page__confirm" aria-label="确认恢复">
             <h2 className="card__title">恢复到 {selected.version}</h2>
             <p className="card__hint">
-              {archiveTime(selected)} 的数据会替换当前数据。恢复期间 Ling 会短暂停机。
+              {archiveType(selected)} · {archiveProof(selected)}
+            </p>
+            <p className="card__hint">
+              {selected.data_cutoff_at
+                ? <>数据截止于 <strong>{localTime(selected.data_cutoff_at)}</strong>。此后到停机前的新增消息和设置不在包内。</>
+                : <>旧包没有精确的数据截止时间。{archiveTime(selected)} 是打包时间，部分更早的变更也可能不在包内。</>}
+            </p>
+            <p className="card__hint">
+              {status?.protocol === 2
+                ? '恢复时会短暂停机。切换前将核对原库的遗忘记录、授权和投递回执，原卷会保留。'
+                : '恢复会替换当前数据并短暂停机。请先核对备份后的撤回、授权和投递记录。'}
             </p>
             <div className="backup-page__actions">
               <button
@@ -261,7 +321,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
                 disabled={disabled}
                 onClick={() => {
                   void run(async () => {
-                    await api.queueBackup('restore', selected.name);
+                    await queue(selected);
                     setSelected(null);
                   });
                 }}
@@ -282,9 +342,11 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
               <li key={archive.name} className="backup-page__archive">
                 <div>
                   <strong>
-                    {archive.version} · {archiveTime(archive)}
+                    {archive.version} · {archiveType(archive)}
                   </strong>
-                  <small>{(archive.bytes / (1024 * 1024)).toFixed(1)} MB</small>
+                  <small>{archive.data_cutoff_at ? '数据截止于 ' + localTime(archive.data_cutoff_at) : '数据截止时间未知'}</small>
+                  <small>打包于 {archiveTime(archive)} · {(archive.bytes / (1024 * 1024)).toFixed(1)} MB</small>
+                  <small>{archiveProof(archive)}</small>
                 </div>
                 <div className="backup-page__actions">
                   <a className="button button--small" href={backupDownloadPath(archive.name)} download>

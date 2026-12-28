@@ -72,7 +72,11 @@ def test_missing_env_checks_project_before_loading_archive(monkeypatch, tmp_path
     with pytest.raises(BackupError, match=message):
         restore_snapshot(stack, archive)
 
-    assert calls == [("ps", "-aq", "--filter", "label=com.docker.compose.project=fixture")]
+    label = "label=com.docker.compose.project=fixture"
+    expected = ("container", "inspect", containers.strip()) if containers else (
+        "volume", "ls", "-q", "--filter", label
+    )
+    assert calls == [("ps", "-aq", "--filter", label), expected]
     assert not stack.group.env_file.exists()
 
 
@@ -131,7 +135,7 @@ def test_restore_checks_image_archive_before_loading(monkeypatch, tmp_path, trun
 
 @pytest.mark.parametrize(
     ("old_setting", "compose_setting", "matches"),
-    [(None, "1", True), ("", "1", True), (None, "0", False), ("0", "0", True)],
+    [(None, "1", True), ("", "1", True), (None, "0", False), ("0", "0", True), ("", "", True)],
 )
 def test_rollback_accepts_effective_source_migrations_setting(
     monkeypatch, tmp_path, old_setting, compose_setting, matches,

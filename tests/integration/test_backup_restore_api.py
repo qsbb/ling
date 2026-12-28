@@ -109,3 +109,41 @@ async def test_backup_schedule_uses_the_host_jobs_channel(backup_channel, logged
     job, = status["jobs"]
     assert job["id"] == "scheduled-2026-11-30"
     assert job["action"] == "create" and job["status"] == "queued"
+
+
+async def test_same_request_keeps_original_job_after_lost_receipt_and_worker_exit(
+    backup_channel: Path, logged_in: TestEnv
+) -> None:
+    client = logged_in.client
+    archive = (await client.post(f"{BASE}/upload", content=archive_fixture())).json()
+    assert archive["data_cutoff_at"] is None
+    request = dict(action="restore", name=archive["name"], request_id="6"*32, archive_id=archive["archive_id"])
+    rejected = await client.post(f"{BASE}/jobs", json={**request, "archive_id":"f"*64})
+    assert rejected.status_code == 422
+    first = await client.post(f"{BASE}/jobs", json=request)
+    assert first.status_code==202
+    duplicate = await client.post(f"{BASE}/jobs", json=request)
+    assert duplicate.json()==first.json()
+    record={**first.json(),"status":"succeeded"}
+    write_channel_json(backup_channel/"jobs"/("6"*32+".json"), record)
+    (backup_channel/"worker.json").unlink()
+    assert (await client.post(f"{BASE}/jobs",json=request)).json()==record
+    conflict = await client.post(f"{BASE}/jobs",json={"action":"create","request_id":"6"*32})
+    assert conflict.status_code==409
+    assert len(list((backup_channel/"jobs").glob("*.json")))==1
+
+
+async def test_status_observes_only_local_verification_of_matching_archive(
+    backup_channel: Path, logged_in: TestEnv
+) -> None:
+    client=logged_in.client
+    archive=(await client.post(f"{BASE}/upload",content=archive_fixture())).json()
+    assert not archive.get("verified_at")
+    directory=backup_channel/"verified"
+    directory.mkdir()
+    path=directory/(archive["archive_id"]+".json")
+    write_channel_json(path,dict(archive_id="a"*64,verified_at="2025-01-01T00:00:00Z"))
+    result=(await client.get(f"{BASE}/status")).json()
+    assert not result["archives"][0].get("verified_at")
+    write_channel_json(path,dict(archive_id=archive["archive_id"],verified_at="2026-02-01T00:00:00Z"))
+    assert (await client.get(f"{BASE}/status")).json()["archives"][0]["verified_at"]=="2026-02-01T00:00:00Z"

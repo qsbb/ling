@@ -27,6 +27,7 @@ from ling.backup_restore import (
     backup_schedule,
     lock_backup_jobs,
     worker_available,
+    worker_state,
     write_channel_json,
 )
 from ling.contracts.v1 import ErrorCode
@@ -86,7 +87,16 @@ def _archives(channel: Path) -> list[dict[str, Any]]:
     archives = []
     for path in (channel / "archives").glob(f"*{SUFFIX}"):
         try:
-            archives.append(backup_details(backup_path(path.parent, path.name)))
+            archive = backup_details(backup_path(path.parent, path.name))
+            receipt = channel / "verified" / (archive["archive_id"] + ".json")
+            if receipt.is_file():
+                try:
+                    record = json.loads(receipt.read_bytes())
+                except (OSError, ValueError):
+                    record = {}
+                if isinstance(record, dict) and record.get("archive_id") == archive["archive_id"]:
+                    archive["verified_at"] = record.get("verified_at")
+            archives.append(archive)
         except (BackupError, OSError):
             continue
     return sorted(archives, key=lambda item: item["created_at"], reverse=True)
@@ -97,6 +107,8 @@ class BackupJob(BaseModel):
 
     action: Literal["create", "restore"]
     name: str | None = None
+    request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    archive_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class BackupSchedule(BaseModel):
@@ -112,7 +124,10 @@ async def backup_status(auth: OwnerAuth, settings: SettingsDep, response: Respon
     channel = _channel(settings)
     jobs = await run_in_threadpool(_jobs, channel)
     _observe_jobs(jobs)
+    worker = worker_state(channel)
     return {
+        **({"protocol": 2} if worker.get("protocol") == 2 else {}),
+        **({"maintenance": worker["maintenance"]} if worker.get("maintenance") else {}),
         "available": worker_available(channel),
         "archives": await run_in_threadpool(_archives, channel),
         "jobs": jobs,
@@ -182,6 +197,20 @@ async def upload(request: Request, auth: OwnerWriteAction, settings: SettingsDep
 async def queue_job(body: BackupJob, auth: OwnerWrite, settings: SettingsDep) -> dict[str, Any]:
     channel = _channel(settings)
     action = "restore" if body.action == "restore" else "backup"
+    def previous() -> dict[str, Any] | None:
+        if not body.request_id:
+            return None
+        path = channel / "jobs" / (body.request_id + ".json")
+        if not path.exists():
+            return None
+        job = json.loads(path.read_bytes())
+        if (job["action"] != body.action or
+                (body.action=="restore" and (job.get("name"),job.get("archive_id"))!=(body.name,body.archive_id))):
+            raise LingError(ErrorCode.conflict, "该编号已用于其他操作，请核对原任务", status_code=409)
+        return job
+
+    if prior := await run_in_threadpool(previous):
+        return prior
     _require_worker(channel, action)
     if body.action == "restore":
         if body.name is None:
@@ -189,18 +218,26 @@ async def queue_job(body: BackupJob, auth: OwnerWrite, settings: SettingsDep) ->
                         code="archive_missing", executed=False, owner_only=True)
             raise invalid("请先选择备份文件")
         try:
-            backup_path(channel / "archives", body.name)
+            path = backup_path(channel / "archives", body.name)
+            if body.archive_id:
+                details = await run_in_threadpool(backup_details,path)
+                if body.archive_id!=details["archive_id"]:
+                    raise BackupError("备份内容已改变，请重新选择")
         except BackupError as exc:
             diag.record("maintenance", action, "denied", stage="prepare",
                         code="invalid_archive", executed=False, owner_only=True)
             raise invalid(str(exc)) from exc
     def enqueue() -> dict[str, Any]:
         with lock_backup_jobs(channel):
+            if prior := previous():
+                return prior
             if any(job.get("status") in {"queued", "running"} for job in _jobs(channel)):
                 diag.record("maintenance", action, "denied", stage="enqueue",
                             code="task_busy", executed=False, owner_only=True)
                 raise LingError(ErrorCode.conflict, "已有备份任务正在处理", status_code=409)
-            job = {"id": uuid4().hex, "action": body.action, "name": body.name, "status": "queued"}
+            job = {"id": body.request_id or uuid4().hex, "action": body.action, "name": body.name, "status": "queued"}
+            if body.archive_id:
+                job["archive_id"] = body.archive_id
             write_channel_json(channel / "jobs" / f"{job['id']}.json", job)
             return job
 
