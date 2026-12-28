@@ -98,6 +98,31 @@ async def test_rehearsal_can_be_remembered_without_adopting_the_characters_ident
         assert original.text == text and original.turn_id == packet["turn_id"]
 
 
+async def test_ending_tonights_activity_keeps_independent_facts_and_the_roles_impression(
+    logged_in: TestEnv, extractor: Router,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={"title": "舞蹈排练"})).json()["session_id"]
+    limit = "（我退到一边。）先停，今晚不继续了。咱们说点别的"
+    packet = await _packet(env, window, f"{limit}。我平时喜欢听爵士乐。")
+    extractor.answer = json.dumps([
+        {"slot": "boundary", "value": limit, "attribution": "user"},
+        {"slot": "likes", "value": "爵士乐", "attribution": "user"},
+        {"relationship": "我喜欢对方直接说出自己的想法。"},
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    assert len(extractor.seen) == 1
+    async with session_scope() as db:
+        facts = await db.scalars(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        ))
+        assert [(row.slot, row.value) for row in facts] == [("likes", "爵士乐")]
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and json.loads(view.note)["view"] == "我喜欢对方直接说出自己的想法。"
+
+
 @pytest.mark.parametrize("fenced", [False, True])
 async def test_revision_reuses_extraction_without_changing_trust_or_crossing_windows(
     logged_in: TestEnv,
