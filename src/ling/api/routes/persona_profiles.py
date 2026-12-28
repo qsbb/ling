@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import asdict, replace
 from typing import Annotated
 
@@ -102,6 +103,7 @@ class PreviewInput(RevisionInput):
     purpose: Purpose
     audience: Audience
     message: str = Field(default="", max_length=2000)
+    situation: str = Field(default="", max_length=2000)
     model_ref: str = Field(default="", max_length=64)
     allow_model_transfer: bool = False
     candidate_topics: tuple[TopicName, ...] = Field(default=(), max_length=12)
@@ -264,14 +266,25 @@ async def preview(
         effective = await config.effective()
         info, model = _model(effective, "trial")
         _consent(info, body.model_ref, allow_transfer=body.allow_model_transfer)
+        # Keep both author-supplied inputs in user data, outside the profile.
+        # A trial never resolves a real participant or reads conversation history.
+        instruction = "这是隔离的人设试用。结合角色设定和输入场景自然回应。"
+        message = body.message
+        if scenario and body.situation.strip():
+            audience_label = "群聊" if scenario == "group" else "私聊"
+            instruction += (
+                f"这次模拟{audience_label}。「试用情境」是作者虚构的背景，分清人物和各自的状态。"
+                "只回应「对方来信」。"
+            )
+            message = json.dumps({"试用情境": body.situation.strip(), "对方来信": message}, ensure_ascii=False)
         await session.commit()
         try:
             reply = await _complete(
                 models, effective, model,
-                "这是隔离的人设试用。结合角色设定和输入场景自然回应。"
-                "只写会说出口的话。若决定暂不开口，只返回 <<等待>>。试用不会执行动作或发消息。\n\n"
+                instruction
+                + "只写会说出口的话。若决定暂不开口，只返回 <<等待>>。试用不会执行动作或发消息。\n\n"
                 + profile_text,
-                body.message,
+                message,
             )
             if reply.strip() == "<<等待>>":
                 response["waiting"] = True

@@ -310,6 +310,95 @@ async function openPersona(
   return { page, backend, createBodies };
 }
 
+it('相处倾向按情境分别编写，私聊试用与群聊分开', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openPersona([]);
+  page.setDefaultTimeout(5000);
+  let draft: RoleDraft = {
+    id: 'd-pair', display_name: '唐梨', persona_id: null, base_revision: null, revision: 1,
+    updated_at: CREATED, published_revision: null, import_state: {},
+    profile: { schema_version: 1, entries: [], inherit_interests: true },
+  };
+  const requests: Array<Record<string, unknown>> = [];
+  await page.route('**/v1/role-inheritance/model?purpose=trial', route => route.fulfill(json({
+    model_id: 'test', model_ref: 'trial', destination: 'local', transfer_requires_confirmation: false,
+  })));
+  await page.route('**/v1/persona-profiles/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() === 'GET') return route.fulfill(json([]));
+    if (path.endsWith('/drafts')) return route.fulfill(json(draft, 201));
+    if (req.method() === 'PUT') {
+      draft = { ...draft, revision: draft.revision + 1, profile: req.postDataJSON().profile };
+      return route.fulfill(json(draft));
+    }
+    if (path.endsWith('/preview')) {
+      const body = req.postDataJSON();
+      requests.push(body);
+      return route.fulfill(json({
+        profile_text: body.audience === 'private' ? '我有自己的分寸。' : '剧团排练',
+        entries: [], topics: [], ranking: [], reply: body.message ? '试用回复' : '',
+      }));
+    }
+    return route.abort();
+  });
+  await page.getByRole('button', { name: '新建或导入档案' }).click();
+  await page.getByRole('button', { name: '新建档案草稿' }).click();
+  const add = page.getByRole('button', { name: '添加相处倾向' });
+  const conditions = page.getByLabel('适用情境', { exact: true });
+  const behavior = page.getByLabel('角色想怎么相处');
+  await add.press('Enter');
+  await page.locator('input[id^="role-condition-"]:focus').waitFor();
+  expect(await conditions.count()).toBe(1);
+  expect(await behavior.inputValue()).toBe('');
+  await conditions.fill('彼此都放松时');
+  await page.getByRole('button', { name: '保存草稿' }).click();
+  await page.getByText('已填写适用情境，请补上角色想怎么相处。').waitFor();
+  expect(draft.revision).toBe(1);
+  await behavior.fill('我会先邀舞。');
+  expect(await page.getByText('已填写适用情境，请补上角色想怎么相处。').count()).toBe(0);
+  await add.click();
+  await conditions.nth(1).fill('忙了一整天时');
+  await behavior.nth(1).fill('我只想歇会儿。');
+  for (const [width, theme] of [[1280, 'light'], [390, 'dark'], [320, 'light'], [1280, 'dark']] as const) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    expect(await conditions.first().isVisible()).toBe(true);
+  }
+  await page.getByText('场景预览', { exact: true }).click();
+  const situation = page.getByLabel('试用情境（可选）');
+  const message = page.getByLabel('对方来信');
+  await situation.fill('两位成年伴侣刚下班，其中唐梨今天很累。');
+  await message.fill('今晚要跳舞吗？');
+  await page.getByRole('button', { name: '查看可用设定' }).click();
+  await page.getByText('我有自己的分寸。').waitFor();
+  expect(requests[0]?.situation).toBeUndefined();
+  expect(requests[0]?.message).toBe('');
+  expect(draft.profile.entries.map(e => [e.condition, e.text])).toEqual([
+    ['彼此都放松时', '我会先邀舞。'], ['忙了一整天时', '我只想歇会儿。'],
+  ]);
+  for (const entry of draft.profile.entries) {
+    expect(entry).toMatchObject({ section: 'relationships', kind: 'preference', audience: 'private', purposes: ['dialogue'] });
+  }
+  await page.getByRole('button', { name: '核对试用模型' }).click();
+  const trial = page.getByRole('button', { name: '隔离试用' });
+  await trial.click();
+  await page.getByText('试用回复').waitFor();
+  await situation.fill('两位成年伴侣正在庆祝纪念日。');
+  expect(await page.getByText('试用回复').count()).toBe(0);
+  await trial.click();
+  await page.getByText('试用回复').waitFor();
+  expect(requests.slice(1).map(x => x.message)).toEqual(['今晚要跳舞吗？', '今晚要跳舞吗？']);
+  expect(requests[1]?.situation).not.toBe(requests[2]?.situation);
+  expect(draft.revision).toBe(2);
+  await page.getByRole('combobox', { name: '受众' }).selectOption('group');
+  expect(await situation.inputValue()).toBe('');
+  expect(await message.inputValue()).toBe('');
+  expect(await trial.isDisabled()).toBe(true);
+  expect(await page.getByText('我有自己的分寸。').count()).toBe(0);
+}, 30_000);
+
 it('导入多个人物先选对象，改写需核对，场景预览区分判断与表达', async (ctx) => {
   if (skip(ctx)) return;
   const { page } = await openPersona([]);

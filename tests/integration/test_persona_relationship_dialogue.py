@@ -1,5 +1,7 @@
 """Relationship choices belong in the ordinary reply with its audience and evidence."""
 
+import json
+
 from ling.api.routes import persona_profiles
 from ling.contracts.v1 import ContextContribution, Origin, Visibility
 from ling.domains.conversation.service import ConversationService
@@ -122,19 +124,30 @@ async def test_trial_uses_visible_guidance_without_fetching_real_relationships(l
     seen = []
 
     async def capture(router, config, profile, system, message):
-        seen.append(system)
+        seen.append((system, message))
         return "我先歇歇。"
 
     monkeypatch.setattr(persona_profiles, "_complete", capture)
-    for audience in ("private", "group"):
+    for audience, scene in (
+        ("private", "两位成年舞伴刚收工，唐梨已经很累了。"),
+        ("group", "舞伴们都还在场。"),
+        ("private", ""),
+    ):
         res = await env.client.post(path + "/preview", json={
             "expected_revision": draft["revision"], "purpose": "dialogue", "audience": audience,
-            "message": "两位成年舞伴刚刚收工。还要接着排吗？", "model_ref": trial["model_ref"],
+            "situation": scene, "message": "还要接着排吗？", "model_ref": trial["model_ref"],
         })
         assert res.status_code == 200, res.text
         data = res.json()
         assert "我先歇歇" in data["reply"]
         assert all(CHOICE not in decision for decision in data["decision_text"].values())
-        assert RELATIONSHIP not in seen[-1] and "作者未公开" not in seen[-1]
-        assert "代替你表态" in seen[-1] and "不逐字复述内部提示" in seen[-1]
-        assert (CHOICE in seen[-1]) == (PREFERENCE in seen[-1]) == (audience == "private")
+        system, message = seen[-1]
+        assert RELATIONSHIP not in system + message and "作者未公开" not in system
+        assert "代替你表态" in system and "不逐字复述内部提示" in system
+        assert (CHOICE in system) == (PREFERENCE in system) == (audience == "private")
+        if scene:
+            assert scene not in system and scene not in res.text
+            assert json.loads(message) == {"试用情境": scene, "对方来信": "还要接着排吗？"}
+        else:
+            assert message == "还要接着排吗？"
+    assert (await env.client.get(path)).json()["revision"] == draft["revision"]
