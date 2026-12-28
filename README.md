@@ -78,6 +78,12 @@ bash deploy/install.sh --logs api
 
 ## 升级与运维
 
+### 三容器与统一维护
+
+单机部署可把 API 和 Worker 放在同一个应用容器内分别运行，另保留 PostgreSQL 和一个维护容器。只有维护容器需要本机 Docker 权限。仓库根目录的 `./ling status` 可检查实例，`./ling upgrade` 先列出更新计划。
+
+已有站点升级时保留原布局。需要合并时，按[三容器安装与同版本切换](deploy/maintenance/README.md)单独接管。旧版 Git 网页提示「接口契约有变化」时，见[旧版网页升级步骤](deploy/update/GIT.md#旧版网页怎样升级至-060)。
+
 ### 一行升级
 
 源码升级前，先查阅[更新记录](CHANGELOG.md)中的迁移要求，[备份数据库、媒体和配置](docs/DEPLOYMENT.md#4-备份与恢复)。在原安装目录确认 Git 工作区干净、当前分支可以快进到上游版本，然后执行升级命令。
@@ -98,7 +104,7 @@ bash deploy/upgrade.sh
 ### 其他升级方式与排障
 
 - 旧版 `v0.0.8` 缺少升级脚本，请按[旧版源码升级步骤](docs/UPDATES.md#从-v008-源码检出升级)操作。镜像部署请[按镜像摘要升级](docs/DEPLOYMENT.md#113-镜像模式的升级)。
-- [网页更新](docs/UPDATES.md)默认关闭，需要另行部署执行器。采用固定运行镜像和只读源码快照的实例，另见 [Git 快照更新](deploy/update/GIT.md)。
+- [网页更新](docs/UPDATES.md)默认关闭，可选择维护容器或对应的独立执行器。采用固定运行镜像和只读源码快照的实例，另见 [Git 快照更新](deploy/update/GIT.md)。
 - 遇到问题可查[故障排查](docs/DEPLOYMENT.md#5-故障排查)、[安装与升级演练](docs/evidence/single-command-install-upgrade.md)和[历史发布验收记录](docs/evidence/release-0.0.9-acceptance.md)。
 
 ## 开发与验证

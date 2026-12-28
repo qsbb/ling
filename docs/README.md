@@ -9,6 +9,7 @@
 | 从 AstrBot 导入旧事、整理已有摘要、查看关联 | [我会牢牢记住你与 LivingMemory 迁移指南](ASTRBOT-MEMORY-IMPORT.md) |
 | 配置克隆或指定声线，从 Web 或伴夏打电话 | [角色实时通话](VOICE-CALLS.md) · [通话协议](../contracts/voice-calls/README.md) |
 | 源码与镜像部署、接入 QQ、备份、恢复或排障 | [部署手册](DEPLOYMENT.md) |
+| 单机三容器、单独重启后台、续接升级和整包恢复 | [统一维护命令](../deploy/maintenance/README.md) |
 | 手动升级、旧检出迁移和网页更新 | [升级与自动更新](UPDATES.md) |
 | 查环境变量、界面设置或安全报告方式 | [环境变量示例](../deploy/env.example) · [设置分类](SETTINGS-TAXONOMY.md) · [安全报告](../SECURITY.md) |
 | 推荐视频、预览 B 站和抖音作品、回顾她看过的片段 | [视频应用与片库](VIDEO-APPS.md) |
