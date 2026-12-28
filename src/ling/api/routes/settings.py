@@ -68,7 +68,7 @@ router = APIRouter(tags=["settings"])
 # `dialogue.deep` 已移进 RESERVED_PROFILES：审计确认全仓没有任何代码按它
 # 发起请求（见 docs/MODEL-ROLES-AUDIT.md），列着它等于承诺"绑上会更聪明"。
 #
-# 文件语音识别与语音回复均按职责绑定装配；实时双工语音仍在保留名单中。
+# 语音消息按职责绑定。实时通话由人设声线指定专用连接，通用绑定不生效。
 #
 # `memory.embed` / `memory.rerank` 从保留名单挪到这里：它们现在**真的**读
 # 绑定（`domains/memory/providers.py`：先读绑定，没绑定才退回环境变量）。

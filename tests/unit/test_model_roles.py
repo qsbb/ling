@@ -8,7 +8,7 @@
 | --- | --- |
 | `planning` / `moderation.advisory` | 至今**没有任何代码请求**它们 |
 | `dialogue.deep` | 同样没有任何代码按它请求（`turn.py` 的默认值恒为 fast） |
-| `realtime.voice` | 尚无实时语音会话实现 |
+| `realtime.voice` | 通话合成按此项记账，连接由人设声线指定 |
 
 用户看到的是一份"可选职责"清单，其中一半绑上去什么都不会发生。
 这不是崩溃，是**承诺了不存在的能力**——和契约里的幻影字段同一类问题。
@@ -30,7 +30,7 @@
 ## 两类原因要分开写
 
 - 「尚无实现」：能力压根没有
-- 「由环境变量配置」：能力有，但配置入口不在这儿
+- 「由环境变量配置」或「专用连接」表示能力有独立配置入口
 
 混成一句"暂未支持"会让后来人分不清是该实现它，还是该把配置统一。
 """
@@ -68,19 +68,20 @@ DEFINITION_ONLY = {
 
 def _profile_literals(source: str) -> str:
     tree = ast.parse(source)
-    docstrings = {
-        id(node.value)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Expr)
-        and isinstance(node.value, ast.Constant)
-        and isinstance(node.value.value, str)
-    }
+    ignored: set[ast.AST] = set()
+    for node in ast.walk(tree):
+        match node:
+            case ast.Expr(value=ast.Constant() as literal):
+                ignored.add(literal)
+            case ast.Call(func=ast.Attribute(value=ast.Name(id="quota"), attr="record")):
+                # 仅排除记账标签本身。同一函数内的请求和参数里的实际路由照常检查。
+                ignored.update(kw.value for kw in node.keywords if kw.arg == "profile")
     return "\n".join(
         repr(node.value)
         for node in ast.walk(tree)
         if isinstance(node, ast.Constant)
         and isinstance(node.value, str)
-        and id(node) not in docstrings
+        and node not in ignored
     )
 
 
@@ -95,7 +96,7 @@ def _requested_profiles() -> str:
 def _used_as_profile(name: str, blob: str) -> bool:
     """这个角色名是不是被当作模型职责用过。
 
-    **这是宽松检查，会过近似**：只要字符串字面量在代码里出现就算用过。
+    这个检查偏宽松。排除定义、文档和用量标签后，其他字符串字面量都算用过。
     已知盲区——outbox topic 名和模型职责名可能撞同一个字符串
     （`@handler("memory.extract")` 就撞过），于是"没人按职责请求它"
     被判成"用过"。所以关键路径另有**行为测试**兜底
@@ -115,6 +116,17 @@ def test_profile_scan_ignores_comments_and_docstrings(source: str) -> None:
 
 def test_profile_scan_finds_executable_profile_literal() -> None:
     assert _used_as_profile("speech.tts", _profile_literals('profile = "speech.tts"'))
+
+
+def test_profile_scan_distinguishes_quota_accounting_from_routing() -> None:
+    usage = 'quota.record(provider, 3, profile="realtime.voice")'
+    assert not _used_as_profile("realtime.voice", _profile_literals(usage))
+    for request in (
+        'router.resolve(profile="realtime.voice")',
+        'router.record(profile="realtime.voice")',
+        'quota.record(provider, 3, profile=resolve("realtime.voice"))',
+    ):
+        assert _used_as_profile("realtime.voice", _profile_literals(usage + "\n" + request))
 
 
 @pytest.mark.parametrize("role", list(ModelRole), ids=lambda r: r.value)
@@ -141,7 +153,7 @@ def test_reserved_profiles_have_a_reason() -> None:
     for name, reason in RESERVED_PROFILES.items():
         assert reason.strip(), f"{name} 没有写原因"
         assert any(
-            kw in reason for kw in ("尚无实现", "环境变量")
+            kw in reason for kw in ("尚无实现", "环境变量", "专用连接")
         ), f"{name} 的原因没说清属于哪一类：{reason}"
 
 

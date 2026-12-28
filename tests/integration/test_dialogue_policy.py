@@ -53,6 +53,7 @@ DEFAULTS = {
     # 也不会把她突然变成"每句都发语音"。
     "voice_preference": "",
     "voice_willingness": "natural",
+    "call_voices": {},
     # 音色默认**全空**：没有 kind 就没有音色，`_voice_for_tts` 据此降级发文字。
     # 这几个 None 不是"忘了填"，是"没配语音"的唯一表达方式。
     "voice": {
@@ -189,6 +190,7 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
         "bilibili_search_enabled": True,
         "voice_preference": "",
         "voice_willingness": "natural",
+        "call_voices": {},
         "voice": {
             "kind": None,
             "voice_id": None,

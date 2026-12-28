@@ -327,10 +327,9 @@ class TokenQuotaStore:
         return providers
 
     async def profile_usage_today(self) -> list[dict]:
-        """Completed ModelRouter streams by requested role, across all providers.
+        """按职责汇总路由请求和实时通话合成的用量，包含声线试听。
 
-        No probes, failed/cancelled attempts, manual provider adjustments or historical
-        backfill. A failed read must be distinguishable from an empty day.
+        手工调整的供应商额度不计入职责。读取失败与当天没有记录要分开处理。
         """
         _, profiles = await self.usage_today()
         if profiles is None:

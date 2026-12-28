@@ -12,6 +12,8 @@ export const chains = roleGroups.map(({ title, hint, roles }) => ({
   title, hint, roles: roles.map(role => role.key),
 }));
 export function roleName(key: string) {
+  // 通话合成有用量记录，连接由人设声线决定，不加入可绑定职责。
+  if (key === 'realtime.voice') return '实时语音';
   const role = roleMeta(key);
   return role?.distributionLabel ?? role?.label ?? key;
 }

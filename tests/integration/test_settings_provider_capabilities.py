@@ -165,6 +165,8 @@ async def test_speech_roles_offer_only_matching_provider_candidates(
     assert {"speech.tts", "speech.asr"} <= set(config["known_profiles"])
     assert not {"speech.tts", "speech.asr"}.intersection(config["reserved_profiles"])
     assert "realtime.voice" in config["reserved_profiles"]
+    reason = config["reserved_profiles"]["realtime.voice"]
+    assert "专用连接" in reason and "声线" in reason and "尚无实现" not in reason
     assert "realtime.voice" not in config["known_profiles"]
     providers = {provider["provider_id"]: provider for provider in config["providers"]}
     for kind, capability in kinds.items():

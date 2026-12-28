@@ -92,6 +92,11 @@ async def test_authenticated_preview_waits_for_playback_and_charges_once(logged_
             await send(replay, "bind", call_id=invitation["call_id"], ticket=invitation["ticket"])
             assert (await receive(replay, "ended"))["reason"] == "invalid_ticket"
     assert len(speech) == 1 and speech[0][2].window_id == "preview"
+    usage = (await env.client.get("/v1/settings/usage")).json()
+    assert usage["usage"]["live"]["used_tokens"] == 10
+    assert [(u["profile"], u["calls"], u["tokens"]) for u in usage["profile_usage"]] == [
+        ("realtime.voice", 1, 10)
+    ]
     async with session_scope() as db:
         assert (await db.get(CallVoiceVersion, ref)).previewed_at
         row = await db.get(VoiceCall, invitation["call_id"])

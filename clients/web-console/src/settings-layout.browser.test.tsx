@@ -1859,11 +1859,13 @@ describe('模型分工与场景选择', () => {
         studio: { ...first, used_tokens: 1300 },
         green: { ...second, used_tokens: 550 },
         other: { ...unknown, used_tokens: 30, estimated: true },
+        live: { ...unknown, used_tokens: 10 },
       },
       profile_usage: [
         { profile: 'dialogue.fast', ...first, tokens: 1300 },
         { profile: 'life.action', ...second, tokens: 550 },
         { profile: 'life.plan', ...unknown, tokens: 30, estimated: true },
+        { profile: 'realtime.voice', ...unknown, tokens: 10 },
       ],
     };
     const page = await openSettings('/settings/model', { width: 1360, height: 860 }, '.ms-routing', path => {
@@ -1879,8 +1881,8 @@ describe('模型分工与场景选择', () => {
     await button.click();
     const summary = ui.locator('.lx-usage-summary');
     // 580 / 1500. Neither the mean of provider rates nor a share of total tokens.
-    expect(await summary.innerText()).toContain('4 次');
-    expect(await summary.innerText()).toContain('约 1,880 tokens');
+    expect(await summary.innerText()).toContain('5 次');
+    expect(await summary.innerText()).toContain('约 1,890 tokens');
     expect(await summary.innerText()).toContain('38.67%');
     const providers = ui.getByRole('table', { name: '供应商' });
     const roles = ui.getByRole('table', { name: '职责' });
@@ -1890,11 +1892,16 @@ describe('模型分工与场景选择', () => {
     expect(await row(providers, 'green')).toEqual(['1', '550', '100%']);
     expect(await row(providers, 'other')).toEqual(['1', '约 30', '—']);
     expect(await row(roles, '说话模型')).toEqual(['2', '1,300', '8%']);
-    for (const width of [1360, 375, 320]) {
-      await page.setViewportSize({ width, height: 840 });
-      expect(await overflowX(page)).toBeLessThanOrEqual(1);
-      expect(await ui.getByRole('table').evaluateAll(tables =>
-        tables.every(t => t.getBoundingClientRect().right <= window.innerWidth))).toBe(true);
+    expect(await row(roles, '实时语音')).toEqual(['1', '10', '—']);
+    expect(await roles.innerText()).not.toContain('realtime.voice');
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      for (const width of [1360, 375, 320]) {
+        await page.setViewportSize({ width, height: 840 });
+        expect(await overflowX(page)).toBeLessThanOrEqual(1);
+        expect(await ui.getByRole('table').evaluateAll(tables =>
+          tables.every(t => t.getBoundingClientRect().right <= window.innerWidth))).toBe(true);
+      }
     }
     daily = {
       usage: { studio: { ...miss, used_tokens: 120 } },
