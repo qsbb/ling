@@ -522,6 +522,45 @@ async def test_partial_or_rescheduled_view_preserves_a_fresh_read(free_slot):
     assert PHOTOS in shown and "新出游" in str(m)
 
 
+async def test_recent_visit_progress_keeps_only_the_verified_kinds(free_slot):
+    from tests.integration.test_activity_tool_discovery import FILES_ROOT
+
+    f = free_slot
+    folder = "qq_get_group_files_by_folder"
+    f.data["get_group_files_by_folder"] = {
+        "files": [{"file_id": "hidden", "file_name": "黄河.txt"}],
+        "folders": [],
+    }
+    await save(f.env, tools=TOOLS + [FILES_ROOT, folder])
+    await choose(f, BROWSE, ENTER)
+    aid = (await accepted()).handoff_ref.removeprefix("activity:")
+    for step, (tool, args) in enumerate(
+        [
+            (ALBUMS, {}),
+            (PHOTOS, {"album_ref": "album_1"}),
+            (FILES_ROOT, {"file_count": 10}),
+            (folder, {"folder_ref": "folder_2", "file_count": 10}),
+            (ALBUMS, {}),
+        ]
+    ):
+        [(m, shown)] = await decide(f, step, tool, args, activity_id=aid)
+        assert tool in shown
+        if step < 3:
+            assert "本次还看过的清单" not in m
+        else:
+            assert m["本次还看过的清单"] == ["相册"]
+            assert "春日" not in str(m) and "雨后" not in str(m)
+            assert {"activity_finish", "activity_stop", ALBUMS} <= shown
+        await dispatch(f, activity_id=aid)
+    [(m, shown)] = await decide(f, 5, "activity_stop", activity_id=aid)
+    assert m["本次还看过的清单"] == ["群文件"] and PHOTOS in shown
+    assert "黄河" not in str(m) and "水边" not in str(m)
+    async with session_scope() as db:
+        cp = (await db.get_one(ActivityRow, aid)).checkpoint
+        assert set(cp["visit_seen"]) == {FILES_ROOT, ALBUMS}
+        assert all(value not in str(cp) for value in ("黄河", "春日", "雨后", "水边"))
+
+
 async def test_nonempty_file_result_lets_a_visit_check_albums_again(free_slot):
     from tests.integration.test_activity_tool_discovery import FILES_ROOT
 

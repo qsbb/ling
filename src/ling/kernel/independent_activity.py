@@ -1430,10 +1430,24 @@ async def step(
             }
     visit_readers = None
     empty_roots: set[str] = set()
+    seen_roots: set[str] = set()
     if visiting:
         # A visit starts without a chat history. Only a verified listing can
         # supply an album, a folder or a continuation for this visit.
         usable = {key for _, key in listing_view.next_fields()} if listing_view else set()
+        # Keep track of the other lists already seen on this visit without
+        # carrying names, object handles or old result text to another step.
+        granted_roots = {spec.tool_id for spec, _ in action_tools} & qq_activity.VISIT_ROOTS.keys()
+        seen_roots = set(row.checkpoint.get("visit_seen", ())) & granted_roots
+        if listing_view:
+            if listing_view.reader in granted_roots:
+                seen_roots.add(listing_view.reader)
+            others = [
+                label for root, label in qq_activity.VISIT_ROOTS.items()
+                if root in seen_roots and listing_view.reader not in (root, qq_activity.VISIT_CHILDREN[root])
+            ]
+            if others:
+                context["本次还看过的清单"] = others
         if listing and listing.get("empty_root") and receipt.get("operation_step") == revision - 1:
             # Do not ping-pong between two empty roots. A later scheduled
             # review or a non-empty observation opens fresh choices again.
@@ -1591,6 +1605,8 @@ async def step(
                 return
             observation["tool"] = result.get("tool_id") or decision["name"]
             observation["operation_step"] = revision
+            if seen_roots:
+                cp["visit_seen"] = sorted(seen_roots)
             if empty_roots:
                 cp["visit_empty"] = sorted(empty_roots)
             else:
