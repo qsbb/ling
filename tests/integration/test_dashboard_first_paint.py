@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import ANY, AsyncMock
 
 from ling.api.routes import dashboard
 from ling.capabilities import channels
@@ -62,11 +63,13 @@ async def test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards(log
             was_cancelled.set()
 
     monkeypatch.setattr(dashboard, "load_actor_day", blocked)
-    monkeypatch.setattr(dashboard, "SCHEDULE_READ_BUDGET_SECONDS", 0.025)
+    read = AsyncMock(wraps=dashboard.read_within_budget)
+    monkeypatch.setattr(dashboard, "read_within_budget", read)
     response = await asyncio.wait_for(
         logged_in.client.get("/v1/dashboard?scope=core"), timeout=2.0,
     )
     assert response.status_code == 200, response.text
+    read.assert_awaited_once_with(ANY, upstream="schedule", budget=0.3)
     assert was_cancelled.is_set()
     assert calls == [logged_in.settings.actor_id]
     sections = response.json()["sections"]

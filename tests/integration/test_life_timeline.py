@@ -668,6 +668,9 @@ def _freeze_dashboard(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
         def now(cls, tz=None):
             return now.astimezone(tz)
 
+    # 这组验证读取成功后的日期、内容和可见范围，给真实查询留出首屏请求的 2 秒上限。
+    # 默认的 300 毫秒读取时限及超时回退由 test_dashboard_first_paint 独立验证。
+    monkeypatch.setattr(dashboard, "SCHEDULE_READ_BUDGET_SECONDS", 2.0)
     monkeypatch.setattr(dashboard, "datetime", Clock)
     monkeypatch.setattr(dashboard, "local_today", lambda _: DAY)
     monkeypatch.setattr(life_calendar, "datetime", Clock)
@@ -923,7 +926,10 @@ async def test_private_calendar_ancestor_does_not_change_member_summary_scene_or
             assert after[key]["data"] == before[key]["data"], key
 
 
-async def test_dashboard_today_outline_is_empty_without_a_plan(logged_in: TestEnv) -> None:
+async def test_dashboard_today_outline_is_empty_without_a_plan(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_dashboard(monkeypatch, _at(DAY, 10))
     body = (await logged_in.client.get("/v1/dashboard")).json()
     outline = body["sections"]["today_outline"]
     assert outline["status"] == "empty", outline

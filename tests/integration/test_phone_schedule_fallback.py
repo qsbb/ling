@@ -168,8 +168,7 @@ async def test_phone_falls_back_when_schedule_read_times_out(
     real = dashboard_module.load_actor_day
 
     async def slow(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-        # 真实读取但慢 50 ms；1 ms 预算下 phone 那条必然超时，
-        # 而 today_outline（不走预算）仍然能正常出结果——两边互不影响。
+        # 日程摘要与手机共用当日读取。触发超时后，摘要不可用，手机仍能用默认节奏。
         await asyncio.sleep(0.05)
         return await real(*args, **kwargs)
 
@@ -177,6 +176,7 @@ async def test_phone_falls_back_when_schedule_read_times_out(
     monkeypatch.setattr(dashboard_module, "SCHEDULE_READ_BUDGET_SECONDS", 0.001)
 
     body = await _dashboard(logged_in)
+    assert body["sections"]["today_outline"]["status"] == "unavailable"
     section = _phone_section(body)
     assert section["status"] in {"ok", "empty"}, section
     fallback = section["data"]["fallback"]
