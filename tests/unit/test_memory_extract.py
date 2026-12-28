@@ -238,6 +238,22 @@ def test_talking_about_a_hobby_is_not_assuming_a_role(hobby: str) -> None:
     assert {item.value for item in result.accepted} == {hobby, "小秋"}
 
 
+@pytest.mark.parametrize(("value", "statement", "expected"), [
+    ("不喜欢在别人面前被叫宝贝", "我平时不喜欢在别人面前被叫宝贝，喊我周宁吧。", "不喜欢在别人面前被叫宝贝"),
+    ("先问我", "先问我。", "先问我"),
+    ("只叫我周宁", "在外面只叫我周宁。", "只叫我周宁"),
+    ("随便抱我", "请不要随便抱我。", "请不要随便抱我"),
+    ("提我前任", "别在我面前提我前任，我还在赶稿。", "别在我面前提我前任"),
+    ("别说出去", "别说出去。", "别说出去"),
+])
+def test_boundary_keeps_the_speakers_meaning(value: str, statement: str, expected: str) -> None:
+    proposal = Candidate(slot="boundary", value=value)
+    result = gate([proposal], user_text=statement)
+    assert [item.value for item in result.accepted] == [expected]
+    assert result.accepted[0].text(source_text=statement) == f"用户的边界：{expected}"
+    assert not gate([proposal], user_text=statement, is_group=True).accepted
+
+
 def test_gate_rejects_group_sensitive_slot() -> None:
     """群聊里更敏感：宁可不记，也不要把别人的隐私沉淀在群里。"""
     result = gate(

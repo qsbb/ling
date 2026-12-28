@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from ling.contracts.model_output import parse_model_json
@@ -186,7 +186,7 @@ SLOT_TEMPLATES = {
     "habit": "用户的习惯：{0}",
     "ongoing_project": "用户在做：{0}",
     "important_date": "用户的重要日子：{0}",
-    "boundary": "用户的边界：不要 {0}",
+    "boundary": "用户的边界：{0}",
 }
 
 
@@ -210,6 +210,7 @@ _EXTRACT_STATIC_PREFIX = (
     f"slot 只能取：{_ALLOWED_SLOTS_TEXT}\n"
     "规则：\n"
     "- 只写长期有效的事实与偏好。一次性的状态和场景说明不足以证明习惯，刚做过的事也未必还在做\n"
+    "- boundary 写完整的本人要求，保留原话的肯定、否定和适用范围\n"
     "- 未兑现的计划（打算去、准备做）不要写\n"
     "- 别人的信息写 attribution=third_party，不要算成用户本人\n"
     "- 区分以前和现在。同一句有两个时期的事实时，按原文各列一项\n"
@@ -349,6 +350,23 @@ def parse_candidates(
     return out
 
 
+# A model may return just the object of a request ("提我前任"). Restore only
+# a directly attached qualifier, never unrelated detail from the message.
+_BOUNDARY_PREFIX = re.compile(
+    r"(?:我|请你?|麻烦你)?(?:别|不要|不许|不想|不希望|不喜欢|不愿意|只想|只希望)(?:你)?(?:再|当众|在我面前)?"
+)
+
+
+def _complete_boundary(cand: Candidate, statement: str) -> Candidate:
+    sources = _personal_fact_sources(cand.value, statement)
+    if len(sources) == 1:
+        clause = sources[0]
+        if (len(clause) <= MAX_VALUE_CHARS and clause.endswith(cand.value)
+                and _BOUNDARY_PREFIX.fullmatch(clause.removesuffix(cand.value))):
+            return replace(cand, value=clause)
+    return cand
+
+
 def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False) -> GateResult:
     """代码闸门：拦住不该进长期记忆的候选。
 
@@ -362,7 +380,7 @@ def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False)
         if reason:
             result.rejected.append((cand, reason))
         else:
-            result.accepted.append(cand)
+            result.accepted.append(_complete_boundary(cand, statement) if cand.slot == "boundary" else cand)
         if len(result.accepted) >= MAX_CANDIDATES:
             break
     return result

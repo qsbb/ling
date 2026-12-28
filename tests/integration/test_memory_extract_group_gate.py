@@ -165,6 +165,9 @@ async def test_private_window_allows_boundary_slot(
         f"私聊里的 boundary 没有被记住：{[(r.slot, r.text) for r in rows]}"
     )
     assert all(r.visibility == "subject_private" for r in rows)
+    assert [(r.value, r.text) for r in rows if r.slot == "boundary"] == [
+        (BOUNDARY_TEXT, f"用户的边界：{BOUNDARY_TEXT}"),
+    ]
 
     prompt = stub.seen[-1]["messages"][-1].content
     assert "群聊" not in prompt, "私聊被误标成群聊"
