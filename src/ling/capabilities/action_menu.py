@@ -203,30 +203,35 @@ class ActionMenu:
             )
             return self.prompt
         self.code = issue_code("\n".join(str(row.content) for row in messages)) or ""
-        if self.delay:
-            entries.append(f"延后 90（1 到 {MAX_DELAY_SECONDS} 整秒）")
-        if self.revisit:
-            entries.append("再提 分钟数 话题")
         if self.call:
             entries.insert(0, "语气 说话方式")
             entries.append("安静后再想 秒数")
-        if not entries or not self.code:
+        if not (entries or self.delay or self.revisit) or not self.code:
             self.prompt = ""
             return ""
         start = f"{_PREFIX}{self.code} "
-        if self.delay and len(entries) == 1:
+        ordinary = "普通回复直接写正文，不加前缀。对话、邀约、拒绝和人物动作都用普通文字表达。"
+        if self.delay and not entries and not self.revisit:
             self.prompt = (
-                f"普通回复直接写给对方。仅在暂时不回复、打算过几秒再处理这条消息时，附加动作只在第一行写 {start}延后 90>>，"
+                f"{ordinary}\n仅在暂时不回复、打算过几秒再处理这条消息时，附加动作只在第一行写 {start}延后 90>>，"
                 f"把 90 换成 1 到 {MAX_DELAY_SECONDS} 整秒，不附正文。延后只针对本轮，不能安排未来主动联系。"
                 "展示指令时可用动作名「原文」，下一行写示例。"
             )
             return self.prompt
-        # Show the grammar without making the first available action the
-        # example to copy on every reply.
-        rules = [f"普通回复直接说话。附加动作只在第一行写 {start}动作名和参数>>，正文另起一行。"]
+        # A character's gestures are ordinary prose. Only this menu can
+        # select chat controls (or actual gestures during a live call).
+        rules = [
+            "普通回复直接说话。" if self.call else ordinary,
+            ("仅在控制通话时" if self.call else "仅在操作聊天软件时")
+            + f"使用以下选项。附加动作只在第一行写 {start}动作名和参数>>，正文另起一行。",
+        ]
         can_listen = "沉默" in entries
         if can_listen:
-            rules.append(f"若要保持沉默，单独写 {start}沉默>>。")
+            rules.append(f"- 这轮不回只写 {start}沉默>>。")
+        if self.delay:
+            rules.append(
+                f"- 过会儿再处理这条来信用 {start}延后 90>>，把 90 换成 1 到 {MAX_DELAY_SECONDS} 整秒，不附正文。"
+            )
         options = [item for item in entries if item != "沉默"]
         if options:
             rules.append(("其他可选动作：" if can_listen else "可选动作：") + "、".join(options) + "。")
@@ -255,20 +260,22 @@ class ActionMenu:
             )
         if "语音" in verbs:
             rules.append("语音单独使用，下一行写朗读正文。")
-        standalone = ("延后", "沉默", "看视频", "续接事项")
+        standalone = ("看视频", "续接事项")
         exclusive = "、".join(kind for kind in standalone if kind in verbs)
         if exclusive:
             rules.append(exclusive + "单独一行，不附正文。")
         if "续接事项" in verbs:
             rules.append("续接事项会在这段私聊重新判断一个已经到期的想法，不保证联系，不能另附正文。")
         if self.revisit:
-            quiet = "，或「沉默 | 再提 分钟数 话题」不发言" if can_listen else ""
+            quiet = f"，或用 {start}沉默 | 再提 分钟数 话题>> 不发言" if can_listen else ""
             rules.append(
-                f"私下留个念头可用「再提 分钟数 话题」配文字{quiet}。"
-                "限1至1440分钟，话题摘自本条原文，最多60字。这个念头不代表已经约定或联系。"
+                f"- 给自己留个念头用 {start}再提 分钟数 话题>> 配下一行的正文{quiet}。"
+                "限1至1440分钟，话题摘自本条原文，最多60字。不代表已经约定或联系。"
             )
-        rules.append("只有展示动作指令本身时才用动作名「原文」。不需要动作时，从第一句想说的话开始，直接写给对方。")
-        self.prompt = "".join(rules)
+        rules.append("- 只有展示动作指令本身时才用动作名「原文」，下一行写示例。")
+        if not self.call:
+            rules.append("人物动作也直接写正文。")
+        self.prompt = "\n".join(rules)
         return self.prompt
 
     def parse(self, text: str) -> Selection:

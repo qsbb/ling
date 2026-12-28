@@ -218,9 +218,16 @@ def test_private_reply_keeps_ordinary_words_separate_from_selected_actions(may_l
     prompt = menu.issue([])
     assert ("沉默" in prompt) is may_listen
     assert "再提" in prompt and "原文" in prompt
-    for text in ("沉默", "原文", "「缺口转向窗外」里的动词我还想留着。"):
+    assert "人物动作" in prompt and "正文" in prompt.splitlines()[0]
+    assert "靠近" not in prompt
+    assert menu.parse(f"<<动作 {menu.code} 靠近>>\n我们排戏吧。").rejected
+    for text in ("沉默", "原文", "（靠近一步）轮到你啦。", "「缺口转向窗外」里的动词我还想留着。"):
         selection = menu.parse(text)
         assert selection.body == text and not selection.actions and not selection.literal
+        stream = Candidate(menu)
+        assert stream.feed(text) == text
+        tail = stream.finish()
+        assert not tail.rejected and not tail.actions and not tail.body
     silent = f"<<动作 {menu.code} 沉默>>"
     assert menu.parse(silent).rejected is not may_listen
     literal = menu.parse(f"<<动作 {menu.code} 原文>>\n{silent}")
