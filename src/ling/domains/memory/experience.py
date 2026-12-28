@@ -57,6 +57,11 @@ _REPAIR = re.compile(r"^(?:我)?(?:刚才|之前|上次)?(?:我)?(?:说错了|�
 _QUOTE_WORD = re.compile(r"原话|原文(?!字)")
 _QUOTE_REQUEST = re.compile(r"回查|查找|查查|查一下|找回|找出|找一下|找到|翻找|翻出|翻一下|回忆|记得|想知道|说说|复述")
 _QUOTE_QUESTION = re.compile(r"\s*(?:是(?:什么|哪(?:一)?[句条段])|[吗呢]?[？?])")
+_QUOTATION = r'「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|"[^"]*"'
+_SUPPLIED_LINE = re.compile(
+    rf"原(?:话|文)[ \t]*(?:是(?:[ \t]*[：:])?|[：:])[ \t]*(?:{_QUOTATION})(?=[ \t]*(?:[。！!；;\n]|$))"
+    rf"|{_QUOTATION}"
+)
 _ORIGINALS = re.compile(
     r"(?:最早|最初|一开始|第一次|前天|昨天|周[一二三四五六日天]|上次|之前|当时).{0,12}"
     r"(?:怎么说|说了什么|说过什么|说的是什么)"
@@ -75,10 +80,21 @@ _PREFERENCE_QUESTION = re.compile(
 )
 
 
-def asks_for_originals(text: str) -> bool:
+def _request_text(text: str) -> str:
+    """Only interpret the speaker's request. Retain the full text for retrieval and dialogue."""
+    # “原话是「…」。” supplies a line. “原话是「…」吗？” asks to check one.
+    # Keep distances intact for bounded patterns and allow requests to span sentences.
+    return _SUPPLIED_LINE.sub(lambda match: re.sub(r"[^\n]", "…", match[0]), text)
+
+
+def _asks_for_originals(text: str) -> bool:
     if _ORIGINALS.search(text) or (_QUOTE_WORD.search(text) and _QUOTE_REQUEST.search(text)):
         return True
     return any(_QUOTE_QUESTION.match(text, match.end()) for match in _QUOTE_WORD.finditer(text))
+
+
+def asks_for_originals(text: str) -> bool:
+    return _asks_for_originals(_request_text(text))
 
 
 _SHOW_ORIGINAL = re.compile(
@@ -102,13 +118,15 @@ def requests_wording(text: str) -> bool:
     """Keep outcome questions separate from explicit requests for original wording."""
     if _DECLINE_WORDING.search(text) or _OTHER_SPEAKER.search(text):
         return False
-    if _SHOW_ORIGINAL.search(text):
+    request = _request_text(text)
+    if _SHOW_ORIGINAL.search(request):
         return True
-    return asks_for_originals(text) and bool(_VERBATIM.search(text)) and not _FOLLOWUP.search(text)
+    return _asks_for_originals(request) and bool(_VERBATIM.search(request)) and not _FOLLOWUP.search(text)
 
 
 def asks_for_earliest(text: str) -> bool:
-    return any(word in text for word in ("最早", "最初", "第一次", "一开始"))
+    request = _request_text(text)
+    return any(word in request for word in ("最早", "最初", "第一次", "一开始"))
 
 
 def preference_revision(text: str) -> bool:
@@ -400,7 +418,8 @@ def recall_topic(text: str) -> str:
 
 
 def fact_query(text: str) -> tuple[str, Literal["current", "past"]] | None:
-    if asks_for_originals(text):
+    text = _request_text(text)
+    if _asks_for_originals(text):
         return None
     if _SELF_PREFERENCE.search(text) and ("什么" in text or "哪" in text):
         if re.search(r"最后|现在|目前|确认", text):

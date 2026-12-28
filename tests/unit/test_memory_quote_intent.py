@@ -1,0 +1,50 @@
+"""Supplied dialogue and a request for historical wording have different effects."""
+
+import pytest
+
+from ling.domains.memory.experience import (
+    asks_for_earliest,
+    asks_for_originals,
+    fact_query,
+    requests_wording,
+)
+
+
+@pytest.mark.parametrize("text", [
+    "故事里的原话是「别照剧本演了」。你还记得雪松码头的礼物是什么吗？",
+    "原文：“别继续了。”\n你还记得雪松码头的礼物吗？",
+    '还记得雪松码头的礼物吗？剧本的原话是 "先等等"。',
+    "台词里说『你还记得我的原话吗？』，帮我改委婉一点。",
+    "“我想看我当时的原话。”这句怎么改？",
+    "她读到「当时我怎么说的？」时笑了。还记得雪松码头的礼物吗？",
+    "他说的是“帮我找一下原话”，这是小说里的对白。",
+    "故事里原话是：「他问我『当时怎么说的』」。礼物你还记得吗？",
+])
+def test_supplied_lines_do_not_request_a_record(text: str) -> None:
+    assert not asks_for_originals(text)
+    assert not requests_wording(text)
+
+
+@pytest.mark.parametrize("text", [
+    "我最早提过雪松码头的原话是什么？",
+    "我最早提过雪松码头的原话。你还记得吗？",
+    "我最早提过「雪松码头」的原话。你还记得吗？",
+    "你还记得我当时的原话是“别再靠近”吗？",
+    "故事里的原话是「别照剧本演了」。我最早说林间渡口的原文是什么？",
+    "我上次说的原话，是「靠近」还是「退开」？帮我查一下。",
+    "请逐字引用我说过的“蓝玻璃”那一句。",
+])
+def test_preserve_the_actual_request_outside_the_quotes(text: str) -> None:
+    assert requests_wording(text)
+
+
+def test_quote_cannot_override_the_request_not_to_fetch_wording() -> None:
+    assert not requests_wording("原文是「别照剧本演了」。不用查我以前的原话，讲讲大意就好。")
+    assert not requests_wording("“我想看原话”是他的意思。别给我看。")
+
+
+def test_a_character_in_a_script_is_not_the_current_speaker() -> None:
+    assert not asks_for_earliest("歌词里有“第一次相识”。上次聊它时我怎么说的？")
+    assert asks_for_earliest("我第一次提“那支舞”的原话还记得吗？")
+    assert fact_query("请把台词「我现在喜欢什么？」翻成英文。") is None
+    assert fact_query("台词是「我现在喜欢什么？」。我以前喜欢的是哪条街？") == ("likes", "past")

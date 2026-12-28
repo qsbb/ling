@@ -247,3 +247,30 @@ async def test_person_match_applies_to_episodes_and_preserves_linked_names(logge
     assert "橘猫" in response and "秋田犬" not in response and "流浪狗" not in response
     response = await _ask(env, window, "还记得小珊养了什么宠物吗？")
     assert "流浪狗" in response and "秋田犬" not in response and "橘猫" not in response
+
+
+async def test_supplied_quote_preserves_recall_but_is_not_verbatim_evidence(logged_in):
+    env = logged_in
+    window = await _window(env)
+    group = await _window(env, visibility=Visibility.group_scope)
+    fact = "雪松码头的礼物是琥珀风铃"
+    async with session_scope() as db:
+        db.add(_fact(env, "wind_chime", fact, source_window_id=window))
+
+    question = "你还记得雪松码头的礼物是什么吗？"
+    supplied = "故事里的原话是「别照剧本演了」。" + question
+    for mode in ("off", "active"):
+        policy = MemoryPolicy(gist_mode=mode)
+        for line in (question, supplied, "剧本里写着“请找找我的原话”。" + question):
+            async with session_scope() as db:
+                ctx = await ContextCompiler(
+                    db, memory_policy=policy, recall_timeout_seconds=30,
+                ).compile(subject_id=env.subject_id, window_id=window, user_text=line)
+            assert ctx.experience is None
+            assert "wind_chime" in ctx.memory_ids
+            assert any(m.role == "system" and fact in m.content for m in ctx.messages)
+            assert any(m.role == "user" and line in m.content for m in ctx.messages)
+        assert fact not in await _ask(env, group, supplied, group=True, policy=policy)
+        for request in ("我最早提过雪松码头的原话是什么？", "我最早说雪松码头的原话。你还记得吗？"):
+            prompt = await _ask(env, window, request, policy=policy)
+            assert fact not in prompt and "核对" in prompt
