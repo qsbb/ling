@@ -169,7 +169,7 @@ _COMBINED_MATERIAL = re.compile(
 )
 _CONJUNCTION = re.compile("以及|和|与|、")
 _WHICH_ITEM = re.compile(r"([\u4e00-\u9fff]+)的(?:是)?哪一?[\u4e00-\u9fff]([\u4e00-\u9fff]+)")
-_TOGETHER = re.compile("咱们|我们|一起|一同|共同|合作")
+_TOGETHER = re.compile(r"(?:咱|我)(?:们俩?|俩)|一起|一同|共同|合作")
 
 
 def _item_descriptions(query: str) -> list[tuple[str, str]]:

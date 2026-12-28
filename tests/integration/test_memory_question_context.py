@@ -315,7 +315,19 @@ async def test_a_new_question_after_topic_change_can_look_up_its_subject_without
         "上月一起归还了那本工具书。",
         "上月一起挑中了演出用的海报。",
     ),
-], ids=["repair", "select"])
+    (
+        "刚才在改剧本。咱俩上周修好的是哪盏灯？",
+        "咱们上周合作修好了店门左边的琥珀色小灯。",
+        "上周合作画了绿色台灯。",
+        "上周合作修好了车上的折叠椅。",
+    ),
+    (
+        "我俩上月一同挑中的是哪本书？",
+        "我们上月共同挑中了《星河》这本书。",
+        "上月一起归还了那本工具书。",
+        "上月一起挑中了演出用的海报。",
+    ),
+], ids=["repair", "select", "after-editing", "pair"])
 async def test_lookup_by_shared_action_and_object(logged_in, question, answer, other_work, other_object):
     env = logged_in
     window = await _window(env)
