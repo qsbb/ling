@@ -39,7 +39,7 @@ from typing import Literal
 from ling.contracts.model_output import parse_model_json
 from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
-from ling.domains.memory.recall_query import speaker_request, without_line_directions
+from ling.domains.memory.recall_query import QUOTED_TEXT, speaker_request, without_line_directions
 from ling.domains.personal_facts import returns_to_speaker
 from ling.ports.config import allows_model_fallback
 from ling.ports.memory_extract import DossierPick
@@ -371,12 +371,50 @@ def _one_time_choice(text: str) -> bool:
     )
 
 
+_TERM_INTRO = {
+    "name": re.compile(r"我叫|我的名字[叫是]"),
+    "likes": re.compile(r"我(?:很|更)?喜欢"),
+    "dislikes": re.compile(r"我(?:不喜欢|讨厌)"),
+    "boundary": re.compile(r"(?:以后|平时|私下|当众|请|只|就|别|不要)*(?:叫|喊|称呼)我"),
+}
+
+
+def _literal_evidence(cand: Candidate, text: str, masked: str) -> str:
+    """A quoted name can be the object of a statement. Never read it as a statement itself."""
+    intro = _TERM_INTRO.get(cand.slot)
+    if masked == text or intro is None:
+        return masked
+    pieces = []
+    offset = 0
+    for quote in QUOTED_TEXT.finditer(text):
+        term = quote[0][1:-1]
+        if not term or not cand.value.endswith(term) or not re.fullmatch(r"[\w· -]+", term):
+            continue
+        # The predicate must be outside all supplied lines, including nested quotes.
+        preceding = masked[offset:quote.start()]
+        prefix = _CLAUSE_SPLIT.split(preceding)[-1].strip()
+        if not intro.fullmatch(prefix) or not re.match(r"(?:吧|就好)?\s*(?:[，,。.!！;；]|$)", text[quote.end():]):
+            continue
+        if cand.slot == "boundary":
+            if not prefix.endswith(cand.value.removesuffix(term)) or cand.value == term:
+                continue
+        elif cand.value != term:
+            continue
+        # Restore all exact matches. An earlier mention may be reported speech
+        # while a later one is an independent statement by the speaker.
+        pieces.extend((preceding, term))
+        offset = quote.end()
+    return "".join(pieces) + masked[offset:]
+
+
 def _complete_boundary(cand: Candidate, statement: str) -> Candidate | None:
     sources = _personal_fact_sources(cand.value, statement)
     if len(sources) == 1:
         clause = sources[0]
         prefix, matched, tail = clause.rpartition(cand.value)
-        if matched and tail in {"", "吧", "啊", "呀"} and _BOUNDARY_PREFIX.search(prefix):
+        if matched and tail in {"", "吧", "啊", "呀"} and (
+            _BOUNDARY_PREFIX.search(prefix) or matched.startswith(("叫我", "喊我", "称呼我"))
+        ):
             # “以后别叫我宝贝” may be shortened to “叫我宝贝”. Keep the
             # condition with the negation, without copying a masked line.
             if "□" in prefix or len(prefix) + len(matched) > MAX_VALUE_CHARS:
@@ -392,8 +430,9 @@ def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False)
     参照稿的分层检索也有"过滤原因可观测"这个要求。
     """
     result = GateResult()
-    statement = speaker_request(user_text)
+    masked = speaker_request(user_text)
     for cand in candidates:
+        statement = _literal_evidence(cand, user_text, masked)
         reason = _reject_reason(cand, user_text=user_text, statement=statement, is_group=is_group)
         if reason:
             result.rejected.append((cand, reason))

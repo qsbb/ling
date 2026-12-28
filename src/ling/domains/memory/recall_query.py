@@ -37,6 +37,7 @@ _EARLIER_CONVERSATION = re.compile(
 )
 
 _QUOTATION = r'「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|"[^"]*"'
+QUOTED_TEXT = re.compile(_QUOTATION)
 _LINE_BODY = rf"[ \t]*(?:是|为)?[ \t]*[：:]?[ \t]*(?:{_QUOTATION})"
 _SCRIPT_LINE = rf"(?:台词|对白|旁白){_LINE_BODY}"
 _LINE_DIRECTION = re.compile(

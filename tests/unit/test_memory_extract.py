@@ -251,6 +251,39 @@ def test_boundary_cannot_fit_by_dropping_the_speakers_negation() -> None:
     assert not decision.accepted
 
 
+@pytest.mark.parametrize(("slot", "value", "source", "expected"), [
+    ("name", "阿澄", "我叫“阿澄”。", "阿澄"),
+    ("name", "阿澄", "她说，我叫「阿澄」。我叫「阿澄」。", "阿澄"),
+    ("name", "阿澄", "在戏里，我叫「阿澄」。我叫「阿澄」。", "阿澄"),
+    ("name", "周宁", "台词「我叫小夏」。我的名字是「周宁」。", "周宁"),
+    ("boundary", "叫我阿宁", "平时私下就叫我「阿宁」吧。", "平时私下就叫我阿宁"),
+    ("boundary", "喊我宝贝", "以后不要喊我“宝贝”。", "以后不要喊我宝贝"),
+    ("likes", "海岛", "我喜欢『海岛』。", "海岛"),
+    ("dislikes", "黄昏", '我不喜欢"黄昏"。', "黄昏"),
+])
+def test_quoted_object_of_an_explicit_statement(slot, value, source, expected):
+    result = gate([Candidate(slot, value)], user_text=source)
+    assert [c.value for c in result.accepted] == [expected]
+
+
+@pytest.mark.parametrize(("slot", "value", "source"), [
+    ("name", "小夏", "台词是「我叫小夏」。"),
+    ("name", "小夏", "台词是「我叫“夏夏”。我叫“小夏”。」"),
+    ("name", "小夏", "她说，我叫“小夏”。"),
+    ("name", "小夏", "她让我叫“小夏”。"),
+    ("name", "小夏", "在剧本里，我叫“小夏”。"),
+    ("name", "阿宁", "平时请叫我「阿宁」吧。"),
+    ("name", "阿宁", "我叫「阿宁」吗？"),
+    ("boundary", "叫我宝贝", "今晚叫我「宝贝」。"),
+    ("boundary", "叫我宝贝", "台词是「以后叫我宝贝」。"),
+    ("likes", "海岛", "我不喜欢『海岛』。"),
+    ("likes", "海岛", "她说“我喜欢『海岛』”。"),
+    ("likes", "海岛", "我喜欢“海岛还是雪山”这句台词。"),
+])
+def test_a_quoted_term_needs_its_own_speaker_and_predicate(slot, value, source):
+    assert not gate([Candidate(slot, value)], user_text=source).accepted
+
+
 @pytest.mark.parametrize(("value", "statement", "expected"), [
     ("不喜欢在别人面前被叫宝贝", "我平时不喜欢在别人面前被叫宝贝，喊我周宁吧。", "不喜欢在别人面前被叫宝贝"),
     ("先问我", "先问我。", "先问我"),
