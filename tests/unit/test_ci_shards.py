@@ -103,6 +103,7 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
         "test_migrations.py",
         "test_manual_outline_job.py",
         "test_life_timeline.py",
+        "test_voice_call_live.py",
         "test_login_hardening.py",
         "test_shared_arrangements.py",
         "test_inbound_diagnostic_status.py",

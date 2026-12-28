@@ -165,6 +165,12 @@ jobs:
           tests/integration/test_diagnostics.py
         env:
           LING_TEST_MODE: "1"
+      - name: 实时通话时序验收
+        if: matrix.shard == 2
+        # 通话使用真实 WebSocket 和播放时限。单独运行，保留预连接、回复和打断的并发约束。
+        run: pytest --durations=10 -n 0 tests/integration/test_voice_call_live.py
+        env:
+          LING_TEST_MODE: "1"
       - name: 多实例真实投递与来源验收
         if: matrix.shard == 3
         # PostgreSQL advisory lock 按数据库隔离，不随 schema 隔离。
@@ -266,6 +272,7 @@ jobs:
           --ignore=tests/integration/test_migrations.py
           --ignore=tests/integration/test_manual_outline_job.py
           --ignore=tests/integration/test_life_timeline.py
+          --ignore=tests/integration/test_voice_call_live.py
           --ignore=tests/integration/test_computer_companion.py
           --ignore=tests/integration/test_computer_console.py
           --ignore=tests/integration/test_computer_reconnect.py
