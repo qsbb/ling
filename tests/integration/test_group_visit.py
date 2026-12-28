@@ -112,14 +112,17 @@ async def test_free_slot_can_reach_an_album_then_finish_without_sending(free_slo
     assert await choose(f, BROWSE, ENTER) == []
     [(m, shown)] = await decide(f, 0, ALBUMS, activity_id=aid)
     assert shown == {ALBUMS, "activity_stop"}
+    assert PHOTOS not in str(m)
     assert "私人的傍晚练习" not in str(m)
     await dispatch(f, activity_id=aid)
     [(m, shown)] = await decide(f, 1, PHOTOS, {"album_ref": "album_2"}, activity_id=aid)
     assert "纸船" in str(m) and SECRET not in str(m) and PHOTOS in shown
+    assert PHOTOS in m["此刻"] and "album_ref" in m["此刻"]
     await dispatch(f, activity_id=aid)
     [(m, shown)] = await decide(f, 2, "activity_finish", activity_id=aid)
     assert "雨后" in str(m) and "activity_finish" in shown
     assert PHOTOS not in shown and ALBUMS in shown
+    assert PHOTOS not in m["此刻"]
     async with session_scope() as db:
         row = await db.get_one(ActivityRow, aid)
         assert row.state == "completed"
@@ -129,6 +132,39 @@ async def test_free_slot_can_reach_an_album_then_finish_without_sending(free_slo
         for name, _ in f.calls
         if name not in {"get_login_info", "get_version_info", "get_group_member_info"}
     ] == ["get_qun_album_list", "get_group_album_media_list"]
+
+
+@pytest.mark.parametrize("omit", ["withheld", "trimmed"])
+async def test_visit_hint_follows_current_definitions(free_slot, monkeypatch, omit):
+    from ling.kernel import tool_discovery
+
+    f = free_slot
+    await save(f.env, tools=[ALBUMS] if omit == "withheld" else TOOLS)
+    await choose(f, BROWSE, ENTER)
+    aid = (await accepted()).handoff_ref.removeprefix("activity:")
+    await decide(f, 0, ALBUMS, activity_id=aid)
+    await dispatch(f, activity_id=aid)
+    if omit == "trimmed":
+        monkeypatch.setattr(tool_discovery, "fit_optional", lambda *_: ())
+    [(m, shown)] = await decide(f, 1, "activity_stop", activity_id=aid)
+    assert PHOTOS not in shown and PHOTOS not in str(m)
+    assert {"activity_finish", "activity_stop"} <= shown
+    assert "纸船" in str(m)
+
+
+async def test_visit_never_resolves_a_guessed_alias(free_slot):
+    f = free_slot
+    aid = await begin(f)
+    await decide(f, 0, ALBUMS, activity_id=aid)
+    await dispatch(f, activity_id=aid)
+    [(m, shown)] = await decide(
+        f, 1, "qq_get_qun_album_media_list", {"album_ref": "album_1"}, activity_id=aid
+    )
+    assert PHOTOS in shown and "qq_get_qun_album_media_list" not in shown
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        assert row.state == "paused" and row.checkpoint["outcome"] == "decision_unavailable"
+    assert [name for name, _ in f.calls if "album" in name] == ["get_qun_album_list"]
 
 
 async def test_visit_can_return_to_the_list_and_choose_a_different_album(free_slot):
@@ -164,10 +200,11 @@ async def test_visit_offers_folder_reads_only_with_a_current_folder(free_slot):
     [(_, shown)] = await decide(f, 0, FILES_ROOT, {"file_count": 10}, activity_id=aid)
     assert shown == {"activity_stop", ALBUMS, FILES_ROOT}
     await dispatch(f, activity_id=aid)
-    [(_, shown)] = await decide(
+    [(m, shown)] = await decide(
         f, 1, folder, {"folder_ref": "folder_2", "file_count": 10}, activity_id=aid
     )
     assert shown == {"activity_stop", "activity_finish", ALBUMS, FILES_ROOT, folder}
+    assert folder in m["此刻"] and "folder_ref" in m["此刻"] and PHOTOS not in m["此刻"]
     await dispatch(f, activity_id=aid)
     [(m, shown)] = await decide(f, 2, "activity_stop", activity_id=aid)
     assert "海风.txt" in str(m) and "mock-old" not in str(m)

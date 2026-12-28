@@ -711,7 +711,10 @@ async def test_group_listing_cannot_follow_the_actor_into_an_unbound_activity(ga
     assert not f.calls
 
 
-async def test_snowluma_typed_album_pages_are_visible_only_through_their_own_refs(gallery):
+@pytest.mark.parametrize("trim", [False, True])
+async def test_snowluma_typed_album_pages_are_visible_only_through_their_own_refs(
+    gallery, monkeypatch, trim
+):
     f = gallery
     f.data["get_version_info"] = {
         "app_name": "SnowLuma",
@@ -740,6 +743,14 @@ async def test_snowluma_typed_album_pages_are_visible_only_through_their_own_ref
         "mediaList": [{"image": {"name": "再会", "lloc": "hidden-new"}}],
         "nextAttachInfo": "",
     }
+    if trim:
+        from ling.kernel import tool_discovery
+
+        monkeypatch.setattr(tool_discovery, "fit_optional", lambda *_: ())
+        [(m, shown)] = await decide(f, 3, "activity_stop")
+        assert PHOTOS not in shown and "album_parent" not in str(m)
+        assert m["上一步真实结果"]["data"]["parent"] == {"name": "纸船"}
+        return
     view = await decide(
         f, 3, PHOTOS, {"album_ref": "album_parent", "cursor_ref": "cursor_continuation"}
     )

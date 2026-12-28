@@ -86,7 +86,7 @@ VISIT_ROOTS = {
     "qq_get_qun_album_list": "相册",
     "qq_get_group_root_files": "群文件",
 }
-_CHILDREN = {
+VISIT_CHILDREN = {
     "qq_get_qun_album_list": "qq_get_group_album_media_list",
     "qq_get_group_root_files": "qq_get_group_files_by_folder",
 }
@@ -95,7 +95,7 @@ _CHILDREN = {
 def visit_readers(grants: list[str]) -> frozenset[str]:
     return frozenset(
         name
-        for root, child in _CHILDREN.items()
+        for root, child in VISIT_CHILDREN.items()
         if root in grants
         for name in (root, child)
         if name in grants
