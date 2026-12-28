@@ -103,6 +103,8 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
         "test_migrations.py",
         "test_backup_drill.py",
         "test_work_restart.py",
+        "test_same_assistant_after_worker_restarts_keeps_only_the_authorized_history",
+        "test_another_process_recovers_only_the_saved_version",
         "test_manual_outline_job.py",
         "test_life_timeline.py",
         "test_voice_call_live.py",

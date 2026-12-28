@@ -226,11 +226,13 @@ jobs:
           LING_TEST_MODE: "1"
       - name: 备份恢复与事项重启验收
         if: matrix.shard == 3
-        # 仅允许在 55432 上进行恢复演练和跨进程重启，保留两套测试的地址校验。
+        # 恢复演练与重启夹具限用 55432。跟进和创作也会在子进程中调用这套夹具。
         run: >-
           pytest --durations=10 -n 0
           tests/integration/test_backup_drill.py
           tests/integration/test_work_restart.py
+          tests/integration/test_work_followup.py::test_same_assistant_after_worker_restarts_keeps_only_the_authorized_history
+          tests/integration/test_life_creation.py::test_another_process_recovers_only_the_saved_version
         env:
           LING_TEST_MODE: "1"
       - name: 仪表盘首屏延迟验收
@@ -302,6 +304,8 @@ jobs:
           --ignore=tests/integration/test_migrations.py
           --ignore=tests/integration/test_backup_drill.py
           --ignore=tests/integration/test_work_restart.py
+          --deselect=tests/integration/test_work_followup.py::test_same_assistant_after_worker_restarts_keeps_only_the_authorized_history
+          --deselect=tests/integration/test_life_creation.py::test_another_process_recovers_only_the_saved_version
           --ignore=tests/integration/test_manual_outline_job.py
           --ignore=tests/integration/test_life_timeline.py
           --ignore=tests/integration/test_voice_call_live.py
