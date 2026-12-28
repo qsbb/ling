@@ -2011,8 +2011,11 @@ async def set_secret(
     request: Request,
     auth: OwnerWrite,
     config: ConfigDep,
+    session: DbSession,
 ) -> dict[str, object]:
     status = await config.set_secret(provider_id, body.secret)
+    # 先让下一次配置读取能看见新修订，再通知运行中的连接。
+    await session.commit()
     # 只记"哪个 provider 的密钥被换了"，**绝不记密钥本身**
     audit_event(
         "provider_secret_set",
@@ -2027,9 +2030,10 @@ async def set_secret(
 
 @router.delete("/settings/providers/{provider_id}/secret")
 async def delete_secret(
-    provider_id: str, request: Request, auth: OwnerWriteAction, config: ConfigDep
+    provider_id: str, request: Request, auth: OwnerWriteAction, config: ConfigDep, session: DbSession
 ) -> dict[str, object]:
     await config.delete_secret(provider_id)
+    await session.commit()
     request.app.state.secret_cache.pop(provider_id, None)
     request.app.state.registry.invalidate(provider_id)
     return {"provider_id": provider_id, "has_secret": False}

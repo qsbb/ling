@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import base64
 
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -112,6 +113,33 @@ async def _published_flags() -> tuple[int, bool, str]:
                     entry.get("secret_last4") or ""
                 )
     raise AssertionError(f"已发布修订里没有 provider {PROVIDER}")
+
+
+async def test_provider_changes_are_committed_when_the_console_can_reload(logged_in: TestEnv):
+    """保存或移除连接后立刻打开声线页，页面与服务进程必须看到同一份配置。"""
+    await _publish_baseline()
+    url = f"/v1/settings/providers/{PROVIDER}/secret"
+    visible = []
+
+    async def observe(scope, receive, send):
+        async def inspect(message):
+            if message["type"] == "http.response.start" and message["status"] == 200:
+                _, has_secret, _ = await _published_flags()
+                visible.append((has_secret, PROVIDER in logged_in.app.state.secret_cache))
+            await send(message)
+
+        await logged_in.app(scope, receive, inspect)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=observe),
+        base_url=logged_in.client.base_url,
+        cookies=logged_in.client.cookies,
+        headers=logged_in.client.headers,
+    ) as client:
+        assert (await client.put(url, json={"secret": SECRET})).status_code == 200
+        assert (await client.delete(url)).status_code == 200
+
+    assert visible == [(True, True), (False, False)]
 
 
 async def test_set_secret_persists_flags(web_env: TestEnv) -> None:
