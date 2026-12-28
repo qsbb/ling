@@ -42,9 +42,10 @@ def sent(monkeypatch):
         bodies.append(body)
         if body["model"] == "fail":
             return httpx.Response(503)
-        if body["model"] == "retry" and "tool_choice" in body:
+        rejected = {"retry": "tool_choice", "retry-parallel": "parallel_tool_calls"}.get(body["model"])
+        if rejected and rejected in body:
             return httpx.Response(400, json={
-                "error": {"param": "tool_choice", "code": "unsupported_parameter"},
+                "error": {"param": rejected, "code": "unsupported_parameter"},
             })
         if request.url.path.endswith("/responses"):
             events = [
@@ -342,6 +343,29 @@ async def test_pinned_tool_continuation_preserves_batch_and_original_user_with_m
         with pytest.raises(ModelError, match="上下文窗口不足"):
             await _run(_router(), cfg, oversized, tools=tools, pinned_target=target)
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_single_action_retry_only_drops_unsupported_parallel_hint(sent, withdraw):
+    from ling.models.router import RequestWithdrawn
+
+    cfg = _config(ProviderModel("retry-parallel"))
+    recheck = AsyncMock(side_effect=RequestWithdrawn if withdraw else None)
+    call = _run(
+        _router(), cfg, recheck_authorization=recheck,
+        tools=[ToolDefinition("lookup")], tool_choice="auto", parallel_tool_calls=False,
+    )
+    if withdraw:
+        with pytest.raises(RequestWithdrawn):
+            await call
+        assert len(sent) == 1
+    else:
+        await call
+        first, retry = sent
+        assert "parallel_tool_calls" not in retry
+        assert first == {**retry, "parallel_tool_calls": False}
+        assert retry["tool_choice"] == "auto" and retry["tools"]
+    recheck.assert_awaited_once()
 
 
 async def test_tool_option_retry_keeps_budget_and_trailing_original_attachment(sent):

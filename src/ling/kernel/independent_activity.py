@@ -255,7 +255,9 @@ async def _decision(
         directory = tool_discovery.directory(
             external, scope=discovery_scope,
             objects=listing_view.next_fields() if listing_view else (),
-            budget=tool_discovery.available_tokens(cfg, profile, preliminary, local_choices, pinned_target),
+            budget=tool_discovery.available_tokens(
+                cfg, profile, preliminary, local_choices, pinned_target, parallel=False,
+            ),
         )
         if directory:
             page = directory.restore(previous_page)
@@ -352,7 +354,9 @@ async def _decision(
         ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":"))),
     ]
     if external and discovery_scope:
-        fitted = tool_discovery.fit_optional(cfg, profile, messages, local_choices, external, pinned_target)
+        fitted = tool_discovery.fit_optional(
+            cfg, profile, messages, local_choices, external, pinned_target, parallel=False,
+        )
         definitions = (*local_choices, *fitted)
         if listing_view:
             # Only name actions and parent references that survived the final fit.
@@ -385,6 +389,9 @@ async def _decision(
                     cfg,
                     profile=profile,
                     allow_fallback=can_retry,
+                    # A single checkpoint can commit only one decision. Still
+                    # reject multiple proposals if the provider ignores the hint.
+                    parallel_tool_calls=False,
                     **action_choice.options(definitions),
                     **checks,
                     messages=messages,

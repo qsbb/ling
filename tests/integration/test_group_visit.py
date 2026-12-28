@@ -145,7 +145,7 @@ async def test_visit_hint_follows_current_definitions(free_slot, monkeypatch, om
     await decide(f, 0, ALBUMS, activity_id=aid)
     await dispatch(f, activity_id=aid)
     if omit == "trimmed":
-        monkeypatch.setattr(tool_discovery, "fit_optional", lambda *_: ())
+        monkeypatch.setattr(tool_discovery, "fit_optional", lambda *_, **_kw: ())
     [(m, shown)] = await decide(f, 1, "activity_stop", activity_id=aid)
     assert PHOTOS not in shown and PHOTOS not in str(m)
     assert {"activity_finish", "activity_stop"} <= shown

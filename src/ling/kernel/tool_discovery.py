@@ -282,13 +282,15 @@ def available_tokens(
     messages: Sequence[ChatMessageIn],
     pinned: Sequence[ToolDefinition],
     target: ModelTarget | None = None,
+    *,
+    parallel: bool | None = None,
 ) -> int:
     binding = target or config.resolve_profile(profile)
     provider = config.providers.get(binding.provider_id or "")
     if provider and binding.model_id:
         remaining = tool_headroom(provider, binding.model_id, messages)
         if remaining is not None:
-            return min(PAGE_TOKENS, max(0, remaining - tool_tokens(pinned)))
+            return min(PAGE_TOKENS, max(0, remaining - tool_tokens(pinned, parallel=parallel)))
     return PAGE_TOKENS
 
 
@@ -299,6 +301,8 @@ def fit_optional(
     pinned: Sequence[ToolDefinition],
     view: tuple[ToolDefinition, ...],
     target: ModelTarget | None = None,
+    *,
+    parallel: bool | None = None,
 ) -> tuple[ToolDefinition, ...]:
     """Keep whole signatures. One large optional tool must not disable the conversation."""
     if not view:
@@ -308,7 +312,7 @@ def fit_optional(
     if not provider or not binding.model_id:
         return view
     remaining = tool_headroom(provider, binding.model_id, messages)
-    if remaining is None or tool_tokens((*pinned, *view)) <= remaining:
+    if remaining is None or tool_tokens((*pinned, *view), parallel=parallel) <= remaining:
         return view
     # Only exceptional pressure needs the full send-boundary check. Try the
     # selected action by itself before falling back to navigation or local choices.
@@ -320,6 +324,7 @@ def fit_optional(
             list(messages),
             tools=(*pinned, *subset),
             tool_choice="auto",
+            parallel_tool_calls=parallel,
         )
         try:
             limit_request(request, provider)

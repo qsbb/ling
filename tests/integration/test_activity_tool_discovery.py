@@ -229,16 +229,30 @@ async def dispatch(f, *, activity_id="a"):
         return row.checkpoint["observation"]
 
 
-@pytest.mark.parametrize("preface", [False, True])
+@pytest.mark.parametrize("extra", ["none", "preface", "second_call"])
 async def test_streamed_activity_lookup_keeps_one_unambiguous_choice(
-    gallery, logged_in, endpoint, preface
+    gallery, logged_in, endpoint, extra
 ):
     first = {"index": 0, "id": "lookup", "type": "function"}
     first["function"] = {"name": DISCOVER, "arguments": ""}
     rest = {"index": 0, "function": {"name": "", "arguments": '{"query":"相册"}'}}
     parts = [{"tool_calls": [first]}, {"tool_calls": [rest]}, {}]
-    if preface:
+    if extra == "preface":
         parts.insert(0, {"content": "先查一下相册。"})
+    elif extra == "second_call":
+        parts.insert(
+            2,
+            {
+                "tool_calls": [
+                    {
+                        "index": 1,
+                        "id": "other",
+                        "type": "function",
+                        "function": {"name": "activity_stop", "arguments": "{}"},
+                    }
+                ]
+            },
+        )
     endpoint.script = [(parts, "tool_calls")]
     await step(
         gallery.settings,
@@ -252,11 +266,12 @@ async def test_streamed_activity_lookup_keeps_one_unambiguous_choice(
     assert DISCOVER in {tool["function"]["name"] for tool in request["tools"]}
     async with session_scope() as db:
         row = await db.get_one(ActivityRow, "a")
-        if preface:
+        if extra != "none":
             assert row.state == "paused" and "tool_page" not in row.checkpoint
         else:
             assert row.state == "running" and ALBUMS in row.checkpoint["tool_page"]["matches"]
         assert not await db.scalar(select(Operation.id).where(Operation.kind == actions.KIND))
+    assert request.get("parallel_tool_calls") is False
     assert "不附加正文" in request["messages"][0]["content"]
 
 
@@ -746,7 +761,7 @@ async def test_snowluma_typed_album_pages_are_visible_only_through_their_own_ref
     if trim:
         from ling.kernel import tool_discovery
 
-        monkeypatch.setattr(tool_discovery, "fit_optional", lambda *_: ())
+        monkeypatch.setattr(tool_discovery, "fit_optional", lambda *_, **_kw: ())
         [(m, shown)] = await decide(f, 3, "activity_stop")
         assert PHOTOS not in shown and "album_parent" not in str(m)
         assert m["上一步真实结果"]["data"]["parent"] == {"name": "纸船"}
