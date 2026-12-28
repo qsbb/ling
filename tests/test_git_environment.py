@@ -113,6 +113,51 @@ def test_combined_changes_and_pinned_overlays(tmp_path, monkeypatch):
         environment.prepare(runtime, inst.base, target, dict(info, web_changed=True))
 
 
+def test_probe_imports_api_and_worker_without_deployment_settings(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from urllib.parse import urlsplit
+
+    from ling import __version__
+
+    root = Path(__file__).resolve().parents[1]
+    rev = "c" * 40
+    labels = {
+        "org.opencontainers.image.revision": rev,
+        "org.opencontainers.image.version": __version__,
+    }
+    spec = {"Config": {"User": "ling", "Labels": labels}}
+    monkeypatch.setattr(environment, "_inspect", lambda image: spec)
+
+    # 镜像按当前源码安装。用对应版本的包元数据隔离宿主的可编辑安装。
+    dist = tmp_path / f"ling-{__version__}.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(f"Name: ling\nVersion: {__version__}\n")
+
+    def execute(*args):
+        assert args[:2] == ("docker", "run")
+        assert args[args.index("--network") + 1] == "none" and "--read-only" in args
+        assert args[args.index("-v") + 1] == f"{root}:/app:ro"
+        env = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--env")
+        # 只传试载命令显式提供的配置，避免继承测试机的数据库地址。
+        env["PYTHONPATH"] = os.pathsep.join(map(str, (root / "src", root)))
+        version = subprocess.check_output(
+            [sys.executable, *args[args.index(NEW) + 1 :]], cwd=tmp_path, env=env, text=True
+        )
+        url = urlsplit(env["LING_DATABASE_URL"])
+        assert url.hostname.endswith(".invalid") and url.username is None and url.password is None
+        return version.strip()
+
+    run = Mock(side_effect=execute)
+    monkeypatch.setattr(environment, "run", run)
+    runtime = SimpleNamespace(source=SimpleNamespace(path=lambda sha: root))
+    environment.probe(runtime, rev, dict(image=NEW, origin=rev, version=__version__), IMAGE)
+    run.assert_called_once()
+
+
 @pytest.mark.parametrize("changed", ["Architecture", "User", "version", "commit"])
 def test_reject_wrong_platform_privilege_or_metadata(changed, monkeypatch):
     def inspect(image):

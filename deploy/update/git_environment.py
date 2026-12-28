@@ -184,6 +184,9 @@ def probe(rt: ComposeRuntime, rev: str, env: dict[str, str], base: str) -> None:
         "never",
         "--network",
         "none",
+        # 导入 API 时会校验数据库地址。试载不启动服务，也不读取部署凭据。
+        "--env",
+        "LING_DATABASE_URL=postgresql+asyncpg://db.invalid/ling_import_probe",
         "--read-only",
         "--security-opt",
         "no-new-privileges",
