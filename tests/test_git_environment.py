@@ -228,6 +228,32 @@ def test_actual_worker_image_required_before_opening_gate(tmp_path, monkeypatch)
         runtime.wait_checked(sha, "task")
 
 
+def test_local_probe_builds_runtime_from_prepared_snapshot(tmp_path, monkeypatch):
+    from scripts import check_git_runtime
+
+    inst = Installation(tmp_path, monkeypatch)
+    target = versions(inst)
+    probes = []
+
+    def build(recipe, context, *args):
+        assert (context / ".revision").read_text().strip() == target
+        assert (context / "web/index.html").is_file()
+        assert "LING_COMMIT=" + target in args and "LING_VERSION=0.5.4" in args
+        return IMAGE
+
+    monkeypatch.setattr(environment, "_builder", lambda *_: BUILDER)
+    monkeypatch.setattr(check_git_runtime.GitSource, "_build", staticmethod(inst.source._build))
+    monkeypatch.setattr(check_git_runtime.GitSource, "builder_identity", lambda self: BUILDER)
+    monkeypatch.setattr(environment, "_build", build)
+    monkeypatch.setattr(environment, "probe", lambda *args: probes.append(args))
+    check_git_runtime.check(inst.repo, None)
+    assert len(probes) == 1 and probes[0][1:] == (
+        target,
+        {"image": IMAGE, "origin": target, "version": "0.5.4"},
+        IMAGE,
+    )
+
+
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_release_probe_archives_committed_inputs_and_verifies_real_manifest(
     tmp_path, monkeypatch, corrupt

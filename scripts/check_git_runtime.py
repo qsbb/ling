@@ -50,7 +50,7 @@ def check(repo: Path, image: str | None) -> None:
             source.builder = env._builder(source, sha)
             source.prepare(sha, None)
             source.verify(sha)
-            image = env._runtime(runtime, sha, version)
+            image = env._runtime(source, sha, version, "")
         env.probe(runtime, sha, dict(image=image, origin=sha, version=version), image)
         print(f"Git snapshot {sha} v{version} verified in {image}")
 
