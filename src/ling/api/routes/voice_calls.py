@@ -22,6 +22,7 @@ from ling.settings.call_voices import check_version, get_version, import_voice
 from ling.settings.window_policy import lock_dialogue_config
 from ling.universal import service as u
 from ling.voice_calls.access import (
+    Target,
     device,
     grant_call,
     grant_proposal,
@@ -121,6 +122,8 @@ async def add_voice(
     row = await import_voice(
         db, config, request.app.state.secret_box, settings.actor_id, auth.user.id, body
     )
+    # The console reloads the list as soon as it receives the response.
+    await db.commit()
     audit_event("call_voice_added", actor=auth.user.id, target_type="call_voice", target_id=row.id)
     return voice_summary(row)
 
@@ -153,6 +156,15 @@ DEVICE = "/universal/{key}/voice-calls"
 GRANT = "/universal/instances/{key}/call-grant"
 
 
+async def _issue_invite(
+    db: DbSession, target: Target, body: Preview | CreateCall, request: Request
+) -> Invite:
+    invite = await issue(db, target, body, request.app.state.secret_box)
+    # The socket can bind in a separate transaction before HTTP dependency cleanup.
+    await db.commit()
+    return invite
+
+
 @router.post(VOICES + "/{version}/preview")
 async def preview(
     version: str,
@@ -162,7 +174,7 @@ async def preview(
     request: Request,
 ) -> Invite:
     target = await preview_target(db, request, auth, version)
-    return await issue(db, target, body, request.app.state.secret_box)
+    return await _issue_invite(db, target, body, request)
 
 
 @router.get(WEB)
@@ -184,7 +196,7 @@ async def web_call(
     target = await private_target(
         db, request, auth=auth, window_id=window_id, mic=body.input == "pcm"
     )
-    return await issue(db, target, body, request.app.state.secret_box)
+    return await _issue_invite(db, target, body, request)
 
 
 @router.get(DEVICE)
@@ -205,7 +217,7 @@ async def device_call(
 ) -> Invite:
     ep = await device(db, request, key, lock=True)
     target = await private_target(db, request, ep=ep, mic=body.input == "pcm")
-    return await issue(db, target, body, request.app.state.secret_box)
+    return await _issue_invite(db, target, body, request)
 
 
 def describe_grant(row: DeviceCallGrant | None) -> dict[str, Any]:
