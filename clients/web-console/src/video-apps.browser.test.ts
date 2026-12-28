@@ -21,6 +21,10 @@ function work(id = 'work'): Item {
 }
 
 async function layout(page: Page) {
+  // 详情页从缩略图放大，展开期间 getBoundingClientRect 会计入外层缩放。
+  await page.locator('.dorm-detail').evaluateAll(async panels => {
+    await Promise.all(panels.flatMap(panel => panel.getAnimations().map(animation => animation.finished)));
+  });
   const overflow = await page.locator('.dorm-content, .video-app, .vid-dialog, .vid-grid').evaluateAll(elements =>
     elements.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1).map(el => el.className));
   expect(overflow).toEqual([]);
