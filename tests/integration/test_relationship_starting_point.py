@@ -63,8 +63,11 @@ async def choose(env, window, model):
         return (await service.choose(_private(), text="又写了几行")).decision.value
 
 
-async def test_initial_impression_can_change_the_next_decision_without_becoming_a_fact(exchange):
+@pytest.mark.parametrize("fenced", [False, True])
+async def test_initial_impression_can_change_the_next_decision_without_becoming_a_fact(exchange, fenced):
     env, window, model = exchange
+    if fenced:
+        model.answers = ['```json\n{"relationship":{"view":"' + VIEW + '"}}\n```']
     await configure(env, "explicit")
     url = BASE + "person/" + env.subject_id
     preset = (await save(env.client, url, RELATION, IMPRESSION)).json()

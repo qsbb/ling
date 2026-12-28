@@ -9,6 +9,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import TypedDict
 
+from ling.contracts.model_output import unwrap_json_fence
 from ling.models.behavior import BehaviorResponse as BehaviorResponse
 from ling.models.behavior import parse_behavior_object as parse_behavior_object
 from ling.models.router import ModelRouter, StreamOutcome
@@ -65,7 +66,12 @@ async def request_behavior(
         if time.monotonic() - started >= timeout:
             status = "timeout"
             return {}
-        parsed = response.decision()
+        # A private reflection may arrive as a Markdown code block. Validate
+        # stream completion first and keep action and tool protocols unchanged.
+        if profile == "reflection":
+            parsed = parse_behavior_object(unwrap_json_fence(response.text()))
+        else:
+            parsed = response.decision()
         status = "object"
         return parsed
     except TimeoutError:
