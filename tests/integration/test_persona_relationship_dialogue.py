@@ -9,7 +9,7 @@ from ling.contracts.v1 import ContextContribution, Origin, Visibility
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
 from ling.kernel.autonomy import Situation
-from ling.kernel.context import ContextCompiler
+from ling.kernel.context import DEFAULT_BUDGETS, ContextCompiler
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_audience_snapshot import _window
@@ -127,6 +127,23 @@ async def test_shared_decision_uses_only_fitted_motives_for_this_audience(logged
             assert hidden not in system
         assert (PREFERENCE in system) is (not group)
         assert (CHOICE in system) is (not group)
+
+
+async def test_small_context_keeps_the_complete_dialogue_guidance(logged_in, monkeypatch):
+    env = logged_in
+    path, draft = await _author(env)
+    publication = await _publish(env.client, path, draft)
+    await _activate(env.client, publication)
+    window = await _window(env)
+    # The smallest supported context scale leaves 80 tokens in this lane.
+    monkeypatch.setitem(DEFAULT_BUDGETS, "dialogue_guard", 80)
+    async with session_scope() as db:
+        result = await ContextCompiler(db, persona_id=publication["persona_id"]).compile(
+            window_id=window, subject_id=env.subject_id, user_text="累了吗？还想排舞吗？",
+        )
+    system = "\n".join(m.content for m in result.messages if m.role == "system")
+    assert PREFERENCE in system and "分清发言人" in system
+    assert "谁都可以随时停下。换个话题就照常聊。" in system
 
 
 async def test_trial_uses_visible_guidance_without_fetching_real_relationships(logged_in, monkeypatch):

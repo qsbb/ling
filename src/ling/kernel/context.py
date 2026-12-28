@@ -1287,7 +1287,9 @@ class ContextCompiler:
                         text=guidance,
                         origin=Origin.user_statement,
                         visibility=Visibility.subject_private,
-                        token_budget=DEFAULT_BUDGETS["dialogue_guard"],
+                        # These are fixed instructions. Scaling down must not cut
+                        # off a condition or the option to stop and change topic.
+                        token_budget=max(DEFAULT_BUDGETS["dialogue_guard"], (len(guidance) + 1) // 2),
                     )
                 )
 
