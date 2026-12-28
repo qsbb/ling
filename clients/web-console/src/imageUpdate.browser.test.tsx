@@ -583,6 +583,136 @@ describe('Git 源码更新', () => {
   });
 
   for (const width of [320, 1280]) {
+    it('升级按真实分支步骤确认，后台检查不会丢弃相同计划 ' + width, async () => {
+      if (!browser) throw new Error(launchError ?? '浏览器不可用');
+      const page = await browser.newPage({ viewport: { width, height: 850 } });
+      const requests: GitUpdateRequest[] = [];
+      let view: GitUpdateView = {
+        state: 'upgrade_ready', current, deployed: current, target, previous: null, version: '0.5.3',
+        generation: 'old', checked_at: null, branch: 'main', schema: '0185_video_review',
+        migration: '0186_merge_voice_video', migration_steps: ['0175_voice_calls', '0186_merge_voice_video'],
+        migration_count: 2, message: null, subjects: ['技术详情'], count: 20, web_changed: true, online: true,
+        busy: false, queued: false, matches: true, can_check: true, can_apply: false, can_rollback: false,
+        can_upgrade: true, release_tag: 'v0.6.0', plan_id: 'pinned', instance: 'executor',
+        release_summary: '新增通话和视频', effects: ['检查通话设置。'],
+      };
+      try {
+        await page.addInitScript(mode => localStorage.setItem('ling.theme', mode), width === 320 ? 'dark' : 'light');
+        await page.route('**/v1/version/git-update*', async route => {
+          if (route.request().method() === 'POST') {
+            requests.push(route.request().postDataJSON());
+            return route.fulfill({ status: 202, json: { queued: true } });
+          }
+          return route.fulfill({ json: view });
+        });
+        await openUpdatePage(page, '', '', { updateView: probe });
+        const button = (name: string) => page.getByRole('button', { name, exact: true });
+        await page.getByText('可升级至 v0.6.0').waitFor();
+        await page.getByText('新增通话和视频').waitFor();
+        expect(await page.getByText('技术详情').isVisible()).toBe(false);
+        await page.getByText(/更新详情 · 20 次提交/).click();
+        await page.getByText(/0175_voice_calls → 0186_merge_voice_video/).waitFor();
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        await button('备份并更新').click();
+        const dialog = page.getByRole('dialog');
+        expect(await dialog.innerText()).toContain('0185 → 0186，共 2 步');
+        expect(await dialog.innerText()).toContain('检查通话设置。');
+        expect(await dialog.innerText()).not.toContain('此次操作不备份');
+        expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+        view = { ...view, busy: true, state: 'checking', action: 'check', can_upgrade: false,
+          plan_id: null, target: null, generation: 'checking' };
+        await dialog.getByText('正在复核计划…').waitFor({ timeout: 9000 });
+        expect(await button('确认备份并更新').isDisabled()).toBe(true);
+        view = { ...view, busy: false, state: 'upgrade_ready', can_upgrade: true, target,
+          plan_id: width === 320 ? 'renewed' : 'pinned', generation: 'fresh' };
+        if (width === 320) {
+          await dialog.waitFor({ state: 'hidden' });
+          expect(requests).toHaveLength(0);
+          await button('备份并更新').click();
+        }
+        await button('确认备份并更新').click();
+        await expect.poll(() => requests).toEqual([{ action: 'upgrade', current, target, generation: 'fresh' }]);
+      } finally { await page.close(); }
+    }, 25000);
+  }
+
+  it('提交回执丢失后通过原任务显示实际结果，不再安装第二次', async () => {
+    if (!browser) throw new Error(launchError ?? '浏览器不可用');
+    const page = await browser.newPage({ viewport: { width: 390, height: 780 } });
+    const requests: GitUpdateRequest[] = [];
+    const view: GitUpdateView = {
+      state: 'available', current, deployed: current, target, previous: null, version: '0.5.3',
+      generation: 'accepted-task', checked_at: null, branch: 'main', message: null, subjects: ['修复'], count: 1,
+      web_changed: false, online: true, busy: false, queued: false, matches: true, can_check: true, can_apply: true,
+      can_rollback: false,
+    };
+    try {
+      await page.route('**/v1/version/git-update*', async route => {
+        if (route.request().method() === 'POST') {
+          requests.push(route.request().postDataJSON());
+          return route.abort();
+        }
+        return route.fulfill({ json: requests.length ? { ...view, current: target, deployed: target,
+          previous: current, task_id: view.generation, generation: 'fresh', can_apply: false,
+          action: 'apply', state: 'succeeded', newer_available: true } : view });
+      });
+      await openUpdatePage(page, '', '', { updateView: probe });
+      const button = (name: string) => page.getByRole('button', { name, exact: true });
+      await button('更新至 bbbbbbb').click();
+      await button('确认更新并重启').click();
+      await page.getByText('已安装所选提交，分支还有新版本。').waitFor();
+      expect(await page.getByText(/未收到提交回执/).count()).toBe(0);
+      expect(requests).toEqual([{ action: 'apply', current, generation: view.generation, target }]);
+    } finally { await page.close(); }
+  });
+
+  it('完整展示阻碍，较新的发布只会生成更新计划，保存设置使用最新状态', async () => {
+    if (!browser) throw new Error(launchError ?? '浏览器不可用');
+    const page = await browser.newPage({ viewport: { width: 375, height: 825 } });
+    const requests: GitUpdateRequest[] = [];
+    let view: GitUpdateView = {
+      state: 'blocked', current, deployed: current, target: 'c'.repeat(40), previous: null, version: '0.5.3',
+      generation: 'old', checked_at: null, branch: 'main', message: '需要核对数据库', subjects: ['说明'], count: 5,
+      web_changed: true, online: true, busy: false, queued: false, matches: true, can_check: true, can_apply: false,
+      can_rollback: false, blockers: ['需要核对数据库', '尚缺验证'], can_configure: true, source_supported: true,
+      source_url: 'https://github.com/qsbb/ling.git', can_stage: true, catalog_supported: true,
+      releases: [{ tag: 'v0.6.0', commit: target, forward: true, eligible: true }],
+    };
+    try {
+      await page.route('**/v1/version/git-update*', async route => {
+        if (route.request().method() === 'POST') {
+          const body = route.request().postDataJSON();
+          requests.push(body);
+          if (body.action === 'stage') view = { ...view, target, state: 'available', blockers: [],
+            release_tag: 'v0.6.0', message: null, can_apply: true, generation: 'prepared' };
+          return route.fulfill({ status: 202, json: { queued: true } });
+        }
+        return route.fulfill({ json: view });
+      });
+      await openUpdatePage(page, '', '', { updateView: probe });
+      const button = (name: string) => page.getByRole('button', { name, exact: true });
+      await page.getByText('尚缺验证').waitFor();
+      expect(await page.getByText('需要核对数据库').count()).toBe(1);
+      await button('选择 v0.6.0').click();
+      await page.getByText('可升级至 v0.6.0').waitFor();
+      expect(await button('回退至 v0.6.0').count()).toBe(0);
+      expect(requests).toEqual([{ action: 'stage', current, generation: 'old', target }]);
+      await button('更新设置').click();
+      await button('自定义 URL').click();
+      const field = page.getByRole('textbox', { name: 'Git 仓库 URL' });
+      const custom = 'https://git.example.org/team/ling.git';
+      await field.fill(custom);
+      await page.getByRole('checkbox').check();
+      view = { ...view, generation: 'fresh', checked_at: '2026-01-02T00:00:00Z' };
+      await page.locator('.up-checked').waitFor({ state: 'attached', timeout: 9000 });
+      expect(await field.inputValue()).toBe(custom);
+      await button('确认切换').click();
+      await expect.poll(() => requests[1]).toEqual({ action: 'source', url: custom, trusted: true,
+        generation: 'fresh', current });
+    } finally { await page.close(); }
+  }, 20000);
+
+  for (const width of [320, 1280]) {
     for (const action of ['upgrade', 'tools'] as const) {
       it('按已核对的计划确认' + action + '，宽度 ' + width, async () => {
         if (!browser) throw new Error(launchError ?? '浏览器不可用');

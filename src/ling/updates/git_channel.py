@@ -264,6 +264,7 @@ def jobs(status: Path) -> list[dict[str, Any]]:
             times = {}
         result.append(
             {
+                "task_id": job["task_id"] if protocol.is_request_id(job.get("task_id")) else None,
                 "current": job["current"],
                 "target": _sha(job.get("target")),
                 "action": job["action"],
@@ -321,6 +322,9 @@ def status_view(
     previous = local[0]["commit"] if local else None
     return {
         "online": online,
+        "instance": state.get("instance") if valid else None,
+        "task_id": state.get("task_id") if protocol.is_request_id(state.get("task_id")) else None,
+        "release_summary": _text(state.get("release_summary"), 180) or None,
         "state": active,
         "busy": busy,
         "queued": queued and active not in ACTIVE,
@@ -484,6 +488,27 @@ def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
         row["commit"] == body["target"] and not row.get("rollback_blocked")
         for row in history(state)
     )
+
+
+def existing_task(requests: Path, body: dict[str, Any], view: dict[str, Any]) -> str | None:
+    """A generation can enqueue only one install. Reconnects may look it up, never replay it."""
+    if (
+        set(body) != REQUEST_FIELDS
+        or body["action"] not in ("apply", "upgrade", "rollback", "restore")
+        or not protocol.is_request_id(body["generation"])
+        or not _sha(body["current"])
+        or not _sha(body["target"])
+    ):
+        return None
+    for item in [view, *view.get("jobs", [])]:
+        if item.get("task_id") == body["generation"] and all(
+            item.get(key) == body[key] for key in ("action", "current", "target")
+        ):
+            return item["state"]
+    queued = protocol.read_json_file(requests / REQUEST)
+    if queued and all(queued.get(k) == v for k, v in body.items()):
+        return "queued"
+    return None
 
 
 def submit(directory: Path, body: dict[str, Any]) -> None:

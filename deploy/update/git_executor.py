@@ -142,7 +142,11 @@ class Executor:
         self.heartbeat()
 
     def _recover(self) -> None:
-        before = self.view.copy()
+        job = protocol.read_json_file(self.transition.path) or {}
+        self.view.update(
+            task_id=job.get("task"), action=job.get("action"), target=job.get("target")
+        )
+        before = {**self.view, "current": job.get("old", self.view["current"])}
         started = time.monotonic()
         try:
             reason = self.transition.reconcile()
@@ -306,6 +310,22 @@ class Executor:
         self, current: str, target: str, *, operator: bool = False
     ) -> tuple[dict[str, Any], str]:
         info, kind = self._impact(current, target)
+        if version := info.get("target_version"):
+            try:
+                notes = json.loads(self.source.blob(target, "deploy/update-notes.json"))
+                summary = notes["notes"][version]["summary"]
+                if notes["schema"] == 1 and isinstance(summary, str):
+                    info["release_summary"] = summary[:180]
+            except (
+                Refused,
+                OSError,
+                subprocess.SubprocessError,
+                KeyError,
+                TypeError,
+                ValueError,
+                RecursionError,
+            ):
+                pass  # Release notes are optional and never authorize a switch.
         if self._needs_checks(current, target) and kind != "unchanged":
             status, refusal = self._check_result(current, target, info["web_changed"])
             info["checks"] = status
@@ -704,7 +724,12 @@ class Executor:
                 raise Refused("maintenance")
             if action != "preparation":
                 self.view.update(
-                    blockers=[], effects=[], migration_steps=None, has_migrations=False
+                    task_id=body["generation"],
+                    release_summary=None,
+                    blockers=[],
+                    effects=[],
+                    migration_steps=None,
+                    has_migrations=False,
                 )
             if action == "tools":
                 self._pin(target)
@@ -924,6 +949,7 @@ class Executor:
                 None,
             )
         entry = {
+            "task_id": self.view.get("task_id"),
             "current": before["current"],
             "target": target,
             "action": action,
@@ -934,7 +960,14 @@ class Executor:
             "duration_ms": round((time.monotonic() - started) * 1000),
             "timings_ms": {key: round(seconds * 1000) for key, seconds in self.timings.items()},
         }
-        items = [entry, *channel.jobs(self.status)][: channel.JOB_LIMIT]
+        items = [
+            entry,
+            *(
+                item
+                for item in channel.jobs(self.status)
+                if not entry["task_id"] or item.get("task_id") != entry["task_id"]
+            ),
+        ][: channel.JOB_LIMIT]
         protocol.atomic_write_json(self.status / channel.JOBS, {"items": items})
 
     def _queue_due_check(self) -> bool:
@@ -951,6 +984,9 @@ class Executor:
             "maintenance",
         }:
             return False
+        return self._queue_check()
+
+    def _queue_check(self) -> bool:
         try:
             channel.submit(
                 self.request.parent,
@@ -1038,6 +1074,8 @@ class Executor:
                 raise Refused("database")
             git_supervisor.notify_ready(True)
             self.emit("idle", action="tools", reason=None)
+            # Handoff never starts an installation. Refresh what this tool can offer.
+            self._queue_check()
         elif os.environ.pop("LING_TOOL_RESTORED", None):
             self.emit("failed", reason="tool_restored")
 

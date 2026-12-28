@@ -80,7 +80,14 @@ async def test_queue(git_env: TestEnv, tmp_path: Path, action: str, target: str 
     assert view["can_apply"] and view["can_rollback"] and view["subjects"] == ["修复显示"]
     body = dict(action=action, current=CURRENT, target=target, generation=view["generation"])
     assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 202
-    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+    again = await client.post(POST, json=body, headers=HEADERS)
+    if action == "check":
+        assert again.status_code == 409
+    else:
+        assert again.status_code == 200
+        assert again.json() == {"queued": True, "task_id": body["generation"], "state": "queued"}
+        different = {**body, "target": PREVIOUS if target == TARGET else TARGET}
+        assert (await client.post(POST, json=different, headers=HEADERS)).status_code == 409
     saved = json.loads((tmp_path / "requests" / channel.REQUEST).read_text())
     assert protocol.parse_iso_timestamp(saved.pop("created_at")) and saved == body
     queued = (await client.get(GET)).json()
@@ -202,6 +209,13 @@ async def test_web_request_to_git_and_back(
         after = (await client.get(GET)).json()
         assert after["matches"] and after["state"] == expected
         assert after["current"] == inst.runtime.live and after["version"] == before["version"]
+        if destination:
+            assert after["jobs"][0]["task_id"] == body["generation"]
+            repeated = await client.post(POST, json=body, headers=HEADERS)
+            assert repeated.status_code == 200
+            assert repeated.json() == dict(queued=False, state=expected, task_id=body["generation"])
+            assert not inst.worker.once()
+    assert inst.runtime.switches == [inst.base, target, inst.base]
 
 
 async def test_change_source_uses_separate_owner_operation(git_env: TestEnv, tmp_path: Path):
@@ -360,7 +374,14 @@ async def test_migration_requires_distinct_owner_confirmation(git_env: TestEnv, 
         ).status_code == 409
     assert not (tmp_path / "requests" / channel.REQUEST).exists()
     assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 202
-    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+    queued = tmp_path / "requests" / channel.REQUEST
+    initial = queued.read_bytes()
+    repeated = await client.post(POST, json=body, headers=HEADERS)
+    assert repeated.status_code == 200
+    assert repeated.json() == {"task_id": body["generation"], "state": "queued", "queued": True}
+    assert queued.read_bytes() == initial
+    different = {**body, "action": "apply"}
+    assert (await client.post(POST, json=different, headers=HEADERS)).status_code == 409
 
 
 async def test_mixed_history_blocks_only_unproven_database_pair(git_env: TestEnv, tmp_path: Path):

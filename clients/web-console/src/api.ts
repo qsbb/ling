@@ -1834,8 +1834,8 @@ export const api = {
       signal,
     });
   },
-  requestGitUpdate(body: GitUpdateRequest, signal?: AbortSignal): Promise<{ queued: true }> {
-    return request<{ queued: true }>('/v1/version/git-update-requests', {
+  requestGitUpdate(body: GitUpdateRequest, signal?: AbortSignal): Promise<{ queued: boolean; task_id?: string }> {
+    return request<{ queued: boolean; task_id?: string }>('/v1/version/git-update-requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Ling-Update': '1' },
       body: JSON.stringify(body),

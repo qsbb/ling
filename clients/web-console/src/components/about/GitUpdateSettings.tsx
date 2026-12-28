@@ -50,11 +50,12 @@ export function SourceNotice({ url, local = false }: { url: string; local?: bool
 
 interface Props {
   view: GitUpdateView;
+  disabled?: boolean;
   close: () => void;
   save: (setting: GitSetting) => void;
 }
 
-export function GitUpdateSettings({ view, close, save }: Props) {
+export function GitUpdateSettings({ view, close, save, disabled }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const source = view.source_url;
@@ -146,7 +147,7 @@ export function GitUpdateSettings({ view, close, save }: Props) {
           <p>切换后会关闭提前准备，需重新检查更新。当前服务继续运行。</p>
           <div className="panel__actions">
             <button type="button" className="button" onClick={close}>取消</button>
-            <button type="button" className="button button--primary" disabled={!allowed}
+            <button type="button" className="button button--primary" disabled={disabled || !allowed}
               onClick={() => allowed && save({ action: 'source', url: custom ? parsed.url! : null, trusted: custom })}>
               {custom ? '确认切换' : '恢复默认来源'}
             </button>
@@ -155,7 +156,7 @@ export function GitUpdateSettings({ view, close, save }: Props) {
           <div className="up-pair"><span>部署方式</span><b>Git 源码</b></div>
           {view.auto_prepare !== undefined && <div className="up-pair">
             <div><b>提前准备更新</b><p>每 5 分钟检查一次，发现新提交后提前下载并构建。启用新版仍需你确认。</p></div>
-            <button type="button" role="switch" aria-label="提前准备更新" aria-checked={view.auto_prepare}
+            <button type="button" role="switch" disabled={disabled} aria-label="提前准备更新" aria-checked={view.auto_prepare}
               onClick={() => save({ action: 'preparation', enabled: !view.auto_prepare })}><i /></button>
           </div>}
         </>}

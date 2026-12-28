@@ -27,14 +27,18 @@ const daily = '0172_daily_planning';
 function migrationKnown(view: GitUpdateView) {
   if (view.migration === daily) return true;
   const revision = /^[0-9]{4}_[a-z0-9_]{1,27}$/;
-  return !!view.schema && !!view.migration && revision.test(view.schema) && revision.test(view.migration)
-    && Number.isInteger(view.migration_count) && (view.migration_count ?? 0) > 0
-    && Number(view.migration.slice(0, 4)) - Number(view.schema.slice(0, 4)) >= (view.migration_count ?? 0);
+  const steps = view.migration_steps;
+  if (!view.schema || !view.migration || !revision.test(view.schema) || !revision.test(view.migration)
+    || !Number.isInteger(view.migration_count) || !view.migration_count || view.migration_count < 1
+    || view.migration <= view.schema) return false;
+  if (steps != null) return Array.isArray(steps) && steps.length === view.migration_count
+    && new Set(steps).size === steps.length && !steps.includes(view.schema)
+    && steps.every(s => revision.test(s)) && steps[steps.length - 1] === view.migration;
+  return Number(view.migration.slice(0, 4)) - Number(view.schema.slice(0, 4)) >= view.migration_count;
 }
 
 function impact(view: GitUpdateView) {
   return [
-    view.target_version && view.target_version !== view.version ? '升级至 v' + view.target_version : '',
     view.runtime_changed ? '更换运行镜像' : '',
     view.builder_changed ? '更新网页构建环境' : '',
     view.cache_hit ? '已复用核验过的网页' : '',
@@ -72,11 +76,48 @@ function conclusion(view: GitUpdateView) {
   if (view.state === 'idle' && view.action === 'tools') return '更新服务已就绪';
   if (view.can_tools) return '先升级更新服务';
   if (view.state === 'upgrade_ready' && (!view.can_upgrade || !migrationKnown(view))) return '升级条件尚未核实';
+  const release = view.release_tag || (view.target_version && view.target_version !== view.version ? 'v' + view.target_version : '');
+  if (release && (view.state === 'upgrade_ready' || view.state === 'available')) return '可升级至 ' + release;
   if (view.state === 'upgrade_ready' && view.migration !== daily) return '这次更新需要升级数据库';
   if (view.state === 'upgrade_ready' && view.schema === daily) return '日程数据已就绪';
   if (view.state === 'failed' && view.action === 'upgrade' && view.bridge && view.schema === daily) return '仍在运行过渡版';
   if (view.state === 'available') return view.prepared ? view.count + ' 个新提交已就绪' : '发现 ' + view.count + ' 个新提交';
   return stages[view.state];
+}
+
+function scope(view: GitUpdateView) {
+  return JSON.stringify([view.instance, view.current, view.branch, view.source_url]);
+}
+
+interface Confirmation {
+  request: GitUpdateRequest;
+  reviewed: GitUpdateView;
+}
+
+function refreshPlan(plan: Confirmation | null, view: GitUpdateView): Confirmation | null {
+  if (!plan || scope(view) !== scope(plan.reviewed) || !view.matches || !view.online || !view.generation) return null;
+  const { request, reviewed } = plan;
+  if (view.busy) return view.queued || view.action === 'check' ? plan : null;
+  if (request.action === 'apply' || request.action === 'upgrade') {
+    if (request.target !== view.target || (request.action === 'apply' ? !view.can_apply :
+      !view.can_upgrade || !migrationKnown(view))) return null;
+    if (view.generation !== request.generation && (!reviewed.plan_id || view.plan_id !== reviewed.plan_id)) return null;
+  } else {
+    if (request.generation !== view.generation) return null;
+    if (request.action === 'restore' ? !view.can_restore || view.target !== request.target :
+      !view.can_rollback || !deployments(view).some(row => row.commit === request.target && !row.rollback_blocked)) return null;
+  }
+  return { request: { ...request, generation: view.generation }, reviewed: view };
+}
+
+function MigrationImpact({ view }: { view: GitUpdateView }) {
+  return <>
+    {view.migration !== daily
+      ? `数据库 ${view.schema?.slice(0, 4)} → ${view.migration?.slice(0, 4)}，共 ${view.migration_count} 步。先备份并在恢复副本上验证。`
+      : view.schema === daily ? '已保留两个新字段。将直接切换程序，不重复迁移。' :
+      '备份并验证后新增两个日程字段，保留原有日程。'}
+    切换时会暂停收发，部分平台可能漏收消息。启用后不能直接回退到旧版。
+  </>;
 }
 
 interface Props {
@@ -87,7 +128,9 @@ interface Props {
 
 export function GitUpdatePage({ onBack, initial, owner }: Props) {
   const [view, setView] = useState<GitUpdateView | null>(null);
-  const [plan, setPlan] = useState<GitUpdateRequest | null>(null);
+  const [confirmation, setPlan] = useState<Confirmation | null>(null);
+  const plan = confirmation?.request;
+  const reviewed = confirmation?.reviewed;
   const [settings, setSettings] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [connection, setConnection] = useState('');
@@ -95,6 +138,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
   const [refresh, setRefresh] = useState(0);
   const submitting = useRef(false);
   const task = useRef<string | null>(null);
+  const awaitingReceipt = useRef<string | null>(null);
 
   // One read at a time. Stop polling across a write and discard any older reply.
   useEffect(() => {
@@ -108,21 +152,23 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
       try {
         const next = await api.gitUpdate(controller.signal);
         if (!alive) return;
-        if (!next.busy && next.state !== 'upgrade_ready') task.current = null;
+        if (awaitingReceipt.current && (next.task_id === awaitingReceipt.current ||
+            next.jobs?.some(job => job.task_id === awaitingReceipt.current))) {
+          awaitingReceipt.current = null;
+          setError('');
+        }
+        if (next.busy && next.action === 'upgrade' && next.task_id) task.current = next.task_id;
+        else if (!next.busy && next.state !== 'upgrade_ready') task.current = null;
         setConnection('');
         setView(next);
-        setSettings(old => next.can_configure && old === next.generation ? old : null);
-        setPlan(old => old && next.online && !next.busy && next.matches &&
-          next.generation === old.generation && next.current === old.current &&
-          (old.action === 'apply' ? next.can_apply && next.target === old.target :
-            old.action === 'restore' ? next.can_restore && next.target === old.target :
-            next.can_rollback && deployments(next).some(row => row.commit === old.target && !row.rollback_blocked)) ? old : null);
+        setSettings(old => next.source_supported && old === scope(next) ? old : null);
+        setPlan(old => refreshPlan(old, next));
         delay = next.busy ? 1000 : 6000;
       } catch (err) {
         if (!alive) return;
-        setPlan(null);
-        setSettings(null);
         if (err instanceof ApiError && [401, 403, 409].includes(err.status)) {
+          setPlan(null);
+          setSettings(null);
           setView(null);
           task.current = null;
         } else if (task.current) {
@@ -157,6 +203,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
     if (!owner || submitting.current || connection || view?.generation !== body.generation || view.current !== body.current) return;
     submitting.current = true;
     task.current = body.action === 'upgrade' ? body.generation : null;
+    awaitingReceipt.current = null;
     setSending(true);
     setError('');
     const controller = new AbortController();
@@ -165,7 +212,8 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
       if ('target' in body) await api.requestGitUpdate(body, controller.signal);
       else await api.configureGitUpdate(body, controller.signal);
     } catch (err) {
-      setError(err instanceof ApiError ? explainError(err).reason : '未收到提交回执，请先核对任务状态。');
+      if (!(err instanceof ApiError)) awaitingReceipt.current = body.generation;
+      setError(err instanceof ApiError ? explainError(err).reason : '未收到提交回执，正在查询原任务。');
     } finally {
       window.clearTimeout(timeout);
       setPlan(null);
@@ -188,23 +236,19 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
       }
       return;
     }
-    if (action === 'upgrade') {
-      if (target && view.state === 'upgrade_ready' && view.can_upgrade && migrationKnown(view)) {
-        void submit({ action, current: view.current, generation: view.generation, target });
-      }
-      return;
-    }
+    if (action === 'upgrade' && (!target || view.state !== 'upgrade_ready' || !view.can_upgrade || !migrationKnown(view))) return;
     if (action === 'rollback' && (!view.can_rollback || !deployments(view).some(row => row.commit === target && !row.rollback_blocked))) return;
     if (action === 'catalog' && !view.can_catalog) return;
     if (action === 'stage' && (!view.can_stage || !view.releases?.some(r => r.eligible && r.commit === target))) return;
     if (action === 'restore' && (!view.can_restore || view.target !== target)) return;
     const body = { action, current: view.current, generation: view.generation, target };
-    if (action === 'check' || action === 'catalog' || action === 'stage') void submit(body);
-    else if (target) setPlan(body);
+    if (action === 'check' || action === 'catalog' || action === 'stage' ||
+      (action === 'upgrade' && !view.plan_id)) void submit(body);
+    else if (target) setPlan({ request: body, reviewed: view });
   }
 
   function configure(setting: GitSetting) {
-    if (!view?.current || !view.generation || !view.can_configure || settings !== view.generation) return;
+    if (!view?.current || !view.generation || !view.can_configure || settings !== scope(view)) return;
     void submit({ ...setting, current: view.current, generation: view.generation });
   }
 
@@ -246,7 +290,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
             <RefreshIcon size={16} className={checking ? 'up-spin' : ''} />{checking ? '检查中' : '检查更新'}
           </button>
           {view.source_supported && <button type="button" className="up-utility up-square" aria-label="更新设置"
-            title="更新设置" onClick={() => setSettings(view.generation)} disabled={disabled || !view.can_configure}>
+            title="更新设置" onClick={() => setSettings(scope(view))} disabled={disabled || !view.can_configure}>
             <SlidersIcon size={18} />
           </button>}
         </div>}
@@ -269,18 +313,15 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
             </div>
             <h2 role="status" aria-live="polite">{heading}</h2>
             {live && !busy && view.can_tools && <p className="up-impact">
-              宿主已核准此工具包。交接期间应用照常运行，完成后请重新检查更新。
+              宿主已核准此工具包。交接期间应用照常运行，完成后自动重新检查更新。
             </p>}
+            {notes && view.release_summary && <p className="up-impact">{view.release_summary}</p>}
             {notes && !view.can_tools && impact(view) && <p className="up-impact">{impact(view)}</p>}
-            {upgrade && <p className="up-impact">
-              {view.migration !== daily
-                ? `数据库 ${view.schema?.slice(0, 4)} → ${view.migration?.slice(0, 4)}，共 ${view.migration_count} 步。先备份并在恢复副本上验证。`
-                : view.schema === daily ? '已保留两个新字段。将直接切换程序，不重复迁移。' :
-                '备份并验证后新增两个日程字段，保留原有日程。'}
-              切换时会暂停收发，部分平台可能漏收消息。
-              启用后不能直接回退到旧版。
+            {upgrade && <p className="up-impact"><MigrationImpact view={view} /></p>}
+            {notes && view.state === 'blocked' && view.target && <p className="up-impact">
+              {view.release_tag || view.branch} · <code title={view.target}>{shortSha(view.target)}</code> 暂未安装，当前版本继续运行。
             </p>}
-            <div className="up-line">
+            {(!notes || !view.blockers?.length || view.can_tools) && <div className="up-line">
               {changed && <button className="up-main" type="button"
                 onClick={() => window.location.reload()}>刷新页面</button>}
               {live && !busy && view.can_tools && <button className="up-main" type="button" disabled={disabled}
@@ -293,9 +334,8 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
                 disabled={disabled} onClick={() => begin('apply')}>
                 <Mark name="up" size={17} />更新至 {shortSha(view.target)}
               </button>}
-              {view && !connection && <span className={view.message ? 'up-error' : undefined}>
+              {view && !connection && !view.blockers?.length && !view.can_tools && <span className={view.message ? 'up-error' : undefined}>
                 {!view.online ? '请检查宿主更新服务。' : view.queued ? '等待宿主确认请求。' :
-                  view.can_tools ? '' :
                   view.message || (!view.matches && !busy ? '请核对运行提交和网页文件。' :
                     view.can_apply ? (view.prepared ? '服务将短暂重连' : '确认后准备文件并重启') :
                     view.can_restore && release ? release.tag + ' 已就绪，确认回退后才会重启。' :
@@ -303,17 +343,24 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
                     view.state === 'idle' ? '检查当前分支有无新提交。' :
                     view.state === 'current' && view.unchanged ? '仅有与运行无关的提交，无需重启。' :
                     view.state === 'current' ? '当前分支没有新提交。' :
-                    confirmed ? '服务和网页已核验。' :
+                    confirmed ? (view.newer_available ? '已安装所选提交，分支还有新版本。' : '服务和网页已核验。') :
                     moving ? '请等待核验，页面将自动重连。' :
                     ['checking', 'building', 'preparing'].includes(view.state) ? '当前服务继续运行。' : '')}
               </span>}
-            </div>
+            </div>}
           </div>
         </div>
         {view?.source_url && !official && <SourceNotice url={view.source_url} />}
         {error && <p role="alert" className="update-card__notice update-card__notice--warn">{error}</p>}
         {!connection && view?.online && view.busy && !view.queued && <Progress view={view} />}
-        {notes && view.checks && !view.message && <p className="up-note-meta">{checkLabel[view.checks]}</p>}
+        {notes && !!view.blockers?.length && <section className="up-notes up-reasons" aria-label="待处理事项">
+          <h3>待处理事项</h3>
+          <ul>{view.blockers.map(reason => <li key={reason}><Mark name="warn" size={16} /><span>{reason}</span></li>)}</ul>
+        </section>}
+        {notes && !!view.effects?.length && <section className="up-notes" aria-label="更新影响">
+          <h3>更新影响</h3>
+          <ul>{view.effects.map(effect => <li key={effect}><Mark name="arrow" size={16} /><span>{effect}</span></li>)}</ul>
+        </section>}
         {upgrade && view.migration === daily && <section className="up-notes up-daily" aria-label="本次变化">
           <h3>本次变化</h3>
           <ul>
@@ -328,37 +375,48 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
             <ul>{view.subjects.map((subject, i) => <li key={i}><Mark name="commit" size={16} /><span>{subject}</span></li>)}</ul>
           </details>
         </section>}
-        {notes && (!upgrade || view.migration !== daily) && view.subjects.length > 0 && <section className="up-notes" aria-label="本次变化">
-          <header>
-            <h3>{view.count > view.subjects.length ? '最近 ' + view.subjects.length + ' 个提交' : '本次变化'}</h3>
-            {view.can_apply && <span className="up-note-meta">
-              {view.prepared ? '文件已核验' : view.web_changed ? '重新构建网页' : '沿用当前网页'}
-            </span>}
-          </header>
-          <ul>{view.subjects.map((subject, i) => <li key={i}>
-            <Mark name="commit" size={16} /><span>{subject}</span>
-          </li>)}</ul>
-        </section>}
+        {notes && (!upgrade || view.migration !== daily) && view.subjects.length > 0 &&
+          <details key={view.target} className="up-notes up-detail" open={view.count === 1 && !view.release_summary}>
+            <summary>更新详情 · {view.count} 次提交
+              {view.can_apply && <span className="up-note-meta">
+                {view.prepared ? '文件已核验' : view.web_changed ? '重新构建网页' : '沿用当前网页'}
+              </span>}
+            </summary>
+            {view.checks && <p className="up-note-meta">{checkLabel[view.checks]}</p>}
+            {!!view.migration_steps?.length && <p className="up-path">
+              {view.migration_steps.join(' → ')}
+            </p>}
+            {view.count > view.subjects.length && <p className="up-note-meta">最近 {view.subjects.length} 个提交</p>}
+            <ul>{view.subjects.map((subject, i) => <li key={i}>
+              <Mark name="commit" size={16} /><span>{subject}</span>
+            </li>)}</ul>
+          </details>}
       </section>
       {view && <GitUpdateHistory view={view} disabled={disabled} begin={begin} />}
-      {settings && view?.can_configure && settings === view.generation &&
-        <GitUpdateSettings view={view} close={() => setSettings(null)} save={configure} />}
-      {plan && view && <InstallPlan current={shortSha(plan.current)} target={shortSha(plan.target)}
-        title={rollback ? '确认回退' : '确认更新'} onClose={() => setPlan(null)} submitting={sending}>
+      {settings && view && settings === scope(view) &&
+        <GitUpdateSettings view={view} disabled={disabled || !view.can_configure} close={() => setSettings(null)} save={configure} />}
+      {plan && reviewed && view && <InstallPlan current={shortSha(plan.current)} target={shortSha(plan.target)}
+        title={rollback ? '确认回退' : plan.action === 'upgrade' ? '确认数据库升级' : '确认更新'} onClose={() => setPlan(null)} submitting={sending}>
         <div className="update-confirm">
           <div className="release-plan__body"><div className="release-plan__impact">
             {source && <SourceNotice url={source} local={Boolean(local)} />}
-            {!rollback && impact(view) && <p>{impact(view)}</p>}
+            {!rollback && impact(reviewed) && <p>{impact(reviewed)}</p>}
+            {!rollback && reviewed.release_tag && <p>已选择发布 {reviewed.release_tag}</p>}
+            {!rollback && reviewed.release_summary && <p>{reviewed.release_summary}</p>}
+            {!rollback && reviewed.effects?.map(effect => <p key={effect}>{effect}</p>)}
             {local?.subject && <p>{local.subject}</p>}
+            {plan.action === 'upgrade' ? <p><MigrationImpact view={reviewed} /></p> : <>
             <p>{local ? '恢复所选的本机源码和网页，无需从仓库下载。' :
               rollback ? '将重新核对 ' + release?.tag + ' 的提交，再切换到已准备的文件。' : '仅安装本次确认的提交。'}
               切换时服务将短暂停用，页面会自动重连。</p>
             <p><strong>保留现有配置和数据。</strong>此次操作不备份、迁移或回滚数据库。</p>
+            </>}
+            {(busy || connection) && <p role="status">{connection || '正在复核计划…'}</p>}
           </div></div>
           <div className="panel__actions">
             <button type="button" className="button" disabled={disabled} onClick={() => setPlan(null)}>取消</button>
-            <button type="button" className="button button--primary" disabled={disabled}
-              onClick={() => void submit(plan)}>{rollback ? '确认回退并重启' : '确认更新并重启'}</button>
+            <button type="button" className="button button--primary" disabled={disabled || busy}
+              onClick={() => void submit(plan)}>{rollback ? '确认回退并重启' : plan.action === 'upgrade' ? '确认备份并更新' : '确认更新并重启'}</button>
           </div>
         </div>
       </InstallPlan>}

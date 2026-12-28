@@ -55,7 +55,7 @@ export function GitUpdateHistory({ view, disabled, begin }: {
         </div>
         {!records && view.catalog_supported && <button type="button" className="up-action"
           disabled={disabled || !view.can_catalog} onClick={() => begin('catalog')}>
-          {view.releases ? '刷新发布' : '其他发布'}
+          {view.releases ? '刷新发布' : view.state === 'blocked' ? '查看其他发布' : '其他发布'}
         </button>}
       </div>
       {!records ? <ul className="panel up-build-list" aria-label="历史版本">
@@ -83,7 +83,10 @@ export function GitUpdateHistory({ view, disabled, begin }: {
           );
         })}
         {view.releases?.map(row => {
-          const prepared = view.state === 'staged' && row.commit === view.target;
+          const prepared = !row.forward && view.state === 'staged' && row.commit === view.target;
+          const selected = row.forward && row.commit === view.target && row.tag === view.release_tag &&
+            (view.can_apply || view.can_upgrade);
+          const verb = row.forward ? selected ? '已选' : '选择' : prepared ? '回退' : '准备';
           return (
             <li key={row.commit} className={row.eligible ? 'up-build' : 'up-build unavailable'}>
               <div className="up-build-no">
@@ -91,13 +94,14 @@ export function GitUpdateHistory({ view, disabled, begin }: {
                 <strong>{row.tag}</strong><code title={row.commit}>{shortSha(row.commit)}</code>
               </div>
               <span className="up-build-summary">{!row.eligible ? '需要完整部署' :
+                row.forward ? selected ? '已就绪，在上方确认更新' : '核对升级条件，确认后安装' :
                 prepared ? '发布文件已核验' : '先准备文件，确认后切换'}</span>
               <span className="up-date">仓库发布</span>
               {row.eligible ? <button type="button" className="up-action"
-                aria-label={(prepared ? '回退至 ' : '准备 ') + row.tag}
-                disabled={disabled || !(prepared ? view.can_restore : view.can_stage)}
+                aria-label={(prepared ? '回退至 ' : verb + ' ') + row.tag}
+                disabled={disabled || selected || !(prepared ? view.can_restore : view.can_stage)}
                 onClick={() => begin(prepared ? 'restore' : 'stage', row.commit)}>
-                <Mark name={prepared ? 'undo' : 'arrow'} size={15} />{prepared ? '回退' : '准备'}
+                <Mark name={prepared ? 'undo' : 'arrow'} size={15} />{verb}
               </button> : <span className="up-blocked">不可切换</span>}
             </li>
           );
@@ -122,6 +126,7 @@ export function GitUpdateHistory({ view, disabled, begin }: {
                 <span className="up-time"><Mark name="time" size={14} />{Number((job.duration_ms / 1000).toFixed(2))} 秒</span>
                 <span className="up-date">{displayTime(job.at)}</span><ChevronIcon size={16} />
               </summary>
+              {job.task_id && <p>任务编号 <code>{job.task_id}</code></p>}
               {breakdown(job)}
               {job.source_url && <SourceNotice url={job.source_url} local={job.action === 'rollback'} />}
               <p>{job.message || (['available', 'upgrade_ready', 'staged'].includes(job.state) ? '已准备文件，未切换运行版本。' :

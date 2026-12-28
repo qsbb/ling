@@ -3024,7 +3024,7 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 @router.post("/version/git-update-requests", status_code=202)
 async def request_git_update(
     auth: OwnerWriteUpdate, settings: SettingsDep, request: Request, response: Response
-) -> dict[str, bool]:
+) -> dict[str, bool | str]:
     return await _submit_git_action(auth, settings, request, response, configure=False)
 
 
@@ -3039,7 +3039,7 @@ async def configure_git_update(
 async def _submit_git_action(
     auth: OwnerWriteUpdate, settings: SettingsDep, request: Request, response: Response,
     *, configure: bool,
-) -> dict[str, bool]:
+) -> dict[str, bool | str]:
     response.headers["Cache-Control"] = "no-store"
     _require_update_confirmation(request)
     raw = await _read_update_body(request)
@@ -3051,7 +3051,19 @@ async def _submit_git_action(
         not git_channel.valid_settings(body) if configure else set(body) != git_channel.REQUEST_FIELDS
     ):
         raise LingError(ErrorCode.invalid_request, "Git 更新请求格式无效", status_code=422)
+
+    def previous(view: dict[str, Any]) -> dict[str, bool | str] | None:
+        if configure:
+            return None
+        state = git_channel.existing_task(settings.update_requests_dir, body, view)
+        if not state:
+            return None
+        response.status_code = 200
+        return {"queued": state == "queued", "task_id": body["generation"], "state": state}
+
     view = _git_status(settings)
+    if received := previous(view):
+        return received
     if not git_channel.matches(body, view) or not view[
         "can_configure" if configure else "can_" + body["action"]
     ]:
@@ -3061,11 +3073,15 @@ async def _submit_git_action(
     try:
         git_channel.submit(settings.update_requests_dir, body)
     except FileExistsError as exc:
+        if received := previous(_git_status(settings)):
+            return received
         raise LingError(ErrorCode.conflict, "已有更新任务，请稍候", status_code=409) from exc
     except OSError as exc:
         raise LingError(
             ErrorCode.provider_unavailable, "暂时无法提交更新任务", status_code=503
         ) from exc
+    if not configure and body["action"] in ("apply", "upgrade", "rollback", "restore"):
+        return {"queued": True, "task_id": body["generation"]}
     return {"queued": True}
 
 

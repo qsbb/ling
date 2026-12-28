@@ -3078,6 +3078,7 @@ export interface GitDeployment {
 }
 
 export interface GitUpdateJob {
+  task_id?: string | null;
   current: string;
   target: string | null;
   action: 'check' | 'apply' | 'upgrade' | 'rollback' | 'stage' | 'restore';
@@ -3096,6 +3097,15 @@ export type GitSetting =
 export type GitSettingsRequest = GitSetting & { generation: string; current: string };
 
 export interface GitUpdateView {
+  instance?: string | null;
+  plan_id?: string | null;
+  task_id?: string | null;
+  release_tag?: string | null;
+  newer_available?: boolean;
+  release_summary?: string | null;
+  migration_steps?: string[] | null;
+  effects?: string[];
+  blockers?: string[];
   unchanged?: boolean;
   cache_hit?: boolean;
   runtime_changed?: boolean;
@@ -3118,7 +3128,7 @@ export interface GitUpdateView {
   action?: GitUpdateRequest['action'] | GitSetting['action'] | null;
   history?: GitDeployment[];
   catalog_supported?: boolean;
-  releases?: { tag: string; commit: string; eligible: boolean }[] | null;
+  releases?: { tag: string; commit: string; eligible: boolean; forward?: boolean }[] | null;
   can_catalog?: boolean;
   can_stage?: boolean;
   can_restore?: boolean;
