@@ -218,8 +218,6 @@ _EXTRACT_STATIC_PREFIX = (
     "类型为 person、group、place、item、work、pet、topic、project、org。"
     "只从用户说的话逐字摘名称，跳过泛称、代词和不确定的分类。"
     "这些名称只用于找到这段发言。听说、假设和计划都要保留原话表达。\n"
-    "- 没有可提炼的就输出 []\n"
-    "\n"
 )
 
 
@@ -259,8 +257,13 @@ def extraction_messages(
         material["档案候选"] = dossier_labels
     if relationship_instruction:
         rules.append(relationship_instruction)
+        rules.append(
+            "分别考虑用户的长期事实和这次相处给你的感受。即使没有新事实，有了新的体会也可以只写看法。"
+            "没改观就略过，不必为了记录而改变看法。"
+        )
         if relationship_data:
             material["回顾材料"] = relationship_data
+    rules.append("只返回一个完整的 JSON 数组。各项都没有才返回 []。不加代码块、说明或分析。")
     return [
         ChatMessageIn(role="system", content="\n".join(rules)),
         ChatMessageIn(role="user", content=json.dumps(material, ensure_ascii=False)),

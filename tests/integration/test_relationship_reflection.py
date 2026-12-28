@@ -98,9 +98,11 @@ async def test_rehearsal_can_be_remembered_without_adopting_the_characters_ident
         assert original.text == text and original.turn_id == packet["turn_id"]
 
 
+@pytest.mark.parametrize("fenced", [False, True])
 async def test_revision_reuses_extraction_without_changing_trust_or_crossing_windows(
     logged_in: TestEnv,
     extractor: Router,
+    fenced: bool,
 ) -> None:
     env = logged_in
     window, other = [
@@ -110,6 +112,8 @@ async def test_revision_reuses_extraction_without_changing_trust_or_crossing_win
     first = await _packet(env, window, "我帮你核对了第三段的时间。")
     initial = {"读稿的默契": "我乐意请他校对细节"}
     extractor.answer = json.dumps([{"relationship": initial}], ensure_ascii=False)
+    if fenced:
+        extractor.answer = f"```json\n{extractor.answer}\n```"
     await worker.handle_memory_extract(first)
     assert len(extractor.seen) == 1 and '"relationship"' in extractor.seen[0]
     async with session_scope() as db:

@@ -186,6 +186,12 @@ async def test_memory_request_separates_sources_and_rejects_ambiguous_or_unfinis
 
     for payload, finish, expected, failed in (
         (valid, "stop", ["相机"], False),
+        (f"```json\n{valid}\n```", "stop", ["相机"], False),
+        (f"```json\n{valid}\n```", "length", [], True),
+        (f"```json\n{valid}\n```\n以下是理由", "stop", [], True),
+        (f"例子\n```json\n{valid}\n```", "stop", [], True),
+        (f"```json\n{valid}\n{valid}\n```", "stop", [], True),
+        (f"```json\n{valid}", "stop", [], True),
         ("[]", "stop", [], False),
         ('[{"slot":"likes","value":"不喜欢","value":"相机","attribution":"user"}]', "stop", [], True),
         (valid[:-1], "stop", [], True),
