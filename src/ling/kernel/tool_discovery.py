@@ -800,6 +800,30 @@ def _host_failure(name: str, content: str) -> str | None:
     return None
 
 
+def without_paging(message: ChatMessageIn) -> ChatMessageIn:
+    """Keep catalogue facts but retire navigation hints on steps without a lookup."""
+    if message.role != "tool":
+        return message
+    try:
+        receipt = json.loads(message.content)
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("tool_id") != DISCOVER
+            or receipt.get("outcome") != "catalogue"
+        ):
+            return message
+        page = json.loads(receipt["data"])
+    except (KeyError, ValueError, TypeError, RecursionError):
+        return message
+    if not isinstance(page, dict) or not ("next_cursor" in page or "hint" in page):
+        return message
+    page.pop("next_cursor", None)
+    page.pop("hint", None)
+    receipt["data"] = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
+    receipt["detail"] = "仅查看过目录，未执行列出的操作。本步无法续查目录。"
+    return replace(message, content=json.dumps(receipt, ensure_ascii=False))
+
+
 def omit_stale_batches(messages: list[ChatMessageIn], withdrawn: set[str]) -> bool:
     """An opaque provider replay can span an entire batch. Never edit only half of it."""
     positions = {m.provider_call_id: i for i, m in enumerate(messages) if m.role == "tool"}

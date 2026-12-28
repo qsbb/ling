@@ -170,6 +170,7 @@ from ling.kernel.tool_discovery import (
     available_tokens,
     fit_optional,
     omit_stale_batches,
+    without_paging,
 )
 from ling.kernel.tool_scope import external_allowed, withdrawn_tools
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
@@ -5497,12 +5498,6 @@ class TurnCoordinator:
                             ledger.lookup_bound = False
                 if ledger.work_view and "work_manage" in allowed_names:
                     await ledger.work_view.project(definitions, request_messages)
-                if pending_results:
-                    pending_ids = {m.provider_call_id for m in pending_results}
-                    pending_results = [
-                        m for m in request_messages
-                        if m.role == "tool" and m.provider_call_id in pending_ids
-                    ]
                 step_messages = request_messages
                 if ledger.pending_mcp:
                     # A turn can register one application for each MCP grant. Report
@@ -5531,6 +5526,14 @@ class TurnCoordinator:
                     else "none" if rounds.batches >= batch_limit or rounds.executed >= MAX_TOOL_CALLS_PER_TURN else "auto"
                 )
                 advertised = request_tools if choice in ("auto", "required") else ()
+                if ledger.lookups and not any(t.name == DISCOVER for t in advertised):
+                    step_messages = [without_paging(m) for m in step_messages]
+                if pending_results:
+                    pending_ids = {m.provider_call_id for m in pending_results}
+                    pending_results = [
+                        m for m in step_messages
+                        if m.role == "tool" and m.provider_call_id in pending_ids
+                    ]
                 recorded = False
                 tool_stream_scope = _stream_privacy(step_messages, allow_fallback=allow_fallback)
                 if pinned_target is not None:

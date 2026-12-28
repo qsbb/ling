@@ -18,6 +18,7 @@ from ling.kernel.tool_discovery import (
     directory,
     object_fields,
     omit_stale_batches,
+    without_paging,
 )
 from ling.models.request_limits import ContextWindowExceeded, limit_request, tool_tokens
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig, ProviderModel
@@ -627,3 +628,25 @@ async def test_visits_offer_each_opted_in_group_once_and_cannot_select_another_p
         return {"action": "visit", "target": "g1"}
 
     assert await group_visit.choose(groups, stale) is None
+
+
+def test_only_host_catalogue_navigation_is_retired_from_the_current_view():
+    data = {"status": "stale_cursor", "hint": "重新查找", "matches": [], "executed": False}
+    item = {"tool_id": DISCOVER, "outcome": "catalogue", "data": json.dumps(data)}
+    raw = json.dumps(item)
+    message = ChatMessageIn("tool", raw, provider_call_id="lookup")
+    updated = without_paging(message)
+    assert message.content == raw and updated.provider_call_id == "lookup"
+    assert json.loads(json.loads(updated.content)["data"]) == {
+        "status": "stale_cursor",
+        "matches": [],
+        "executed": False,
+    }
+    for other in (
+        replace(message, role="user"),
+        replace(message, content=json.dumps({**item, "tool_id": "plugin_station"})),
+        replace(message, content=json.dumps({**item, "outcome": "rejected"})),
+        replace(message, content=json.dumps({**item, "data": "half a page"})),
+        updated,
+    ):
+        assert without_paging(other) is other

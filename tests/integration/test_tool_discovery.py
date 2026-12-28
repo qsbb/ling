@@ -122,6 +122,39 @@ async def test_discovery_cannot_execute_a_guess_even_in_the_same_batch(
     assert "matches" not in snapshot["tool_transcript"][0]["content"]
 
 
+@pytest.mark.parametrize("query", ["", "zzzzqqqqaazz"])
+async def test_last_batch_keeps_matches_without_offering_an_unreachable_next_page(
+    logged_in, endpoint, catalog, query
+):
+    calls, _ = catalog
+    await _bind_model(logged_in, enabled=True)
+    target = "plugin_station_159"
+    endpoint.script = [
+        proposal(("browse", DISCOVER, {"query": query})),
+        proposal(("exact", DISCOVER, {"query": target})),
+        proposal(("invoke", target, {})),
+        ({"content": "有蓝莓冰茶。"}, "stop"),
+    ]
+    assert "蓝莓冰茶" in await _web_reply(logged_in, text="出门转一圈吧。")
+    _, middle, last, answer = endpoint.requests
+    assert DISCOVER in names(middle) and DISCOVER not in names(last)
+    prior = json.loads(results(middle)["browse"]["data"])
+    if query:
+        assert prior["status"] == "no_match" and "换词" in prior["hint"]
+    else:
+        assert prior["next_cursor"]
+    for request in last, answer:
+        receipts = results(request)
+        assert json.loads(receipts["exact"]["data"])["matches"] == [target]
+        earlier = json.loads(receipts["browse"]["data"])
+        assert earlier["matches"] == prior["matches"] and earlier["status"] == prior["status"]
+        assert earlier["executed"] is False
+        assert "next_cursor" not in earlier and "换词" not in str(earlier)
+        assert "无法续查" in receipts["browse"]["detail"]
+    assert target in names(last) and calls == [(target, {})]
+    assert results(answer)["invoke"]["data"] == "蓝莓冰茶"
+
+
 @pytest.mark.parametrize("change", ["disable", "replace"])
 async def test_reproject_before_revealing_matches(
     logged_in, endpoint, catalog, monkeypatch, change
