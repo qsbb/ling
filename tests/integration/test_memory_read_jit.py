@@ -49,7 +49,8 @@ async def test_automatic_recall_only_disables_jit_in_its_own_transaction(
 
             event.listen(engine.sync_engine, "before_cursor_execute", capture)
             try:
-                compiler = ContextCompiler(caller)
+                # Test the connection state here. Deadline cancellation has its own test.
+                compiler = ContextCompiler(caller, recall_timeout_seconds=30)
                 args = dict(subject_id=logged_in.subject_id, window_id=window)
                 skipped = await compiler.compile(**args, user_text="嗯。")
                 assert skipped.meta["memory_recall_skipped"] == "low_information" and not observed
@@ -57,6 +58,7 @@ async def test_automatic_recall_only_disables_jit_in_its_own_transaction(
             finally:
                 event.remove(engine.sync_engine, "before_cursor_execute", capture)
 
+            assert not result.meta.get("recall_budget_tripped"), result.meta.get("recall_ms")
             assert observed and set(observed) == {(pid, "off")}
             if fail:
                 assert result.meta["recall_error"] == "SQLAlchemyError" and not result.memory_ids
