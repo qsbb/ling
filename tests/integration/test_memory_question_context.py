@@ -325,3 +325,44 @@ async def test_the_question_in_a_line_does_not_replace_the_speakers_own_question
         assert light in materials and dance in materials and gift not in materials
     title = await _ask(env, window, "「雪松码头」的礼物是什么？")
     assert gift in title and dance not in title
+
+
+@pytest.mark.parametrize("mode", ["off", "active", "records"])
+async def test_lookup_and_an_independent_question_keep_separate_evidence(logged_in, mode):
+    from tests.integration.test_memory_policy import _publish
+
+    env = logged_in
+    await _publish(env, {"memory": {"gist_mode": mode}})
+    window = await _window(env)
+    original = "我最早提过雪松码头的原话是什么？"
+    separate = "上周修好的是哪盏灯？"
+    light = "上周修好的是左边的琥珀色小灯。"
+    async with session_scope() as db:
+        db.add(_fact(env, "lamp", light, source_window_id=window, visibility="window_private"))
+        db.add(_fact(env, "distractor", "雪松码头的礼物是风铃。", source_window_id=window, visibility="window_private"))
+    for question in (original + "另外，" + separate, separate + original):
+        async with session_scope() as db:
+            ctx = await ContextCompiler(db, memory_policy=MemoryPolicy(gist_mode=mode)).compile(
+                subject_id=env.subject_id, window_id=window, user_text=question,
+            )
+        assert ctx.experience and ctx.experience.state == "no_match"
+        assert set(ctx.memory_ids) == {"lamp"}
+        system = "\n".join(m.content for m in ctx.messages if m.role == "system")
+        assert light in system and "风铃" not in system and "没有找到" in system
+        assert any(m.role == "user" and m.content == question for m in ctx.messages)
+    disabled = await _ask(env, window, original + separate, policy=MemoryPolicy(gist_mode=mode, max_injected_memories=0))
+    assert "风铃" not in disabled and light not in disabled
+
+
+async def test_asking_for_one_record_does_not_relax_the_other_topics_mention_policy(logged_in, monkeypatch):
+    env = logged_in
+    window = await _window(env)
+    light = "修好的是左边的琥珀色小灯。"
+    async with session_scope() as db:
+        db.add(_fact(env, "prop", light, source_window_id=window, visibility="window_private"))
+    monkeypatch.setattr("ling.kernel.context.read_mention_policies", lambda path: {
+        env.subject_id: {"prop": "avoid_unless_asked"},
+    })
+    question = "修好的是哪盏灯？"
+    assert light not in await _ask(env, window, question)
+    assert light not in await _ask(env, window, "我最早提过雪松码头的原话是什么？" + question)

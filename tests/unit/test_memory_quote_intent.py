@@ -3,9 +3,11 @@
 import pytest
 
 from ling.domains.memory.experience import (
+    OriginalSearch,
     asks_for_earliest,
     asks_for_originals,
     fact_query,
+    needs_direct_original,
     preference_revision,
     requests_wording,
 )
@@ -49,6 +51,24 @@ def test_a_line_cannot_request_links_to_earlier_personal_preferences() -> None:
     assert not preference_revision("在剧本里，我现在更喜欢山茶。我们排练过三次。")
     assert not preference_revision("朋友说，我现在更喜欢山茶。")
     assert preference_revision("我现在更喜欢山茶。刚才的台词是「我喜欢白兰」。")
+
+
+@pytest.mark.parametrize("second", [
+    "你还记得吗？", "那句的原文呢？", "「上周修好的是哪盏灯？」这句。",
+])
+def test_a_followup_or_a_supplied_line_is_not_an_independent_question(second: str) -> None:
+    question = "我最早提到雪松码头的原话是什么？" + second
+    assert needs_direct_original(OriginalSearch("no_match", []), question)
+
+
+def test_a_separate_question_needs_its_own_reply_even_if_the_record_is_missing() -> None:
+    ask = "我最早提到雪松码头的原话是什么？"
+    for question in (ask + "上周修好的是哪盏灯？", "最后一支舞叫什么？" + ask):
+        assert requests_wording(question)
+        assert not needs_direct_original(OriginalSearch("no_match", []), question)
+        assert not needs_direct_original(OriginalSearch("hit", [], first_message_id="old"), question)
+    assert not requests_wording(ask + "不用查原话，直接告诉我哪盏灯修好了。")
+    assert not requests_wording("小岚问「" + ask + "」另外，上周修好的是哪盏灯？")
 
 
 def test_a_character_in_a_script_is_not_the_current_speaker() -> None:

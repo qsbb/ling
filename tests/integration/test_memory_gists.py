@@ -232,6 +232,12 @@ async def test_recent_tool_and_originals(logged_in: TestEnv, monkeypatch: pytest
     )
     assert RAW in original and "养了一只小猫" not in original
     assert sorted(ref.partition(":")[0] for ref in refs) == ["gist_original", "message"]
+    mixed_refs: set[str] = set()
+    mixed = await recall_experience(
+        {"query": "小猫"}, audience=audience, requested_text=question + "另外，书店的老板养了什么？",
+        context_sources=mixed_refs,
+    )
+    assert mixed == original and mixed_refs == refs
     assert RAW not in await recall_experience({"query": "路灯"}, audience=audience)
     assert RAW not in await recall_experience({"query": "路灯"}, audience=audience, allow_originals=False)
     assert RAW not in await recall_experience(

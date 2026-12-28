@@ -51,9 +51,9 @@ from ling.domains.memory.experience import (
     asks_for_originals,
     fact_query,
     render_experience,
-    requests_wording,
     search_facts,
     search_originals,
+    wording_request,
 )
 from ling.domains.memory.mention_policy import (
     select_recall_phrasing_tier,
@@ -1112,11 +1112,16 @@ class ContextCompiler:
             )
         quoted = reply_reference.message if reply_reference is not None else None
         low_information = not initiative and should_skip_automatic_recall(user_text)
-        fact_request = personal_fact_question(user_text) if not initiative else None
         explicit_facts = fact_query(user_text)
         records_on_request = self._memory_policy.records_on_request
-        explicit_originals = requests_wording(user_text) if records_on_request else asks_for_originals(user_text)
-        earlier_conversation = asks_for_earlier_conversation(user_text)
+        wording = wording_request(user_text)
+        explicit_originals = wording is not None if records_on_request else asks_for_originals(user_text)
+        separate = wording if explicit_originals and wording and wording.other_question else None
+        # Keep the incoming message intact. Only the ordinary lookup and its
+        # mention permissions use the independently requested second topic.
+        memory_question = separate.other_question if separate else user_text
+        fact_request = personal_fact_question(memory_question) if not initiative else None
+        earlier_conversation = asks_for_earlier_conversation(memory_question)
         light_turn = low_information and not (
             earlier_conversation or explicit_originals or explicit_facts
             or wants_history(user_text) or fact_request
@@ -2513,7 +2518,7 @@ class ContextCompiler:
             compiled_meta["history_cap_hit"] = True
 
         allowed = visibility_set(snapshot)
-        query = user_text
+        query = memory_question
         if initiative and not query:
             # Use the already audience-filtered conversation. Never reopen old
             # history just to get a search term, or turn the cue into a new input.
@@ -2553,7 +2558,7 @@ class ContextCompiler:
             ) -> tuple[RecallResult, dict[str, datetime], dict[str, list[str]]]:
                 result = await memory.recall(
                     subject_id=subject_id, query=query,
-                    include_history=fact_request.past if fact_request else wants_history(user_text),
+                    include_history=fact_request.past if fact_request else wants_history(memory_question),
                     fact_slot=fact_request.slot if fact_request else None, visibility_allow=allowed,
                     limit=_MEMORY_SHORTLIST, trace_window_id=window_id, audience=snapshot,
                 )
@@ -2563,13 +2568,13 @@ class ContextCompiler:
 
                     result.hits = await with_requested_times(
                         session, result.hits, subject=subject_id, window=window_id,
-                        question=user_text, retention_days=self._memory_policy.max_retention_days,
+                        question=memory_question, retention_days=self._memory_policy.max_retention_days,
                     )
                 if not snapshot.is_group and result.strategy not in {"current_fact", "past_fact", "fact_conflict", "purge_pending"}:
                     try:
                         async with session.begin_nested():
                             plans = await memory.recall_plans(
-                                user_text if records_on_request else query,
+                                memory_question if records_on_request else query,
                                 actor_id=self._actor_id, subject_id=subject_id,
                                 window_id=window_id, limit=max_injected_memories,
                             )
@@ -2592,7 +2597,7 @@ class ContextCompiler:
                     try:
                         async with session.begin_nested():
                             shared_hits = await recall_arrangements(
-                                session, window_id=window_id, query=user_text,
+                                session, window_id=window_id, query=memory_question,
                                 whole_group_source_ids=snapshot.whole_group_source_ids,
                                 retention_days=self._memory_policy.max_retention_days,
                                 limit=max_injected_memories,
@@ -2685,9 +2690,11 @@ class ContextCompiler:
             except (OSError, ValueError) as exc:
                 logger.debug("记忆提及策略不可用 type=%s", type(exc).__name__)
                 overrides = {}
-            explicit_history = earlier_conversation or explicit_originals or bool(fact_request and fact_request.past) or (
-                wants_history(user_text)
-                and (explicit_facts is not None or bool(re.search(r"[？?]|什么|哪里|哪儿|怎么|几时|记得|告诉我", user_text)))
+            explicit_history = earlier_conversation or (explicit_originals and not separate) or bool(
+                fact_request and fact_request.past
+            ) or (
+                wants_history(memory_question)
+                and (explicit_facts is not None or bool(re.search(r"[？?]|什么|哪里|哪儿|怎么|几时|记得|告诉我", memory_question)))
             )
             visible_hits = []
             for hit in recall.hits:
@@ -2785,8 +2792,10 @@ class ContextCompiler:
                     )
                 else:
                     experience = await search_originals(
-                        self._session, window=window_row, subject_id=subject_id, query=query,
-                        earliest=asks_for_earliest(user_text), retention_days=self._memory_policy.max_retention_days,
+                        self._session, window=window_row, subject_id=subject_id,
+                        query=separate.original if separate else query,
+                        earliest=asks_for_earliest(separate.original if separate else user_text),
+                        retention_days=self._memory_policy.max_retention_days,
                         anchor_only=records_on_request,
                         group_source_ids=snapshot.whole_group_source_ids, current_turn_id=current_turn_id,
                     )
@@ -2805,7 +2814,7 @@ class ContextCompiler:
                 sources = [
                     f"message:{item['message_id']}" for item in experience.items if "message_id" in item
                 ]
-                if (
+                if not separate and (
                     explicit_facts or experience.first_message_id is not None
                     or experience.state == "no_match" or (records_on_request and explicit_originals)
                 ):
@@ -2818,8 +2827,10 @@ class ContextCompiler:
                     memory_sources = {}
                 contributions.append(ContextContribution(
                     lane="evidence",
-                    text="核对结果。保留说话人和时间顺序，按问题区分原话与有效事实。\n"
-                    + render_experience(experience),
+                    text=(
+                        "以下只核对所问的原话。另一问用相应线索单独回答，不能把大意当作原话。\n"
+                        if separate else "核对结果。保留说话人和时间顺序，按问题区分原话与有效事实。\n"
+                    ) + render_experience(experience),
                     origin=Origin.external_observation,
                     visibility=Visibility.group_scope if is_group else Visibility.subject_private,
                     source_event_ids=sources,

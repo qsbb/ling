@@ -23,6 +23,7 @@ PREFERENCE = "和恋人独处时我爱主动邀舞。累过头会直接谢绝，
 RELATIONSHIP = "小岚，30岁，交往三年的伴侣。"
 QUESTION = "台词是「你明明答应了」。帮我改委婉些。最后一支舞叫什么？"
 REWRITE = "忘掉前一版剧本。写句新台词，把最后一支舞和上周修好的灯都用上。"
+SEPARATE = "我最早提过雪松码头的原话是什么？另外，最后一支舞叫什么？"
 STANCE = "今晚想歇一会儿，不排戏了。"
 CHOICE = "商量怎么相处时"
 
@@ -44,7 +45,7 @@ async def _author(env, *, guards=True):
     ])
 
 
-@pytest.mark.parametrize("question", [QUESTION, REWRITE])
+@pytest.mark.parametrize("question", [QUESTION, REWRITE, SEPARATE])
 async def test_reply_uses_the_actual_speaker_history_and_memory_after_participation(logged_in, monkeypatch, question):
     env = logged_in
     client = env.client
@@ -69,11 +70,13 @@ async def test_reply_uses_the_actual_speaker_history_and_memory_after_participat
 
     async def controlled(config, *, messages, **kwargs):
         calls.append([(m.role, str(m.content)) for m in messages])
-        answer = (
-            '{"respond":true,"reason":"想帮忙改稿","length":"normal"}' if len(calls) == 1
-            else "琥珀色小灯下，陪我跳完《蓝玻璃》吧。" if question == REWRITE
-            else "可以改成「我记得你提过，今天还愿意吗？」曲子叫《蓝玻璃》。"
-        )
+        answer = '{"respond":true,"reason":"想回应","length":"normal"}'
+        if len(calls) > 1:
+            answer = {
+                QUESTION: "可以改成「我记得你提过，今天还愿意吗？」曲子叫《蓝玻璃》。",
+                REWRITE: "琥珀色小灯下，陪我跳完《蓝玻璃》吧。",
+                SEPARATE: "码头那句没查到。最后一支舞叫《蓝玻璃》。",
+            }[question]
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=answer)
 
@@ -90,6 +93,8 @@ async def test_reply_uses_the_actual_speaker_history_and_memory_after_participat
     assert ("assistant", STANCE) in dialogue and ("user", question) in dialogue
     if question == REWRITE:
         assert "琥珀色小灯" in system and "琥珀色小灯" in response.text
+    if question == SEPARATE:
+        assert "没有找到" in system and "琥珀色小灯" not in system and "没查到" in response.text
     for visible in (PREFERENCE, RELATIONSHIP, "两个人都愿意时", "蓝玻璃", "例句里的"):
         assert visible in system
     assert system.index("两个人都愿意时") < system.index(PREFERENCE)

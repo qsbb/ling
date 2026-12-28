@@ -97,8 +97,9 @@ async def test_preselected_ref_rechecks_published_limits(logged_in: TestEnv) -> 
 
 
 @pytest.mark.parametrize("change", ["none", "retract", "replace", "budget"])
+@pytest.mark.parametrize("second", ["", "另外，最后一支舞叫什么？"])
 async def test_quote_generation_rechecks_the_exact_source_before_streaming(
-    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, change: str,
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, change: str, second: str,
 ) -> None:
     from datetime import timedelta
 
@@ -111,10 +112,11 @@ async def test_quote_generation_rechecks_the_exact_source_before_streaming(
 
     window = await start(logged_in)
     async with session_scope() as db:
+        db.add(_fact(logged_in, "music", "最后一支舞叫《蓝玻璃》。", source_window_id=window, visibility="window_private"))
         await db.execute(update(Message).where(Message.window_id == window).values(
             created_at=Message.created_at - timedelta(days=7),
         ))
-    answer = "我查到的那句是「" + source + "」"
+    answer = "我查到的那句是「" + source + "」" + ("舞曲叫《蓝玻璃》。" if second else "")
     model_outputs(monkeypatch, logged_in, [answer])
     live = logged_in.app.state.router
     stream = live.stream
@@ -134,10 +136,11 @@ async def test_quote_generation_rechecks_the_exact_source_before_streaming(
 
     monkeypatch.setattr(live, "stream", inspect)
     response = await logged_in.client.post(f"/v1/sessions/{window}/turns", json={
-        "client_turn_id": "original", "text": "我形容路灯的原话是什么？",
+        "client_turn_id": "original", "text": "我形容路灯的原话是什么？" + second,
     })
     events = await read_sse(response)
     assert prompts and source in prompts[-1]
+    assert ("蓝玻璃" in prompts[-1]) == bool(second)
     assert any(event == "turn.completed" for event, _ in events)
     assert ("我查到的那句" in json.dumps(events, ensure_ascii=False)) == (change == "none")
     async with session_scope() as db:

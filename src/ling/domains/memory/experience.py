@@ -103,14 +103,52 @@ _QUOTE_INSTRUCTIONS = re.compile(
 )
 
 
-def requests_wording(text: str) -> bool:
-    """Keep outcome questions separate from explicit requests for original wording."""
-    if _DECLINE_WORDING.search(text) or _OTHER_SPEAKER.search(text):
-        return False
-    request = speaker_request(text)
+def _wants_wording(request: str) -> bool:
     if _SHOW_ORIGINAL.search(request):
         return True
-    return _asks_for_originals(request) and bool(_VERBATIM.search(request)) and not _FOLLOWUP.search(text)
+    return _asks_for_originals(request) and bool(_VERBATIM.search(request)) and not _FOLLOWUP.search(request)
+
+
+@dataclass(frozen=True)
+class WordingRequest:
+    original: str
+    other_question: str = ""
+
+
+_QUESTION_BREAK = re.compile(r"[。！？!?；;\n]+|[，,](?=\s*(?:另外|顺便|再问))")
+_ADDITIONAL = re.compile(r"^(?:另外|顺便(?:问一下)?|再问(?:一句)?|还有|对了)[，,\s]*")
+_NAMED_QUESTION = re.compile(r"哪|什么|谁|几号|几点|多少")
+
+
+def wording_request(text: str) -> WordingRequest | None:
+    """Scope a verbatim lookup only when both questions stand on their own."""
+    if _DECLINE_WORDING.search(text) or _OTHER_SPEAKER.search(text):
+        return None
+    request = speaker_request(text)
+    if _QUOTE_WORD.search(request):
+        # A pause in one request ("我的原话。还记得吗？") does not make
+        # the second half an independent question. Nor does a quoted question.
+        split = _QUESTION_BREAK.search(request)
+        if split and request[split.end():].strip():
+            first = text[:split.end()].strip()
+            second = _ADDITIONAL.sub("", text[split.end():].strip())
+            for original, other in ((first, second), (second, first)):
+                wording, question = speaker_request(original), speaker_request(other)
+                if (
+                    not _QUOTE_WORD.search(wording) or not _wants_wording(wording)
+                    or _QUOTE_WORD.search(question) or _asks_for_originals(question)
+                    or not _NAMED_QUESTION.search(question) or _QUESTION_BREAK.search(question.rstrip("。？！?!；;"))
+                ):
+                    continue
+                anchor = _topic_tokens(recall_topic(original))
+                topic = _topic_tokens(recall_topic(other))
+                if anchor and topic and anchor.isdisjoint(topic):
+                    return WordingRequest(original, other)
+    return WordingRequest(text) if _wants_wording(request) else None
+
+
+def requests_wording(text: str) -> bool:
+    return wording_request(text) is not None
 
 
 def asks_for_earliest(text: str) -> bool:
@@ -379,10 +417,11 @@ class OriginalSearch:
 
 def needs_direct_original(result: OriginalSearch, question: str) -> bool:
     """Reserve an evidence-only reply for a single, explicit question about wording."""
+    request = wording_request(question)
     return bool(
         not question.lstrip().startswith(("/", "／"))
-        and requests_wording(question)
-        and not _FOLLOWUP.search(question)
+        and request and not request.other_question
+        and not _FOLLOWUP.search(speaker_request(question))
         and (result.first_message_id or (
             result.state == "no_match" and (_QUOTE_WORD.search(question) or asks_for_earliest(question))
         ))

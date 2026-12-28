@@ -125,9 +125,9 @@ async def recall_experience(
     from ling.domains.memory.experience import (
         asks_for_earliest,
         render_experience,
-        requests_wording,
         search_facts,
         search_originals,
+        wording_request,
     )
 
     query = args.get("query", "")
@@ -161,9 +161,9 @@ async def recall_experience(
                 return "本轮没有请求核对原话。"
             if policy.records_on_request:
                 # The model cannot substitute a different topic or time interval.
-                if not requested_text or not requests_wording(requested_text):
+                if not requested_text or not (request := wording_request(requested_text)):
                     return "本轮没有请求核对原话。"
-                query, at = requested_text, None
+                query, at = request.original, None
             result = await search_originals(
                 session, window=window, subject_id=audience.subject_id, query=query,
                 retention_days=policy.max_retention_days, group_source_ids=current.whole_group_source_ids,
