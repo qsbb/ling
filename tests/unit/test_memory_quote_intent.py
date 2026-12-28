@@ -48,3 +48,14 @@ def test_a_character_in_a_script_is_not_the_current_speaker() -> None:
     assert asks_for_earliest("我第一次提“那支舞”的原话还记得吗？")
     assert fact_query("请把台词「我现在喜欢什么？」翻成英文。") is None
     assert fact_query("台词是「我现在喜欢什么？」。我以前喜欢的是哪条街？") == ("likes", "past")
+
+
+def test_quoted_timing_is_not_a_request_to_open_old_history() -> None:
+    from ling.domains.memory.evidence import wants_history
+    from ling.domains.memory.recall_query import asks_for_earlier_conversation
+
+    line = "帮我修改「还记得之前我们聊过的照片吗？」这句台词。"
+    assert not wants_history(line)
+    assert not asks_for_earlier_conversation(line)
+    actual = "还记得之前我们聊过的「邮筒」吗？"
+    assert wants_history(actual) and asks_for_earlier_conversation(actual)

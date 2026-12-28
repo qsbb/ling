@@ -22,6 +22,7 @@ from ling.domains.memory.recall_query import (
     needs_recent_topic,
     other_person_anchor,
     question_body,
+    speaker_request,
 )
 from ling.domains.memory_sources import ACTOR_IMPRESSION_SLOT
 from ling.infra.models import MemoryEntityRow, MemoryEpisode, MemoryRow, User, Window
@@ -162,6 +163,11 @@ def _topic_tokens(text: str) -> set[str]:
 
 _CONFIRMATION = re.compile(r"是不是|是否|对不对|有没有|[吗嘛吧][?？。 ]*$")
 _CONFIRM_FILLER = re.compile(r"是不是|是否|对不对|有没有|(?:跟|和|与)我是?|我对|[那这](?:边|份|个|件|座|家)")
+_COMBINED_MATERIAL = re.compile(
+    r"\s*(?:请|麻烦)?(?:你)?(?:帮我)?(?:把|将)(.+?)(?:一起|都|分别)?"
+    r"(?:带上|写进|写入|写成|编成|编进|放进|用在|加到|加入)"
+)
+_CONJUNCTION = re.compile("以及|和|与|、")
 
 
 def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
@@ -185,6 +191,22 @@ def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
         ]
         if questions:
             return questions
+        # “把 A 和 B 写进…” names two inputs. Score their combined terms without
+        # the framing prose, retaining the ordinary relevance and visibility checks.
+        request = speaker_request(query)
+        for clause in _QUERY_CLAUSES.finditer(request):
+            materials = _COMBINED_MATERIAL.match(request, *clause.span())
+            if not materials:
+                continue
+            # Quoted titles remain valid subjects. Only the request and
+            # its conjunction need to come from the current speaker.
+            start, end = materials.span(1)
+            topics = []
+            for joiner in _CONJUNCTION.finditer(request, start, end):
+                topics.append(_topic_tokens(query[start:joiner.start()]))
+                start = joiner.end()
+            if topics and all(topics) and (last := _topic_tokens(query[start:end])):
+                return [_topic_tokens(query), last.union(*topics)]
     return [_topic_tokens(question_body(query) if query.rstrip().endswith(("?", "？")) else query)]
 
 
@@ -791,7 +813,7 @@ async def _gist_hits(
         Gist.muted.is_(False), not_folded(audience.subject_id, retention_days) if not group else literal(True),
     )
     cues = None
-    if single and not group and len(terms) >= 2 and _EXPLICIT_RECALL.search(query):
+    if single and not group and len(terms) >= 2 and _EXPLICIT_RECALL.search(speaker_request(query)):
         from ling.domains.memory.experience import asks_for_originals
         from ling.domains.memory.gist_cues import citation_matches
 
@@ -979,7 +1001,11 @@ async def recall(
                 result.hits = [_assertion_hit(facts[0], 1.0 / (RRF_K + 1))]
         return await service._finish_recall(result, query, trace_window_id) if record_log else result
 
-    explicit = bool(_EXPLICIT_RECALL.search(query)) or wants_history(query) or needs_recent_topic(query.rsplit("\n", 1)[-1])
+    explicit = (
+        bool(_EXPLICIT_RECALL.search(speaker_request(query)))
+        or wants_history(query)
+        or needs_recent_topic(query.rsplit("\n", 1)[-1])
+    )
     # Keep the actual turn intact for embeddings, traces, and source lookup.
     topics = _query_topics(query, explicit=explicit)
     try:

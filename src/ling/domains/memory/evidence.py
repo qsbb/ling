@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ling.contracts.v1 import Origin
+from ling.domains.memory.recall_query import speaker_request
 
 if TYPE_CHECKING:
     from ling.domains.memory.recall import MemoryHit
@@ -69,7 +70,8 @@ HISTORY_QUERY_MARKERS = ("以前", "之前", "原来", "过去", "上次说过",
 
 
 def wants_history(text: str) -> bool:
-    return any(m in (text or "") for m in HISTORY_QUERY_MARKERS)
+    request = speaker_request(text or "")
+    return any(m in request for m in HISTORY_QUERY_MARKERS)
 
 
 def _is_historical(hit: object) -> bool:

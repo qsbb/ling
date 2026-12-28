@@ -274,3 +274,34 @@ async def test_supplied_quote_preserves_recall_but_is_not_verbatim_evidence(logg
         for request in ("我最早提过雪松码头的原话是什么？", "我最早说雪松码头的原话。你还记得吗？"):
             prompt = await _ask(env, window, request, policy=policy)
             assert fact not in prompt and "核对" in prompt
+
+
+async def test_using_two_shared_memories_in_one_new_line(logged_in):
+    env = logged_in
+    window = await _window(env)
+    other = await _window(env)
+    light = "上周修好的是左边的琥珀色小灯，右边绿灯还在送修。"
+    dance = "咱们常听的最后一支舞叫《蓝玻璃》。"
+    async with session_scope() as db:
+        for idx, value in enumerate((light, dance, "上周去了森林公园", "前一版剧本叫《菠萝》")):
+            db.add(_fact(env, f"prop-{idx}", value, visibility="window_private", source_window_id=window))
+
+    for request in (
+        "忘掉前一版剧本。写句新台词，把最后一支舞和上周修好的灯都带上。",
+        "请把最后一支舞和上周修好的灯写成一句台词。",
+        "把「最后一支舞」与「上周修好的灯」加到这段独白里。",
+    ):
+        prompt = await _ask(env, window, request)
+        assert light in prompt and dance in prompt
+        assert "森林公园" not in prompt and "菠萝" not in prompt
+        elsewhere = await _ask(env, other, request)
+        assert light not in elsewhere and dance not in elsewhere
+    for unrelated in (
+        "别把最后一支舞和上周修好的灯写进新剧本。帮我写一句关于落雪的台词。",
+        "他说「把最后一支舞和上周修好的灯都带上」。我想了解和声知识。",
+        "他写的台词是「收工了，把最后一支舞和上周修好的灯都带上」。我想了解和声知识。",
+        "演员说「我想看上周的原话」。帮我把这句改得更礼貌些。",
+        "先把最后一支舞和上周修好的灯放在一边，咱们改聊数据库怎么建表？",
+    ):
+        prompt = await _ask(env, window, unrelated)
+        assert light not in prompt and dance not in prompt

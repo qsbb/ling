@@ -35,6 +35,23 @@ _EARLIER_CONVERSATION = re.compile(
     r"(?:我们?|你)(?:当时|后来|那时)?是?怎么(?:解释|说|回应|澄清|答复|回复)(?:的|过|来着)"
 )
 
+_QUOTATION = r'「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|"[^"]*"'
+_SUPPLIED_LINE = re.compile(
+    rf"原(?:话|文)[ \t]*(?:是(?:[ \t]*[：:])?|[：:])[ \t]*(?:{_QUOTATION})(?=[ \t]*(?:[。！!；;\n]|$))"
+    rf"|{_QUOTATION}"
+)
+
+
+def speaker_request(text: str) -> str:
+    """Only interpret the speaker's request. Retain the full text for retrieval and dialogue."""
+    # “原话是「…」。” supplies a line. “原话是「…」吗？” asks to check one.
+    # Keep distances intact for bounded patterns and allow requests to span sentences.
+    def mask(match: re.Match[str]) -> str:
+        return "\n".join("□" * len(line) for line in match[0].split("\n"))
+
+    return _SUPPLIED_LINE.sub(mask, text)
+
+
 def _plain(text: str) -> str:
     return normalize("NFKC", text).strip().casefold().rstrip(" \t\r\n.!?。~")
 
@@ -45,7 +62,7 @@ def opens_new_topic(text: str) -> bool:
 
 
 def asks_for_earlier_conversation(text: str) -> bool:
-    return _EARLIER_CONVERSATION.search(_plain(text)) is not None
+    return _EARLIER_CONVERSATION.search(_plain(speaker_request(text))) is not None
 
 
 def should_skip_automatic_recall(text: str) -> bool:
