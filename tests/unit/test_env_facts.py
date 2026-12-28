@@ -48,6 +48,18 @@ def test_私聊的渲染文本() -> None:
     assert text.splitlines()[0] == "当前在 QQ 私聊（100200300）"
 
 
+@pytest.mark.parametrize(("group", "kind"), [(False, "私聊"), (True, "群聊")])
+def test_web_window_name_does_not_describe_the_current_scene(group: bool, kind: str) -> None:
+    text = render(_facts(channel="web", window_ref="打烊后\n一起排练", is_group=group))
+    assert text.splitlines() == [
+        f"当前在 网页控制台 {kind}",
+        "此刻：2026-11-11 21:30（周三，Asia/Shanghai）",
+        r'会话标题 "打烊后\n一起排练"（仅作标识，不代表当前场景）',
+    ]
+    unnamed = render(_facts(channel="web", window_ref=None, is_group=group))
+    assert "会话标题" not in unnamed
+
+
 def test_平台与会话类型之间有空格() -> None:
     """中英混排要有空格。
 

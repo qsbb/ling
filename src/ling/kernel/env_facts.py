@@ -43,6 +43,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -88,7 +89,7 @@ class EnvFacts:
     channel: str | None = None
     #: 是否群聊。由 `kernel/visibility.py::is_group_visibility` 判定（唯一实现）。
     is_group: bool = False
-    #: 会话标识（群号 / 好友 id）。来自 `Window.title`。
+    #: 会话标识（Web 标题、群号或好友 id）。来自 `Window.title`。
     window_ref: str | None = None
     #: 我们这侧的账号 / 实例标识。来自 `actor_accounts.external_account_id`。
     account: str | None = None
@@ -156,7 +157,7 @@ def render(facts: EnvFacts) -> str:
         # 「QQ 群聊」而不是「QQ 的群聊」：中文里平台名直接修饰会话类型
         # 更顺，而这段是要被模型当自然语言读的，不是表单。
         head = f"当前在 {where} {kind}"
-        if facts.window_ref:
+        if facts.window_ref and facts.channel != "web":
             head += f"（{facts.window_ref}）"
         lines.append(head)
 
@@ -180,6 +181,11 @@ def render(facts: EnvFacts) -> str:
         stamp = facts.local_now.strftime("%Y-%m-%d %H:%M")
         weekday = "一二三四五六日"[facts.local_now.weekday()]
         lines.append(f"此刻：{stamp}（周{weekday}，{facts.timezone}）")
+
+    # A Web title such as “打烊后” can outlive the scene it was named for.
+    if facts.channel == "web" and facts.window_ref:
+        title = json.dumps(facts.window_ref, ensure_ascii=False)
+        lines.append(f"会话标题 {title}（仅作标识，不代表当前场景）")
 
     return "\n".join(lines)
 
