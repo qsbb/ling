@@ -156,6 +156,33 @@ def test_fiction_is_local_to_the_scene_not_the_person(intro: str) -> None:
         assert {c.value for c in gate(candidates, user_text=text).accepted} == {"白芷", "海岛"}
 
 
+@pytest.mark.parametrize(("story", "slot", "value"), [
+    ("我在戏里叫青舟，家住临川", "name", "青舟"),
+    ("在剧本里叫我青舟吧", "name", "青舟"),
+    ("剧本里的主角喜欢海岛", "likes", "海岛"),
+    ("小说中写的是我喜欢海岛", "likes", "海岛"),
+])
+def test_the_scene_can_come_after_the_speaker_or_before_a_named_role(
+    story: str, slot: str, value: str,
+) -> None:
+    text = f"{story}。现实里我叫白芷，我喜欢看小说。"
+    candidates = [
+        Candidate(slot=slot, value=value), Candidate(slot="name", value="白芷"),
+        Candidate(slot="likes", value="看小说"),
+    ]
+    for proposed in (candidates, fallback_candidates(text)):
+        assert {item.value for item in gate(proposed, user_text=text).accepted} == {"白芷", "看小说"}
+
+
+@pytest.mark.parametrize("workplace", ["剧团", "游戏中心"])
+def test_interests_and_work_in_the_arts_are_personal_facts(workplace: str) -> None:
+    text = f"我在{workplace}工作，我喜欢游戏里的配乐。"
+    result = gate(fallback_candidates(text), user_text=text)
+    assert {(item.slot, item.value) for item in result.accepted} == {
+        ("works_at", workplace), ("likes", "游戏里的配乐"),
+    }
+
+
 def test_the_same_fact_can_have_an_independent_source_outside_the_line() -> None:
     candidate = Candidate(slot="likes", value="海岛")
     text = "台词是「刚才我说错了，我喜欢海岛。」我也喜欢海岛。"

@@ -3,9 +3,13 @@
 import re
 
 # 从句级个人事实门控规则（按优先级依次校验）
+# “游戏中” describes a setting. “游戏中心” can be a real workplace.
+_SCENE = r"(?:剧本|故事|小说|剧情|戏|剧|游戏)(?:里(?:面)?|中(?!心))"
 _ROLE_PLAY_RE = re.compile(
     r"假设我是|如果我是|假如我是|扮演|cosplay|\bcos\b|当我是|演一个|人设是|"
-    r"(?:剧本|故事|小说|剧情|戏|剧|游戏)(?:里|中)(?:面)?\s*(?:的我|的你|我|你|他|她|[，,：:]|$)|"
+    # “我在戏里叫…” and “剧本里的主角…” locate the assertion in a
+    # scene. A reference inside an ordinary preference can be its object.
+    rf"^(?:(?:[我你他她]们?)?在)?{_SCENE}|{_SCENE}\s*(?:的?[我你他她]|[，,：:]|$)|"
     r"(?:台词|对白|旁白)(?:是|为|[：:])",
     re.IGNORECASE,
 )

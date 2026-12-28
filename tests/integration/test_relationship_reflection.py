@@ -71,12 +71,13 @@ async def _packet(env: TestEnv, window: str, text: str) -> dict:
         ).one()
 
 
+@pytest.mark.parametrize("role", ["剧本里我叫青舟", "我在戏里叫青舟"])
 async def test_rehearsal_can_be_remembered_without_adopting_the_characters_identity(
-    logged_in: TestEnv, extractor: Router,
+    logged_in: TestEnv, extractor: Router, role: str,
 ) -> None:
     env = logged_in
     window = (await env.client.post("/v1/sessions", json={"title": "排练"})).json()["session_id"]
-    text = "剧本里我叫青舟，住在临川。现实里我叫白芷，我喜欢海岛。"
+    text = f"{role}，住在临川。现实里我叫白芷，我喜欢海岛。"
     packet = await _packet(env, window, text)
     extractor.answer = json.dumps([
         {"slot": slot, "value": value, "attribution": "user"}
