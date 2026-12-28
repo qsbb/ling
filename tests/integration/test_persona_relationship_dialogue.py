@@ -25,6 +25,7 @@ PREFERENCE = "和恋人独处时我爱主动邀舞。累过头会直接谢绝，
 RELATIONSHIP = "小岚，30岁，交往三年的伴侣。"
 QUESTION = "台词是「你明明答应了」。帮我改委婉些。最后一支舞叫什么？"
 REWRITE = "忘掉前一版剧本。写句新台词，把最后一支舞和上周修好的灯都用上。"
+LAPSE = "忘记了，最后一支舞叫什么来着。"
 SEPARATE = "我最早提过雪松码头的原话是什么？另外，最后一支舞叫什么？"
 STANCE = "今晚想歇一会儿，不排戏了。"
 CHOICE = "商量怎么相处时"
@@ -47,7 +48,7 @@ async def _author(env, *, guards=True):
     ])
 
 
-@pytest.mark.parametrize("question", [QUESTION, REWRITE, SEPARATE])
+@pytest.mark.parametrize("question", [QUESTION, REWRITE, LAPSE, SEPARATE])
 async def test_reply_uses_the_actual_speaker_history_and_memory_after_participation(logged_in, monkeypatch, question):
     env = logged_in
     client = env.client
@@ -77,6 +78,7 @@ async def test_reply_uses_the_actual_speaker_history_and_memory_after_participat
             answer = {
                 QUESTION: "可以改成「我记得你提过，今天还愿意吗？」曲子叫《蓝玻璃》。",
                 REWRITE: "琥珀色小灯下，陪我跳完《蓝玻璃》吧。",
+                LAPSE: "是《蓝玻璃》。",
                 SEPARATE: "码头那句没查到。最后一支舞叫《蓝玻璃》。",
             }[question]
         yield ModelChunk(delta=answer), StreamOutcome()

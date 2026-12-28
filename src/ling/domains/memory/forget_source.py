@@ -40,9 +40,13 @@ _QUOTED_SOURCE = re.compile(
 _DRAFT_EDIT = re.compile(
     r"(?:(?:[上前这那]一?[版稿]|旧版)(?:的?(?:剧本|台词|对白|分镜|文案|草稿|设定))?"
     r"|(?:刚才|之前|前面|原来|旧)的?(?:剧本|台词|对白|分镜|文案|草稿|设定))"
-    r"[，,。.!！；;\s]+(?:请)?(?:帮我|我们|咱们)?(?:再|重新)?(?:写|改|换|按|用|把|重来|重写|重画)"
+    r"[，,。.!！；;\s]+(?:请)?(?:帮我|给我|我们|咱们)?(?:再|重新)?(?:写|改|换|按|用|把|重来|重写|重画)"
 )
-_EVERYDAY_LAPSE = re.compile(r"忘记(?:带|拿|说|问|告诉|关|开)[^，,。.!！；;\n]*了(?:[，,。.!！；;\s]|$)")
+# A completed lapse (“忘记了”，“忘记跟你说了”) ends at a clause
+# boundary. A request with a target after “了” still needs clarification.
+_EVERYDAY_LAPSE = re.compile(
+    r"忘记(?:(?:带|拿|(?:[跟和对]你)?说|问|告诉|关|开|回)[^，,。.!！；;\n]*)?了(?:[，,。.!！；;\s]|$)"
+)
 _FACT_TARGETS = {
     "住址": "lives_in", "地址": "lives_in", "我住哪": "lives_in", "住在哪里": "lives_in",
     "工作地点": "works_at", "工作单位": "works_at",
