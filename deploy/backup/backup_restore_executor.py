@@ -29,6 +29,58 @@ from ling.backup_restore import (
 from ling.updates import protocol
 
 
+def _receipt(channel: Path, result: dict[str, Any]) -> None:
+    receipt = {"verified_at": result["verified_at"], "archive_id": result["archive_id"]}
+    write_channel_json(channel / "verified" / (result["archive_id"] + ".json"), receipt)
+
+
+def _reconcile(stack: Stack, job: Path, record: dict[str, Any], error: str = "") -> None:
+    """A host resume can finish while this worker stays up, or while it is offline."""
+    journal = Journal(stack.group.env_file)
+    action = record.get("action")
+    if action == "create":
+        action = "backup"
+    elif action != "restore":
+        action = None
+
+    def matches(task: dict[str, Any]) -> bool:
+        if not action or not (
+            task.get("id") == job.stem == record.get("id")
+            and task.get("project") == stack.group.project
+            and task.get("action") == action
+        ):
+            return False
+        return action == "backup" or (
+            task.get("archive") == record.get("name")
+            and (not record.get("archive_id") or record["archive_id"] == task.get("archive_id"))
+        )
+
+    try:
+        pending = journal.inspect()
+    except PendingOperation:
+        return  # The worker heartbeat already reports the unreadable record.
+    if matches(pending):
+        # A held restore is still the original job, even after the worker restarts.
+        return
+    result = protocol.read_json_file(journal.last) or {}
+    if action == "restore" and not matches(result) and re.fullmatch(r"[0-9a-f]{32}", job.stem):
+        path = journal.root / ".ling-restores" / job.stem / "result.json"
+        result = protocol.read_json_file(path) or {}
+    if matches(result) and result.get("phase") == "succeeded":
+        if action == "restore":
+            if result.get("verified_at") and re.fullmatch(
+                r"[a-f0-9]{64}", result.get("archive_id") or ""
+            ):
+                _receipt(job.parent.parent, result)
+        else:
+            record["name"] = result.get("output") or record.get("name")
+        record.update(status="succeeded")
+        record.pop("error", None)
+    else:
+        record.update(status="failed", error=error or f"维护中断，请核对原任务 {job.stem}")
+    write_channel_json(job, record)
+
+
 def run_job(stack: Stack, job: Path, archives: Path) -> None:
     request = protocol.read_json_file(job) or {}
     action = request.get("action")
@@ -37,13 +89,14 @@ def run_job(stack: Stack, job: Path, archives: Path) -> None:
     status = {"id": job.stem, "action": action, "name": name, "status": "running"}
     if identity:
         status["archive_id"] = identity
+    if (
+        not re.fullmatch(r"[a-f0-9]{32}|scheduled-\d{4}-\d{2}-\d{2}", job.stem)
+        or request.get("id") != job.stem
+    ):
+        write_channel_json(job, dict(status, status="failed", error="备份任务编号无效"))
+        return
     write_channel_json(job, status)
     try:
-        if (
-            not re.fullmatch(r"[a-f0-9]{32}|scheduled-\d{4}-\d{2}-\d{2}", job.stem)
-            or request.get("id") != job.stem
-        ):
-            raise BackupError("备份任务编号无效")
         if action == "create":
             stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
             name = f"ling-{stamp}-{uuid4().hex[:8]}{SUFFIX}"
@@ -54,10 +107,7 @@ def run_job(stack: Stack, job: Path, archives: Path) -> None:
             )
             if result["phase"] != "succeeded":
                 raise BackupError(f"已恢复到隔离卷，请核对恢复任务 {job.stem}")
-            receipt = {"verified_at": result["verified_at"], "archive_id": result["archive_id"]}
-            write_channel_json(
-                archives.parent / "verified" / (result["archive_id"] + ".json"), receipt
-            )
+            _receipt(archives.parent, result)
         else:
             raise BackupError("备份任务无效")
     except (
@@ -70,10 +120,10 @@ def run_job(stack: Stack, job: Path, archives: Path) -> None:
         protocol.ProtocolError,
     ) as exc:
         error = exc.message if isinstance(exc, LingError) else str(exc)
-        status.update(status="failed", error=error)
+        _reconcile(stack, job, status, error)
     else:
         status.update(status="succeeded", name=name)
-    write_channel_json(job, status)
+        write_channel_json(job, status)
     print(f"{action} {status['status']} ({job.stem})", flush=True)
 
 
@@ -132,12 +182,7 @@ def active(stack: Stack) -> Iterator[Path]:
         for job in (channel / "jobs").glob("*.json"):
             record = protocol.read_json_file(job) or {}
             if record.get("status") == "running":
-                last = protocol.read_json_file(journal.last) or {}
-                if last.get("id") == job.stem and last.get("phase") == "succeeded":
-                    record.update(status="succeeded", name=last.get("output") or record.get("name"))
-                else:
-                    record.update(status="failed", error=f"维护中断，请核对原任务 {job.stem}")
-                write_channel_json(job, record)
+                _reconcile(stack, job, record)
         stop = threading.Event()
 
         def pulse() -> None:
@@ -159,7 +204,10 @@ def once(stack: Stack, channel: Path) -> bool:
     with lock_backup_jobs(channel):
         queue_scheduled_backup(channel, datetime.now(UTC))
     for job in sorted((channel / "jobs").glob("*.json"), key=lambda path: path.lstat().st_mtime):
-        if (protocol.read_json_file(job) or {}).get("status") == "queued":
+        record = protocol.read_json_file(job) or {}
+        if record.get("status") == "running":
+            _reconcile(stack, job, record)
+        elif record.get("status") == "queued":
             run_job(stack, job, channel / "archives")
             return True
     return False

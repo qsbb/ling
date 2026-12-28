@@ -100,13 +100,18 @@ class Journal:
 
     def finish(self, phase: str = "succeeded", **facts: Any) -> None:
         self.save(phase, **facts)
-        if self.record["action"] == "upgrade" and self.record.get("directory"):
-            folder = self.root / ".ling-packages" / self.record["id"]
+        action = self.record["action"]
+        if action in ("upgrade", "restore") and self.record.get("directory"):
+            parent = ".ling-packages" if action == "upgrade" else ".ling-restores"
+            folder = self.root / parent / self.record["id"]
             if str(folder) != self.record["directory"]:
-                raise PendingOperation("升级任务目录不一致")
+                raise PendingOperation("维护任务目录不一致")
+            fields = ("id", "action", "project", "phase", "updated_at")
+            if action == "restore":
+                fields += ("archive", "archive_id", "verified_at")
             protocol.atomic_write_json(
                 folder / "result.json",
-                {k: self.record[k] for k in ("id", "action", "project", "phase", "updated_at")},
+                {k: self.record[k] for k in fields if k in self.record},
                 mode=0o600,
             )
         os.replace(self.active, self.last)

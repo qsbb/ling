@@ -1331,6 +1331,7 @@ def promote(env: Path, journal: Journal, *, reviewed_gap: bool = False) -> dict[
         version=task["version"],
         commit=task["commit"],
         verified_at=task["verified_at"],
+        archive_id=task.get("archive_id"),
         volumes=task["volumes"],
     )
 
@@ -1380,7 +1381,8 @@ def restore_snapshot(
         fresh = is_empty(stack)
         stage = Path(directory)
         manifest = unpack_snapshot(snapshot, stage)
-        if archive_id and archive_identity(manifest) != archive_id:
+        identity = archive_identity(manifest)
+        if archive_id and identity != archive_id:
             raise BackupError("备份内容在确认后发生了变化，请重新选择")
         archived, postgres = read_archived_settings(stage)
         if manifest["format"] == FORMAT and archived.get("LING_GIT_UPDATE_ENABLED") == "1":
@@ -1414,6 +1416,7 @@ def restore_snapshot(
             fresh=fresh,
             directory=str(root),
             archive=snapshot.name,
+            archive_id=identity,
             archive_digest=digest_file(snapshot),
             files=list(map(str, files)),
             inputs=inputs_digest(files),

@@ -6,6 +6,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+from deploy.backup import backup_restore_executor as executor
 from deploy.backup import restore_full as rf
 from deploy.backup.backup_restore_executor import run_job
 from deploy.cli.ling import ComposeGroup
@@ -268,3 +269,86 @@ def test_restore_overrides_previous_program_digest_for_both_update_routes(
     assert service["environment"]["LING_APP_IMAGE"] == (tag if origin == "image" else "")
     assert service["environment"]["LING_PROCESS_SOURCE"] == origin
     assert service["environment"]["LING_RUN_MIGRATIONS"] == "0"
+
+
+@pytest.mark.parametrize("after_restart", [True, False])
+def test_console_resumes_restore_with_original_job_and_receipt(
+    tmp_path, monkeypatch, after_restart
+):
+    channel = tmp_path / "channel"
+    for child in ("jobs", "archives", "verified"):
+        (channel / child).mkdir(parents=True)
+    deployed = stack(tmp_path)
+    file = archive(channel / "archives")
+    identity = backup_details(file)["archive_id"]
+    task = "d" * 32
+    job = channel / "jobs" / (task + ".json")
+    request = dict(id=task, action="restore", name=file.name, archive_id=identity)
+    job.write_text(json.dumps(dict(request, status="queued")))
+    journal = Journal(deployed.group.env_file)
+    directory = tmp_path / ".ling-restores" / task
+    directory.mkdir(parents=True)
+    monkeypatch.setattr(executor, "prepare_channel", lambda stack: channel)
+
+    def late_failure(stack, snapshot, *, task_id, archive_id):
+        assert snapshot == file and task_id == task and archive_id == identity
+        journal.begin(
+            "example",
+            "restore",
+            task,
+            directory=str(directory),
+            archive=file.name,
+            archive_id=identity,
+        )
+        journal.save("held", opened=True)
+        raise BackupError("原任务需继续")
+
+    monkeypatch.setattr(executor, "restore_snapshot", late_failure)
+    with executor.active(deployed):
+        assert executor.once(deployed, channel)
+        assert json.loads(job.read_text())["status"] == "running"
+        assert not list((channel / "verified").iterdir())
+    with executor.active(deployed):
+        assert json.loads(job.read_text())["status"] == "running"
+        journal.finish(verified_at="2026-01-01T01:00:00Z")
+        # A host restart can finish before the poller observes the resume.
+        journal.begin("example", "restart", "unrelated")
+        journal.finish()
+        if not after_restart:
+            executor.once(deployed, channel)
+            assert json.loads(job.read_text()) == dict(request, status="succeeded")
+    with executor.active(deployed):
+        assert json.loads(job.read_text()) == dict(request, status="succeeded")
+        receipt = channel / "verified" / (identity + ".json")
+        assert json.loads(receipt.read_text()) == dict(
+            archive_id=identity, verified_at="2026-01-01T01:00:00Z"
+        )
+        assert not executor.once(deployed, channel)
+
+
+@pytest.mark.parametrize("mismatch", ["action", "project", "archive_id", "archive"])
+def test_restart_never_certifies_an_unrelated_restore(tmp_path, monkeypatch, mismatch):
+    channel = tmp_path / "channel"
+    for child in ("jobs", "archives", "verified"):
+        (channel / child).mkdir(parents=True)
+    deployed = stack(tmp_path)
+    task = "f" * 32
+    job = channel / "jobs" / (task + ".json")
+    request = dict(id=task, action="restore", name="one.ling-backup", archive_id="1" * 64)
+    job.write_text(json.dumps(dict(request, status="running")))
+    journal = Journal(deployed.group.env_file)
+    result = dict(
+        id=task,
+        action="restore",
+        project="example",
+        archive=request["name"],
+        archive_id=request["archive_id"],
+        phase="succeeded",
+        verified_at="2026-01-01T01:00:00Z",
+    )
+    result[mismatch] = "2" * 64
+    journal.last.write_text(json.dumps(result))
+    monkeypatch.setattr(executor, "prepare_channel", lambda stack: channel)
+    with executor.active(deployed):
+        assert json.loads(job.read_text())["status"] == "failed"
+        assert not list((channel / "verified").iterdir())
