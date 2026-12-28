@@ -355,6 +355,15 @@ def parse_candidates(
 _BOUNDARY_PREFIX = re.compile(
     r"(?:我|请你?|麻烦你)?(?:别|不要|不许|不想|不希望|不喜欢|不愿意|只想|只希望)(?:你)?(?:再|当众|在我面前)?"
 )
+_LIMITED_BOUNDARY = re.compile(
+    r"^(?:[我你]们?|请你?)?(?:只限?|仅限?|就)?"
+    r"(?:今天|今晚|这一次|这次|这回|现在|这会儿|暂时|待会儿?|这几天)(?!起|开始)"
+)
+
+
+def _one_time_boundary(text: str) -> bool:
+    # “今天别催我” expires. “今天开始”和“今天才说起以后…” can be ongoing.
+    return bool(_LIMITED_BOUNDARY.match(text) and not re.search(r"以后|今后|往后", text))
 
 
 def _complete_boundary(cand: Candidate, statement: str) -> Candidate:
@@ -521,7 +530,10 @@ def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group:
         m in _clause for m in _FUTURE_MARKERS
     ):
         return "原话含未兑现计划，不写成既定事实"
-    if any(m in cand.value for m in _TRANSIENT_MARKERS):
+    if cand.slot == "boundary":
+        if _one_time_boundary(cand.value):
+            return "temporary_state"
+    elif any(m in cand.value for m in _TRANSIENT_MARKERS):
         # 第 3 条：一次性寒暄/临时状态不升级为稳定偏好
         return "含临时状态标记，不写成长期偏好"
     sources = _personal_fact_sources(cand.value, statement)
@@ -529,6 +541,11 @@ def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group:
         decisions = [clause_level_personal_fact_gate(source) for source in sources]
         if not any(allowed for allowed, _ in decisions):
             return decisions[0][1]
+        if cand.slot == "boundary" and not any(
+            allowed and not _one_time_boundary(source)
+            for source, (allowed, _) in zip(sources, decisions, strict=True)
+        ):
+            return "temporary_state"
     # 第 5 条在下面按"值所在的分句"判断（见 clause 变量）；
     # 这里保留对值本身的老规则（值里直接出现"我朋友"之类）。
     if any(m in cand.value for m in _OTHERS_MARKERS):

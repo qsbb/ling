@@ -254,6 +254,33 @@ def test_boundary_keeps_the_speakers_meaning(value: str, statement: str, expecte
     assert not gate([proposal], user_text=statement, is_group=True).accepted
 
 
+@pytest.mark.parametrize(("text", "value"), [
+    ("今晚我不想牵手。", "不想牵手"),
+    ("这次先别替我点餐。", "别替我点餐"),
+    ("现在别靠近我。", "别靠近我"),
+    ("我今天不想被叫小名。", "不想被叫小名"),
+    ("先停。现在连牵手也不想。", "不想牵手"),
+])
+def test_one_time_limit_does_not_become_a_standing_boundary(text: str, value: str) -> None:
+    limit = Candidate("boundary", value)
+    general = Candidate("boundary", "外卖送到楼下")
+    result = gate([limit, general], user_text=f"{text}平时外卖送到楼下。")
+    assert result.accepted == [general]
+
+
+@pytest.mark.parametrize(("text", "value"), [
+    ("从今天起先问我。", "从今天起先问我"),
+    ("从现在开始先问我。", "先问我"),
+    ("今天起先问我。", "先问我"),
+    ("今晚先问我。以后也请先问我。", "先问我"),
+    ("我今天才想起来告诉你以后请先问我。", "先问我"),
+    ("我叫今天。以后只叫我今天。", "只叫我今天"),
+])
+def test_an_explicit_standing_boundary_can_start_today(text: str, value: str) -> None:
+    result = gate([Candidate("boundary", value)], user_text=text)
+    assert [item.value for item in result.accepted] == [value]
+
+
 def test_gate_rejects_group_sensitive_slot() -> None:
     """群聊里更敏感：宁可不记，也不要把别人的隐私沉淀在群里。"""
     result = gate(
