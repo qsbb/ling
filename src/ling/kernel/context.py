@@ -64,6 +64,7 @@ from ling.domains.memory.recall_query import (
     needs_recent_topic,
     opens_new_topic,
     personal_fact_question,
+    question_after_topic_change,
     should_skip_automatic_recall,
 )
 from ling.domains.memory.service import (
@@ -1112,14 +1113,16 @@ class ContextCompiler:
             )
         quoted = reply_reference.message if reply_reference is not None else None
         low_information = not initiative and should_skip_automatic_recall(user_text)
-        explicit_facts = fact_query(user_text)
+        new_question = "" if initiative or reply_reference else question_after_topic_change(user_text)
+        lookup_text = new_question or user_text
+        explicit_facts = fact_query(lookup_text)
         records_on_request = self._memory_policy.records_on_request
-        wording = wording_request(user_text)
-        explicit_originals = wording is not None if records_on_request else asks_for_originals(user_text)
+        wording = wording_request(lookup_text)
+        explicit_originals = wording is not None if records_on_request else asks_for_originals(lookup_text)
         separate = wording if explicit_originals and wording and wording.other_question else None
         # Keep the incoming message intact. Only the ordinary lookup and its
         # mention permissions use the independently requested second topic.
-        memory_question = separate.other_question if separate else user_text
+        memory_question = separate.other_question if separate else lookup_text
         fact_request = personal_fact_question(memory_question) if not initiative else None
         earlier_conversation = asks_for_earlier_conversation(memory_question)
         light_turn = low_information and not (
@@ -2541,7 +2544,7 @@ class ContextCompiler:
         elif low_information:
             recall = RecallResult()
             compiled_meta["memory_recall_skipped"] = "low_information"
-        elif history_scope == "opening":
+        elif history_scope == "opening" and not new_question:
             recall = RecallResult()
             compiled_meta["memory_recall_skipped"] = "topic_change"
         else:
@@ -2783,7 +2786,7 @@ class ContextCompiler:
                 or (records_on_request and is_group and self._memory_policy.shared_events != "enabled")
             ):
                 compiled_meta["experience_recall"] = "not_visible"
-            elif not low_information and history_scope != "opening":
+            elif not low_information and (history_scope != "opening" or new_question):
                 if explicit_facts:
                     slot, mode = explicit_facts
                     experience = await search_facts(

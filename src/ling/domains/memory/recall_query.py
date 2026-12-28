@@ -26,6 +26,7 @@ _TOPIC_CHANGE = re.compile(
     r"^(?:我们)?(?:换个话题吧?|换一个话题吧?|聊个别的吧?|先不聊这个了|"
     r"(?:算了[，,、 ]*)?不说这个了)(?:$|[\s,，。.!?？！：:])"
 )
+_QUESTION_CUE = re.compile(r"[?？]|哪|什么|怎样|怎么|如何|几号|几点|多少|\b(?:what|where|when|who|how)\b", re.I)
 _EARLIER_CONVERSATION = re.compile(
     r"(?:还记得|记不记得|接着[聊说]).{0,12}(?:昨天|前天|上次|那天|上[周回]|以前|之前)|"
     r"(?:还记得|记不记得).{0,24}(?:聊过|说过|告诉过)|"
@@ -75,6 +76,23 @@ def _plain(text: str) -> str:
 def opens_new_topic(text: str) -> bool:
     plain = _plain(text)
     return plain in _GREETINGS or _TOPIC_CHANGE.match(plain) is not None
+
+
+def has_question_cue(text: str) -> bool:
+    return bool(_QUESTION_CUE.search(text))
+
+
+def question_after_topic_change(text: str) -> str:
+    """A new question can refer to a memory without continuing the old conversation."""
+    line = text.lstrip()
+    change = _TOPIC_CHANGE.match(line)
+    if not change:
+        return ""
+    question = line[change.end():].strip()
+    request = speaker_request(question)
+    if not has_question_cue(request) or needs_recent_topic(request) or should_skip_automatic_recall(request):
+        return ""
+    return question
 
 
 def asks_for_earlier_conversation(text: str) -> bool:

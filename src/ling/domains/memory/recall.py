@@ -18,6 +18,7 @@ from ling.domains.memory.entities import EntityService, query_names
 from ling.domains.memory.evidence import _jaccard, _query_like_tokens, _tokens, wants_history
 from ling.domains.memory.recall_query import (
     has_progress_topic,
+    has_question_cue,
     is_progress_update,
     needs_recent_topic,
     other_person_anchor,
@@ -150,7 +151,6 @@ _PROCEDURE_QUERY = re.compile(
 )
 _EXPLICIT_RECALL = re.compile(r"记得|提过|说过|原文|原话|上次|那家公司|名字是什么|叫什么名字")
 _QUERY_CLAUSES = re.compile(r"[^\n，,。.!！;；?？]+[?？]?")
-_QUESTION_CUE = re.compile(r"[?？]|哪|什么|怎样|怎么|如何|几号|几点|多少|\b(?:what|where|when|who|how)\b", re.I)
 
 
 def _topic_tokens(text: str) -> set[str]:
@@ -168,6 +168,28 @@ _COMBINED_MATERIAL = re.compile(
     r"(?:带上|写进|写入|写成|编成|编进|放进|用在|用上|加到|加入)"
 )
 _CONJUNCTION = re.compile("以及|和|与|、")
+_WHICH_ITEM = re.compile(r"([\u4e00-\u9fff]+)的(?:是)?哪一?[\u4e00-\u9fff]([\u4e00-\u9fff]+)")
+_TOGETHER = re.compile("咱们|我们|一起|一同|共同|合作")
+
+
+def _item_descriptions(query: str) -> list[tuple[str, str]]:
+    # In “一起挑中的是哪本书”, the classifier hides a one-character noun
+    # from bigram matching. Keep the action and its object as a pair.
+    pairs = []
+    for clause in _QUERY_CLAUSES.finditer(speaker_request(query)):
+        match = _WHICH_ITEM.fullmatch(question_body(clause[0]))
+        if match and len(action := _TOGETHER.sub("", match[1])) >= 2:
+            pairs.append((action, match[2]))
+    return pairs
+
+
+def _describes_item(text: str, descriptions: list[tuple[str, str]]) -> bool:
+    for clause in _QUERY_CLAUSES.finditer(text):
+        line = _TOGETHER.sub("", clause[0])
+        for action, item in descriptions:
+            if item in line.partition(action)[2]:
+                return True
+    return False
 
 
 def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
@@ -180,7 +202,7 @@ def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
         parts = [
             terms
             for sentence in re.finditer(r"[^\n。.!！;；?？]+[?？]?", request)
-            if _CONFIRMATION.search(sentence[0]) or _QUESTION_CUE.search(sentence[0])
+            if _CONFIRMATION.search(sentence[0]) or has_question_cue(sentence[0])
             for part in _QUERY_CLAUSES.finditer(request, *sentence.span())
             if (terms := _topic_tokens(_CONFIRM_FILLER.sub(" ", question_body(query[part.start():part.end()]))))
         ]
@@ -190,7 +212,7 @@ def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
         questions = [
             terms
             for part in _QUERY_CLAUSES.finditer(request)
-            if _QUESTION_CUE.search(part[0]) and (terms := _topic_tokens(question_body(query[part.start():part.end()])))
+            if has_question_cue(part[0]) and (terms := _topic_tokens(question_body(query[part.start():part.end()])))
         ]
         if questions:
             return questions
@@ -527,9 +549,11 @@ def _ranked_hits(
 ) -> list[MemoryHit]:
     texts = {row.id: row.summary if episodes else row.text for row in rows}
     bm25 = _bm25_scores(query, list(texts.items()))
+    descriptions = [] if explicit else _item_descriptions(query)
     for row in rows:
         if (
             _word_match(texts[row.id], topics, explicit=explicit)
+            or (descriptions and _describes_item(texts[row.id], descriptions))
             or row.id in entity_hits or row.id in procedures
             or vectors.get(row.id, 0.0) >= _MIN_SEMANTIC_SIMILARITY
         ):

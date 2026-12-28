@@ -279,6 +279,59 @@ async def test_supplied_quote_preserves_recall_but_is_not_verbatim_evidence(logg
             assert fact not in prompt and "核对" in prompt
 
 
+async def test_a_new_question_after_topic_change_can_look_up_its_subject_without_reopening_history(logged_in):
+    from tests.integration.test_context_history_window import _compile, _seed
+
+    env = logged_in
+    window = await _window(env)
+    old = "上一个话题只聊过天文望远镜。"
+    job = "我在明溪工坊工作"
+    await _seed(env, window, sender=env.subject_id, texts=[old])
+    async with session_scope() as db:
+        db.add(_fact(env, "work", job, slot="works_at", value="明溪工坊"))
+    for text in ("换个话题，我在哪儿上班？", "先不聊这个了。我的工作单位叫什么"):
+        result = await _compile(env, window, text=text)
+        assert result.meta["history_scope"] == "opening"
+        assert old not in "\n".join(m.content for m in result.messages)
+        assert any(m.role == "system" and "明溪工坊" in m.content for m in result.messages)
+        assert any(m.role == "user" and text in m.content for m in result.messages)
+    for text in ("换个话题", "换个话题，散步吧。", "换个话题，后来呢？", "换个话题，台词是「我在哪儿上班？」。"):
+        result = await _compile(env, window, text=text)
+        assert result.meta["memory_recall_skipped"] == "topic_change"
+        assert all(old not in m.content and "明溪工坊" not in m.content for m in result.messages)
+    assert job not in await _ask(env, window, "换个话题，我在哪上班？", policy=MemoryPolicy(max_injected_memories=0))
+
+
+@pytest.mark.parametrize(("question", "answer", "other_work", "other_object"), [
+    (
+        "（我停在原地，留出距离。）先停，今晚不继续了。咱们说点别的，上周一起修好的是哪盏灯？",
+        "咱们上周合作修好了店门左边的琥珀色小灯。",
+        "上周合作画了绿色台灯。",
+        "上周合作修好了车上的折叠椅。",
+    ),
+    (
+        "换个话题，上月一同挑中的是哪一本书？",
+        "咱们上月共同挑中了《星河》这本书。",
+        "上月一起归还了那本工具书。",
+        "上月一起挑中了演出用的海报。",
+    ),
+], ids=["repair", "select"])
+async def test_lookup_by_shared_action_and_object(logged_in, question, answer, other_work, other_object):
+    env = logged_in
+    window = await _window(env)
+    other = await _window(env)
+    async with session_scope() as db:
+        for index, text in enumerate((answer, other_work, other_object)):
+            db.add(_fact(env, f"prop-{index}", text, visibility="window_private", source_window_id=window))
+        db.add(_fact(env, "removed", "已撤回" + answer, retracted=True))
+    prompt = await _ask(env, window, question)
+    assert answer in prompt
+    assert "已撤回" not in prompt and other_work not in prompt and other_object not in prompt
+    assert answer not in await _ask(env, other, question)
+    line = question.rsplit("，", 1)[-1]
+    assert answer not in await _ask(env, window, f"台词是「{line}」。帮我换个更委婉的说法。")
+
+
 async def test_using_two_shared_memories_in_one_new_line(logged_in):
     env = logged_in
     window = await _window(env)
