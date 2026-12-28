@@ -1,5 +1,5 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import vectors from '../../../../contracts/voice-calls/vectors.json';
 import { Capture, Downlink, HoldGate, RenderQueue, SpeakerClock, encodeMic } from './pcm';
 
 describe('通话音频时钟', () => {
@@ -35,7 +35,14 @@ describe('通话音频时钟', () => {
   });
 
   it('读取共享协议样本，高位时标和 PCM 字节序一致', () => {
+    type AudioVector = { stream_id: number; seq: number; start_sample: number; pcm_i16: number[]; hex: string };
+    const vectors: { protocol: string; audio_vectors: AudioVector[] } = JSON.parse(
+      readFileSync(new URL('../../../../contracts/voice-calls/vectors.json', import.meta.url), 'utf8'),
+    );
+    expect(vectors.protocol).toBe('ling.call.v1');
+    expect(vectors.audio_vectors.some(v => v.start_sample > 0xffff_ffff)).toBe(true);
     for (const v of vectors.audio_vectors) {
+      expect(v.hex).toMatch(/^(?:[0-9a-f]{2})+$/i);
       const buf = Uint8Array.from(v.hex.match(/../g) ?? [], hex => parseInt(hex, 16));
       const frame = new Downlink(v.stream_id);
       frame.received = v.start_sample;

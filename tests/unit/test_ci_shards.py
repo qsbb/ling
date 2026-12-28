@@ -205,6 +205,8 @@ def test_browser_acceptance_installs_locked_console_and_chromium_on_its_runner(j
 def test_web_build_still_runs_the_type_checker_once(jobs):
     commands = [step.get("run") for step in jobs["web"]["steps"]]
     assert commands.count("pnpm build") == 1
+    build = jobs["web"]["steps"][commands.index("pnpm build")]
+    assert build["working-directory"] == "${{ runner.temp }}/ling-web"
     assert "pnpm typecheck" not in commands
     scripts = json.loads((ROOT / "clients/web-console/package.json").read_text())["scripts"]
     assert scripts["build"].split(" && ") == ["tsc --noEmit -p tsconfig.json", "vite build"]

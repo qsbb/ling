@@ -367,5 +367,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test
-      # build 已依次执行 tsc --noEmit 和 vite build。
+      # 测试可以读取共享协议样本，API 镜像和 Git 快照只用控制台目录构建。
+      - name: 准备独立的控制台构建目录
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/ling-web"
+          git -C "$GITHUB_WORKSPACE" archive HEAD:clients/web-console | tar -xf - -C "$RUNNER_TEMP/ling-web"
+          ln -s "$PWD/node_modules" "$RUNNER_TEMP/ling-web/node_modules"
       - run: pnpm build
+        working-directory: ${{ runner.temp }}/ling-web
