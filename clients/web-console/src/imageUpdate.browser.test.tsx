@@ -139,7 +139,7 @@ it('没有历史备份时，确认一次即可更新；执行进度在刷新后�
     expect(submissions).toEqual([]);
     await primary.click();
     const confirm = page.getByTestId('image-update-confirm');
-    await expect.poll(() => confirm.innerText()).toContain('更新前会自动备份');
+    await expect.poll(() => confirm.innerText()).toContain('如需迁移数据库，更新前会自动备份');
     expect(submissions).toHaveLength(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.getByTestId('image-update-submit').click();

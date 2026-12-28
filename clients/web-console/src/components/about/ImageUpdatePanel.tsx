@@ -564,8 +564,8 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
           <div className="update-confirm" data-testid="image-update-confirm">
             <div className="release-plan__body">
               <div className="release-plan__impact">
-                <p>更新前会自动备份，服务将短暂停用。若更新失败，满足安全条件才会自动恢复旧版本，否则需手动处理。</p>
-                <p>如需迁移，将在切换服务前更新数据库结构。<strong>恢复旧版本不会回滚数据库。</strong></p>
+                <p>更新时会短暂停止收发，部分平台可能漏收消息。</p>
+                <p>如需迁移数据库，更新前会自动备份。迁移完成后若启动失败，需继续原任务。<strong>恢复旧版本不会回滚数据库。</strong></p>
               </div>
               <DownloadOptions
                 updater={updater}

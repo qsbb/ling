@@ -1653,14 +1653,14 @@ describe('提交请求体与请求编号', () => {
     expect(explainImageSubmitError(new Error('boom')).refresh).toBe(true);
   });
 
-  it('同一次确认写明自动备份、停机与回退条件，无需额外勾选', () => {
+  it('同一次确认写明迁移备份、停机与恢复条件，无需额外勾选', () => {
     const markup = renderPanel({
       state: { ...initialImageUpdateState(), view: availableView() },
       confirming: true,
     });
-    expect(markup).toContain('更新前会自动备份');
-    expect(markup).toContain('服务将短暂停用');
-    expect(markup).toContain('满足安全条件才会自动恢复旧版本');
+    expect(markup).toContain('如需迁移数据库，更新前会自动备份');
+    expect(markup).toContain('短暂停止收发');
+    expect(markup).toContain('恢复旧版本不会回滚数据库');
     expect(markup).not.toContain('type="checkbox"');
     expect(markup).not.toMatch(/data-testid="image-update-submit"[^>]*disabled=""/);
   });

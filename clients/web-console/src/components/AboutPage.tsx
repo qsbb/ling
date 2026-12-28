@@ -1142,9 +1142,8 @@ function SourceAboutPage({ onBack, user }: AboutPageProps) {
                   </dd>
                 </dl>
                 <ul className="update-risk">
-                  <li>更新前将创建备份。拉取并构建新版本后，服务短暂停机，正在生成的回复会中断。</li>
-                  <li>如果包含数据库迁移，迁移之后失败需要人工处理；系统不会自动回滚。</li>
-                  <li>数据库不会被自动恢复或回滚到安装前的状态。</li>
+                  <li>切换版本会短暂停止收发，正在生成的回复可能中断，部分平台可能漏收消息。</li>
+                  <li>如需迁移数据库，更新前会自动备份。迁移完成后若启动失败，需人工处理，系统不会自动回滚数据库。</li>
                 </ul>
                 <label className="field">
                   <span className="field__label">

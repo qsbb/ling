@@ -25,7 +25,7 @@ export function ReleaseHeader({ source, version, commit, onBack }: {
 export function ReleaseImpact({ online }: { online?: boolean | null }) {
   return (
     <dl className="release-impact">
-      <div><dt>更新前备份</dt><dd>安装时创建</dd></div>
+      <div><dt>更新前备份</dt><dd>迁移前创建</dd></div>
       <div><dt>服务影响</dt><dd>短暂停机</dd></div>
       <div><dt>更新服务</dt><dd>{online === true ? '在线' : online === false ? '离线' : '待确认'}</dd></div>
     </dl>
