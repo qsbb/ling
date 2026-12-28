@@ -287,7 +287,8 @@ def test_a_quoted_term_needs_its_own_speaker_and_predicate(slot, value, source):
 @pytest.mark.parametrize(("value", "statement", "expected"), [
     ("不喜欢在别人面前被叫宝贝", "我平时不喜欢在别人面前被叫宝贝，喊我周宁吧。", "不喜欢在别人面前被叫宝贝"),
     ("先问我", "先问我。", "先问我"),
-    ("只叫我周宁", "在外面只叫我周宁。", "只叫我周宁"),
+    ("只叫我周宁", "在外面只叫我周宁。", "在外面只叫我周宁"),
+    ("别叫我阿宁", "当众别叫我阿宁。", "当众别叫我阿宁"),
     ("随便抱我", "请不要随便抱我。", "请不要随便抱我"),
     ("叫我宝贝", "以后别叫我宝贝。", "以后别叫我宝贝"),
     ("替我答应", "平时不要替我答应。", "平时不要替我答应"),
@@ -304,6 +305,32 @@ def test_boundary_keeps_the_speakers_meaning(value: str, statement: str, expecte
     assert [item.value for item in result.accepted] == [expected]
     assert result.accepted[0].text(source_text=statement) == f"用户的边界：{expected}"
     assert not gate([proposal], user_text=statement, is_group=True).accepted
+
+
+@pytest.mark.parametrize(("text", "action", "expected"), [
+    ("今晚叫我宝贝，平时别叫我宝贝。", "叫我宝贝", "平时别叫我宝贝"),
+    ("以后私下叫我阿宁。今天不要叫我阿宁。", "叫我阿宁", "以后私下叫我阿宁"),
+    ("戏里叫我宝贝。戏外以后别叫我宝贝。", "叫我宝贝", "戏外以后别叫我宝贝"),
+    ("私下可以叫我宝贝，当众别叫我宝贝。", "叫我宝贝", "私下可以叫我宝贝，当众别叫我宝贝"),
+    ("私下可以叫我“阿宁”，当众别叫我“阿宁”。", "叫我阿宁", "私下可以叫我阿宁，当众别叫我阿宁"),
+    ("平时可以牵手，工作时不要牵手。", "牵手", "平时可以牵手，工作时不要牵手"),
+    ("私下叫我「阿宁」。当众别叫我「阿宁」。", "叫我阿宁", "私下叫我阿宁，当众别叫我阿宁"),
+    ("今晚替我答应。以后别替我答应。以后别替我答应。", "替我答应", "以后别替我答应"),
+])
+def test_same_action_keeps_its_applicable_conditions(text: str, action: str, expected: str) -> None:
+    proposal = Candidate("boundary", action)
+    result = gate([proposal], user_text=text)
+    assert [c.value for c in result.accepted] == [expected]
+    assert not gate([proposal], user_text=text, is_group=True).accepted
+
+
+def test_opposing_limits_cannot_fit_by_dropping_one_of_them() -> None:
+    text = "在家里只有我们两个一起聊天的时候叫我宝贝，任何朋友或者亲人也在场的时候别叫我宝贝"
+    assert len(text) == MAX_VALUE_CHARS
+    proposal = Candidate("boundary", "叫我宝贝")
+    assert [c.value for c in gate([proposal], user_text=text).accepted] == [text]
+    result = gate([proposal, Candidate("name", "白芷")], user_text=f"平时{text}。我叫白芷。")
+    assert [c.value for c in result.accepted] == ["白芷"]
 
 
 @pytest.mark.parametrize(("text", "value"), [
@@ -332,7 +359,7 @@ def test_one_time_limit_does_not_become_a_standing_boundary(text: str, value: st
     ("今天起先问我。", "先问我"),
     ("今晚先问我。以后也请先问我。", "先问我"),
     ("我今天才想起来告诉你以后请先问我。", "先问我"),
-    ("我叫今天。以后只叫我今天。", "只叫我今天"),
+    ("我叫今天。以后只叫我今天。", "以后只叫我今天"),
 ])
 def test_an_explicit_standing_boundary_can_start_today(text: str, value: str) -> None:
     result = gate([Candidate("boundary", value)], user_text=text)

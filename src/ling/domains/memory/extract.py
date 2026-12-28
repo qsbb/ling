@@ -353,7 +353,7 @@ def parse_candidates(
 # A model may return just the object of a request ("提我前任"). Restore only
 # a directly attached qualifier, never unrelated detail from the message.
 _BOUNDARY_PREFIX = re.compile(
-    r"(?:我|请你?|麻烦你)?(?:别|不要|不许|不想|不希望|不喜欢|不愿意|只想|只希望)(?:你)?(?:再|当众|在我面前)?$"
+    r"(?:我|请你?|麻烦你)?(?:别|不要|不许|不想|不希望|不喜欢|不愿意|只想|只希望|可以)(?:你)?(?:再|当众|在我面前)?$"
 )
 _LIMITED_CHOICE = re.compile(
     r"^(?:[我你]们?|请你?)?(?:(?:先)?(?:别|不要)在?|只限?|仅限?|就)?"
@@ -375,7 +375,7 @@ _TERM_INTRO = {
     "name": re.compile(r"我叫|我的名字[叫是]"),
     "likes": re.compile(r"我(?:很|更)?喜欢"),
     "dislikes": re.compile(r"我(?:不喜欢|讨厌)"),
-    "boundary": re.compile(r"(?:以后|平时|私下|当众|请|只|就|别|不要)*(?:叫|喊|称呼)我"),
+    "boundary": re.compile(r"(?:以后|平时|私下|当众|请|只|就|别|不要|可以|再)*(?:叫|喊|称呼)我"),
 }
 
 
@@ -384,7 +384,7 @@ def _literal_evidence(cand: Candidate, text: str, masked: str) -> str:
     intro = _TERM_INTRO.get(cand.slot)
     if masked == text or intro is None:
         return masked
-    pieces = []
+    pieces: list[str] = []
     offset = 0
     for quote in QUOTED_TEXT.finditer(text):
         term = quote[0][1:-1]
@@ -408,19 +408,24 @@ def _literal_evidence(cand: Candidate, text: str, masked: str) -> str:
 
 
 def _complete_boundary(cand: Candidate, statement: str) -> Candidate | None:
-    sources = _personal_fact_sources(cand.value, statement)
-    if len(sources) == 1:
-        clause = sources[0]
+    # The same action can occur in a line of dialogue, a one-off exception
+    # and a standing request. Only the speaker's durable clauses can qualify it.
+    qualified: list[str] = []
+    for clause in _personal_fact_sources(cand.value, statement):
+        if not _fact_source_gate(cand, clause)[0]:
+            continue
         prefix, matched, tail = clause.rpartition(cand.value)
         if matched and tail in {"", "吧", "啊", "呀"} and (
-            _BOUNDARY_PREFIX.search(prefix) or matched.startswith(("叫我", "喊我", "称呼我"))
+            _BOUNDARY_PREFIX.search(prefix) or _TERM_INTRO["boundary"].match(matched)
         ):
-            # “以后别叫我宝贝” may be shortened to “叫我宝贝”. Keep the
-            # condition with the negation, without copying a masked line.
-            if "□" in prefix or len(prefix) + len(matched) > MAX_VALUE_CHARS:
+            if "□" in prefix or any(marker in prefix for marker in _OTHERS_MARKERS):
                 return None
-            return replace(cand, value=prefix + matched)
-    return cand
+            qualified.append(prefix + matched)
+    if not qualified:
+        return cand
+    # Keep both sides of “私下可以叫我宝贝，当众别叫我宝贝” together.
+    value = "，".join(dict.fromkeys(qualified))
+    return replace(cand, value=value) if len(value) <= MAX_VALUE_CHARS else None
 
 
 def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False) -> GateResult:

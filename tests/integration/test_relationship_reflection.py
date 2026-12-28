@@ -123,6 +123,29 @@ async def test_ending_tonights_activity_keeps_independent_facts_and_the_roles_im
         assert view and json.loads(view.note)["view"] == "我喜欢对方直接说出自己的想法。"
 
 
+async def test_extraction_separates_a_script_and_two_real_uses_of_the_same_name(
+    logged_in: TestEnv, extractor: Router,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={})).json()["session_id"]
+    text = "戏里叫我阿宁。私下可以叫我阿宁，当众别叫我阿宁。"
+    packet = await _packet(env, window, text)
+    extractor.answer = json.dumps([
+        {"slot": "boundary", "value": "叫我阿宁", "attribution": "user"},
+        {"relationship": "我喜欢对方把私下和公开的称呼说清楚。"},
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    async with session_scope() as db:
+        facts = await db.scalars(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        ))
+        assert [(row.slot, row.value) for row in facts] == [("boundary", "私下可以叫我阿宁，当众别叫我阿宁")]
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and "私下和公开的称呼" in view.note
+
+
 @pytest.mark.parametrize("fenced", [False, True])
 async def test_revision_reuses_extraction_without_changing_trust_or_crossing_windows(
     logged_in: TestEnv,
