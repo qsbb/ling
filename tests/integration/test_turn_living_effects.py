@@ -123,6 +123,22 @@ async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch, 
     assert ("面试" in prompts[2], CANON in prompts[2]) == (change == "keep", change == "keep")
     assert set(checked[0].context_sources or ()) & refs == (refs if change == "keep" else set())
 
+def _capture_system_prompts(monkeypatch):
+    from ling.models.fake import FakeProvider
+    from ling.ports.model import ModelChunk
+
+    prompts = []
+
+    async def stream(self, request):
+        if request.profile.startswith("dialogue"):
+            prompts.append("\n".join(m.content for m in request.messages if m.role == "system"))
+        yield ModelChunk(delta="我在听。")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    monkeypatch.setattr(FakeProvider, "stream", stream)
+    return prompts
+
+
 @pytest.mark.parametrize("text,remember", [
     ("我今晚要答辩。", True), ("我明天有考试。", True),
     ("你明天有考试吗？", False), ("如果我明天有考试就好了。", False),
@@ -136,18 +152,7 @@ async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch, 
     ("我昨天的面试取消了，明天有面试。", True),
 ])
 async def test_open_loop_uses_complete_statement(logged_in, monkeypatch, text, remember):
-    from ling.models.fake import FakeProvider
-    from ling.ports.model import ModelChunk
-
-    prompts = []
-
-    async def stream(self, request):
-        if request.profile.startswith("dialogue"):
-            prompts.append("\n".join(m.content for m in request.messages if m.role == "system"))
-        yield ModelChunk(delta="我在听。")
-        yield ModelChunk(done=True, finish_reason="stop")
-
-    monkeypatch.setattr(FakeProvider, "stream", stream)
+    prompts = _capture_system_prompts(monkeypatch)
     for key, line in (("first", text), ("later", "看看新画册。")):
         wid = await _window(logged_in)
         events = await read_sse(await logged_in.client.post(
@@ -158,3 +163,22 @@ async def test_open_loop_uses_complete_statement(logged_in, monkeypatch, text, r
     assert len(prompts) == 2
     assert bool(store.list_loops()) == remember
     assert ("你心底记挂着的近况" in prompts[1]) == remember
+
+
+async def test_only_the_speakers_real_result_retires_the_earlier_plan_across_windows(logged_in, monkeypatch):
+    prompts = _capture_system_prompts(monkeypatch)
+    store = OpenLoopStore(logged_in.settings.data_dir / OPEN_LOOPS_FILENAME)
+    for index, line in enumerate((
+        "我今天要答辩了。", "戏里，答辩没过。", "答辩没过。先陪我坐一会儿吧。", "你自己想做什么？",
+    )):
+        wid = await _window(logged_in)
+        events = await read_sse(await logged_in.client.post(
+            f"/v1/sessions/{wid}/turns", json={"client_turn_id": f"plan-{index}", "text": line},
+        ))
+        assert events[-1][0] == "turn.completed"
+        [concern] = store.list_loops()
+        assert concern.state == ("open" if index < 2 else "resolved")
+    assert len(prompts) == 4
+    assert "对方早先的自述" in prompts[1] and "我今天要答辩了" in prompts[1]
+    assert "我今天要答辩了" not in prompts[-1]
+    assert concern.outcome_note.startswith("答辩没过")

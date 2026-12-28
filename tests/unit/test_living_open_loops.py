@@ -214,6 +214,38 @@ def test_own_plans_survive_talk_about_the_play(line, event):
     assert not closed
 
 
+@pytest.mark.parametrize(("line", "kind"), [
+    ("答辩没过。我现在不想听建议，先陪我坐一会儿吧。", "答辩"),
+    ("我面试没有通过", "面试"), ("这次的考试未通过", "考试"), ("我的答辩没通过", "答辩"),
+])
+def test_reported_failure_closes_the_past_event_not_a_future_one(line, kind):
+    opened, closed = user_loop_changes(line, now=NOW)
+    assert not opened
+    [result] = closed
+    assert result.matches(kind, None)
+    assert result.matches(kind, NOW - timedelta(days=1))
+    assert not result.matches(kind, NOW + timedelta(days=1))
+    assert not result.matches("约会", NOW)
+
+
+@pytest.mark.parametrize("line", [
+    "我担心答辩没过", "答辩还没过", "答辩没过怎么办", "如果答辩没过", "答辩没过？",
+    "我朋友的答辩没过", "小林答辩没过", "答辩没过几天", "戏里我答辩没过", "他说，答辩没过",
+    "台词是「答辩没过」", "听说面试没过", "考试没过吧", "上次考试没过",
+])
+def test_unsure_or_someone_elses_outcome_never_resolves_the_users_event(line):
+    assert not user_loop_changes(line, now=NOW)[1]
+
+
+def test_failed_morning_exam_does_not_resolve_the_afternoon_or_another_day():
+    opened, closed = user_loop_changes("今天上午的考试没过", now=NOW)
+    assert not opened
+    [outcome] = closed
+    assert outcome.matches("考试", NOW.replace(hour=9))
+    assert not outcome.matches("考试", NOW.replace(hour=15))
+    assert not outcome.matches("考试", NOW.replace(hour=9) - timedelta(days=1))
+
+
 def test_schedule_arcs_extend_only_dynamic_tail():
     params = dict(persona_summary="插画师", local_date="2026-11-30", recent_highlights="去旧书店")
     original = build_schedule_generation_prompt(**params)

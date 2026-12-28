@@ -209,6 +209,11 @@ _TIME_ANCHOR = re.compile(
     r"|(?P<month>\d{1,2})月(?P<date>\d{1,2})[日号]"
 )
 _DAYPART_HOURS = {"早上": 9, "上午": 10, "中午": 12, "下午": 15, "傍晚": 18, "晚上": 20}
+# A complete result, not “我担心答辩没过” or “答辩还没过”.
+_FAILED_RESULT = re.compile(
+    rf"(?:我(?:的)?)?(?:(?:(?:{_TIME_ANCHOR.pattern})(?:{'|'.join(_DAYPART_HOURS)})?|这次|这场)的?)?"
+    r"(?:考试|面试|答辩)(?:没(?:有)?(?:通)?过|未通过)[了啊呀]?"
+)
 _CHINESE_HOURS = {character: hour for hour, character in enumerate("零一二三四五六七八九十")} | {"两": 2}
 _CLOCK = re.compile(
     r"(?P<hour>\d{1,2}|[零一二三四五六七八九十两])"
@@ -259,19 +264,24 @@ class LoopResolution:
     def matches(self, title: str, expected_at: datetime | None) -> bool:
         if self.kind not in title:
             return False
-        if self.start is None or self.end is None:
-            return True
-        return expected_at is not None and self.start <= _as_utc(expected_at) < self.end
+        if expected_at is None:
+            return self.start is None
+        when = _as_utc(expected_at)
+        return (self.start is None or self.start <= when) and (self.end is None or when < self.end)
 
 
-def _resolution(kind: str, clause: str, now: datetime) -> LoopResolution | None:
+def _resolution(kind: str, clause: str, now: datetime, *, failed: bool) -> LoopResolution | None:
     if _PAST.search(clause):
         return None
     timing = _TIME_ANCHOR.search(clause)
     if not timing:
+        if failed:
+            # An unqualified result can concern an undated plan, but not a later day.
+            tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+            return LoopResolution(kind, end=_as_utc(tomorrow))
         return LoopResolution(kind)
     expected = _expected_at(clause, timing, now)
-    if expected is None:
+    if expected is None or (failed and expected.astimezone(now.tzinfo).date() > now.date()):
         return None
     part = next((p for p in _DAYPART_HOURS if clause.startswith(p, timing.end())), "")
     if _CLOCK.match(clause, timing.end() + len(part)):
@@ -329,7 +339,9 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
                 continue
             # “没取消”“不会取消”保留原计划。不要把相邻句的否定读成取消。
             denied = re.search(r"(?:没(?:有)?|不会|并未|不打算|尚未|还未|未|不)(?:再|被)?取消", clause)
-            if not denied and (_CLOSED.search(clause) or _RESOLVED.search(clause)):
+            failed = bool(_FAILED_RESULT.fullmatch(clause))
+            resolved = failed or bool(_RESOLVED.search(clause))
+            if not denied and (_CLOSED.search(clause) or resolved):
                 # Only an omitted subject can carry the last event forward.
                 # An unrecognized noun (e.g. 电影取消了) describes something else.
                 implicit = re.fullmatch(
@@ -337,11 +349,11 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
                     r"(?:已经|刚刚|刚|临时|又)?(?:被)?(?:取消了?|结束了|完成了|不去了|通过了)[呀啊呢]?", clause,
                 )
                 kind = event[0] if event else last_event[0] if implicit and last_event else None
-                if kind and (resolution := _resolution(kind, clause, anchor_now)):
+                if kind and (resolution := _resolution(kind, clause, anchor_now, failed=failed)):
                     matches = [key for key in candidates if resolution.matches(*key)]
                     if len(matches) == 1:
                         candidates.pop(matches[0])
-                    elif not matches and event and _RESOLVED.search(clause):
+                    elif not matches and event and resolved:
                         closed.add(resolution)
                 last_event = None
                 continue
