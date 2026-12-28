@@ -117,6 +117,24 @@ async def test_initial_impression_can_change_the_next_decision_without_becoming_
     assert all(VIEW not in p for _, p in model.prompts)
 
 
+async def test_ordinary_extraction_can_change_a_view_without_a_separate_review(exchange):
+    env, window, model = exchange
+    await configure(env, "follow", limit=0)
+    url = BASE + "person/" + env.subject_id
+    original = (await save(env.client, url, RELATION, IMPRESSION)).json()
+    text = "好，我先停下。你想自己歇会儿就歇会儿。"
+    await extract(env, window, text)
+    [prompt] = [p for role, p in model.prompts if role == "memory.extract"]
+    assert "看法里的“我”指角色自己" in prompt and "“用户说”里的“我”指对方" in prompt
+    assert text in prompt and model.reply not in prompt
+    assert RELATION not in prompt and IMPRESSION not in prompt
+    assert OTHER in await current_note(env, window)
+    assert not await worker.claim_next_outbox_event(only_topic=exchange_reflection.TOPIC)
+    assert (await env.client.get(url)).json() == original
+    await _send(env.client, window, "明天要一起排戏吗？")
+    assert any(OTHER in p for role, p in model.prompts if role.startswith("dialogue"))
+
+
 @pytest.mark.parametrize("operation", ["edit", "clear", "forget", "clear_view"])
 async def test_independent_understanding_and_starting_point_have_separate_lifetimes(exchange, monkeypatch, operation):
     env, window, model = exchange

@@ -206,7 +206,7 @@ _EXTRACT_STATIC_PREFIX = (
     "角色回复、旧看法和设定仅供理解关系，不能当作用户自述。不同类型的结果分项填写。\n"
     "只输出 JSON 数组，每项形如："
     '{"slot": "...", "value": "...", "confidence": 0.0-1.0, '
-    '"attribution": "user|third_party", "reason": "简短理由"}\n'
+    '"attribution": "user|third_party"}\n'
     f"slot 只能取：{_ALLOWED_SLOTS_TEXT}\n"
     "规则：\n"
     "- 只写长期有效的事实与偏好；一次性的状态（今天很累）不要写\n"
@@ -257,9 +257,13 @@ def extraction_messages(
         material["档案候选"] = dossier_labels
     if relationship_instruction:
         rules.append(relationship_instruction)
+        if relationship_data and relationship_data.get("角色设定"):
+            rules.append("你是“角色设定”中的角色。")
         rules.append(
-            "分别考虑用户的长期事实和这次相处给你的感受。即使没有新事实，有了新的体会也可以只写看法。"
-            "没改观就略过，不必为了记录而改变看法。"
+            "看法里的“我”指角色自己，写的是你对这位用户的感受。“用户说”里的“我”指对方。"
+            "没有提供你的回复时，不推断你答应、拒绝或做过什么。不把单次表现说成一贯习惯。"
+            '只想记下感受时，一句自己的话就够，形如 [{"relationship":"我这次的感受"}]。'
+            "保留原有看法时不必写这一项。可选字段没内容就省略，不写分析理由，不用引号复述原话。"
         )
         if relationship_data:
             material["回顾材料"] = relationship_data
