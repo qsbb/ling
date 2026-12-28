@@ -633,6 +633,7 @@ async def _apply(
         return
     effect = LivingEffect(
         job.id, await _acknowledged(session, data_dir), message_id, incoming=True,
+        spoken_at=source.created_at,
         group_sources=await _group_sources(session, window, subject_id, data_dir),
     )
     result = await run_post_turn_metabolism(

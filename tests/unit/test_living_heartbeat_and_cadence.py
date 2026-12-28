@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -26,7 +27,11 @@ from ling.kernel.cadence import (
     DeliveryChunk,
     plan_delivery_chunks,
 )
-from ling.kernel.living_hooks import PostTurnMetabolismResult, run_post_turn_metabolism
+from ling.kernel.living_hooks import (
+    LivingEffect,
+    PostTurnMetabolismResult,
+    run_post_turn_metabolism,
+)
 from ling.kernel.outbox import STICKERS_FILENAME, attach_channel_sticker
 
 # ---------------------------------------------------------------------------
@@ -114,6 +119,20 @@ async def test_post_turn_metabolism_updates_state_and_opens_then_resolves_loop(t
     assert len(loops_after) == 1
     assert loops_after[0].state == "resolved"
     assert "面试过了" in loops_after[0].outcome_note
+
+
+@pytest.mark.asyncio
+async def test_relative_plan_uses_message_time_in_local_zone_even_after_midnight(tmp_path: Path) -> None:
+    sent = datetime(2026, 11, 30, 23, 55, tzinfo=ZoneInfo("Asia/Shanghai"))
+    processed = sent + timedelta(minutes=10)
+    result = await run_post_turn_metabolism(
+        session=None, data_dir=tmp_path, actor_id="ling", subject_id="speaker",
+        user_text="我明天上午十点面试", reply_text="", is_group=False, purge_open=False, now=processed,
+        effect=LivingEffect("incoming", frozenset(), "msg", incoming=True, spoken_at=sent.astimezone(UTC)),
+    )
+    assert result.errors == [] and result.loops_opened == 1
+    [loop] = OpenLoopStore(tmp_path / OPEN_LOOPS_FILENAME).list_loops(now=processed)
+    assert loop.expected_at == datetime(2026, 12, 1, 2, tzinfo=UTC)
 
 
 @pytest.mark.asyncio
