@@ -85,6 +85,14 @@ def idle_installation(env: Path) -> bool:
         return False
 
 
+def queued_git_task(runtime: dict) -> str | None:
+    if not runtime.get("requests"):
+        return None
+    body = protocol.read_json_file(Path(runtime["requests"]) / git_channel.REQUEST) or {}
+    value = body.get("generation")
+    return value if protocol.is_request_id(value) else None
+
+
 def local_status(stack: Stack) -> dict:
     """The recorded task remains available during a restart or Docker outage."""
     env, project = stack.group.env_file, stack.group.project
@@ -154,12 +162,24 @@ def local_status(stack: Stack) -> dict:
             update_progress(job.request_id, job.state, job.stage, job.updated_at, job.error_code)
     elif runtime.get("status"):
         status = protocol.read_json_file(Path(runtime["status"]) / git_channel.STATE) or {}
-        if status:
+        pending = queued_git_task(runtime)
+        if (
+            pending
+            and pending != status.get("task_id")
+            and status.get("state") not in git_channel.ACTIVE
+        ):
+            result["update"] = dict(task_id=pending, state="queued")
+        elif status:
             result["update"] = {
                 k: status.get(k)
                 for k in ("current", "target", "task_id", "state", "checked_at", "reason")
             }
-            if not result["active"] and status.get("state") in git_channel.ACTIVE:
+            # A read-only repository check does not interrupt users or prevent diagnosis.
+            if (
+                not result["active"]
+                and status.get("state") in git_channel.ACTIVE
+                and status.get("state") != "checking"
+            ):
                 result["active"] = dict(
                     id=status.get("task_id") or status.get("generation"),
                     action="git",

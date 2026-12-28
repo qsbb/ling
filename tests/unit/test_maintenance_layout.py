@@ -429,3 +429,94 @@ def test_logs_db_keeps_registered_files_and_host_options(site, monkeypatch):
     )
     operations.logs(site, 8, True, "db")
     assert calls == [[*site.group.argv(), "logs", "--tail", "8", "--follow", "db"]]
+
+
+def test_cli_distinguishes_unchanged_content_and_newly_queued_git_task(tmp_path, monkeypatch):
+    from ling.updates import git_channel
+
+    repo = dict.fromkeys(("status", "requests", "git_root"), str(tmp_path))
+    current = "1" * 40
+    deployed = dict(current=current, manifest="a" * 64)
+    instance = protocol.new_request_id()
+    old_task = protocol.new_request_id()
+    generation = protocol.new_request_id()
+    state = dict(
+        **deployed,
+        instance=instance,
+        generation=generation,
+        state="current",
+        task_id=old_task,
+        target=current,
+    )
+    protocol.atomic_write_json(tmp_path / "deployment.json", deployed)
+    protocol.atomic_write_json(tmp_path / git_channel.STATE, state)
+    protocol.atomic_write_json(
+        tmp_path / git_channel.HEARTBEAT, dict(instance=instance, at=protocol.iso_now())
+    )
+    body = dict(action="check", current=current, target=None, generation=generation)
+    git_channel.submit(tmp_path, body)
+    pending = cli.git_upgrade(repo, None)
+    assert pending == dict(id=generation, state="queued", queued=True)
+    assert protocol.read_json_file(tmp_path / git_channel.REQUEST)["generation"] == generation
+    protocol.remove_file(tmp_path / git_channel.REQUEST)
+
+    # The old offer must not be presented as the result of an unanswered check.
+    with monkeypatch.context() as patch:
+        clock = iter([0, 31])
+        patch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+        timeout = cli.git_upgrade(repo, None)
+        assert timeout["state"] == "unknown" and timeout["id"] == generation
+        assert "confirm" not in timeout
+    protocol.remove_file(tmp_path / git_channel.REQUEST)
+
+    def publish(directory, request):
+        assert request == body
+        state.update(
+            generation=protocol.new_request_id(),
+            task_id=generation,
+            target="2" * 40,
+            unchanged=True,
+        )
+        protocol.atomic_write_json(directory / git_channel.STATE, state)
+
+    monkeypatch.setattr(git_channel, "submit", publish)
+    result = cli.git_upgrade(repo, None)
+    assert result["current"] != result["target"] and result["unchanged"]
+    assert "无需重启" in result["message"]
+    assert "confirm" not in result
+
+
+def test_read_only_git_check_exposes_original_request_without_reporting_downtime(site):
+    from ling.updates import git_channel
+
+    env = site.group.env_file
+    root = env.parent
+    save_runtime(
+        env,
+        site.group.project,
+        site.group.files,
+        source="git",
+        status=str(root),
+        requests=str(root),
+        git_root=str(root),
+        layout="combined",
+    )
+    job, previous = protocol.new_request_id(), protocol.new_request_id()
+    state = dict(state="current", generation=job, task_id=previous, current="1" * 40)
+    protocol.atomic_write_json(root / git_channel.STATE, state)
+    git_channel.submit(root, dict(action="check", generation=job, current="1" * 40, target=None))
+    info = operations.local_status(site)
+    assert not info["active"]
+    assert info["update"]["state"] == "queued" and info["update"]["task_id"] == job
+
+    state.update(
+        action="check", state="checking", task_id=job, generation=protocol.new_request_id()
+    )
+    protocol.atomic_write_json(root / git_channel.STATE, state)
+    info = operations.local_status(site)
+    assert not info["active"]
+    assert info["update"]["state"] == "checking" and info["update"]["task_id"] == job
+
+    state.update(action="apply", state="stopping")
+    protocol.atomic_write_json(root / git_channel.STATE, state)
+    assert operations.local_status(site)["active"]["phase"] == "stopping"

@@ -88,10 +88,16 @@ def git_upgrade(record: dict, confirm: str | None) -> dict:
     if not view["online"]:
         raise BackupError("Git 维护程序不在线，请先查看 ling status")
     if view["busy"]:
+        if view["queued"]:
+            return {
+                "id": operations.queued_git_task(record) or view["generation"],
+                "state": "queued",
+                "queued": True,
+            }
         return {
             "id": view.get("task_id") or view.get("generation"),
             "state": view["state"],
-            "queued": view["queued"],
+            "queued": False,
         }
     if confirm:
         if confirm != (view["plan_id"] or view["generation"]) or not (
@@ -121,6 +127,13 @@ def git_upgrade(record: dict, confirm: str | None) -> dict:
         if not view["busy"] and view.get("generation") != generation:
             break
         time.sleep(0.5)
+    else:
+        state = "checking" if view["busy"] else "unknown"
+        return {
+            "id": generation,
+            "state": "queued" if view.get("queued") else state,
+            "message": "暂未收到本次检查的结果，请用 ling status 核对原任务。",
+        }
     result = {
         k: view[k]
         for k in (
@@ -128,17 +141,22 @@ def git_upgrade(record: dict, confirm: str | None) -> dict:
             "current",
             "target",
             "target_version",
+            "unchanged",
             "web_changed",
+            "runtime_changed",
+            "release_summary",
             "migration_steps",
             "effects",
             "blockers",
             "message",
         )
     }
+    if view["unchanged"]:
+        result["message"] = "运行内容没有变化，保留当前提交，无需重启。"
     if view["can_apply"] or view["can_upgrade"]:
         result.update(
             confirm=view["plan_id"] or view["generation"],
-            impact="暂停收发后备份和预演，再迁移数据库并切换程序"
+            impact="暂停收发后备份和预演，再迁移数据库并切换程序，启用后不能直接退回旧版"
             if view["can_upgrade"]
             else "短暂停写并切换程序，数据库不重启",
         )
