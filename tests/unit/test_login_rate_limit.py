@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,21 +42,28 @@ def test_threshold_then_lock() -> None:
     assert limiter.retry_after(keys) > 0
 
 
-def test_lock_grows_exponentially_up_to_cap() -> None:
+def test_lock_grows_exponentially_up_to_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     """过了阈值每多失败一次翻倍，封顶 MAX_LOCK_SECONDS。"""
+    # 只推进计数器读到的时间，使记录和查询发生在同一刻。
+    now = 1000.0
+    monkeypatch.setattr(
+        "ling.domains.identity.service.time", SimpleNamespace(monotonic=lambda: now)
+    )
     limiter = LoginRateLimiter()
     keys = _keys(ip=None)  # 只留用户名键，避免 per-IP 的更高阈值干扰
+    duration = 0.0
     for _ in range(LoginRateLimiter.FAILURE_THRESHOLD):
-        limiter.record_failure(keys)
-    assert limiter.retry_after(keys) == pytest.approx(LoginRateLimiter.BASE_LOCK_SECONDS)
+        duration = limiter.record_failure(keys)
+    assert duration == LoginRateLimiter.BASE_LOCK_SECONDS
+    assert limiter.retry_after(keys) == duration
 
-    # 模拟"锁定期已过"：清掉锁定时间，否则 record_failure 在锁定期不累计。
-    # 第 5 次失败已经给出 60s（上面断言过），循环里从第 6 次开始：
-    # 120, 240, 480, 960, 1920, 3600(封顶), 3600, ...
     seen: list[float] = []
     for _ in range(10):
-        limiter._locked_until.clear()  # noqa: SLF001 - 测的就是内部时钟推进
-        seen.append(limiter.record_failure(keys))
+        now += duration
+        assert limiter.retry_after(keys) == 0.0
+        duration = limiter.record_failure(keys)
+        assert limiter.retry_after(keys) == duration
+        seen.append(duration)
     assert seen[:5] == [
         pytest.approx(LoginRateLimiter.BASE_LOCK_SECONDS * 2.0**i) for i in range(1, 6)
     ]
