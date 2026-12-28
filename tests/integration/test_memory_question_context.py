@@ -261,7 +261,10 @@ async def test_supplied_quote_preserves_recall_but_is_not_verbatim_evidence(logg
     supplied = "故事里的原话是「别照剧本演了」。" + question
     for mode in ("off", "active"):
         policy = MemoryPolicy(gist_mode=mode)
-        for line in (question, supplied, "剧本里写着“请找找我的原话”。" + question):
+        for line in (
+            question, supplied, "剧本里写着“请找找我的原话”。" + question,
+            "小说中的原话是「别照剧本演了」，" + question,
+        ):
             async with session_scope() as db:
                 ctx = await ContextCompiler(
                     db, memory_policy=policy, recall_timeout_seconds=30,

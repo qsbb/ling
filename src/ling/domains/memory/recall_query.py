@@ -37,7 +37,10 @@ _EARLIER_CONVERSATION = re.compile(
 
 _QUOTATION = r'「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|"[^"]*"'
 _SUPPLIED_LINE = re.compile(
-    rf"原(?:话|文)[ \t]*(?:是(?:[ \t]*[：:])?|[：:])[ \t]*(?:{_QUOTATION})(?=[ \t]*(?:[。！!；;\n]|$))"
+    # “原话是「…」，还记得那份礼物吗？” supplies the wording. An alternative
+    # or a bare “还记得吗？” can instead ask us to verify that very quote.
+    rf"原(?:话|文)[ \t]*(?:[是为](?:[ \t]*[：:])?|[：:])[ \t]*(?:{_QUOTATION})"
+    r"(?=[ \t]*(?:[。！!；;\n]|$|[，,](?![ \t]*(?:还是|(?:你)?还?记得(?:[吗么呢？?]|$)))))"
     rf"|(?:台词|对白|旁白)[ \t]*(?:是|为)?[ \t]*[：:]?[ \t]*(?:{_QUOTATION})"
     rf"|{_QUOTATION}"
 )
