@@ -7,6 +7,7 @@ from ling.domains.persona.profile import (
     PersonaProfile,
     ProfileEntry,
     TopicPreference,
+    fit_entries,
     legacy_narrative,
     render_entries,
     topic_preferences,
@@ -51,6 +52,23 @@ def test_whole_entry_or_nothing_and_keep_looking():
     assert render_entries([entry, short], limit=len(whole) - 1) == render_entries([short])
     role = replace(empty_persona_view(), system_prompt="总是分享\n保留", profile=PersonaProfile(entries=(entry, short)))
     assert role.decision_context(limit=2 * (len(whole) - 1)) == "保留\n" + render_entries([short])
+
+
+def test_relationship_preference_keeps_scope_and_choice_together():
+    view = empty_persona_view()
+    entry = ProfileEntry(
+        id="late", section="relationships", kind="preference", condition="已经很晚了。",
+        text="我愿意陪他聊一会儿，今晚不排戏。",
+    )
+    text, fitted = fit_entries((entry,))
+    assert text.index(entry.condition) < text.index(entry.text) and "。。" not in text
+    assert view.dialogue_guidance(fitted, group=False)
+    assert "在场" in view.dialogue_guidance(fitted, group=True)
+    short, omitted = fit_entries((entry,), limit=len(text) - 1)
+    assert not short and not omitted and not view.dialogue_guidance(omitted, group=False)
+    for kind in ("narrative", "example"):
+        other = entry.model_copy(update={"kind": kind})
+        assert not view.dialogue_guidance((other,), group=False)
 
 
 def test_examples_are_visible_as_examples_but_never_add_votes():

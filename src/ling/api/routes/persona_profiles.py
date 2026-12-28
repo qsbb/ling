@@ -40,6 +40,7 @@ from ling.domains.persona.service import (
     PersonaNotFoundError,
     PersonaService,
     empty_persona_view,
+    view_is_empty,
 )
 from ling.domains.role_inheritance.extraction import MAX_MIXED_SOURCE, InheritanceError
 from ling.infra.models import PersonaProfileDraft, utcnow
@@ -231,6 +232,10 @@ async def preview(
     ) if expression else text
     comparison = {}
     if body.purpose == "dialogue" and scenario:
+        if not view_is_empty(view, profile_text=text, entries=visible) and (
+            guidance := view.dialogue_guidance(entries, group=scenario == "group")
+        ):
+            profile_text = f"{profile_text}\n\n{guidance}"
         choices = ("group_unaddressed", "group_mentioned") if scenario == "group" else ("private",)
         comparison = {key: view.decision_context(key, audience=body.audience) for key in choices}
     counts = {
