@@ -263,6 +263,22 @@ def test_only_download_once_but_still_check_both_branch_boundaries(inst, monkeyp
     assert commands == ["fetch", "ls-remote", "ls-remote"]
 
 
+def test_local_install_ahead_of_remote_is_current_until_remote_advances(inst):
+    inst.worker.auto_prepare = True
+    inst.git("checkout", "-B", "main", inst.old)
+    builds = len(inst.built)
+    ahead = inst.step("check", "current")
+    assert ahead["target"] == inst.old and ahead["current"] == inst.base
+    assert ahead["message"] == channel.REASONS["local_ahead"]
+    assert not ahead["can_apply"] and not ahead["can_upgrade"] and not ahead["plan_id"]
+    assert len(inst.built) == builds and inst.runtime.switches == [inst.base]
+    inst.git("checkout", "-B", "main", inst.base)
+    assert inst.step("check", "current")["message"] is None
+    target = inst.commit("src/app.py", "next")
+    assert inst.step("check", "available")["target"] == target
+    assert inst.step("apply", "succeeded")["current"] == target
+
+
 def test_incompatible_and_diverged(inst):
     for name in (
         "migrations/002.py",

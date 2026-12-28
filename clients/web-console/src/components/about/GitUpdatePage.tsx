@@ -334,7 +334,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
                 disabled={disabled} onClick={() => begin('apply')}>
                 <Mark name="up" size={17} />更新至 {shortSha(view.target)}
               </button>}
-              {view && !connection && !view.blockers?.length && !view.can_tools && <span className={view.message ? 'up-error' : undefined}>
+              {view && !connection && !view.blockers?.length && !view.can_tools && <span className={view.message && view.state !== 'current' ? 'up-error' : undefined}>
                 {!view.online ? '请检查宿主更新服务。' : view.queued ? '等待宿主确认请求。' :
                   view.message || (!view.matches && !busy ? '请核对运行提交和网页文件。' :
                     view.can_apply ? (view.prepared ? '服务将短暂重连' : '确认后准备文件并重启') :

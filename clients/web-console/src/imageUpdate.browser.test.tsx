@@ -583,6 +583,29 @@ describe('Git 源码更新', () => {
   });
 
   for (const width of [320, 1280]) {
+    it('本机版本领先时仍能检查更新，不显示错误或降级操作 ' + width, async () => {
+      if (!browser) throw new Error(launchError ?? '浏览器不可用');
+      const page = await browser.newPage({ viewport: { width, height: 850 } });
+      const message = '本机版本领先于所选分支，已包含该分支的全部提交。';
+      const view: GitUpdateView = {
+        state: 'current', current, deployed: current, target, previous: null, version: '0.5.2',
+        generation: 'ahead', checked_at: null, branch: 'main', message, subjects: [], count: 0,
+        web_changed: false, online: true, busy: false, queued: false, matches: true,
+        can_check: true, can_apply: false, can_rollback: false,
+      };
+      try {
+        await page.addInitScript(mode => localStorage.setItem('ling.theme', mode), width === 320 ? 'dark' : 'light');
+        await page.route('**/v1/version/git-update*', route => route.fulfill({ json: view }));
+        await openUpdatePage(page, '', '', { updateView: probe });
+        const note = page.getByText(message);
+        await note.waitFor();
+        expect(await note.evaluate(el => el.classList.contains('up-error'))).toBe(false);
+        expect(await page.getByRole('button', { name: '检查更新', exact: true }).isEnabled()).toBe(true);
+        expect(await page.getByRole('button', { name: /更新至|备份并更新/ }).count()).toBe(0);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      } finally { await page.close(); }
+    });
+
     it('升级按真实分支步骤确认，后台检查不会丢弃相同计划 ' + width, async () => {
       if (!browser) throw new Error(launchError ?? '浏览器不可用');
       const page = await browser.newPage({ viewport: { width, height: 850 } });

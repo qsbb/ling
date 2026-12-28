@@ -918,7 +918,26 @@ class Executor:
                     self.emit("blocked", reason="fetch")
                     return
                 self.failure = "runtime"
-                info, kind = self._plan(old, candidate)
+                try:
+                    info, kind = self._plan(old, candidate)
+                except Refused as exc:
+                    # A locally installed build can already contain the branch tip.
+                    # Only discovery may report that fact. Keep pinned plans strict.
+                    if (
+                        exc.code != "diverged"
+                        or approval
+                        or self.guard.get("bridge")
+                        or not self.source.is_ancestor(candidate, old)
+                    ):
+                        raise
+                    self.accepted = ""
+                    self.emit(
+                        "current",
+                        target=candidate,
+                        checked_at=protocol.iso_now(),
+                        reason="local_ahead",
+                    )
+                    return
                 self._accept(kind, info)
                 self.view.update(info, checked_at=protocol.iso_now(), target=candidate)
                 if kind == "unchanged" or (candidate == old and kind == "fast"):
