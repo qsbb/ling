@@ -219,15 +219,18 @@ def _reset_stub() -> None:
 
 
 async def _run_worker_briefly(
-    *, seconds: float = 1.5, poll: float = 0.05
+    *, seconds: float = 1.5, poll: float = 0.05, until: asyncio.Event | None = None
 ) -> None:
-    """真跑一次 `run_forever`（接线完整），`seconds` 后置 stop。
+    """运行完整的 worker 后取消。有事件时等待它发生，seconds 为等待上限。
 
     这里**不 monkeypatch `_media_worker_loop`**：那正是要验证的东西。
     """
     task = asyncio.create_task(worker_module.run_forever(poll_seconds=poll))
     try:
-        await asyncio.sleep(seconds)
+        if until is None:
+            await asyncio.sleep(seconds)
+        else:
+            await asyncio.wait_for(until.wait(), timeout=seconds)
     finally:
         # `run_forever` 自己的 stop 事件由信号设置；测试里直接取消它。
         # 走 `cancel()` 而不是等内部 stop，是为了**同时**验证 finally 里
@@ -366,9 +369,11 @@ async def test_engine_is_disposed_only_after_the_media_loop_stops(
     """
     stopped: list[str] = []
     gate = asyncio.Event()
+    started = asyncio.Event()
 
     async def _slow_unwind(payload: dict) -> None:
         try:
+            started.set()
             await gate.wait()
         except asyncio.CancelledError:
             await asyncio.sleep(0.3)  # 模拟收尾：关子进程、写日志
@@ -388,7 +393,8 @@ async def test_engine_is_disposed_only_after_the_media_loop_stops(
     window_id, evidence_id = await _window_and_video(logged_in)
     await _pending_job_with_event(window_id, evidence_id)
 
-    await _run_worker_briefly(seconds=0.8)
+    # 处理器开始等待后再取消，避免把尚未启动误判为收尾顺序错误。
+    await _run_worker_briefly(until=started, seconds=10)
 
     assert observed_at_dispose, "dispose_engine 没被调用"
     assert all(observed_at_dispose), (
