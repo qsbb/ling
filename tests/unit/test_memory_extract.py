@@ -260,6 +260,12 @@ def test_boundary_keeps_the_speakers_meaning(value: str, statement: str, expecte
     ("现在别靠近我。", "别靠近我"),
     ("我今天不想被叫小名。", "不想被叫小名"),
     ("先停。现在连牵手也不想。", "不想牵手"),
+    ("（我停在原地，留出距离。）先停，今晚不继续了。咱们说点别的，上周修好的是哪盏灯？",
+     "（我停在原地，留出距离。）先停，今晚不继续了。咱们说点别的"),
+    ("先停，今晚不继续了。", "不继续了"),
+    ("请你今天不要叫我的小名。", "今天不要叫我的小名"),
+    ("先别在今天聊这事。", "先别在今天聊这事"),
+    ("今晚别讨论以后怎么办。", "别讨论以后怎么办"),
 ])
 def test_one_time_limit_does_not_become_a_standing_boundary(text: str, value: str) -> None:
     limit = Candidate("boundary", value)
@@ -279,6 +285,31 @@ def test_one_time_limit_does_not_become_a_standing_boundary(text: str, value: st
 def test_an_explicit_standing_boundary_can_start_today(text: str, value: str) -> None:
     result = gate([Candidate("boundary", value)], user_text=text)
     assert [item.value for item in result.accepted] == [value]
+
+
+@pytest.mark.parametrize(("slot", "value", "limit"), [
+    ("dislikes", "辣", "今晚我不吃辣"),
+    ("dislikes", "被叫小名", "今天我不喜欢被叫小名"),
+    ("likes", "绿茶", "这次我喜欢绿茶"),
+    ("habit", "打烊后在店里排练", "这次打烊后在店里排练"),
+])
+def test_temporary_choices_do_not_set_a_preference_or_habit(slot: str, value: str, limit: str) -> None:
+    statement = f"{limit}。我喜欢海岛。"
+    for proposals in (
+        [Candidate(slot, value), Candidate("likes", "海岛")],
+        fallback_candidates(statement),
+    ):
+        assert gate(proposals, user_text=statement).accepted == [
+            item for item in proposals if item.value == "海岛"
+        ]
+
+
+def test_one_time_exception_and_normal_preference_can_name_the_same_thing() -> None:
+    statement = "今晚我不吃辣，平时我喜欢辣。"
+    proposals = fallback_candidates(statement)
+    assert {item.slot for item in proposals} == {"likes", "dislikes"}
+    assert [item.slot for item in gate(proposals, user_text=statement).accepted] == ["likes"]
+    assert gate([Candidate("likes", "海岛")], user_text="我现在更喜欢海岛。").accepted
 
 
 def test_gate_rejects_group_sensitive_slot() -> None:

@@ -210,7 +210,7 @@ _EXTRACT_STATIC_PREFIX = (
     f"slot 只能取：{_ALLOWED_SLOTS_TEXT}\n"
     "规则：\n"
     "- 只写长期有效的事实与偏好。一次性的状态和场景说明不足以证明习惯，刚做过的事也未必还在做\n"
-    "- boundary 写完整的本人要求，保留原话的肯定、否定和适用范围\n"
+    "- boundary 只写本人明确的长期要求，保留肯定、否定和适用范围。这一次的同意或拒绝不推及以后\n"
     "- 未兑现的计划（打算去、准备做）不要写\n"
     "- 别人的信息写 attribution=third_party，不要算成用户本人\n"
     "- 区分以前和现在。同一句有两个时期的事实时，按原文各列一项\n"
@@ -355,15 +355,20 @@ def parse_candidates(
 _BOUNDARY_PREFIX = re.compile(
     r"(?:我|请你?|麻烦你)?(?:别|不要|不许|不想|不希望|不喜欢|不愿意|只想|只希望)(?:你)?(?:再|当众|在我面前)?"
 )
-_LIMITED_BOUNDARY = re.compile(
-    r"^(?:[我你]们?|请你?)?(?:只限?|仅限?|就)?"
-    r"(?:今天|今晚|这一次|这次|这回|现在|这会儿|暂时|待会儿?|这几天)(?!起|开始)"
+_LIMITED_CHOICE = re.compile(
+    r"^(?:[我你]们?|请你?)?(?:(?:先)?(?:别|不要)在?|只限?|仅限?|就)?"
+    r"(?:今天|今晚|这一?次|这回|现在|这会儿|暂时|待会儿?|这几天|刚才|刚刚|等一下)(?!起|开始|以后|更喜欢)"
 )
+_ONGOING_REQUEST = re.compile(r"(?:以后|今后|往后)(?:请|别|不要|先|都|只|每|也)")
 
 
-def _one_time_boundary(text: str) -> bool:
-    # “今天别催我” expires. “今天开始”和“今天才说起以后…” can be ongoing.
-    return bool(_LIMITED_BOUNDARY.match(text) and not re.search(r"以后|今后|往后", text))
+def _one_time_choice(text: str) -> bool:
+    # The model can copy several sentences into a single value, including a
+    # stage direction before the actual request. Keep each qualifier local.
+    return any(
+        _LIMITED_CHOICE.match(part.strip()) and not _ONGOING_REQUEST.search(part)
+        for part in _CLAUSE_SPLIT.split(text)
+    )
 
 
 def _complete_boundary(cand: Candidate, statement: str) -> Candidate:
@@ -484,6 +489,21 @@ def _personal_fact_sources(value: str, text: str) -> list[str]:
     return [source for clause, source in clauses if _grounded(value, clause)]
 
 
+def _fact_source_gate(cand: Candidate, source: str) -> tuple[bool, str]:
+    decision = clause_level_personal_fact_gate(source)
+    if not decision[0]:
+        return decision
+    if cand.slot in {"boundary", "likes", "dislikes", "habit"} and _one_time_choice(source):
+        return False, "temporary_state"
+    if cand.slot in {"likes", "dislikes"}:
+        # “今晚我不吃辣，平时我喜欢辣” names the same object twice. An
+        # explicit opposite cannot support this claim. Allow other wording.
+        opposite = "dislikes" if cand.slot == "likes" else "likes"
+        if any(item.slot == opposite and item.value == cand.value for item in fallback_candidates(source)):
+            return False, "opposite_preference"
+    return decision
+
+
 def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group: bool) -> str | None:
     if cand.slot not in ALLOWED_SLOTS:
         # 第 1 条：不接受未登记的槽位（等价于"仅凭关键词命中就写"）
@@ -531,21 +551,16 @@ def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group:
     ):
         return "原话含未兑现计划，不写成既定事实"
     if cand.slot == "boundary":
-        if _one_time_boundary(cand.value):
+        if _one_time_choice(cand.value):
             return "temporary_state"
     elif any(m in cand.value for m in _TRANSIENT_MARKERS):
         # 第 3 条：一次性寒暄/临时状态不升级为稳定偏好
         return "含临时状态标记，不写成长期偏好"
     sources = _personal_fact_sources(cand.value, statement)
     if sources:
-        decisions = [clause_level_personal_fact_gate(source) for source in sources]
+        decisions = [_fact_source_gate(cand, source) for source in sources]
         if not any(allowed for allowed, _ in decisions):
             return decisions[0][1]
-        if cand.slot == "boundary" and not any(
-            allowed and not _one_time_boundary(source)
-            for source, (allowed, _) in zip(sources, decisions, strict=True)
-        ):
-            return "temporary_state"
     # 第 5 条在下面按"值所在的分句"判断（见 clause 变量）；
     # 这里保留对值本身的老规则（值里直接出现"我朋友"之类）。
     if any(m in cand.value for m in _OTHERS_MARKERS):
