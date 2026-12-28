@@ -43,7 +43,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -157,6 +156,9 @@ def render(facts: EnvFacts) -> str:
         # 「QQ 群聊」而不是「QQ 的群聊」：中文里平台名直接修饰会话类型
         # 更顺，而这段是要被模型当自然语言读的，不是表单。
         head = f"当前在 {where} {kind}"
+        # A Web title can be the first message copied into the sidebar.
+        # Conversation text follows the history and recall rules, including
+        # expiry and withdrawal. It cannot establish the present scene.
         if facts.window_ref and facts.channel != "web":
             head += f"（{facts.window_ref}）"
         lines.append(head)
@@ -181,11 +183,6 @@ def render(facts: EnvFacts) -> str:
         stamp = facts.local_now.strftime("%Y-%m-%d %H:%M")
         weekday = "一二三四五六日"[facts.local_now.weekday()]
         lines.append(f"此刻：{stamp}（周{weekday}，{facts.timezone}）")
-
-    # A Web title such as “打烊后” can outlive the scene it was named for.
-    if facts.channel == "web" and facts.window_ref:
-        title = json.dumps(facts.window_ref, ensure_ascii=False)
-        lines.append(f"会话标题 {title}（仅作标识，不代表当前场景）")
 
     return "\n".join(lines)
 

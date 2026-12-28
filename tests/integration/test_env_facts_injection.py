@@ -336,6 +336,22 @@ async def test_取数失败不阻断对话(bare_db: None) -> None:
 # --------------------------------------------------------------------------- #
 
 
+async def test_web_conversation_does_not_publish_the_first_message_as_current_state(logged_in: TestEnv) -> None:
+    from ling.domains.conversation.service import ConversationService
+
+    response = await logged_in.client.post("/v1/sessions", json={})
+    assert response.status_code == 201
+    window_id = response.json()["session_id"]
+    first_line = "排练结束时，花店已经打烊了。"
+    async with session_scope() as session:
+        await ConversationService(session).add_message(window_id, role="user", text=first_line)
+        assert (await session.get_one(Window, window_id)).title == first_line
+    compiled = await _compile(logged_in, window_id, logged_in.subject_id)
+    assert "网页控制台 私聊" in _world_text(compiled)
+    assert first_line not in _world_text(compiled)
+    assert any(m.role == "user" and m.content == first_line for m in compiled.messages)
+
+
 async def test_Web建的窗口也注入环境事实(logged_in: TestEnv) -> None:
     """上面前提都是自己建窗口。这条确认**Web API 建的窗口**同样被注入。"""
     response = await logged_in.client.post("/v1/sessions", json={"title": "环境事实"})

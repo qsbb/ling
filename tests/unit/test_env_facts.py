@@ -54,10 +54,8 @@ def test_web_window_name_does_not_describe_the_current_scene(group: bool, kind: 
     assert text.splitlines() == [
         f"当前在 网页控制台 {kind}",
         "此刻：2026-11-11 21:30（周三，Asia/Shanghai）",
-        r'会话标题 "打烊后\n一起排练"（仅作标识，不代表当前场景）',
     ]
-    unnamed = render(_facts(channel="web", window_ref=None, is_group=group))
-    assert "会话标题" not in unnamed
+    assert text == render(_facts(channel="web", window_ref=None, is_group=group))
 
 
 def test_平台与会话类型之间有空格() -> None:
