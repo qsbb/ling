@@ -331,6 +331,27 @@ async def test_the_question_in_a_line_does_not_replace_the_speakers_own_question
 
 
 @pytest.mark.parametrize("mode", ["off", "active", "records"])
+async def test_lookup_uses_own_question_without_losing_the_supplied_line(logged_in, mode):
+    from tests.integration.test_memory_gists import RAW, start
+
+    window = await start(logged_in, mode)
+    question = "台词是「你当时说过会一直陪我」。我形容路灯的原话是什么？"
+    async with session_scope() as db:
+        ctx = await ContextCompiler(db, memory_policy=MemoryPolicy(gist_mode=mode)).compile(
+            subject_id=logged_in.subject_id, window_id=window, user_text=question,
+        )
+    assert ctx.experience and ctx.experience.state == "hit"
+    assert any(item.get("text") == RAW for item in ctx.experience.items)
+    assert any(m.role == "user" and m.content == question for m in ctx.messages)
+    async with session_scope() as db:
+        declined = await ContextCompiler(db, memory_policy=MemoryPolicy(gist_mode=mode)).compile(
+            subject_id=logged_in.subject_id, window_id=window,
+            user_text=question + "算了，不用查原话，讲讲大意就好。",
+        )
+    assert declined.experience is None
+
+
+@pytest.mark.parametrize("mode", ["off", "active", "records"])
 async def test_lookup_and_an_independent_question_keep_separate_evidence(logged_in, mode):
     from tests.integration.test_memory_policy import _publish
 

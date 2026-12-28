@@ -10,6 +10,7 @@ from ling.domains.memory.experience import (
     needs_direct_original,
     preference_revision,
     requests_wording,
+    wording_request,
 )
 
 
@@ -51,6 +52,36 @@ def test_preserve_the_actual_request_outside_the_quotes(text: str) -> None:
 def test_quote_cannot_override_the_request_not_to_fetch_wording() -> None:
     assert not requests_wording("原文是「别照剧本演了」。不用查我以前的原话，讲讲大意就好。")
     assert not requests_wording("“我想看原话”是他的意思。别给我看。")
+    for text in ("台词是「把原话给我」。不用复述我当时说过的原话。", "原话是什么？算了，讲讲大意就好。"):
+        assert not asks_for_originals(text)
+        assert not requests_wording(text)
+    assert asks_for_originals("后来那件事怎么样了？")
+
+
+@pytest.mark.parametrize("line", [
+    "台词是「你当时说过会一直陪我」。", "故事里的原话是「这是你的原话吗？」。",
+    "对白：“不要查我的原文。”", "旁白是「他说过，那盏灯坏了」。",
+])
+def test_separate_script_does_not_veto_or_supply_a_topic_for_a_real_lookup(line: str) -> None:
+    ask = "我最早提过「雪松码头」的原话是什么？"
+    for text in (line + "\n" + ask, ask + line):
+        request = wording_request(text)
+        assert request and request.original == ask and not request.other_question
+    assert not requests_wording(line + "不用查我的原话。")
+    assert not requests_wording(line + "我最早提过雪松码头的原话是什么？算了，别查原话。")
+    assert not requests_wording(line + "他上次的原话是什么？")
+
+
+def test_the_speaker_can_still_name_a_line_as_the_target_of_a_lookup() -> None:
+    question = "我最早提过台词「雪松码头」的原话是什么？"
+    request = wording_request(question)
+    assert request and request.original == question
+    linked = "台词是「雪松码头」。我当时的原话是什么？"
+    request = wording_request(linked)
+    assert request and request.original == linked
+    separate = "我形容路灯的原话是什么？"
+    request = wording_request("台词是「你当时说过会一直陪我」，" + separate)
+    assert request and request.original == separate
 
 
 def test_a_line_cannot_request_links_to_earlier_personal_preferences() -> None:

@@ -36,14 +36,26 @@ _EARLIER_CONVERSATION = re.compile(
 )
 
 _QUOTATION = r'「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|"[^"]*"'
+_LINE_BODY = rf"[ \t]*(?:是|为)?[ \t]*[：:]?[ \t]*(?:{_QUOTATION})"
+_SCRIPT_LINE = rf"(?:台词|对白|旁白){_LINE_BODY}"
+_STANDALONE_LINE = re.compile(
+    rf"(?:^|(?<=[。！？!?；;\n]))[ \t]*(?:{_SCRIPT_LINE}|"
+    rf"(?:剧本|故事|小说|戏|剧情)[里中]的?(?:原话|原文|台词|对白|旁白){_LINE_BODY})"
+    r"[ \t]*(?:[。！!；;，,\n]|$)"
+)
 _SUPPLIED_LINE = re.compile(
     # “原话是「…」，还记得那份礼物吗？” supplies the wording. An alternative
     # or a bare “还记得吗？” can instead ask us to verify that very quote.
     rf"原(?:话|文)[ \t]*(?:[是为](?:[ \t]*[：:])?|[：:])[ \t]*(?:{_QUOTATION})"
     r"(?=[ \t]*(?:[。！!；;\n]|$|[，,](?![ \t]*(?:还是|(?:你)?还?记得(?:[吗么呢？?]|$)))))"
-    rf"|(?:台词|对白|旁白)[ \t]*(?:是|为)?[ \t]*[：:]?[ \t]*(?:{_QUOTATION})"
+    rf"|{_SCRIPT_LINE}"
     rf"|{_QUOTATION}"
 )
+
+
+def without_standalone_lines(text: str) -> str:
+    """Keep quoted search terms. Only a separately introduced script line is out of scope."""
+    return _STANDALONE_LINE.sub("", text)
 
 
 def speaker_request(text: str) -> str:

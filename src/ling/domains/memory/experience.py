@@ -25,6 +25,7 @@ from ling.domains.memory.recall_query import (
     opens_new_topic,
     should_skip_automatic_recall,
     speaker_request,
+    without_standalone_lines,
 )
 from ling.domains.memory.service import MemoryService, _topic_tokens, active_source
 from ling.infra.memory_privacy import active_message
@@ -82,10 +83,6 @@ def _asks_for_originals(text: str) -> bool:
     return any(_QUOTE_QUESTION.match(text, match.end()) for match in _QUOTE_WORD.finditer(text))
 
 
-def asks_for_originals(text: str) -> bool:
-    return _asks_for_originals(speaker_request(text))
-
-
 _SHOW_ORIGINAL = re.compile(
     r"(?:想看(?:看|一下)?|(?:能否?|可以|请|给我|让我)看(?:看|一下)?).{0,18}原(?:话|文(?!字))"
     r"|(?:^|[，。！？\s])(?:请|帮我|给我)?逐字(?:引用|复述|贴出)"
@@ -101,6 +98,11 @@ _QUOTE_INSTRUCTIONS = re.compile(
     r"逐字(?:引用|复述|贴出)|复述(?:一下)?|原封不动|(?:别|不用|不要)(?:删字|改动?|加分析|解释|分析)"
     r"|那一?[句段条]|当初|形容|描述|多久|(?:^|\s)(?:请|说|谈|查一下|找出)"
 )
+
+
+def asks_for_originals(text: str) -> bool:
+    request = speaker_request(text)
+    return not _DECLINE_WORDING.search(request) and _asks_for_originals(request)
 
 
 def _wants_wording(request: str) -> bool:
@@ -122,6 +124,10 @@ _NAMED_QUESTION = re.compile(r"哪|什么|谁|几号|几点|多少")
 
 def wording_request(text: str) -> WordingRequest | None:
     """Scope a verbatim lookup only when both questions stand on their own."""
+    question = without_standalone_lines(text)
+    # Never turn a question about the line itself into an unqualified record search.
+    if question != text and _topic_tokens(_QUOTE_INSTRUCTIONS.sub(" ", recall_topic(question))):
+        text = question.strip()
     if _DECLINE_WORDING.search(text) or _OTHER_SPEAKER.search(text):
         return None
     request = speaker_request(text)

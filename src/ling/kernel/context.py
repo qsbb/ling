@@ -2795,8 +2795,8 @@ class ContextCompiler:
                 else:
                     experience = await search_originals(
                         self._session, window=window_row, subject_id=subject_id,
-                        query=separate.original if separate else query,
-                        earliest=asks_for_earliest(separate.original if separate else user_text),
+                        query=wording.original if wording else query,
+                        earliest=asks_for_earliest(wording.original if wording else user_text),
                         retention_days=self._memory_policy.max_retention_days,
                         anchor_only=records_on_request,
                         group_source_ids=snapshot.whole_group_source_ids, current_turn_id=current_turn_id,
