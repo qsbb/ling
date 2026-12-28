@@ -977,6 +977,7 @@ class Config:
     # 启动就会把用户刚点的检查吃掉。
     refresh_throttle_seconds: float
     auto_rollback_after_migration: bool = True
+    application_service: str = "api"
 
 
 def _env(name: str, default: str = "") -> str:
@@ -1238,7 +1239,22 @@ def ensure_layout(cfg: Config) -> None:
                 EXIT_REJECTED, "layout_unavailable", "bootstrap", f"不是目录：{path}"
             )
     try:
-        (cfg.requests_dir / "archive").mkdir(exist_ok=True, mode=0o700)
+        archive = cfg.requests_dir / "archive"
+        archive.mkdir(exist_ok=True, mode=0o700)
+        # On a shared setgid channel the API must stat claim IDs and list
+        # recent refreshes. A private 0700 archive makes every new request
+        # look like a replay to a separate API user. Never give group write.
+        parent = cfg.requests_dir.stat()
+        if parent.st_mode & stat.S_ISGID and parent.st_mode & stat.S_IWGRP:
+            fd = os.open(archive, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if info.st_gid != parent.st_gid:
+                    os.fchown(fd, -1, parent.st_gid)
+                if stat.S_IMODE(info.st_mode) != 0o2750:
+                    os.fchmod(fd, 0o2750)
+            finally:
+                os.close(fd)
     except OSError as exc:
         raise UpdaterError(
             EXIT_REJECTED,
@@ -1925,7 +1941,7 @@ def current_running_image(
             "--filter",
             f"label=com.docker.compose.project={cfg.project}",
             "--filter",
-            "label=com.docker.compose.service=api",
+            f"label=com.docker.compose.service={cfg.application_service}",
             "--format",
             "{{.ID}}|{{.Names}}|{{.State}}",
         ]
@@ -3260,7 +3276,7 @@ class _UpdaterContextMixin:
                 action,
             )
 
-    def pull_and_prepare(self) -> None:
+    def prepare_mirror(self) -> None:
         source = self.task.get("download_source", "direct")
         if source != "direct":
             mirror = mirror_repository() if source == "mirror" else PREFETCH_REPOSITORIES.get(source)
@@ -3273,6 +3289,9 @@ class _UpdaterContextMixin:
                     ["检查更新器的镜像加速仓库配置后重试。"],
                 )
             self._prefetch(f"{mirror}@sha256:{self.o.target_hex}")
+
+    def pull_and_prepare(self) -> None:
+        self.prepare_mirror()
         pub = self.pub
         self.begin_step("pull_official")
         self.log.emit("拉取目标镜像（此步不影响在线服务）")

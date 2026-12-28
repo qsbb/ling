@@ -35,6 +35,7 @@ logs/
 .ling-maintainer.json
 .ling-handoff.json
 .ling-maintainer.lock
+.ling-channel/
 .ling-layouts/
 .ling-restores/
 .ling-git/

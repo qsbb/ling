@@ -2276,3 +2276,13 @@ def test_run_process_truncates_and_keeps_stderr_separate(tmp_path: Path) -> None
     assert result.stdout == "01234567"
     assert "warn" not in result.stdout
     assert "warn" in log.read_text(encoding="utf-8")
+
+
+def test_executor_real_commands_have_a_default_output_limit(tmp_path: Path) -> None:
+    root = _make_repo(tmp_path)
+    instance = executor.Executor(_config(tmp_path, root), executor.load_protocol(root))
+    command = [sys.executable, "-c", "print('real output')"]
+    assert instance._run(command).returncode == 0
+    captured = instance._run(command, capture=True)
+    assert captured.stdout.strip() == "real output" and not captured.truncated
+    assert instance._run(command, capture=True, capture_limit=3).truncated

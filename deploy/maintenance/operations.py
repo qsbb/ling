@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import re
 import subprocess
 import time
@@ -19,11 +21,18 @@ from deploy.backup.restore_full import (
     inspect_container,
     mount,
     running_version,
+    verify_rollback_target,
     wait_for,
 )
 from deploy.maintenance.installation import read_runtime
 from deploy.maintenance.journal import Journal
-from deploy.maintenance.layout import app_services, layout_permit, role_state
+from deploy.maintenance.layout import (
+    app_services,
+    check_database,
+    layout_permit,
+    role_state,
+    verify_maintenance,
+)
 
 from ling.backup_restore import BackupError
 from ling.updates import git_channel, protocol
@@ -63,8 +72,21 @@ def current_polls(info: dict) -> None:
                 item["last_poll_at"] = None
 
 
-def observe(stack: Stack) -> dict:
-    """Never take the mutating lock or assume every component is available."""
+def idle_installation(env: Path) -> bool:
+    """Distinguish an interrupted journal from one still being advanced."""
+    try:
+        fd = os.open(env.parent / ".ling-install.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def local_status(stack: Stack) -> dict:
+    """The recorded task remains available during a restart or Docker outage."""
     env, project = stack.group.env_file, stack.group.project
     runtime = read_runtime(env, project)
     journal = Journal(env)
@@ -98,13 +120,62 @@ def observe(stack: Stack) -> dict:
     if runtime.get("maintainer"):
         last_seen = (protocol.read_json_file(heartbeat) or {}).get("observed_at")
         result["maintainer_last_seen"] = last_seen or runtime.get("maintainer_last_seen")
-    if runtime.get("status"):
+
+    def update_progress(task_id, state, stage, updated_at, reason):
+        phase = journal.upgrade_result(project, task_id)
+        if phase == "succeeded":
+            state, reason = "succeeded", None
+        elif phase == "returned" and state in ("running", "queued", "needs_manual"):
+            state, reason = "failed", "returned"
+        result["update"] = dict(state=state, task_id=task_id, reason=reason)
+        if not result["active"] and state in ("running", "queued"):
+            result["active"] = dict(
+                id=task_id, action="upgrade", phase=stage, updated_at=updated_at
+            )
+
+    if runtime.get("status") and runtime.get("source") == "image":
+        status = (
+            protocol.read_json_file(Path(runtime["status"]) / "status.json", max_bytes=256 * 1024)
+            or {}
+        )
+        if image := status.get("task"):
+            update_progress(
+                image["request_id"],
+                image["state"],
+                image["stage"],
+                image["updated_at"],
+                (image.get("failure") or {}).get("code"),
+            )
+    elif runtime.get("status") and runtime.get("source") == "source":
+        job = protocol.UpdateJob.from_dict(
+            protocol.read_json_file(Path(runtime["status"]) / protocol.CURRENT_FILE)
+        )
+        if job:
+            update_progress(job.request_id, job.state, job.stage, job.updated_at, job.error_code)
+    elif runtime.get("status"):
         status = protocol.read_json_file(Path(runtime["status"]) / git_channel.STATE) or {}
         if status:
             result["update"] = {
                 k: status.get(k)
                 for k in ("current", "target", "task_id", "state", "checked_at", "reason")
             }
+            if not result["active"] and status.get("state") in git_channel.ACTIVE:
+                result["active"] = dict(
+                    id=status.get("task_id") or status.get("generation"),
+                    action="git",
+                    phase=status["state"],
+                    updated_at=status.get("checked_at"),
+                )
+    return result
+
+
+def observe(stack: Stack) -> dict:
+    """Never take the mutating lock or assume every component is available."""
+    env, project = stack.group.env_file, stack.group.project
+    result = local_status(stack)
+    runtime = read_runtime(env, project)
+    journal = Journal(env)
+    task = result.get("active")
     try:
         ids = docker(
             "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}", timeout=6
@@ -194,7 +265,24 @@ def observe(stack: Stack) -> dict:
     issues = []
     if not available("db"):
         issues.append("数据库未就绪，核对数据库和原卷")
-    if result["layout"] == "combined":
+    active = result.get("active") or {}
+    if active.get("phase") in ("held", "review_data", "maintenance") or (
+        task and idle_installation(env) and journal.inspect().get("id") == task["id"]
+    ):
+        issues.append(f"维护暂停，请核对原任务后使用 ling resume {active['id']}")
+    elif active.get("phase") in (
+        "stopping",
+        "backing_up",
+        "drilling",
+        "migrating",
+        "checking",
+        "opening",
+        "switching",
+        "returning",
+        "retiring",
+    ):
+        issues.append("维护期间业务暂时中断，等待原任务完成")
+    elif result["layout"] == "combined":
         roles = result.get("processes", {})
         if not available("app") or not roles.get("api", {}).get("pid"):
             issues.append("聊天服务未就绪，请查看应用日志")
@@ -204,7 +292,10 @@ def observe(stack: Stack) -> dict:
         if not available("api"):
             issues.append("聊天服务未就绪")
         if not available("worker"):
-            issues.append("后台未就绪，可尝试 ling restart worker")
+            if services.get("worker", {}).get("health") == "starting":
+                issues.append("后台正在启动，等待就绪检查")
+            else:
+                issues.append("后台未就绪，可尝试 ling restart worker")
     if runtime.get("maintainer") and not available("maintainer"):
         issues.append("维护服务未就绪，可运行 ling repair")
     for item in result["queues"] or []:
@@ -217,6 +308,40 @@ def observe(stack: Stack) -> dict:
             issues.append(f"{name}停滞，最早已等待 {item['oldest_minutes']} 分钟")
     result["issues"] = issues
     return result
+
+
+def diagnose(stack: Stack) -> dict:
+    """Confirm the running services still correspond to the installed model."""
+    info = observe(stack)
+    if info.get("problem"):
+        info["verified"] = False
+        return info
+    if info["active"]:
+        info["issues"].append("有维护任务，完成后再核对部署配置")
+        info["verified"] = False
+        return info
+    try:
+        current = stack.effective()
+        live = current.deployed()
+        verify_rollback_target(current, live)
+        record = read_runtime(stack.group.env_file, stack.group.project)
+        if record.get("guard"):
+            check_database(current, record)
+        if record.get("maintainer"):
+            verify_maintenance(current, record)
+        actual = info.get("running") or {}
+        if record.get("commit") and actual.get("commit") != record["commit"]:
+            raise BackupError("应用提交与安装记录不一致")
+        if not actual or not info.get("migration"):
+            raise BackupError("未能确认运行版本或数据库修订")
+    except (OSError, BackupError, ValueError, subprocess.TimeoutExpired) as error:
+        info["issues"].append(
+            str(error) if isinstance(error, BackupError) else "未能确认当前部署配置"
+        )
+        info["verified"] = False
+    else:
+        info["verified"] = not info["issues"]
+    return info
 
 
 def print_status(info: dict) -> None:
@@ -266,7 +391,7 @@ def print_status(info: dict) -> None:
         )
     if update := info.get("update"):
         print(
-            "Git 更新",
+            {"source": "源码更新", "image": "镜像更新"}.get(info.get("source"), "Git 更新"),
             update.get("state") or "未知",
             update.get("task_id") or "",
             update.get("reason") or "",
@@ -276,14 +401,17 @@ def print_status(info: dict) -> None:
             print(label, task["id"], task["action"], task["phase"], task["updated_at"] or "")
 
 
-def recent_events(stack: Stack, after: int | None, limit: int) -> list[dict]:
+def recent_events(
+    stack: Stack, after: int | None, limit: int, service: str | None = None
+) -> list[dict]:
     # Only persisted diagnostic dimensions have a stable safe vocabulary.
     # Avoid message bodies, raw exception text and provider response bodies.
+    roles = {"api": "'api'", "worker": "'worker'", None: "'api','worker'"}[service]
     query = f"""SELECT coalesce(json_agg(rows ORDER BY cursor),'[]') FROM (
         SELECT cursor,diag_time,payload->>'process' AS role,payload->>'domain' AS domain,
         payload->>'action' AS action,payload->>'stage' AS stage,payload->>'outcome' AS outcome,
         diag_operation AS operation
-        FROM console_events WHERE diag_time IS NOT NULL AND payload->>'process' IN ('api','worker')
+        FROM console_events WHERE diag_time IS NOT NULL AND payload->>'process' IN ({roles})
         {"" if after is None else "AND cursor>" + str(int(after))}
         ORDER BY cursor {"DESC" if after is None else "ASC"} LIMIT {int(limit)}
     ) rows"""
@@ -295,13 +423,21 @@ def recent_events(stack: Stack, after: int | None, limit: int) -> list[dict]:
     return events
 
 
-def logs(stack: Stack, tail: int, follow: bool) -> None:
+def logs(stack: Stack, tail: int, follow: bool, service: str | None = None) -> None:
     if tail < 1:
         raise BackupError("显示的日志行数应大于零")
+    if service == "db":
+        group = stack.effective().group
+        command = [*group.argv(), "logs", "--tail", str(tail)]
+        if follow:
+            command.append("--follow")
+        subprocess.run([*command, "db"], check=True)
+        return
     after = None
     while True:
-        rows = recent_events(stack, after, tail)
+        rows = recent_events(stack, after, tail, service)
         for event in rows:
+            after = event["cursor"]
             print(
                 *(
                     event[k]
@@ -317,7 +453,6 @@ def logs(stack: Stack, tail: int, follow: bool) -> None:
                 ),
                 flush=True,
             )
-            after = event["cursor"]
         if not follow:
             break
         if after is None or len(rows) < tail:

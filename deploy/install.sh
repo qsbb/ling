@@ -80,6 +80,7 @@ ORIG_ARGS=("$@")
 ORIG_COUNT=$#
 
 PROJECT="ling"
+PROJECT_EXPLICIT=0
 PORT="18080"
 PORT_EXPLICIT=0
 ACTION="install"
@@ -91,7 +92,7 @@ ADMIN_USER="${ADMIN_USER:-ling}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --port) [ $# -ge 2 ] || { echo "--port 需要参数" >&2; exit 2; }; PORT="$2"; PORT_EXPLICIT=1; shift 2 ;;
-    --project) [ $# -ge 2 ] || { echo "--project 需要参数" >&2; exit 2; }; PROJECT="$2"; shift 2 ;;
+    --project) [ $# -ge 2 ] || { echo "--project 需要参数" >&2; exit 2; }; PROJECT="$2"; PROJECT_EXPLICIT=1; shift 2 ;;
     --admin-user) [ $# -ge 2 ] || { echo "--admin-user 需要参数" >&2; exit 2; }; ADMIN_USER="$2"; export ADMIN_USER; shift 2 ;;
     --python-base) [ $# -ge 2 ] || { echo "--python-base 需要参数" >&2; exit 2; }; PY_BASE="$2"; shift 2 ;;
     --build-web-only) ACTION="build-web-only"; shift ;;
@@ -210,6 +211,87 @@ except OSError as exc:
     print(f"文件不可读：{exc}", file=sys.stderr)
     raise SystemExit(1)
 PY
+}
+
+# 记录实际项目和有序 Compose 文件。与安装锁一样，跟随 .env 的真实位置，
+# 使使用多个发布目录的实例也能找到同一份记录。只记位置，不复制配置内容。
+source_installation() {
+  python3 -I - "$1" "$PROJECT" "$COMPOSE_OVERRIDE" <<'PY'
+import json, os, pathlib, sys, tempfile
+mode, project, override = sys.argv[1:]
+base = pathlib.Path("deploy/compose.yaml").resolve()
+env = pathlib.Path("deploy/.env").resolve()
+path = env.parent / ".ling-runtime.json"
+data = {}
+if os.path.lexists(path):
+    if path.is_symlink() or not path.is_file():
+        sys.exit("无法核实安装记录")
+    data = json.loads(path.read_text())
+    if data.get("env") != str(env) or not data.get("project") or not data.get("files"):
+        sys.exit("安装记录与环境文件不一致")
+managed = data.get("maintainer") or data.get("restore") or data.get("source") in ("git", "image")
+if mode == "read":
+    files = data.get("original_files") or data.get("files") or []
+    releases = data.get("source") == "source" and data.get("maintainer") and data.get("update_enabled")
+    print("releases" if releases else "managed" if managed else "source")
+    print(data.get("project", ""))
+    if len(files) == 2 and not managed:
+        print(files[1])
+elif mode == "save":
+    if managed:
+        sys.exit("已有受管实例，不能用原始 Compose 覆盖")
+    files = [str(base)] + ([str(pathlib.Path(override).resolve())] if override else [])
+    data = dict(project=project, env=str(env), files=files, layout="split", source="source",
+                commit=os.environ.get("LING_COMMIT", ""))
+    with tempfile.NamedTemporaryFile("w", dir=env.parent, delete=False) as stream:
+        json.dump(data, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(stream.name, path)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+PY
+}
+
+select_installation() {
+  local current mode saved_project saved_override
+  current=$(source_installation read) || die "不能确认原实例，请核对 .ling-runtime.json"
+  {
+    IFS= read -r mode
+    IFS= read -r saved_project
+    IFS= read -r saved_override || saved_override=""
+  } <<<"$current"
+  if [ -n "$saved_project" ]; then
+    if [ "$PROJECT_EXPLICIT" = 1 ] && [ "$PROJECT" != "$saved_project" ]; then
+      die "该环境文件属于项目 ${saved_project}，请核对 --project"
+    fi
+    PROJECT="$saved_project"
+  fi
+  if [ "$mode" = managed ] || [ "$mode" = releases ]; then
+    [ -z "${LING_INSTALL_LOCK_FD:-}" ] || die "当前实例已有独立维护程序，请使用 ./ling"
+    local -a command=("$ROOT/ling" --env-file "$ROOT/deploy/.env" --project "$PROJECT")
+    case "$ACTION" in
+      restart|status) exec "${command[@]}" "$ACTION" ;;
+      down) exec "${command[@]}" stop ;;
+      logs) exec "${command[@]}" logs --service "$LOG_SVC" -f ;;
+      install)
+        [ "$PORT_EXPLICIT" = 0 ] || die "受管更新保留当前端口，请单独调整部署配置"
+        if [ "$mode" = releases ]; then
+          say "当前实例使用稳定发布，先检查可用版本。确认后请用 ./ling upgrade --confirm 计划编号"
+          exec "${command[@]}" upgrade
+        fi
+        [ -z "$PY_BASE" ] || export LING_PYTHON_BASE="$PY_BASE"
+        command+=(upgrade --source-current "$ROOT")
+        [ "$WEB_MODE" != prebuilt ] || command+=(--prebuilt-web)
+        exec "${command[@]}" ;;
+    esac
+  fi
+  if [ -z "${LING_INSTALL_COMPOSE_OVERRIDE+x}" ]; then
+    COMPOSE_OVERRIDE="$saved_override"
+  fi
 }
 
 # --- 跨 release 安装锁 ----------------------------------------------------
@@ -1626,13 +1708,21 @@ gen_env() {
   local root
   root=$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))') || die "无法生成 LING_ROOT_KEY"
   [ -n "$root" ] || die "生成的 LING_ROOT_KEY 为空"
+  local initial_password="" temporary=0
+  if [ "${LING_INSTALL_MANAGED:-0}" = 1 ]; then
+    initial_password=$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))') || die "无法生成临时口令"
+    [ -n "$initial_password" ] || die "未生成临时口令"
+    temporary=1
+  fi
+  (umask 077; set -C; : > "$envf") || die "无法新建 $envf"
   cat > "$envf" <<EOF || die "无法写入 $envf"
 # 由 deploy/install.sh 生成。**不要提交到仓库**（已在 .gitignore 里）。
 # LING_ROOT_KEY 一旦改变，已加密的通道密钥就解不开了 —— 别随手重生成。
 POSTGRES_PASSWORD=$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')
-# 管理员账号。密码故意留空：首次启动时生成随机口令。
+# 首次创建管理员时使用临时口令。留空时由 API 生成并写入首次启动日志。
 LING_BOOTSTRAP_ADMIN=${ADMIN_USER:-ling}
-LING_BOOTSTRAP_ADMIN_PASSWORD=
+LING_BOOTSTRAP_ADMIN_PASSWORD=$initial_password
+LING_BOOTSTRAP_ADMIN_TEMPORARY=$temporary
 LING_ROOT_KEY=$root
 LING_TEST_MODE=0
 LING_COOKIE_SECURE=0
@@ -1902,7 +1992,7 @@ wait_ready() {
   say "等待 API 就绪（http://127.0.0.1:${USE_PORT}/readyz）…"
   local i
   for i in $(seq 1 60); do
-    if curl -sf -m 3 "http://127.0.0.1:${USE_PORT}/readyz" >/dev/null 2>&1; then
+    if curl -sf -m 3 --noproxy 127.0.0.1 "http://127.0.0.1:${USE_PORT}/readyz" >/dev/null 2>&1; then
       ok "API 就绪"
       return 0
     fi
@@ -1930,6 +2020,12 @@ install_summary() {
   ok "安装完成"
   say "  控制台      http://127.0.0.1:${port}"
   say "  用户名      $admin"
+  if [ "${LING_INSTALL_MANAGED:-0}" = 1 ]; then
+    say "  初始口令    请在受限文件 deploy/.env 中查看 LING_BOOTSTRAP_ADMIN_PASSWORD"
+    say "  首次登录会要求修改初始口令。请勿分享配置文件。"
+    say "  正在保持当前应用版本切换到三容器，维护容器将获得本机 Docker 权限。"
+    return
+  fi
   say "  密码        不在此显示；若留空，首次启动会生成随机口令并打印在 API 日志"
   say "              查看：bash deploy/install.sh --logs api | grep -A4 '首次安装'"
   say ""
@@ -2011,6 +2107,7 @@ do_install() {
     publish_web
   fi
   # 只有前端发布（或预构建确认）也完成才算整条部署成功。
+  source_installation save || die "应用已就绪，无法登记部署，请核对安装目录"
   phase_write complete
   install_summary
 }
@@ -2028,6 +2125,7 @@ case "$ACTION" in
       echo "缺 python3（安装锁、配置校验与密钥生成都要用）" >&2
       exit 1
     fi
+    select_installation
     if [ -n "$COMPOSE_OVERRIDE" ]; then
       validate_compose_override
       ok "使用宿主 Compose override：${COMPOSE_OVERRIDE}（本脚本不读取/不改写其内容）"
@@ -2079,12 +2177,12 @@ case "$ACTION" in
     say ""
     if ensure_use_port; then
       say "  对外端口    http://127.0.0.1:${USE_PORT}（compose 解析结果，不是脚本默认值）"
-      curl -s -m 5 "http://127.0.0.1:${USE_PORT}/readyz" || warn "readyz 不通（端口 ${USE_PORT}，来自 compose 解析）"
+      curl -s -m 5 --noproxy 127.0.0.1 "http://127.0.0.1:${USE_PORT}/readyz" || warn "readyz 不通（端口 ${USE_PORT}，来自 compose 解析）"
     else
       warn "无法从 compose 配置确定对外端口；本次没有检查 /readyz（可先确认 deploy/.env 的 LING_PORT）"
     fi
     ;;
   logs)    dc logs --tail 80 -f "$LOG_SVC" ;;
   down)    dc down --remove-orphans; ok "已停止（数据卷保留；不在 compose 里的旧容器/孤儿容器一并移除，卷不删）" ;;
-  restart) preflight; dc restart; wait_ready ;;
+  restart) preflight; dc restart api worker || die "应用重启失败"; wait_ready ;;
 esac

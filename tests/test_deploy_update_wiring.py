@@ -1998,3 +1998,76 @@ def test_invalid_docker_config_is_warned_not_reset(
         assert docker_config.read_text(encoding="utf-8") == "{}\n"
     else:
         assert docker_config.parent.read_text(encoding="utf-8") == "x\n"
+
+
+def test_registered_source_restart_keeps_project_port_and_ordered_files(deploy_repo, tmp_path):
+    repo, env = deploy_repo
+    override = _write_override(
+        tmp_path, '{"services":{"api":{"environment":{"LING_TEST_MODE":"1"}}}}'
+    )
+    env["STUB_CONFIG_JSON"] = env["STUB_CONFIG_JSON"].replace('"18080"', '"18520"')
+    install, _ = run_install(
+        repo,
+        env,
+        "--project",
+        "my_ling",
+        "--port",
+        "18520",
+        LING_COMMIT=VALID_COMMIT,
+        LING_INSTALL_COMPOSE_OVERRIDE=str(override),
+    )
+    assert install.returncode == 0, install.stderr
+    path = repo / "deploy/.ling-runtime.json"
+    registration = json.loads(path.read_text())
+    assert registration["files"] == [
+        str((repo / "deploy/compose.yaml").resolve()),
+        str(override.resolve()),
+    ]
+    assert registration["env"] == str((repo / "deploy/.env").resolve())
+    assert registration["project"] == "my_ling" and registration["commit"] == VALID_COMMIT
+    assert registration["source"] == "source" and registration["layout"] == "split"
+    assert not path.stat().st_mode & 0o077
+    proc, calls = run_install(repo, env, "--restart")
+    assert proc.returncode == 0, proc.stderr
+    assert_override_calls_keep_both_files(calls, override)
+    restarts = [line for line in calls.splitlines() if " restart" in line]
+    assert len(restarts) == 1 and restarts[0].endswith(" restart api worker"), calls
+    assert "--project-name my_ling" in restarts[0]
+    proc, calls = run_install(repo, env, "--restart", "--project", "another")
+    assert proc.returncode != 0 and "my_ling" in proc.stderr
+    assert " restart" not in calls
+
+
+def test_install_script_delegates_registered_maintenance_without_raw_compose(deploy_repo):
+    repo, env = deploy_repo
+    dot = (repo / "deploy/.env").resolve()
+    dot.write_text("LING_PORT=18520\n")
+    record = dict(
+        project="kept",
+        env=str(dot),
+        files=[str(dot.parent / "managed.json")],
+        source="source",
+        layout="combined",
+        maintainer="installed",
+    )
+    (dot.parent / ".ling-runtime.json").write_text(json.dumps(record))
+    entry = repo / "ling"
+    entry.write_text('#!/bin/sh\necho "ling $*" >> "$CALL_LOG"\n')
+    entry.chmod(0o755)
+    for args, command in (
+        (["--down"], "stop"),
+        (["--restart"], "restart"),
+        (["--logs", "worker"], "logs --service worker -f"),
+        ([], "upgrade --source-current"),
+        (["--prebuilt-web"], "upgrade --source-current"),
+    ):
+        proc, calls = run_install(repo, env, *args)
+        assert proc.returncode == 0, proc.stderr
+        assert "--project kept " + command in calls
+        assert "docker compose" not in calls
+        assert ("--prebuilt-web" in calls) == ("--prebuilt-web" in args)
+    record["update_enabled"] = True
+    (dot.parent / ".ling-runtime.json").write_text(json.dumps(record))
+    proc, calls = run_install(repo, env)
+    assert proc.returncode == 0, proc.stderr
+    assert "--project kept upgrade" in calls and "--source-current" not in calls

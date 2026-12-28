@@ -228,7 +228,7 @@ class ComposeRuntime:
                 }
                 if planned != bound:
                     raise Refused("incompatible")
-            live_env = dict(item.split("=", 1) for item in live["Config"]["Env"])
+            live_env = dict(item.split("=", 1) for item in live["Config"]["Env"] if "=" in item)
             mutable = {
                 "LING_COMMIT",
                 "LING_WEB_DIST",

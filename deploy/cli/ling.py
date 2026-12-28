@@ -1229,6 +1229,8 @@ UPDATE_NOT_IMPLEMENTED_NOTE = (
 
 def update_reason_for(options: InstallOptions) -> str:
     """安装记录 ``update.reason``：说明开关是开还是关、以及为什么。"""
+    if options.managed:
+        return "由维护容器处理网页更新" if options.enable_updates else "已选择维护容器，网页更新关闭"
     if options.enable_updates:
         return (
             "已按 --with-updater --enable-updates 启用：受限 .env 写 "
@@ -1405,9 +1407,9 @@ class InstallOptions:
     updater_uid: int
     updater_gid: int
     updater_user_source: str
-    # 网页更新开关（写进受限 .env 的 LING_UPDATE_ENABLED）。只可能为 True 当
-    # with_updater 也为 True：参数解析阶段已拒绝"只有开关没有执行者"。
+    # 网页更新需要独立更新器或由统一入口安装的维护容器。
     enable_updates: bool = False
+    managed: bool = False
     host_arch: str = field(default_factory=host_arch)
 
     @property
@@ -1627,11 +1629,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--enable-updates",
         action="store_true",
         help=(
-            "打开网页一键更新：与 --with-updater 一起用时在受限 .env 显式写 "
-            "LING_UPDATE_ENABLED=1。**只给本参数、不给 --with-updater 会直接失败**："
-            "没有更新器就没有执行者，开了开关只会让 POST 永远没人接。"
-            "默认（不给本参数）仍写 LING_UPDATE_ENABLED=0，且是**显式写**，"
-            "不留空——留空看不出意图。"
+            "显式启用网页更新，默认关闭。使用仓库根目录的 ./ling install 时，"
+            "可指定 --maintainer-image 由维护容器执行。独立镜像更新器使用 --with-updater。"
+            "同一实例只选一种执行方式。"
         ),
     )
     install.add_argument(
@@ -2073,7 +2073,7 @@ def _ask_choice(prompt: str, choices: Sequence[tuple[str, str]], default: str) -
         print("请输入序号。")
 
 
-def resolve_install_options(args: argparse.Namespace) -> InstallOptions:
+def resolve_install_options(args: argparse.Namespace, *, managed: bool = False) -> InstallOptions:
     interactive = not args.non_interactive and sys.stdin.isatty() and sys.stdout.isatty()
 
     digest = (args.digest or "").strip()
@@ -2132,7 +2132,9 @@ def resolve_install_options(args: argparse.Namespace) -> InstallOptions:
     # 开关与执行者必须成对：`LING_UPDATE_ENABLED=1` 只是"许可"，真正部署的是
     # `<项目名>-updater` 那个独立项目。只给开关不给更新器 = 网页上的按钮永远
     # 没人接（POST 写进 requests 目录却没人消费），是**明确失败**而不是警告。
-    if enable_updates and not with_updater:
+    if managed and with_updater:
+        raise LingError(EXIT_USAGE, "failed_usage", "arguments", "维护容器已包含镜像更新功能，请移除 --with-updater")
+    if enable_updates and not (with_updater or managed):
         raise LingError(
             EXIT_USAGE,
             "failed_usage",
@@ -2360,6 +2362,7 @@ def resolve_install_options(args: argparse.Namespace) -> InstallOptions:
         updater_digest_hex=updater_digest_hex,
         with_updater=with_updater,
         enable_updates=enable_updates,
+        managed=managed,
         updater_code_dir=updater_code_dir,
         updater_compose_file=updater_compose_file,
         docker_socket=docker_socket,
@@ -2434,6 +2437,7 @@ def render_env(options: InstallOptions, secret_values: dict[str, str]) -> str:
         f"POSTGRES_PASSWORD={secret_values['POSTGRES_PASSWORD']}",
         f"LING_BOOTSTRAP_ADMIN={options.admin_user}",
         f"LING_BOOTSTRAP_ADMIN_PASSWORD={secret_values['LING_BOOTSTRAP_ADMIN_PASSWORD']}",
+        *(["LING_BOOTSTRAP_ADMIN_TEMPORARY=1"] if options.managed else []),
         f"LING_ROOT_KEY={secret_values['LING_ROOT_KEY']}",
         "",
         "# 0 = 只用真实模型；1 = 允许 fake provider（**不会调用真实模型**）。",
@@ -3407,6 +3411,20 @@ class Installer:
         self.log.emit(f"磁盘检查通过（每个目标至少需要 {self.o.min_free_bytes} B）")
 
     def check_registry(self) -> None:
+        if self.o.managed and self.image_present(self.o.digest):
+            # An exact, already loaded repository digest includes a local platform
+            # and commit we can check even if the registry is unavailable.
+            image = self.docker_image_inspect(
+                self.o.digest, exit_code=EXIT_PREFLIGHT, status="failed_preflight"
+            )
+            if self.o.digest in (image.get("RepoDigests") or []):
+                self.verify_image_identity(image)
+                self.state["checks"]["registry"] = {
+                    "reachable": None, "source": "local",
+                    "matched": f"linux/{self.o.host_arch}", "platforms": [],
+                }
+                self.log.emit("已核对本地固定摘要、平台与构建提交，无需访问镜像仓库")
+                return
         result = self.runner.run(["docker", "manifest", "inspect", self.o.digest], timeout=60.0)
         if result.returncode != 0:
             raise LingError(
@@ -3918,6 +3936,13 @@ class Installer:
         self.say("  已有实例    未发现同名项目/容器/卷（不会覆盖）")
         self.say("  已有 .env   无（安装器不会覆盖已有受限配置）")
         self.say("")
+        if self.o.managed:
+            self.say("  网页更新    " + update_reason_for(self.o))
+            self.say("  维护容器    完成应用核验后切换到三容器布局，维护容器将获得本机 Docker 权限")
+        else:
+            self.preview_updater()
+
+    def preview_updater(self) -> None:
         self.say("  网页一键更新："
                  + (
                      "**将启用**（.env 写 LING_UPDATE_ENABLED=1，"
@@ -4683,6 +4708,10 @@ class Installer:
         """
         layout = self.layout
         uid, gid = self.o.updater_uid, self.o.updater_gid
+        if self.o.managed:
+            # The maintainer shares the host CLI's private installation directory.
+            # Only the API channel needs the shared group.
+            uid = os.geteuid()
         applied: list[str] = []
         unchanged: list[str] = []
         errors: list[dict[str, str]] = []
@@ -4712,7 +4741,7 @@ class Installer:
                 )
             backup_dir.mkdir(mode=0o700)
             self.created["backup_dir"] = True
-        if backup_dir.is_dir():
+        if backup_dir.is_dir() and not self.o.managed:
             # 不改 mode：备份目录可能是用户按自己的策略建的（0750/0770 都常见）。
             targets.append(("dir", backup_dir))
 
@@ -4792,6 +4821,8 @@ class Installer:
         layout = self.layout
         uid, gid = self.o.updater_uid, self.o.updater_gid
         euid = os.geteuid() if hasattr(os, "geteuid") else 0
+        if self.o.managed:
+            uid = euid
         owner_route = euid == 0 or uid == euid
 
         targets: list[tuple[str, Path]] = [("dir", layout.compose_dir)]
@@ -5966,6 +5997,10 @@ class Installer:
         if self.o.test_mode:
             self.say("  测试模式    **已启用：不会调用真实模型**")
         self.say("")
+        if self.o.managed:
+            self.say("  应用安装已完成，接下来将保持当前版本切换到三容器布局。")
+            self.print_password_once()
+            return
         if self.o.enable_updates:
             self.say(
                 "  一键更新    网页更新已启用（LING_UPDATE_ENABLED=1）："
@@ -6272,6 +6307,7 @@ class StatusOptions:
     compose_files: tuple[Path, ...]
     project: str
     ready_timeout: float
+    managed: bool = False
 
 
 @dataclass
@@ -6321,6 +6357,33 @@ def load_status_options(
             compose = layout.get("compose") or {}
             files = compose.get("files") or []
             compose_files = [str(item) for item in files if isinstance(item, str)]
+    # Managed installations keep an independent active file group across
+    # image updates, layout changes and restores onto new volumes.
+    managed = False
+    if not env_file and not (install_dir / ".env").exists() and (install_dir / "deploy/.ling-runtime.json").is_file():
+        env_file = str(install_dir / "deploy/.env")
+    env = (Path(env_file) if env_file else install_dir / ".env").expanduser().resolve()
+    record_path = env.parent / ".ling-runtime.json"
+    if os.path.lexists(record_path):
+        try:
+            if record_path.is_symlink() or not record_path.is_file():
+                raise ValueError()
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or record.get("env") != str(env):
+                raise ValueError()
+            if record.get("maintainer") or record.get("restore"):
+                if project and project != record["project"]:
+                    raise ValueError()
+                project = record["project"]
+                compose_files = record["files"]
+                if not compose_files or not all(isinstance(p, str) and Path(p).is_absolute() for p in compose_files):
+                    raise ValueError()
+                env_file = str(env)
+                managed = True
+                if state is None:
+                    state = {"project": project}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise LingError(EXIT_USAGE, "failed_usage", "state", "项目、环境文件与运行记录不一致") from exc
     if not project:
         project = DEFAULT_PROJECT
     layout_obj = Layout(install_dir, project)
@@ -6335,12 +6398,23 @@ def load_status_options(
         compose_files=tuple(Path(item) for item in compose_files),
         project=project,
         ready_timeout=float(getattr(args, "ready_timeout", 5.0)),
+        managed=managed,
     )
     return options, state
 
 
+def managed_observation(options: StatusOptions, command: str, *args: str) -> int:
+    cli = Path(__file__).resolve().parents[1] / "maintenance/cli.py"
+    if not cli.is_file():
+        raise LingError(EXIT_USAGE, "failed_usage", "state", "请使用与受管实例配套的 ./ling 命令")
+    return subprocess.call([sys.executable, "-IB", str(cli), command, "--project", options.project,
+                            "--env-file", str(options.env_file), *args])
+
+
 def status_command(args: argparse.Namespace) -> int:
     options, state = load_status_options(args)
+    if options.managed:
+        return managed_observation(options, "status")
     log = Logger()
     runner = Runner(log)
     rows: list[CompareRow] = []
@@ -6976,6 +7050,9 @@ def logs_command(args: argparse.Namespace) -> int:
                 "compose_file",
                 f"Compose 文件不存在：{path}",
             )
+    if options.managed and args.service != "db":
+        return managed_observation(options, "logs", "--service", args.service,
+                                   "--tail", str(args.tail), *(["--follow"] if args.follow else []))
     group = ComposeGroup(options.project, options.compose_files, options.env_file)
     argv = [*group.argv(), "logs", "--tail", str(args.tail)]
     if args.follow:
@@ -7077,7 +7154,7 @@ def ops_env(options: StatusOptions, *, root_key: str | None = None) -> dict[str,
     env["LING_BACKUP_VIA_COMPOSE"] = "1"
     env["LING_COMPOSE_PROJECT"] = options.project
     env["LING_COMPOSE_FILE"] = str(options.compose_files[0])
-    if len(options.compose_files) > 2:
+    if len(options.compose_files) > 2 and not options.managed:
         raise LingError(
             EXIT_USAGE,
             "failed_usage",
@@ -7085,6 +7162,7 @@ def ops_env(options: StatusOptions, *, root_key: str | None = None) -> dict[str,
             "compose 文件组超过两个 -f；deploy/backup/*.sh 只支持主文件 + 一个 override",
             ["核对安装记录里的 layout.compose.files；不要额外叠加文件。"],
         )
+    # The managed backup scripts reread all overlays while holding the install lock.
     if len(options.compose_files) == 2:
         env["LING_COMPOSE_OVERRIDE"] = str(options.compose_files[1])
     env["LING_COMPOSE_ENV_FILE"] = str(options.env_file)
@@ -8453,6 +8531,8 @@ def _render_doctor(rows: Sequence[DoctorRow]) -> int:
 
 def doctor_command(args: argparse.Namespace) -> int:
     options, state = load_status_options(args)
+    if options.managed:
+        return managed_observation(options, "doctor")
     min_free = int(getattr(args, "min_free_bytes", DEFAULT_MIN_FREE_BYTES))
     max_age = int(getattr(args, "max_backup_age_days", DEFAULT_BACKUP_MAX_AGE_DAYS))
     if min_free <= 0:

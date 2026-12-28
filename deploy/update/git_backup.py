@@ -105,7 +105,13 @@ def install_boot(runtime: ComposeRuntime) -> None:
 class RecoveryPoint:
     """Keep credentials and recovery material out of status, arguments and logs."""
 
-    def __init__(self, runtime: ComposeRuntime, current: str):
+    def __init__(
+        self,
+        runtime: ComposeRuntime,
+        current: str,
+        *,
+        deployment_files: tuple[Path, ...] | None = None,
+    ):
         self.runtime = runtime
         cfg = runtime.config
         self.root = Path(cfg.get("backup_dir", ""))
@@ -134,8 +140,11 @@ class RecoveryPoint:
         self.inputs = [
             Path(cfg["env_file"]),
             *(Path(f) for f in cfg["compose_files"]),
-            runtime.overlay(current),
-            runtime.source.root / "deployment.json",
+            *(
+                deployment_files
+                if deployment_files is not None
+                else (runtime.overlay(current), runtime.source.root / "deployment.json")
+            ),
         ]
         self.hashes = [_digest(path) for path in self.inputs]
         self.db = runtime._container("db")
@@ -143,7 +152,7 @@ class RecoveryPoint:
         self.image = api["Image"]
         runtime.progress_address()
         self.volume = next(m["Name"] for m in api["Mounts"] if m["Destination"] == "/data")
-        env = dict(s.split("=", 1) for s in api["Config"]["Env"])
+        env = dict(s.split("=", 1) for s in api["Config"]["Env"] if "=" in s)
         self.url = env["LING_DATABASE_URL"]
         parts = urlsplit(self.url)
         if (
@@ -159,7 +168,7 @@ class RecoveryPoint:
             raise Refused("database")
         self.key = env.get("LING_ROOT_KEY", "")
         worker = runtime._container("worker")
-        worker_env = dict(s.split("=", 1) for s in worker["Config"]["Env"])
+        worker_env = dict(s.split("=", 1) for s in worker["Config"]["Env"] if "=" in s)
         if worker_env.get("LING_DATABASE_URL") != self.url or not any(
             m["Destination"] == "/data" and m.get("Name") == self.volume for m in worker["Mounts"]
         ):

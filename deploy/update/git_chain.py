@@ -166,7 +166,7 @@ def parse(data: bytes, filename: str, trusted: dict[str, str]) -> dict[str, Any]
                 or node.args.kwonlyargs
                 or node.args.vararg
                 or node.args.kwarg
-                or node.type_params
+                or getattr(node, "type_params", ())
             ):
                 raise Refused("schema")
             if node.returns and not (

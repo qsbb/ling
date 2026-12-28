@@ -147,6 +147,7 @@ JOB_STAGES = (
 
 # 请求超过这个时间仍未被执行器领取就会被执行器判为 failed（只在 claim 时检查）。
 REQUEST_TTL_SECONDS = 15 * 60
+EXECUTOR_OFFLINE_AFTER_SECONDS = 90.0
 
 # 固定错误码 → 固定文案。API 只按码表生成 message，宿主写什么文本都不转发。
 ERROR_MESSAGES: dict[str, str] = {

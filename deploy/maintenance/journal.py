@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -83,8 +84,31 @@ class Journal:
         self.record.update(phase=phase, updated_at=protocol.iso_now(), **facts)
         protocol.atomic_write_json(self.active, self.record, mode=0o600)
 
+    def upgrade_result(self, project: str, task: str) -> str | None:
+        """A restart may have replaced 'last' before the channel could publish its receipt."""
+        if not isinstance(task, str) or not re.fullmatch(r"(?:upd_)?[0-9a-f]{32}", task):
+            return None
+        for path in (self.last, self.root / ".ling-packages" / task / "result.json"):
+            data = protocol.read_json_file(path) or {}
+            if (data.get("id"), data.get("project"), data.get("action")) == (
+                task,
+                project,
+                "upgrade",
+            ):
+                return data.get("phase")
+        return None
+
     def finish(self, phase: str = "succeeded", **facts: Any) -> None:
         self.save(phase, **facts)
+        if self.record["action"] == "upgrade" and self.record.get("directory"):
+            folder = self.root / ".ling-packages" / self.record["id"]
+            if str(folder) != self.record["directory"]:
+                raise PendingOperation("升级任务目录不一致")
+            protocol.atomic_write_json(
+                folder / "result.json",
+                {k: self.record[k] for k in ("id", "action", "project", "phase", "updated_at")},
+                mode=0o600,
+            )
         os.replace(self.active, self.last)
         directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
         try:

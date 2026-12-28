@@ -126,6 +126,11 @@ def run_role(role: str) -> None:
         sys.argv = [str(GIT), role]
         runpy.run_path(str(GIT), run_name="__main__")
         return
+    # Older source APIs also use the image entrypoint's migration flag to
+    # infer the update channel. This launcher has already checked the database
+    # and starts uvicorn directly. Keep the flag in Compose for offline checks.
+    if os.environ.get("LING_PROCESS_SOURCE") == "source":
+        os.environ.pop("LING_RUN_MIGRATIONS", None)
     # Match the image entrypoint. Migration belongs exclusively to maintenance.
     sys.path.insert(0, "/app")
     if role == "worker":

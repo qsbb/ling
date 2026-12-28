@@ -30,6 +30,7 @@ from deploy.backup.restore_full import (
     wait_for,
 )
 from deploy.cli.ling import ComposeGroup
+from deploy.maintenance import legacy
 from deploy.maintenance.installation import inputs_digest, read_runtime, runtime_file
 from deploy.maintenance.journal import Journal
 
@@ -105,6 +106,38 @@ def channel_paths(service: dict) -> tuple[Path, Path]:
     return locations[0], locations[1]
 
 
+def prepare_channel(api: dict, env: Path, *, enabled: bool) -> tuple[Path, Path]:
+    requests, status = channel_paths(api)
+    # Old source installs with maintenance disabled let Docker create both
+    # empty bind mounts as root:root. Don't chown a user's existing channel.
+    empty = all(p.is_dir() and not any(p.iterdir()) for p in (requests, status))
+    if (
+        not enabled
+        and empty
+        and any(
+            not os.access(p, os.W_OK | os.X_OK)
+            or p.stat().st_gid == 0
+            or not p.stat().st_mode & (stat.S_IWGRP if p == requests else stat.S_IRGRP)
+            for p in (requests, status)
+        )
+    ):
+        parent = env.parent / ".ling-channel"
+        parent.mkdir(mode=0o700, exist_ok=True)
+        requests, status = parent / "requests", parent / "status"
+        for path, mode in ((requests, 0o2770), (status, 0o2750)):
+            if not path.exists():
+                path.mkdir()
+                if not path.stat().st_gid:
+                    os.chown(path, -1, 10002)
+                path.chmod(mode)
+        for item in api["volumes"]:
+            if item["target"] == CHANNEL + "requests":
+                item["source"] = str(requests)
+            if item["target"] == CHANNEL + "status":
+                item["source"] = str(status)
+    return requests, status
+
+
 def checked_image(reference: str) -> str:
     image = local_image_id(reference)
     if not image:
@@ -159,7 +192,12 @@ def maintainer_spec(record: dict, app: dict, git: dict, socket: Path = SOCKET) -
     for path in sorted(readonly):
         if not any(path.resolve().is_relative_to(r) for r in roots):
             mounts.append(f"{path}:{path}:ro")
-    owner = env.stat()
+    # The host CLI owns the private journal and launcher in the installation
+    # directory. Legacy root installs gave only .env and updater/ to uid 10002.
+    # They must remain private and accessible to their original owner on failure.
+    owner = env.parent.stat()
+    channel = [env.stat(), Path(record["requests"]).stat(), Path(record["status"]).stat()]
+    mixed_root = owner.st_uid == 0 and any(item.st_uid != 0 for item in channel)
     groups = {
         socket.stat().st_gid,
         Path(record["requests"]).stat().st_gid,
@@ -167,7 +205,8 @@ def maintainer_spec(record: dict, app: dict, git: dict, socket: Path = SOCKET) -
     }
     return dict(
         image=record["maintainer"],
-        user=f"{owner.st_uid}:{owner.st_gid}",
+        user=f"{owner.st_uid}:{channel[0].st_gid}",
+        **({"cap_add": ["DAC_OVERRIDE", "FOWNER"]} if mixed_root else {}),
         group_add=list(map(str, sorted(groups))),
         read_only=True,
         tmpfs=["/tmp:mode=1777"],
@@ -223,6 +262,8 @@ def model(stack: Stack) -> dict[str, Any]:
             raise BackupError("合并布局仅适用于单副本")
         if "volumes" in actual:
             service["volumes"] = actual["volumes"]
+        if "group_add" in actual:
+            service["group_add"] = actual["group_add"]
         if "build" in service:
             del service["build"]
     return {k: v for k, v in raw.items() if not k.startswith("x-")}
@@ -285,7 +326,9 @@ def make_application(data: dict, record: dict) -> None:
             retries=10,
             start_period="20s",
         )
-        groups = {Path(record["requests"]).stat().st_gid, Path(record["status"]).stat().st_gid}
+        groups = {Path(record["requests"]).stat().st_gid, Path(record["status"]).stat().st_gid} - {
+            0
+        }
         # Independent parent traversal prevents accidental access even on
         # older installations whose leaf directories used the business UID.
         gate = 10002
@@ -314,6 +357,15 @@ def make_application(data: dict, record: dict) -> None:
     else:
         for name in ("api", "worker"):
             services[name].update(entrypoint=ROLE, command=[name], stop_grace_period="75s")
+        groups = {str(Path(record[k]).stat().st_gid) for k in ("requests", "status")} - {"0"}
+        # Older templates kept the expression even though the actual channel
+        # GID is already present. Compose rejects duplicates after expansion.
+        extra = {
+            str(g)
+            for g in api.get("group_add", [])
+            if not str(g).startswith("${LING_UPDATE_SHARED_GID:")
+        }
+        api["group_add"] = sorted(extra | groups)
     for role in app_services(record["layout"]):
         service = services[role]
         service.setdefault("labels", {}).update({"local.ling.generation": record["generation"]})
@@ -321,6 +373,7 @@ def make_application(data: dict, record: dict) -> None:
             LING_PROCESS_GENERATION=record["generation"],
             LING_PROCESS_PROJECT=record["project"],
             LING_PROCESS_LAYOUT=record["layout"],
+            LING_PROCESS_SOURCE=record["source"],
         )
         if role != "worker":
             service["environment"]["LING_RUN_MIGRATIONS"] = "" if record["source"] == "git" else "0"
@@ -393,7 +446,14 @@ def inspect_layout(stack: Stack, containers: dict[str, Any]) -> dict:
 
 
 def render(
-    stack: Stack, layout: str, image: str, task: str, git_path: Path | None, previous: dict
+    stack: Stack,
+    layout: str,
+    image: str,
+    task: str,
+    git_path: Path | None,
+    previous: dict,
+    *,
+    enable_source_updates: bool = False,
 ) -> tuple[Stack, dict]:
     env = stack.group.env_file
     root = env.parent / ".ling-layouts" / task
@@ -432,7 +492,16 @@ def render(
                 if m["target"] == "/app":
                     m["source"] = str(Path(observed["git_root"]) / "releases" / observed["commit"])
     api = data["services"]["api"]
-    requests, status = channel_paths(api)
+    active_env = stack.config()["services"]["app" if "app" in live else "api"]["environment"]
+    requests, status = prepare_channel(
+        api,
+        env,
+        enabled=bool(observed["source"] == "git" or active_env.get("LING_UPDATE_ENABLED") == "1"),
+    )
+    if enable_source_updates:
+        if observed["source"] != "source":
+            raise BackupError("仅源码首装可在此启用发布更新")
+        api.setdefault("environment", {})["LING_UPDATE_ENABLED"] = "1"
     root.mkdir(parents=True, mode=0o700)
     template = root / "split.json"
     atomic_config(template, data)
@@ -449,12 +518,14 @@ def render(
         layout=layout,
         files=[str(root / "compose.json"), str(root / "maintenance.json")],
         original_files=original_files,
+        release_tag=previous.get("release_tag"),
         split_template=str(template),
         launcher=str(launcher),
         maintainer=image,
         requests=str(requests),
         status=str(status),
         git_config=str(git_path) if git_path else "",
+        update_enabled=enable_source_updates or active_env.get("LING_UPDATE_ENABLED") == "1",
     )
     make_application(data, record)
     extra = {
@@ -591,6 +662,7 @@ def open_layout(env: Path, journal: Journal) -> dict:
         checked(stack, record)
         journal.save("retiring")
         retire(old_stack(env, task), task)
+        legacy.retire_owner(task)
         journal.save("opening", opened=True)
     layout_permit(record, "open")
     if len(
@@ -637,6 +709,8 @@ def cancel_layout(env: Path, journal: Journal) -> None:
         runtime_file(env).unlink(missing_ok=True)
     if task["restart"]:
         docker("start", *task["restart"], timeout=120)
+    if task.get("legacy_owner", {}).get("running"):
+        docker("start", task["legacy_owner"]["id"], timeout=90)
     journal.finish("returned")
 
 
@@ -652,7 +726,12 @@ def resume_layout(stack: Stack, task_id: str) -> dict:
 
 
 def switch_layout(
-    stack: Stack, layout: str, *, maintainer: str = "", git_path: Path | None = None
+    stack: Stack,
+    layout: str,
+    *,
+    maintainer: str = "",
+    git_path: Path | None = None,
+    enable_source_updates: bool = False,
 ) -> dict:
     env = stack.group.env_file
     project = stack.group.project
@@ -678,7 +757,20 @@ def switch_layout(
                     files = (*files, overlay)
                 stack = Stack(ComposeGroup(project, files, env))
         task = uuid4().hex
-        target, record = render(stack, layout, image, task, git_path, previous)
+        target, record = render(
+            stack,
+            layout,
+            image,
+            task,
+            git_path,
+            previous,
+            enable_source_updates=enable_source_updates,
+        )
+        owner = {}
+        if not previous.get("maintainer"):
+            legacy.idle(record)
+            if record["source"] == "image":
+                owner = legacy.image_owner(record)
         containers = stack.deployed()
         if previous.get("maintainer") and "maintainer" not in containers:
             ids = stack.run("ps", "-q", "maintainer").split()
@@ -696,10 +788,14 @@ def switch_layout(
             inputs=inputs_digest((*target.group.files, env)),
             old_files=list(map(str, stack.group.files)),
             old_writers=writers,
+            legacy_owner=owner,
             restart=[id for role, id in writers.items() if containers[role]["State"]["Running"]],
         )
         try:
             journal.save("handoff")
+            if owner.get("running"):
+                docker("stop", "--timeout", "75", owner["id"], timeout=90)
+                legacy.idle(record)
             if "maintainer" in containers and containers["maintainer"]["State"]["Running"]:
                 stack.run("stop", "--timeout", "75", "maintainer", timeout=90)
             with ExitStack() as locks:
@@ -721,6 +817,7 @@ def switch_layout(
             journal.save("stopping")
             layout_permit(previous, "closed")
             stack.pause(containers)
+            legacy.prepare_channel_lock(record)
             journal.save("checking")
             start_services(target, *app_services(layout))
             wait_for(lambda: checked(target, record), "候选应用启动预检失败", seconds=45)

@@ -18,13 +18,15 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ling.config import Settings
 from ling.updates import protocol
 
+if TYPE_CHECKING:
+    from ling.config import Settings
+
 # 心跳超过这个时间没有更新就认为执行器离线。执行器默认 5s 一次心跳。
-EXECUTOR_OFFLINE_AFTER_SECONDS = 90.0
+EXECUTOR_OFFLINE_AFTER_SECONDS = protocol.EXECUTOR_OFFLINE_AFTER_SECONDS
 # 提交时等锁的上限：锁只覆盖一次原子写，正常是毫秒级。
 SUBMIT_LOCK_TIMEOUT_SECONDS = 10.0
 

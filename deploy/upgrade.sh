@@ -38,6 +38,29 @@ if [ -f "$install_root/deploy/.env" ] \
   fail "检测到镜像模式配置；请使用镜像模式发布流程，不能用源码安装器升级"
 fi
 
+# Stable releases may already be newer than the host checkout. Identify
+# those instances before fetching or modifying any local branch.
+if [ -e "$install_root/deploy/.ling-runtime.json" ] || [ -L "$install_root/deploy/.env" ]; then
+  selection="$(python3 -I - "$install_root/deploy/.env" <<'PY'
+import json, os, sys
+from pathlib import Path
+env = Path(sys.argv[1]).resolve()
+path = env.parent / ".ling-runtime.json"
+if os.path.lexists(path):
+    if path.is_symlink() or not path.is_file():
+        sys.exit("安装记录无法核实")
+    record = json.loads(path.read_bytes())
+    if record.get("env") != str(env):
+        sys.exit("安装记录与环境文件不一致")
+    if record.get("source") != "source" or (record.get("maintainer") and record.get("update_enabled")):
+        print("maintenance")
+PY
+)" || fail "无法核实原更新来源，请先查看 ./ling status"
+  if [ "$selection" = maintenance ]; then
+    exec "$install_root/ling" --env-file "$install_root/deploy/.env" upgrade "$@"
+  fi
+fi
+
 if [ -n "$(git -C "$install_root" status --porcelain --untracked-files=normal)" ]; then
   fail "安装目录有未提交或未跟踪文件，请先处理后再升级"
 fi

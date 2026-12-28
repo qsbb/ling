@@ -2,7 +2,7 @@
 # Keep paths relative to the selected installation, independent of the CLI location.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-for python in "${LING_PYTHON:-}" "$root/.venv/bin/python" python3.13 python3.12 python3; do
+for python in "${LING_PYTHON:-}" "$root/.venv/bin/python" python3.13 python3.12 python3.11 python3; do
     [ -n "$python" ] || continue
     if "$python" -I -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
         exec "$python" -I -B "$root/deploy/maintenance/cli.py" "$@"

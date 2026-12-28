@@ -1437,6 +1437,12 @@ class Context:
         try:
             for lock in self.install_locks:
                 lock.acquire()
+            active = self.o.env_file.resolve().parent / ".ling-runtime.json"
+            if active.exists() and json.loads(active.read_bytes()).get("maintainer"):
+                raise PublishError(
+                    EXIT_PREFLIGHT, "failed_preflight", "lock",
+                    "此实例已由维护容器接管，请使用 ling upgrade，保留当前应用布局。",
+                )
             self.record["locks"]["install"] = [str(lock.path) for lock in self.install_locks]
             self.backup_lock = BackupDirLock(self.o.backup_dir)
             self.backup_lock.acquire()

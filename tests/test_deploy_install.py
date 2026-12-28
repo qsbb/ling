@@ -683,8 +683,9 @@ def test_restart_waits_on_compose_resolved_port(
     proc, calls = run_install(repo, env, "--restart")
 
     assert proc.returncode == 0, proc.stderr
-    assert " restart" in calls
+    assert " restart api worker" in calls
     curls = readyz_curls(calls)
+    assert all("--noproxy 127.0.0.1" in line for line in curls)
     assert curls and all("127.0.0.1:6520/readyz" in line for line in curls), curls
     assert all("18080" not in line for line in curls), curls
 
@@ -1956,3 +1957,17 @@ def test_env_without_port_keys_uses_compose_default_without_deprecation(
     curls = readyz_curls(calls)
     assert curls and all("127.0.0.1:6520/readyz" in line for line in curls), curls
     assert console_url(proc.stdout) == "http://127.0.0.1:6520"
+
+
+def test_source_install_with_maintenance_keeps_login_after_removing_first_api(fake_repo) -> None:
+    repo, env = fake_repo
+    proc, _ = run_install(repo, env, LING_INSTALL_MANAGED="1")
+    assert proc.returncode == 0, proc.stderr
+    settings = repo / "deploy/.env"
+    values = env_file_values(settings)
+    assert settings.stat().st_mode & 0o777 == 0o600
+    assert values["LING_BOOTSTRAP_ADMIN_TEMPORARY"] == "1"
+    password = values["LING_BOOTSTRAP_ADMIN_PASSWORD"]
+    assert password and password not in proc.stdout + proc.stderr
+    assert "LING_BOOTSTRAP_ADMIN_PASSWORD" in proc.stdout
+    assert "--logs api" not in proc.stdout

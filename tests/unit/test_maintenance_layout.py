@@ -366,3 +366,66 @@ def test_git_repair_requires_matching_task_and_the_private_host_channel(site, mo
     cli.git_repair(site, record, task, None)
     protocol.atomic_write_json(transition, dict(task=task, phase="held", target=fix))
     assert not service.resume_git(executor) and calls == [(fix, False)]
+
+
+def test_split_layout_deduplicates_resolved_installation_group(site, monkeypatch):
+    class Group:
+        st_gid = 4555
+
+    record = read_runtime(site.group.env_file, site.group.project)
+    record.update(requests="/req", status="/state", launcher="/launcher", layout="split")
+    data = {
+        "services": {
+            "api": {
+                "group_add": ["${LING_UPDATE_SHARED_GID:?required}", "4555", "1234"],
+                "volumes": [],
+            },
+            "worker": {"volumes": []},
+        }
+    }
+    real_stat = Path.stat
+    monkeypatch.setattr(
+        Path, "stat", lambda self: Group() if str(self) in ("/req", "/state") else real_stat(self)
+    )
+    layout.make_application(data, record)
+    assert data["services"]["api"]["group_add"] == ["1234", "4555"]
+    assert "group_add" not in data["services"]["worker"]
+
+
+@pytest.mark.parametrize("file_owner,extra", [(0, []), (10002, ["DAC_OVERRIDE", "FOWNER"])])
+def test_root_maintenance_can_open_private_journal_and_old_image_channel(
+    tmp_path, site, monkeypatch, file_owner, extra
+):
+    import socket
+
+    env = site.group.env_file
+    record = read_runtime(env, site.group.project)
+    req, status = tmp_path / "requests", tmp_path / "status"
+    req.mkdir()
+    status.mkdir()
+    record.update(requests=str(req), status=str(status))
+    monkeypatch.chdir(tmp_path)
+    real_stat = Path.stat
+
+    def ownership(path, *args, **kwargs):
+        if path in (env, req, status):
+            return SimpleNamespace(st_uid=file_owner, st_gid=10002)
+        if path == env.parent:
+            return SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o40700)
+        return real_stat(path, *args, **kwargs)
+
+    with socket.socket(socket.AF_UNIX) as sock, monkeypatch.context() as edit:
+        sock.bind("docker.sock")
+        edit.setattr(Path, "stat", ownership)
+        spec = layout.maintainer_spec(record, {"networks": {}}, {}, tmp_path / "docker.sock")
+    assert spec["user"] == "0:10002"
+    assert spec["cap_drop"] == ["ALL"] and spec.get("cap_add", []) == extra
+
+
+def test_logs_db_keeps_registered_files_and_host_options(site, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        operations.subprocess, "run", lambda command, **kwargs: calls.append(command)
+    )
+    operations.logs(site, 8, True, "db")
+    assert calls == [[*site.group.argv(), "logs", "--tail", "8", "--follow", "db"]]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -30,7 +31,6 @@ def instance(args: argparse.Namespace) -> backup.Stack:
     record = protocol.read_json_file(folder / ".ling-runtime.json") or {}
     if (
         not args.env_file
-        and not args.dir
         and not record
         and not (folder / ".env").exists()
         and (folder / "deploy" / ".env").is_file()
@@ -138,7 +138,7 @@ def git_upgrade(record: dict, confirm: str | None) -> dict:
     if view["can_apply"] or view["can_upgrade"]:
         result.update(
             confirm=view["plan_id"] or view["generation"],
-            impact="先备份和预演，再停写改库并切换程序"
+            impact="暂停收发后备份和预演，再迁移数据库并切换程序"
             if view["can_upgrade"]
             else "短暂停写并切换程序，数据库不重启",
         )
@@ -178,14 +178,16 @@ def run(args: argparse.Namespace) -> dict | None:
     env = stack.group.env_file
     record = read_runtime(env, stack.group.project)
     action = args.action
-    if action in ("status", "doctor"):
+    if action == "doctor":
+        return operations.diagnose(stack)
+    if action == "status":
         result = operations.observe(stack)
         if args.json:
             return result
         operations.print_status(result)
         return None
     if action == "logs":
-        operations.logs(stack, args.tail, args.follow)
+        operations.logs(stack, args.tail, args.follow, args.service)
         return None
     if action in ("restart", "start", "stop"):
         return operations.lifecycle(
@@ -206,6 +208,10 @@ def run(args: argparse.Namespace) -> dict | None:
             return git_repair(stack, record, args.id, args.retarget)
         if args.retarget:
             raise BackupError("只有已暂停的 Git 升级可以选择修复版本")
+        if task.get("action") == "upgrade":
+            from deploy.maintenance import program
+
+            return program.resume(stack, args.id)
         if task.get("action") == "layout":
             return layout.resume_layout(stack, args.id)
         if task.get("action") in ("start", "stop", "restart"):
@@ -226,10 +232,31 @@ def run(args: argparse.Namespace) -> dict | None:
             executor = build_git(stack, record)
             executor.find_repair()
             return None
-        Journal(env).require_idle()
+        journal = Journal(env)
+        active = journal.inspect()
+        if active.get("action") == "upgrade":
+            return dict(
+                state="existing",
+                **{k: active.get(k) for k in ("id", "phase", "target", "updated_at")},
+            )
+        journal.require_idle()
+        if record.get("source") == "source" or args.source_current:
+            from deploy.maintenance import source
+
+            return source.upgrade(
+                stack,
+                record,
+                args.confirm,
+                checkout=args.source_current,
+                prebuilt=args.prebuilt_web,
+            )
         if record.get("git_config"):
             return git_upgrade(record, args.confirm)
-        raise BackupError("此实例未接入 Git 更新，请核对原安装来源和可用的更新程序")
+        if record.get("source") == "image" and record.get("maintainer"):
+            from deploy.maintenance import images
+
+            return images.upgrade(stack, record, args.confirm)
+        raise BackupError("未找到该实例的更新程序，请核对原安装来源和更新配置")
     raise BackupError("未知命令")
 
 
@@ -249,13 +276,23 @@ def parse(argv: list[str]) -> argparse.Namespace:
             for index, arg in enumerate(argv)
         ]
     options, rest = common.parse_known_args(argv)
-    parser = argparse.ArgumentParser(prog="ling", description=__doc__, parents=[common])
+    parser = argparse.ArgumentParser(
+        prog="ling",
+        description=__doc__,
+        parents=[common],
+        epilog="日常备份和演练保留原参数。用 ling backup --help 和 ling restore-drill --help 查看。"
+        "旧镜像实例登记见 ling adopt --help。",
+    )
     commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("install", help="安装镜像或源码，指定 --maintainer-image 后切换为三容器")
     commands.add_parser("status", help="服务、进程、队列和原任务")
     commands.add_parser("doctor", help="核对部署与运行情况")
     logs = commands.add_parser("logs", help="合看 API 和 Worker 结构化事件")
     logs.add_argument("--follow", action="store_true")
     logs.add_argument("--tail", type=int, default=80)
+    logs.add_argument(
+        "--service", choices=["api", "worker", "db"], help="按进程筛选，db 显示数据库容器日志"
+    )
     commands.add_parser("restart", help="只重启应用，附 worker 只重启后台").add_argument(
         "role", nargs="?", choices=["worker"]
     )
@@ -264,6 +301,10 @@ def parse(argv: list[str]) -> argparse.Namespace:
     upgrade = commands.add_parser("upgrade", help="先检查计划，使用 --confirm 计划编号提交")
     choice = upgrade.add_mutually_exclusive_group()
     choice.add_argument("--confirm")
+    choice.add_argument("--source-current", type=Path, help="从指定的原源码检出构建并安装当前提交")
+    upgrade.add_argument(
+        "--prebuilt-web", action="store_true", help="验证并使用源码安装的预构建网页"
+    )
     choice.add_argument("--find-repair", action="store_true", help="查询已暂停任务的同源修复版本")
     switch = commands.add_parser("layout", help="同版本切换布局，维护容器将获得本机 Docker 权限")
     switch.add_argument("layout", choices=["split", "combined"])
@@ -278,22 +319,114 @@ def parse(argv: list[str]) -> argparse.Namespace:
     resume = commands.add_parser("resume", help="继续原任务")
     resume.add_argument("id")
     resume.add_argument("--retarget", help="暂停的 Git 更新可指定同来源的修复提交，沿用现有数据")
-    resume.add_argument("--reviewed-gap", action="store_true")
-    return parser.parse_args(rest or ["status"], namespace=options)
+    resume.add_argument(
+        "--reviewed-gap",
+        action="store_true",
+        help="空机恢复时确认已核对数据截止后的遗忘、授权和外发回执，允许开放业务",
+    )
+    result = parser.parse_args(rest or ["status"], namespace=options)
+    if getattr(result, "prebuilt_web", False) and not result.source_current:
+        parser.error("--prebuilt-web 仅适用于 --source-current")
+    return result
+
+
+def install(argv: list[str]) -> int:
+    """Finish the normal first installation before changing the process layout."""
+    special = argparse.ArgumentParser(prog="ling install", add_help=False, allow_abbrev=False)
+    special.add_argument(
+        "--maintainer-image", default="", help="切换三容器并授予维护容器 Docker 权限"
+    )
+    special.add_argument("--source", action="store_true", help="安装本机源码检出，默认安装发布镜像")
+    flags, original = special.parse_known_args(argv[1:])
+    help_only = "-h" in original or "--help" in original
+    if help_only and not flags.source:
+        special.print_help()
+        return installer.main(["install", "--help"])
+    if not flags.source and not flags.maintainer_image:
+        return installer.main(argv)
+    image = (
+        layout.checked_image(flags.maintainer_image)
+        if flags.maintainer_image and not help_only
+        else ""
+    )
+    if flags.source:
+        parser = argparse.ArgumentParser(prog="ling install", parents=[special], allow_abbrev=False)
+        parser.add_argument("--dir", type=Path, default=ROOT)
+        parser.add_argument("--project")
+        parser.add_argument("--admin-user")
+        parser.add_argument("--port")
+        parser.add_argument("--python-base")
+        parser.add_argument("--prebuilt-web", action="store_true")
+        parser.add_argument(
+            "--enable-updates", action="store_true", help="同意通过维护容器安装官方源码稳定版"
+        )
+        source = parser.parse_args(original)
+        if source.enable_updates and not image:
+            raise BackupError("启用网页更新需指定维护镜像")
+        root = source.dir.expanduser().resolve()
+        env = root / "deploy/.env"
+        if not (root / "deploy/install.sh").is_file() or env.exists():
+            raise BackupError("请指定未安装的源码检出，已有部署请用 ling upgrade 或 ling layout")
+        args = ["bash", "deploy/install.sh"]
+        for name in ("project", "admin_user", "port", "python_base"):
+            if value := getattr(source, name):
+                args.extend(["--" + name.replace("_", "-"), value])
+        if source.prebuilt_web:
+            args.append("--prebuilt-web")
+        # The first API container goes away when switching the layout.
+        # Store its temporary password in the protected installation file.
+        settings = dict(os.environ)
+        if image:
+            settings["LING_INSTALL_MANAGED"] = "1"
+        result = subprocess.call(args, cwd=root, env=settings)
+        if result or not image:
+            return result
+        enable = source.enable_updates
+        folder = env.parent
+    else:
+        options = installer.resolve_install_options(
+            installer.build_parser().parse_args(["install", *original]), managed=True
+        )
+        initial = installer.Installer(options)
+        result = initial.run()
+        if result or initial.state.get("status") != "complete":
+            return result
+        folder = options.dir
+        enable = False
+    stack = instance(parse(["--dir", str(folder), "status"]))
+    result = layout.switch_layout(stack, "combined", maintainer=image, enable_source_updates=enable)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
 
 
 def main(argv: list[str]) -> int:
-    if argv and argv[0] in ("install", "backup", "restore-drill", "adopt"):
+    if argv and argv[0] in ("backup", "restore-drill", "adopt"):
         return installer.main(argv)
+    args = None
     try:
+        if argv and argv[0] == "install":
+            return install(argv)
         args = parse(argv)
         if result := run(args):
+            if args.action == "doctor":
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                else:
+                    operations.print_status(result)
+                return 0 if result["verified"] else 1
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except installer.LingError as exc:
-        if exc.exit_code == installer.EXIT_LOCK:
+        if args is not None and exc.exit_code == installer.EXIT_LOCK:
             try:
-                Journal(instance(args).group.env_file).require_idle()
+                stack = instance(args)
+                Journal(stack.group.env_file).require_idle()
+                if task := operations.local_status(stack)["active"]:
+                    print(
+                        f"已有维护任务 {task['id']}（{task['action']}，{task['phase']}），请用 ling status 查看进度",
+                        file=sys.stderr,
+                    )
+                    return exc.exit_code
             except ValueError as busy:
                 print(str(busy), file=sys.stderr)
                 return exc.exit_code

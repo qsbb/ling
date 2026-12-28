@@ -44,6 +44,8 @@ logs
 .ling-maintainer.lock
 **/.ling-maintainer.lock
 .ling-layouts
+.ling-channel
+**/.ling-channel
 **/.ling-layouts
 .ling-restores
 **/.ling-restores

@@ -1337,6 +1337,11 @@ def _with_backup_warnings(
     return job.with_progress(**progress)
 
 
+def managed_installation(config: UpdateConfig, protocol: Any) -> bool:
+    record = protocol.read_json_file(config.env_file.resolve().parent / ".ling-runtime.json")
+    return bool(record and record.get("maintainer"))
+
+
 class Executor:
     """一次更新 = 一串可单测的阶段函数，任何外部命令都可注入。"""
 
@@ -1421,7 +1426,7 @@ class Executor:
         capture: bool = False,
         pass_fds: Sequence[int] = (),
         stdin_file: Path | None = None,
-        capture_limit: int | None = None,
+        capture_limit: int = CAPTURE_LIMIT,
     ) -> ProcessResult:
         return self._process(
             argv,
@@ -2035,6 +2040,8 @@ class Executor:
     # ------------------------------------------------------------ 主循环
 
     def execute_once(self) -> str:
+        if type(self) is Executor and managed_installation(self.config, self.protocol):
+            return "managed"
         # 目录（尤其 state_dir）要先存在，否则连锁文件都创建不了。
         try:
             self.ensure_runtime_dirs()
@@ -3750,6 +3757,9 @@ def cmd_doctor(config: UpdateConfig, protocol: Any) -> int:
 
 
 def cmd_run(config: UpdateConfig, protocol: Any, *, once: bool) -> int:
+    if managed_installation(config, protocol):
+        print("[executor] 此实例已由维护容器接管，请使用 ling status", file=sys.stderr)
+        return 2
     executor = Executor(config, protocol)
     try:
         executor.ensure_runtime_dirs()
@@ -3769,6 +3779,8 @@ def cmd_run(config: UpdateConfig, protocol: Any, *, once: bool) -> int:
         while True:
             try:
                 outcome = executor.execute_once()
+                if outcome == "managed":
+                    break
                 if outcome not in ("idle", "busy"):
                     print(f"[executor] 本轮结果：{outcome}")
             except Exception as exc:  # noqa: BLE001 - 单轮失败不能杀死常驻循环

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -401,3 +402,28 @@ def test_apt_mirror_wiring_guard_catches_missing_worker_argument() -> None:
 
     with pytest.raises(AssertionError):
         _assert_apt_mirror_wiring(dockerfile, compose, env_example)
+
+
+def test_upgrade_keeps_enrolled_source_on_official_releases_before_fetch(tmp_path: Path) -> None:
+    remote, _, install_root, log_path = _source_repo(tmp_path)
+    assert _clone_install(remote, install_root).returncode == 0
+    env = (install_root / "deploy/.env").resolve()
+    env.write_text("LING_PORT=18620\n")
+    record = dict(env=str(env), maintainer="active", source="source", update_enabled=True)
+    (env.parent / ".ling-runtime.json").write_text(json.dumps(record))
+    command = install_root / "ling"
+    command.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$INSTALL_CALL_LOG"\n')
+    command.chmod(0o755)
+    head = _git(install_root, "rev-parse", "HEAD")
+    _git(install_root, "remote", "remove", "origin")
+    result = _run_upgrade(tmp_path, install_root, log_path, "--confirm", "ticket")
+    assert result.returncode == 0, result.stderr
+    assert log_path.read_text().splitlines() == [
+        "--env-file",
+        str(install_root / "deploy/.env"),
+        "upgrade",
+        "--confirm",
+        "ticket",
+    ]
+    assert _git(install_root, "rev-parse", "HEAD") == head
+    assert not (install_root / ".git/FETCH_HEAD").exists()
