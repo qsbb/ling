@@ -35,8 +35,8 @@ requires_real = pytest.mark.skipif(
 )
 
 
-async def _publish_real_profile(env: TestEnv) -> None:
-    """把 dialogue.fast 绑定到真实供应商，并关闭测试模式。"""
+async def _publish_real_profile(env: TestEnv, *, key: str, tools_enabled: bool = True) -> None:
+    """在隔离环境中为对话和记忆提取绑定同一真实供应商。"""
     draft = await env.client.put(
         "/v1/settings/draft",
         json={
@@ -58,16 +58,15 @@ async def _publish_real_profile(env: TestEnv) -> None:
                     "provider_id": "real",
                     "model_id": MODEL_ID,
                 }
-                # 只绑**真会被请求**的对话角色。`dialogue.deep` 已移进
-                # RESERVED_PROFILES（全仓没有代码按它请求，绑了零效果）。
-                for profile in ("dialogue.fast", "dialogue.group")
+                for profile in ("dialogue.fast", "dialogue.group", "memory.extract")
             ],
+            "dialogue": {"tools_enabled": tools_enabled},
             "test_mode": False,
         },
     )
     assert draft.status_code == 200, draft.text
     saved = await env.client.put(
-        "/v1/settings/providers/real/secret", json={"secret": API_KEY}
+        "/v1/settings/providers/real/secret", json={"secret": key}
     )
     assert saved.status_code == 200, saved.text
     published = await env.client.post(
@@ -79,7 +78,7 @@ async def _publish_real_profile(env: TestEnv) -> None:
 @requires_real
 async def test_real_model_completes_and_is_labeled(logged_in: TestEnv) -> None:
     """真实模型能完成一轮，并且消息带真实 model_label（不是 fake）。"""
-    await _publish_real_profile(logged_in)
+    await _publish_real_profile(logged_in, key=API_KEY)
     session_id = (
         await logged_in.client.post("/v1/sessions", json={"title": "真实模型"})
     ).json()["session_id"]
@@ -100,8 +99,8 @@ async def test_real_model_completes_and_is_labeled(logged_in: TestEnv) -> None:
 
 @requires_real
 async def test_real_model_streams_multiple_deltas(logged_in: TestEnv) -> None:
-    """真实模型必须逐段流式，而不是一次性返回整段。"""
-    await _publish_real_profile(logged_in)
+    """普通文本应逐段流式。带工具的轮次会等操作完成再交付正文。"""
+    await _publish_real_profile(logged_in, key=API_KEY, tools_enabled=False)
     session_id = (
         await logged_in.client.post("/v1/sessions", json={"title": "真实流式"})
     ).json()["session_id"]
@@ -110,6 +109,7 @@ async def test_real_model_streams_multiple_deltas(logged_in: TestEnv) -> None:
         json={"client_turn_id": str(uuid.uuid4()), "text": "数到十，用顿号分隔"},
     )
     events = await read_sse(response)
+    assert events[-1][0] == "turn.completed", events[-1]
     deltas = [d["text"] for name, d in events if name == "delta"]
     assert len(deltas) >= 2, f"应有多段增量，实际 {len(deltas)} 段"
     assert "".join(deltas).strip()
@@ -118,7 +118,7 @@ async def test_real_model_streams_multiple_deltas(logged_in: TestEnv) -> None:
 @requires_real
 async def test_real_model_keeps_conversation_context(logged_in: TestEnv) -> None:
     """多轮：第二轮能回答第一轮说过什么（服务端历史确实进了上下文）。"""
-    await _publish_real_profile(logged_in)
+    await _publish_real_profile(logged_in, key=API_KEY)
     session_id = (
         await logged_in.client.post("/v1/sessions", json={"title": "真实多轮"})
     ).json()["session_id"]
@@ -143,39 +143,7 @@ async def test_real_model_keeps_conversation_context(logged_in: TestEnv) -> None
 @requires_real
 async def test_bad_key_surfaces_actionable_error(logged_in: TestEnv) -> None:
     """无效密钥必须给出可执行错误，且**不得**回退到 fake provider。"""
-    draft = await logged_in.client.put(
-        "/v1/settings/draft",
-        json={
-            "providers": [
-                {
-                    "provider_id": "real",
-                    "kind": "openai_compatible",
-                    "base_url": BASE_URL,
-                    "enabled": True,
-                    # 超时现在属于供应商，不再是职责绑定的一项。
-                    "timeout_seconds": 90,
-                }
-            ],
-            "profiles": [
-                {
-                    "profile": profile,
-                    "provider_id": "real",
-                    "model_id": MODEL_ID,
-                }
-                # 只绑**真会被请求**的对话角色。`dialogue.deep` 已移进
-                # RESERVED_PROFILES（全仓没有代码按它请求，绑了零效果）。
-                for profile in ("dialogue.fast", "dialogue.group")
-            ],
-            "test_mode": False,
-        },
-    )
-    await logged_in.client.put(
-        "/v1/settings/providers/real/secret", json={"secret": "sk-invalid-key-for-test"}
-    )
-    await logged_in.client.post(
-        "/v1/settings/publish", json={"revision": draft.json()["revision"]}
-    )
-
+    await _publish_real_profile(logged_in, key="sk-invalid-key-for-test")
     session_id = (
         await logged_in.client.post("/v1/sessions", json={"title": "坏密钥"})
     ).json()["session_id"]
@@ -186,7 +154,7 @@ async def test_bad_key_surfaces_actionable_error(logged_in: TestEnv) -> None:
     events = await read_sse(response)
     assert events[-1][0] == "turn.failed", "无效密钥必须报错，不能静默成功"
     error = events[-1][1]["error"]
-    assert error["code"] in {"provider_error", "provider_unavailable"}
+    assert error["code"] == "unauthorized"
     # 鉴权失败重试也没用：retriable 必须为 False（重试只会浪费额度）
     assert error["retriable"] is False, error
     # 关键：不能回退成功（那等于用假回复冒充模型）
