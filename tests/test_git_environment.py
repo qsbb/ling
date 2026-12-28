@@ -275,3 +275,15 @@ def test_release_probe_archives_committed_inputs_and_verifies_real_manifest(
     else:
         check_git_runtime.check(inst.repo, IMAGE)
         assert calls == ["create", "cp", "rm", "probe"]
+
+
+def test_inactive_maintenance_tools_cannot_hold_up_a_fixed_deployment(tmp_path, monkeypatch):
+    inst = Installation(tmp_path, monkeypatch)
+    inst.commit("ling", "new host entry")
+    inst.commit("deploy/maintenance/program.py", "managed service")
+    target = inst.source.fetch()
+    assert git_plan.managed(inst.source, inst.base, target)[1] == "host_tool"
+    assert git_plan.managed(inst.source, inst.base, target, fixed_layout=True) == ({}, "fast")
+    inst.commit("deploy/update/git_protocol", "future protocol")
+    info, reason = git_plan.managed(inst.source, inst.base, inst.source.fetch(), fixed_layout=True)
+    assert reason == "host_tool" and info["blockers"] == ["host_tool"]

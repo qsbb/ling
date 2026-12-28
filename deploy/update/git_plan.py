@@ -51,10 +51,15 @@ def classify(source: GitSource, old: str, target: str, *, bridge: bool = False) 
     if daily:
         paths.remove(STEP)
     for path in sorted(paths):
-        if path.startswith("deploy/update/") or path in {
-            "deploy/backup/backup.sh",
-            "deploy/backup/restore_drill.sh",
-        }:
+        if (
+            path == "ling"
+            or path.startswith(("deploy/update/", "deploy/maintenance/"))
+            or path
+            in {
+                "deploy/backup/backup.sh",
+                "deploy/backup/restore_drill.sh",
+            }
+        ):
             if bridge and daily and _installed(source, target, path):
                 continue
             return "host_tool"
@@ -134,7 +139,18 @@ TEMPLATES = {
     "deploy/compose.image.ws.example.yaml",
     "deploy/compose.ws.example.yaml",
 }
-TOOLS = ("deploy/update/", "deploy/backup/", "deploy/cli/", "deploy/release/", "deploy/updater/")
+TOOLS = (
+    "deploy/update/",
+    "deploy/backup/",
+    "deploy/cli/",
+    "deploy/release/",
+    "deploy/updater/",
+    "deploy/maintenance/",
+)
+
+
+def host_tool(path: str) -> bool:
+    return path == "ling" or path.startswith(TOOLS)
 
 
 def managed(
@@ -174,9 +190,9 @@ def managed(
         elif name == "deploy/update/git_protocol":
             if not _installed(source, target, name):
                 issues.append("host_tool")
-        elif name.startswith(TOOLS) or name.endswith(".md") or name in TEMPLATES:
+        elif host_tool(name) or name.endswith(".md") or name in TEMPLATES:
             if not fixed_layout and not name.endswith(".md"):
-                issues.append("host_tool" if name.startswith(TOOLS) else "deployment")
+                issues.append("host_tool" if host_tool(name) else "deployment")
             elif name.startswith("deploy/nginx"):
                 effects.add("proxy")
             elif name.startswith("deploy/compose."):

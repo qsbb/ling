@@ -35,6 +35,7 @@ INPUTS = (
     WEB,
 )
 PROTECTED = (
+    "ling",
     "migrations",
     "alembic.ini",
     "pyproject.toml",
