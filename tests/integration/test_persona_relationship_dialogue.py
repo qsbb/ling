@@ -1,12 +1,14 @@
 """Relationship choices belong in the ordinary reply with its audience and evidence."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from ling.api.routes import persona_profiles
 from ling.contracts.v1 import ContextContribution, Origin, Visibility
 from ling.domains.conversation.service import ConversationService
+from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
 from ling.kernel.autonomy import Situation
 from ling.kernel.context import DEFAULT_BUDGETS, ContextCompiler
@@ -127,6 +129,46 @@ async def test_shared_decision_uses_only_fitted_motives_for_this_audience(logged
             assert hidden not in system
         assert (PREFERENCE in system) is (not group)
         assert (CHOICE in system) is (not group)
+
+
+async def test_same_name_and_invitation_keep_each_contacts_own_history(logged_in):
+    env = logged_in
+    path, draft = await _author(env)
+    publication = await _publish(env.client, path, draft)
+    await _activate(env.client, publication)
+    async with session_scope() as db:
+        member = await IdentityService(db).create_user(username="dance-partner", password="test-password-01")
+    contacts = (
+        (env.subject_id, RELATIONSHIP, "我很想和你跳，等会儿我来开场。", "蓝玻璃"),
+        (member.subject_id, "小岚，31岁，排练时的老搭档。", STANCE, "风中树"),
+    )
+    windows = {}
+    for sid, relationship, stance, song in contacts:
+        assert (await save(env.client, BASE + "person/" + sid, relationship)).status_code == 200
+        async with session_scope() as db:
+            conversation = ConversationService(db, actor_id=env.settings.actor_id)
+            window = await conversation.create_window(subject_id=sid, title="小岚")
+            windows[sid] = window.id
+            await conversation.add_message(window.id, role="user", text="今晚还排戏吗？")
+            await conversation.add_message(window.id, role="actor", text=stance)
+            db.add(_fact(
+                replace(env, subject_id=sid), song, f"最后一支舞叫《{song}》。",
+                source_window_id=window.id, visibility="window_private",
+            ))
+
+    question = "台词是「你明明答应我了」。还想演吗？最后一支舞叫什么？"
+    for sid in windows:
+        async with session_scope() as db:
+            result = await ContextCompiler(db, persona_id=publication["persona_id"]).compile(
+                window_id=windows[sid], subject_id=sid, user_text=question, user_sender_name="小岚",
+            )
+        lines = [(m.role, m.content) for m in result.messages]
+        system = "\n".join(text for role, text in lines if role == "system")
+        assert PREFERENCE in system and CHOICE in system and ("user", question) in lines
+        for contact, relationship, stance, song in contacts:
+            assert (("assistant", stance) in lines) is (contact == sid)
+            for value in (relationship, song):
+                assert (value in system) is (contact == sid)
 
 
 async def test_small_context_keeps_the_complete_dialogue_guidance(logged_in, monkeypatch):
