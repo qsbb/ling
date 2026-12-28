@@ -330,8 +330,12 @@ def test_release_workflow_verifies_then_reuses_ci_then_publishes() -> None:
     for name in ("ci", "mobile"):
         assert "permissions" not in jobs[name]
         assert f"needs.verify.outputs.{name} == ''" in jobs[name]["if"]
-        assert jobs["verify"]["outputs"][name] == "${{ steps.plan.outputs."+name+" }}"
-    assert jobs["candidate"]["permissions"] == {"contents": "read", "actions": "read"}
+        assert jobs["verify"]["outputs"][name] == "${{ steps.plan.outputs." + name + " }}"
+    assert jobs["candidate"]["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "packages": "read",
+    }
     for name in ("image", "updater-image", "promote"):
         job = jobs[name]
         assert job["permissions"] == {"contents": "read", "packages": "write"}
@@ -353,6 +357,14 @@ def test_release_workflow_verifies_then_reuses_ci_then_publishes() -> None:
     gate = next(s for s in collect["steps"] if s.get("id") == "collect")
     assert gate["env"]["NEEDS"] == "${{ toJSON(needs) }}"
     assert gate["run"] == "python3 scripts/release_candidate.py collect"
+    # Reused builds also have to pass the upgrade against the exact pulled image.
+    upgrade = next(s for s in collect["steps"] if s.get("id") == "upgrade")
+    assert "if" not in upgrade and "continue-on-error" not in upgrade
+    assert upgrade["env"]["API_DIGEST"] == "${{ steps.collect.outputs.api }}"
+    assert 'docker pull "$ref"' in upgrade["run"]
+    assert 'scripts.check_git_upgrade --image "$image" --api-digest "$API_DIGEST"' in upgrade["run"]
+    assert collect["outputs"]["upgrade"] == "${{ steps.upgrade.outputs.receipt }}"
+    assert jobs["promote"]["outputs"]["upgrade"] == "${{ needs.candidate.outputs.upgrade }}"
     artifact = collect["steps"][-1]
     assert artifact["if"] == "github.event_name == 'workflow_dispatch'"
     assert artifact["with"]["path"] == "candidate.json"
@@ -446,6 +458,7 @@ def test_release_body_carries_both_digests_and_says_they_are_not_trusted() -> No
     env = steps[0]["env"]
     assert env["API_DIGEST"] == "${{ needs.promote.outputs.api }}"
     assert env["UPDATER_DIGEST"] == "${{ needs.promote.outputs.updater }}"
+    assert env["UPGRADE_RECEIPT"] == "${{ needs.promote.outputs.upgrade }}"
     run = steps[0]["run"]
     assert "$API_DIGEST" in run
     assert "$UPDATER_DIGEST" in run
@@ -696,8 +709,8 @@ def test_find_stale_version_literals_contract_on_repository() -> None:
     assert skipped == []
 
 
-@pytest.mark.parametrize("moved", [False, True])
-def test_remote_tag_checked_immediately_before_creating_release(tmp_path, moved):
+@pytest.mark.parametrize("mismatch", ["", "tag", "receipt", "api", "drill", "path"])
+def test_remote_tag_checked_immediately_before_creating_release(tmp_path, mismatch):
     workflow = _load_yaml(RELEASE_WORKFLOW)
     if workflow is None:
         pytest.skip("工作流测试需要 PyYAML")
@@ -709,7 +722,7 @@ gh() {
   case "$1 $2" in
     "api --method") echo "release notes";;
     "api repos/qsbb/ling/commits/refs/tags/v1.2.3") echo "$REMOTE";;
-    "release create") touch invoked;;
+    "release create") test "$4" = "ling-upgrade.json" && test -s "$4" && touch invoked;;
     *) return 2;;
   esac
 }
@@ -725,12 +738,25 @@ gh() {
             "API_DIGEST": "sha256:" + "a" * 64,
             "UPDATER_DIGEST": "sha256:" + "b" * 64,
             "GITHUB_SHA": sha,
-            "REMOTE": "b" * 40 if moved else sha,
+            "UPGRADE_RECEIPT": json.dumps(
+                dict(
+                    target="b" * 40 if mismatch == "receipt" else sha,
+                    api="sha256:" + ("b" if mismatch == "api" else "a") * 64,
+                    clean_install=True,
+                    restore_drill=mismatch != "drill",
+                    upgrade=True,
+                    steps=[] if mismatch == "path" else ["merge"],
+                    to_revision="merge",
+                )
+            ),
+            "REMOTE": "b" * 40 if mismatch == "tag" else sha,
         },
         capture_output=True,
     )
-    assert (result.returncode == 0) is not moved, result.stderr
-    assert (tmp_path / "invoked").exists() is not moved
+    assert (result.returncode == 0) == (not mismatch), result.stderr
+    assert (tmp_path / "invoked").exists() == (not mismatch)
+    if not mismatch:
+        assert json.loads((tmp_path / "ling-upgrade.json").read_text())["target"] == sha
 
 
 def test_git_snapshot_probe_gates_exact_release_image():

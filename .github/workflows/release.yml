@@ -458,6 +458,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      packages: read
     # 命中预演时上游四项应全部跳过，其余情况逐项核对主线成绩及当前构建。collect 分别验证。
     needs: [verify, ci, mobile, image, updater-image]
     if: >-
@@ -466,16 +467,39 @@ jobs:
     outputs:
       api: ${{ steps.collect.outputs.api }}
       updater: ${{ steps.collect.outputs.updater }}
+      upgrade: ${{ steps.upgrade.outputs.receipt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: 核对门禁与成对的镜像摘要
         id: collect
         env:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/release_candidate.py collect
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: 验证新装、历史 Git 数据库备份恢复和升级
+        id: upgrade
+        env:
+          API_DIGEST: ${{ steps.collect.outputs.api }}
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/qsbb/ling-api@$API_DIGEST"
+          docker pull "$ref"
+          image="$(docker image inspect --format '{{.Id}}' "$ref")"
+          receipt="$(PYTHONPATH=src python3 -B -m scripts.check_git_upgrade --image "$image" --api-digest "$API_DIGEST")"
+          echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
+          echo "### Git 升级验证" >> "$GITHUB_STEP_SUMMARY"
+          printf '\n```json\n%s\n```\n' "$receipt" >> "$GITHUB_STEP_SUMMARY"
+      - name: 删除本次运行用的 registry 凭据
+        if: always()
+        run: docker logout ghcr.io || true
       - name: 保存预演凭据
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -500,6 +524,7 @@ jobs:
     outputs:
       api: ${{ needs.candidate.outputs.api }}
       updater: ${{ needs.candidate.outputs.updater }}
+      upgrade: ${{ needs.candidate.outputs.upgrade }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -536,6 +561,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           API_DIGEST: ${{ needs.promote.outputs.api }}
           UPDATER_DIGEST: ${{ needs.promote.outputs.updater }}
+          UPGRADE_RECEIPT: ${{ needs.promote.outputs.upgrade }}
         run: |
           set -euo pipefail
           # digest 缺一个就不发：它是 job outputs（不是正文），到这里还没值，
@@ -548,6 +574,16 @@ jobs:
               exit 1
             fi
           done
+          python3 - <<'PY'
+          import json, os, pathlib
+          receipt = json.loads(os.environ["UPGRADE_RECEIPT"])
+          if (receipt["target"] != os.environ["GITHUB_SHA"]
+                  or receipt["api"] != os.environ["API_DIGEST"]
+                  or not all(receipt[key] is True for key in ("clean_install", "restore_drill", "upgrade"))
+                  or not receipt["steps"] or receipt["steps"][-1] != receipt["to_revision"]):
+              raise SystemExit("升级依据与本次发布不一致")
+          pathlib.Path("ling-upgrade.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          PY
           # 先按正文模板取 GitHub 自动生成的 notes，再拼上 digest 段，最后**一次**
           # 创建。顺序很重要：生成 notes 失败时 Release 根本还没被建出来，不会留下
           # 一个"已发布但缺摘要"的版本（先 create 再 edit 的写法有这个窗口）。
@@ -576,7 +612,7 @@ jobs:
             echo "> 仓库内 \`deploy/releases.json\` 不参与网页更新目标选择。"
           } > "$body.final"
           test "$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$RELEASE_TAG" \
+          gh release create "$RELEASE_TAG" ling-upgrade.json \
             --verify-tag \
             --title "$RELEASE_TAG" \
             --notes-file "$body.final"
