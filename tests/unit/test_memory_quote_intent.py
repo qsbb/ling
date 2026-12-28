@@ -6,6 +6,7 @@ from ling.domains.memory.experience import (
     asks_for_earliest,
     asks_for_originals,
     fact_query,
+    preference_revision,
     requests_wording,
 )
 
@@ -41,6 +42,13 @@ def test_preserve_the_actual_request_outside_the_quotes(text: str) -> None:
 def test_quote_cannot_override_the_request_not_to_fetch_wording() -> None:
     assert not requests_wording("原文是「别照剧本演了」。不用查我以前的原话，讲讲大意就好。")
     assert not requests_wording("“我想看原话”是他的意思。别给我看。")
+
+
+def test_a_line_cannot_request_links_to_earlier_personal_preferences() -> None:
+    assert not preference_revision("台词是「我现在更喜欢山茶」。我喜欢白兰。")
+    assert not preference_revision("在剧本里，我现在更喜欢山茶。我们排练过三次。")
+    assert not preference_revision("朋友说，我现在更喜欢山茶。")
+    assert preference_revision("我现在更喜欢山茶。刚才的台词是「我喜欢白兰」。")
 
 
 def test_a_character_in_a_script_is_not_the_current_speaker() -> None:

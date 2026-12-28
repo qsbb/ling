@@ -17,7 +17,7 @@ from ling.contracts.v1 import MemoryProposal, Origin, Visibility
 from ling.domains.audience import AudienceSnapshot, visibility_set
 from ling.domains.conversation.service import context_sources_available, delivered_reply
 from ling.domains.goals.service import readable_commitment
-from ling.domains.memory.extract import ALLOWED_SLOTS, Candidate
+from ling.domains.memory.extract import ALLOWED_SLOTS, Candidate, own_fact_text
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.recall import MemoryHit, RecallResult, platform_proof
 from ling.domains.memory.recall_query import (
@@ -120,6 +120,7 @@ def asks_for_earliest(text: str) -> bool:
 
 def preference_revision(text: str) -> bool:
     """Require a correction or an explicit update, not an ordinary additional like."""
+    text = own_fact_text(text)
     return bool(
         _PREFERENCE_REVISION.match(text.strip())
         or (_REPAIR.match(text.strip()) and "喜欢" in text)
@@ -176,7 +177,7 @@ async def preceding_message(
             break
         if should_skip_automatic_recall(previous.text):
             continue
-        if preference and re.search(r"我(?:其实|真的|很|更|以前|曾经)?喜欢", previous.text):
+        if preference and re.search(r"我(?:其实|真的|很|更|以前|曾经)?喜欢", own_fact_text(previous.text)):
             return previous
         if needs_recent_topic(source.text) or shares_topic(source.text, previous.text):
             return previous

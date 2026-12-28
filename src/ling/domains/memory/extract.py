@@ -39,6 +39,7 @@ from typing import Literal
 from ling.contracts.model_output import parse_model_json
 from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
+from ling.domains.memory.recall_query import speaker_request
 from ling.ports.config import allows_model_fallback
 from ling.ports.memory_extract import DossierPick
 from ling.ports.model import ChatMessageIn, ModelChunk, ModelChunkKind, ModelError
@@ -79,7 +80,7 @@ _NON_PLANNABLE_SLOTS = {"name", "birthday", "family", "has_pet"}
 # 而不是整条消息。同一个句子里并列两件事很常见。
 _CLAUSE_SPLIT = re.compile(r"[，,。.！!？?；;\n]+")
 _SENTENCE_SPLIT = re.compile(r"[。.！!？?；;\n]+")
-_OWN_FACT_RESET = re.compile(r"^(?:但(?:是)?|不过|事实上|实际上|其实|我(?:其实|实际))")
+_OWN_FACT_RESET = re.compile(r"^(?:但(?:是)?|不过|事实上|实际上|其实|我(?:其实|实际|本人)|(?:在)?现实[中里]|戏外)")
 
 # 第三人称标记：他人信息不能归入当前用户档案。
 # 注意区分两类——
@@ -92,7 +93,6 @@ _OTHERS_MARKERS = ("他说", "她说", "他们", "她们", "我朋友", "我同�
 _KINSHIP_MARKERS = ("我爸", "我妈", "我哥", "我姐", "我弟", "我妹", "我爷", "我奶", "我姥")
 # 这些槽位默认指"用户自己的"，亲属语境下不成立
 _KINSHIP_SELF_SLOTS = ALLOWED_SLOTS - {"family", "important_date"}
-_QUOTED_TEXT = re.compile(r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"')
 _CORRECTION = re.compile(r"(?:刚才|上次|之前|前面)?(?:我)?说错了|更正一下|纠正一下")
 _CHANGE = re.compile(r"搬(?:了|家|到)|换(?:了|工作|到)|改(?:了|名|成)|现在(?:我)?(?:住|在|叫|搬)|已经不")
 _PAST = re.compile(r"^(?:我)?(?:以前|曾经|过去|原来)")
@@ -109,7 +109,16 @@ _WORK_STATEMENT = re.compile(
 )
 
 
+def own_fact_text(text: str) -> str:
+    """Read correction cues across sentences, excluding lines and reported speech."""
+    return "，".join(
+        clause for clause, source in _fact_clauses(speaker_request(text))
+        if clause_level_personal_fact_gate(source)[1] not in {"role_play", "reported_speech"}
+    )
+
+
 def fact_operation(candidate: Candidate, user_text: str) -> FactOperation:
+    user_text = own_fact_text(user_text)
     clause = _value_clause(candidate.value, user_text).strip()
     if _CORRECTION.search(user_text):
         return "correct"
@@ -204,7 +213,7 @@ _EXTRACT_STATIC_PREFIX = (
     "- 未兑现的计划（打算去、准备做）不要写\n"
     "- 别人的信息写 attribution=third_party，不要算成用户本人\n"
     "- 区分以前和现在。同一句有两个时期的事实时，按原文各列一项\n"
-    "- 引号里的台词、角色扮演不算事实\n"
+    "- 台词和角色扮演不算事实。区分戏里与戏外，另有本人明确自述时只按自述提炼\n"
     '- 具体谈到的对象可另列 {"object": "原话中的名称", "kind": "类型"}，最多 6 个。'
     "类型为 person、group、place、item、work、pet、topic、project、org。"
     "只从用户说的话逐字摘名称，跳过泛称、代词和不确定的分类。"
@@ -340,8 +349,9 @@ def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False)
     参照稿的分层检索也有"过滤原因可观测"这个要求。
     """
     result = GateResult()
+    statement = speaker_request(user_text)
     for cand in candidates:
-        reason = _reject_reason(cand, user_text=user_text, is_group=is_group)
+        reason = _reject_reason(cand, user_text=user_text, statement=statement, is_group=is_group)
         if reason:
             result.rejected.append((cand, reason))
         else:
@@ -406,8 +416,8 @@ def _grounded(value: str, source: str, *, min_ratio: float = 0.6) -> bool:
     return prev[-1] / len(v) >= min_ratio
 
 
-def _personal_fact_sources(value: str, text: str) -> list[str]:
-    """Locate value-bearing clauses, retaining a leading attribution across a comma."""
+def _fact_clauses(text: str) -> list[tuple[str, str]]:
+    """Pair clauses with their source, retaining a leading attribution across a comma."""
     clauses: list[tuple[str, str]] = []
     for sentence in _SENTENCE_SPLIT.split(text):
         prefix = ""
@@ -426,6 +436,11 @@ def _personal_fact_sources(value: str, text: str) -> list[str]:
                 prefix, prefix_reason = clause, reason
             elif not continues:
                 prefix, prefix_reason = "", ""
+    return clauses
+
+
+def _personal_fact_sources(value: str, text: str) -> list[str]:
+    clauses = _fact_clauses(text)
     normalized = "".join(_normalize(value).split())
     exact = [source for clause, source in clauses if normalized in "".join(_normalize(clause).split())]
     if exact:
@@ -434,7 +449,7 @@ def _personal_fact_sources(value: str, text: str) -> list[str]:
     return paraphrases if len(paraphrases) == 1 else []
 
 
-def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | None:
+def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group: bool) -> str | None:
     if cand.slot not in ALLOWED_SLOTS:
         # 第 1 条：不接受未登记的槽位（等价于"仅凭关键词命中就写"）
         return f"未登记的槽位: {cand.slot}"
@@ -454,15 +469,17 @@ def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | 
     # 但不能要求逐字子串——模型会做合理改写（妈→母亲、省略量词），
     # 逐字匹配会把这些正常提炼全判成臆造（实测过，过拒很严重）。
     # 用最长公共子序列占比判断：改写仍高度相关，编造则几乎无重叠。
-    if cand.value and not _grounded(cand.value, user_text):
-        return "值与原话重叠过低（疑似模型臆造）"
-    if _ROLEPLAY_PATTERN.search(cand.value) or any(
-        cand.value in quote.group() for quote in _QUOTED_TEXT.finditer(user_text)
+    if _ROLEPLAY_PATTERN.search(cand.value) or (
+        statement != user_text and cand.value in user_text and cand.value not in statement
     ):
         return "引号内台词/角色扮演不算事实"
+    # A line and a genuine assertion may name the same thing. Only the
+    # independently attested statement can establish or revise a fact.
+    if not _grounded(cand.value, statement):
+        return "值与原话重叠过低（疑似模型臆造）"
     # 第 5 条：他人信息不进当前用户档案。
     # 只在**含该值的那一句**里看，避免整句连坐；同时区分他人与亲属。
-    _clause = _value_clause(cand.value, user_text)
+    _clause = _value_clause(cand.value, statement)
     if any(m in _clause for m in _OTHERS_MARKERS):
         return "原话是他人情况，不写成用户事实"
     if cand.slot in _KINSHIP_SELF_SLOTS and any(
@@ -473,13 +490,13 @@ def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | 
     # 第 4 条：未兑现的计划不写成已完成事实。
     # 但只在**含该值的那一句**里判断——整句判定会误伤并列的无关事实。
     if cand.slot not in {"boundary", "important_date"} | _NON_PLANNABLE_SLOTS and any(
-        m in _value_clause(cand.value, user_text) for m in _FUTURE_MARKERS
+        m in _clause for m in _FUTURE_MARKERS
     ):
         return "原话含未兑现计划，不写成既定事实"
     if any(m in cand.value for m in _TRANSIENT_MARKERS):
         # 第 3 条：一次性寒暄/临时状态不升级为稳定偏好
         return "含临时状态标记，不写成长期偏好"
-    sources = _personal_fact_sources(cand.value, user_text)
+    sources = _personal_fact_sources(cand.value, statement)
     if sources:
         decisions = [clause_level_personal_fact_gate(source) for source in sources]
         if not any(allowed for allowed, _ in decisions):
@@ -521,8 +538,11 @@ def fallback_candidates(user_text: str) -> list[Candidate]:
     覆盖面远小于模型，但比"什么都记不到"好，且同样要过闸门。
     """
     out: list[Candidate] = []
+    statement = speaker_request(user_text)
     for slot, pattern in _FALLBACK_PATTERNS:
-        for match in re.finditer(pattern, user_text):
+        for match in re.finditer(pattern, statement):
+            if user_text[match.start():match.end()] != match[0]:
+                continue
             value = match.group(1)
             if slot == "lives_in":
                 value = value.removesuffix("了")

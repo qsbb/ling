@@ -4,7 +4,13 @@ import re
 
 # 从句级个人事实门控规则（按优先级依次校验）
 _ROLE_PLAY_RE = re.compile(
-    r"(?:假设我是|如果我是|假如我是|扮演|角色扮演|cosplay|\bcos\b|当我是|演一个|人设是)",
+    r"假设我是|如果我是|假如我是|扮演|cosplay|\bcos\b|当我是|演一个|人设是|"
+    r"(?:剧本|故事|小说|剧情|戏|剧|游戏)(?:里|中)(?:面)?\s*(?:的我|的你|我|你|他|她|[，,：:]|$)|"
+    r"(?:台词|对白|旁白)(?:是|为|[：:])",
+    re.IGNORECASE,
+)
+_ROLE_PLAY_HOBBY = re.compile(
+    r"(?:我(?:很|更|也)?(?:喜欢|爱|讨厌)|我的爱好是)(?:玩)?(?:角色扮演(?:类?游戏)?|cosplay)[。.!！]?",
     re.IGNORECASE,
 )
 _REPORTED_SPEECH_RE = re.compile(
@@ -36,7 +42,7 @@ def clause_level_personal_fact_gate(source_clause: str) -> tuple[bool, str]:
     if not clause:
         return False, "empty_clause"
 
-    if _ROLE_PLAY_RE.search(clause):
+    if _ROLE_PLAY_RE.search(clause) and not _ROLE_PLAY_HOBBY.fullmatch(clause):
         return False, "role_play"
     if reported_speech(clause):
         return False, "reported_speech"

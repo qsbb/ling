@@ -19,6 +19,7 @@ from ling.domains.memory.extract import (
     ALLOWED_SLOTS,
     Candidate,
     build_prompt,
+    fact_operation,
     fallback_candidates,
     gate,
     parse_candidates,
@@ -142,6 +143,53 @@ def test_gate_rejects_roleplay_quote() -> None:
     )
     assert not result.accepted
     assert "台词" in result.rejected[0][1]
+
+
+@pytest.mark.parametrize("intro", ["剧本里", "剧本里，", "在故事中, ", "戏里", "台词是：", "小说里"])
+def test_fiction_is_local_to_the_scene_not_the_person(intro: str) -> None:
+    text = f"{intro}我叫青舟，住在临川。现实里我叫白芷，我喜欢海岛。"
+    for candidates in (
+        [Candidate(slot="name", value="青舟"), Candidate(slot="lives_in", value="临川"),
+         Candidate(slot="name", value="白芷"), Candidate(slot="likes", value="海岛")],
+        fallback_candidates(text),
+    ):
+        assert {c.value for c in gate(candidates, user_text=text).accepted} == {"白芷", "海岛"}
+
+
+def test_the_same_fact_can_have_an_independent_source_outside_the_line() -> None:
+    candidate = Candidate(slot="likes", value="海岛")
+    text = "台词是「刚才我说错了，我喜欢海岛。」我也喜欢海岛。"
+    assert gate([candidate], user_text=text).accepted == [candidate]
+    assert fact_operation(candidate, text) == "assert"
+    assert fact_operation(candidate, "之前说错了，我喜欢海岛。") == "correct"
+    assert not gate([candidate], user_text="台词是「刚才我说错了，我喜欢海岛。」").accepted
+    assert not gate([candidate], user_text="台词是「我喜欢海岛」。我朋友喜欢海岛。").accepted
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("剧本里我说错了，我喜欢海岛。戏外我也喜欢海岛。", "assert"),
+    ("在故事里，我现在更喜欢海岛。其实我也喜欢海岛。", "assert"),
+    ("他跟我说，我说错了。戏外我喜欢海岛。", "assert"),
+    ("之前我说错了。我喜欢海岛。戏里的我喜欢森林。", "correct"),
+    ("戏里的我喜欢森林。现实里我现在更喜欢海岛。", "change"),
+])
+def test_only_the_speakers_own_words_can_revise_a_fact(text: str, expected: str) -> None:
+    candidate = Candidate(slot="likes", value="海岛")
+    assert gate([candidate], user_text=text).accepted == [candidate]
+    assert fact_operation(candidate, text) == expected
+
+
+def test_editing_a_line_cannot_supply_a_paraphrased_personal_fact() -> None:
+    for text in ("帮我改写「我妈妈喜欢吃红苹果」。", "他念出‘我妈妈喜欢吃红苹果’。"):
+        result = gate([Candidate(slot="family", value="母亲喜欢吃红苹果")], user_text=text)
+        assert not result.accepted
+
+
+@pytest.mark.parametrize("hobby", ["角色扮演游戏", "角色扮演类游戏", "cosplay"])
+def test_talking_about_a_hobby_is_not_assuming_a_role(hobby: str) -> None:
+    text = f"我喜欢{hobby}，我叫小秋。"
+    result = gate(fallback_candidates(text), user_text=text)
+    assert {item.value for item in result.accepted} == {hobby, "小秋"}
 
 
 def test_gate_rejects_group_sensitive_slot() -> None:

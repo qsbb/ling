@@ -38,6 +38,7 @@ _EARLIER_CONVERSATION = re.compile(
 _QUOTATION = r'「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|"[^"]*"'
 _SUPPLIED_LINE = re.compile(
     rf"原(?:话|文)[ \t]*(?:是(?:[ \t]*[：:])?|[：:])[ \t]*(?:{_QUOTATION})(?=[ \t]*(?:[。！!；;\n]|$))"
+    rf"|(?:台词|对白|旁白)[ \t]*(?:是|为)?[ \t]*[：:]?[ \t]*(?:{_QUOTATION})"
     rf"|{_QUOTATION}"
 )
 

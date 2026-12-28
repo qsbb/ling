@@ -71,6 +71,32 @@ async def _packet(env: TestEnv, window: str, text: str) -> dict:
         ).one()
 
 
+async def test_rehearsal_can_be_remembered_without_adopting_the_characters_identity(
+    logged_in: TestEnv, extractor: Router,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={"title": "排练"})).json()["session_id"]
+    text = "剧本里我叫青舟，住在临川。现实里我叫白芷，我喜欢海岛。"
+    packet = await _packet(env, window, text)
+    extractor.answer = json.dumps([
+        {"slot": slot, "value": value, "attribution": "user"}
+        for slot, value in (("name", "青舟"), ("lives_in", "临川"), ("name", "白芷"), ("likes", "海岛"))
+    ] + [{"relationship": {"排戏": "我喜欢和对方排练即兴戏。"}}], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    assert len(extractor.seen) == 1 and "戏里的身份" in extractor.instructions[0]
+    async with session_scope() as db:
+        facts = list(await db.scalars(select(MemoryRow).where(
+            MemoryRow.subject_id == env.subject_id, MemoryRow.kind == "assertion",
+        )))
+        assert {(row.slot, row.value) for row in facts} == {("name", "白芷"), ("likes", "海岛")}
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and "排练即兴戏" in view.note
+        original = await db.get_one(Message, facts[0].source_message_id)
+        assert original.text == text and original.turn_id == packet["turn_id"]
+
+
 async def test_revision_reuses_extraction_without_changing_trust_or_crossing_windows(
     logged_in: TestEnv,
     extractor: Router,
