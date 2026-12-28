@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
@@ -253,6 +254,20 @@ async def test_observed_silence_is_not_an_invented_reply(exchange):
     [prompt] = [p for role, p in model.prompts if role == "reflection"]
     assert "选择沉默" in prompt and RELATION in prompt and SUBJECT in prompt and model.reply not in prompt
     assert VIEW in str((await env.client.get(VIEWS + window)).json()["current"]["starting_point"])
+
+    # After the idle gap a new message can bring the two people together
+    # again. Keep the role's reading without replaying last night's dialogue.
+    async with session_scope() as db:
+        source = (await db.scalars(select(Message).where(
+            Message.window_id == window, Message.role == "user",
+        ))).one()
+        source.created_at -= timedelta(hours=11)
+    model.silent = False
+    model.prompts.clear()
+    await _send(env.client, window, "早上好，想让你听听新写的一段。")
+    [dialogue] = [p for role, p in model.prompts if role == "dialogue.fast"]
+    assert VIEW in dialogue and RELATION in dialogue
+    assert SUBJECT not in dialogue and model.reply not in dialogue
 
 
 async def test_group_reappraisal_only_applies_to_this_receiving_group(room, monkeypatch):
