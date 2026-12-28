@@ -23,6 +23,9 @@ class Runtime:
         self.switches = []
         self.unhealthy = set()
 
+    def deployment_id(self, *, images=False):
+        return "deployment"
+
     def path(self, rev):
         return self.source.path(rev)
 
@@ -1012,3 +1015,63 @@ def test_history_uses_snapshot_version_and_omits_unknown_versions(inst, monkeypa
     assert view["history"][0]["version"] == "0.5.2"
     row = {**view["history"][0], "version": "0.5.3 custom"}
     assert "version" not in channel.history({"history": [row]})[0]
+
+
+def test_managed_inputs_and_all_blockers_are_reported_together(inst):
+    inst.worker.guard = {"schema": "0186_merge_voice_video"}
+    inst.config["compose_files"] = ["site.yaml"]
+    inst.commit("contracts/v1/response.json", "snapshot only")
+    inst.commit("deploy/compose.yaml", "unapplied template")
+    assert inst.step("check", "current")["unchanged"]
+    inst.commit("src/ling/contracts/example.py", "runtime")
+    inst.commit("deploy/update/git_protocol", "2")
+    inst.commit("deploy/site.sh", "custom")
+    inst.commit("migrations/versions/0187_invalid.py", "unknown")
+    view = inst.step("check", "blocked")
+    assert set(view["blockers"]) == {
+        channel.REASONS[r] for r in ("host_tool", "deployment", "schema", "checks_required")
+    }
+    assert view["effects"] == [channel.EFFECTS[k] for k in ("clients", "configuration")]
+    assert not view["can_apply"] and not view["can_upgrade"]
+
+
+def test_preparation_preference_keeps_the_confirmed_graph_and_effects(inst):
+    inst.commit("src/app.py", "new")
+    inst.step("check", "available")
+    inst.worker.guard = {"schema": "0185_video_review"}
+    steps = ["0175_voice_calls", "0186_merge_voice_video"]
+    inst.worker.emit(
+        "upgrade_ready",
+        migration=steps[-1],
+        migration_steps=steps,
+        migration_count=2,
+        effects=["drafts"],
+        checks="passed",
+    )
+    previous = inst.view()
+    assert previous["can_upgrade"] and previous["migration_steps"] == steps
+    next_view = configure(inst, action="preparation", enabled=True)
+    assert next_view["generation"] != previous["generation"]
+    for key in ("plan_id", "migration", "migration_steps", "can_upgrade", "effects"):
+        assert next_view[key] == previous[key]
+    for bad in ([], steps[:1], steps[::-1], [None, steps[-1]], [steps[-1], steps[-1]]):
+        assert not channel.matches(
+            {**inst.body("apply"), "action": "upgrade"},
+            {**inst.worker.view, "migration_steps": bad},
+        )
+
+
+def test_operator_can_unpin_a_target_even_if_the_remote_is_offline(inst):
+    target = inst.commit("src/app.py", "new")
+    protocol.atomic_write_json(
+        inst.worker.consent,
+        dict(current=inst.base, target=target, scope=inst.worker._scope(), token="approved"),
+    )
+    inst.repo.rename(inst.repo.with_name("offline"))
+    assert inst.worker._approval(inst.base)
+    channel.submit(inst.requests, inst.body("check"))
+    with pytest.raises(Refused, match="busy"):
+        inst.worker.clear_plan()
+    assert inst.worker.once()
+    inst.worker.clear_plan()
+    assert not inst.worker._approval(inst.base) and inst.runtime.live == inst.base

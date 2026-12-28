@@ -112,7 +112,12 @@ def notify_ready(healthy: bool) -> None:
 
 
 def start(
-    config: Path, package: Path, channel: int | None = None, failed: bool = False
+    config: Path,
+    package: Path,
+    channel: int | None = None,
+    failed: bool = False,
+    *,
+    select_only: bool = False,
 ) -> subprocess.Popen:
     env = {
         **os.environ,
@@ -120,6 +125,9 @@ def start(
         "PYTHONPATH": str(package / "src") + os.pathsep + str(package),
     }
     env.pop("LING_TRIAL_FD", None)
+    env.pop("LING_TOOL_SELECT_ONLY", None)
+    if select_only:
+        env["LING_TOOL_SELECT_ONLY"] = "1"
     if channel is not None:
         env["LING_TRIAL_FD"] = str(channel)
     if failed:
@@ -133,7 +141,9 @@ def start(
     )
 
 
-def activate(root: Path, config: Path, request: dict) -> subprocess.Popen:
+def activate(
+    root: Path, config: Path, request: dict, *, select_only: bool = False
+) -> subprocess.Popen:
     if (
         os.path.lexists(root / "transition.json")
         or not request.get("tree")
@@ -144,7 +154,7 @@ def activate(root: Path, config: Path, request: dict) -> subprocess.Popen:
     release = resolve(root, request["target"], request["tree"])
     parent, child = socket.socketpair()
     with parent, child:
-        process = start(config, release, child.fileno())
+        process = start(config, release, child.fileno(), select_only=select_only)
         child.close()
         try:
             if not select.select([parent], [], [], 120)[0] or parent.recv(1) != b"R":
@@ -157,6 +167,41 @@ def activate(root: Path, config: Path, request: dict) -> subprocess.Popen:
             process.wait()
             raise
         return process
+
+
+def select_installed(config: Path, root: Path, commit: str) -> None:
+    """Select a previously staged tool while the service is stopped, without updating the app."""
+    with protocol.FileLock(root / "supervisor.lock", blocking=False):
+        with config.open("rb") as stream:
+            settings = tomllib.load(stream)
+        active = root / "active-tool.json"
+        previous = protocol.read_json_file(active)
+        current = (protocol.read_json_file(root / "deployment.json") or {}).get("current")
+        request = {"target": commit, "current": current, "tree": resolve(root, commit).name}
+        if (
+            not protocol.is_full_commit(current)
+            or (active.exists() and not previous)
+            or os.path.lexists(root / "tool-request.json")
+            or os.path.lexists(Path(settings["requests"]) / "git-request.json")
+        ):
+            raise Refused("busy")
+        # The child holds executor.lock during the trial. Leave any queued
+        # requests untouched and exit after the parent has selected this tool.
+        try:
+            process = activate(root, config, request, select_only=True)
+            try:
+                if process.wait(timeout=20) != 0:
+                    raise Refused("host_tool")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        except BaseException:
+            if previous:
+                protocol.atomic_write_json(active, previous, mode=0o600)
+            else:
+                protocol.remove_file(active)
+            raise
 
 
 def supervise(config: Path, root: Path) -> int:
@@ -192,7 +237,9 @@ def supervise(config: Path, root: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
-    parser.add_argument("--stage", nargs=3, metavar=("ARCHIVE", "COMMIT", "SHA256"))
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--stage", nargs=3, metavar=("ARCHIVE", "COMMIT", "SHA256"))
+    actions.add_argument("--activate", metavar="COMMIT")
     args = parser.parse_args()
     config = args.config.resolve(strict=True)
     with config.open("rb") as src:
@@ -203,6 +250,10 @@ def main() -> int:
         archive, rev, digest = args.stage
         stage(root, Path(archive), rev, digest)
         print("Verified package", rev)
+        return 0
+    if args.activate:
+        select_installed(config, root, args.activate)
+        print("Selected tool", args.activate)
         return 0
     return supervise(config, root)
 

@@ -76,6 +76,8 @@ SELECT json_build_object(
         WHERE t.relnamespace='public'::regnamespace
     ) AS objects),
     'heads', (SELECT json_agg(version_num) FROM public.alembic_version),
+    'segment_anchor', EXISTS (SELECT FROM information_schema.columns
+        WHERE table_schema='public' AND table_name='schedule_segments' AND column_name='anchor_source_key'),
     'tables', to_regclass('public.day_plans') IS NOT NULL
           AND to_regclass('public.schedule_segments') IS NOT NULL,
     'columns', (SELECT json_object_agg(column_name, json_build_array(
@@ -177,6 +179,144 @@ def _run_step(connection: Any, entry: dict[str, Any], folder: Path) -> None:
         raise ValueError("unexpected starting point")
 
 
+def graph_digest(folder: Path) -> str:
+    """Hash the exact migration modules before Alembic can import any of them."""
+    digest = hashlib.sha256()
+    for path in sorted(folder.glob("*.py")):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("invalid migration file")
+        digest.update(path.name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def project_facts(tables: list[str]) -> str:
+    """Compare with a clean installation without including unrelated local tables."""
+    if not tables or not all(re.fullmatch("[a-z][a-z0-9_]*", t) for t in tables):
+        raise ValueError("invalid table list")
+    names = ",".join(f"'{name}'" for name in tables)
+    query = FACTS
+    for alias in ("c", "t"):
+        predicate = f"{alias}.relnamespace='public'::regnamespace"
+        query = query.replace(predicate, f"{predicate} AND {alias}.relname IN ({names})")
+    return query
+
+
+def _protected_data(conn: Any) -> tuple[Any, ...]:
+    # Keep receipts, issued operations and drafts with delivery evidence
+    # byte-for-byte stable. Return aggregates only, even for large databases.
+    return tuple(
+        tuple(
+            conn.exec_driver_sql(f"""
+            SELECT count(*), sum(hashtextextended(to_jsonb(r)::text, 0))
+            FROM {table} r {condition}
+        """).one()
+        )
+        for table, condition in (
+            ("operations", ""),
+            ("delivery_receipts", ""),
+            (
+                "proactive_opportunities",
+                """
+                WHERE delivery_operation_id IS NOT NULL OR delivery_state IS NOT NULL
+                OR sent_at IS NOT NULL OR state IN ('dispatching', 'uncertain')
+                OR EXISTS (SELECT 1 FROM operations WHERE id=r.id)
+                OR EXISTS (SELECT 1 FROM idempotency_keys
+                           WHERE scope='proactive_dispatch' AND key=r.id)
+            """,
+            ),
+        )
+    )
+
+
+def _run_graph(
+    connection: Any, folder: Path, start: str, steps: list[str], graph: dict[str, Any]
+) -> None:
+    """Use Alembic's upgrade traversal and version table on the caller's transaction."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+
+    if not steps or graph_digest(folder) != graph["digest"]:
+        raise ValueError("migration history changed")
+    directory = ScriptDirectory(str(folder.parent), version_locations=[str(folder)])
+    if directory.get_heads() != [graph["head"]] or steps[-1] != graph["head"]:
+        raise ValueError("wrong target")
+
+    def upgrades(heads: tuple[str, ...], context: Any) -> Any:
+        if tuple(heads) != (start,):
+            raise ValueError("wrong starting revision")
+        plan = directory._upgrade_revs(graph["head"], heads)
+        if [step.revision.revision for step in plan] != steps:
+            raise ValueError("upgrade path changed")
+        return plan
+
+    protected = _protected_data(connection)
+    if "0178_followup" in steps:
+        connection.exec_driver_sql("""
+            CREATE TEMP TABLE ling_reset ON COMMIT DROP AS
+            SELECT o.id, i.id AS intent_id FROM proactive_opportunities o
+            JOIN intents i ON i.actor_id=o.actor_id AND o.source_event_id='intent:' || i.id
+            LEFT JOIN proactive_draft_bindings b ON b.opportunity_id=o.id
+            WHERE i.kind='reach_out' AND i.source_kind='message' AND o.reason_code='intent_due'
+            AND o.kind='reach_out' AND o.state IN ('candidate','bound_candidate','drafting')
+            AND o.delivery_operation_id IS NULL AND o.delivery_state IS NULL AND o.sent_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM operations WHERE id=o.id)
+            AND NOT EXISTS (SELECT 1 FROM idempotency_keys WHERE scope='proactive_dispatch' AND key=o.id)
+            AND (b.state IS NULL OR b.state IN ('preparing','ready','cancelled')
+                 OR (b.state='generating' AND b.snapshot->>'choosing'='true'))
+        """)
+    if "0181_commitment_clock" in steps:
+        expected = connection.exec_driver_sql("""
+            SELECT (SELECT count(*) FROM outbox_events WHERE topic='commitment.dispatch')
+                 + (SELECT count(*) FROM commitments WHERE state='active')
+        """).scalar_one()
+    context = MigrationContext.configure(connection, opts={"fn": upgrades})
+    with Operations.context(context):
+        context.run_migrations()
+    if protected != _protected_data(connection):
+        raise ValueError("delivery evidence changed")
+    if (
+        "0178_followup" in steps
+        and connection.exec_driver_sql("""
+        SELECT EXISTS (SELECT 1 FROM ling_reset r
+            LEFT JOIN proactive_opportunities o ON o.id=r.id
+            LEFT JOIN intents i ON i.id=r.intent_id
+            LEFT JOIN proactive_draft_bindings b ON b.opportunity_id=r.id
+            WHERE o.state IS DISTINCT FROM 'candidate' OR o.draft_text IS NOT NULL
+            OR b.opportunity_id IS NOT NULL OR i.goal IS DISTINCT FROM '' OR i.rationale IS NOT NULL)
+    """).scalar_one()
+    ):
+        raise ValueError("draft reset incomplete")
+    if "0181_commitment_clock" in steps:
+        actual = connection.exec_driver_sql(
+            "SELECT count(*) FROM outbox_events WHERE topic='commitment.dispatch'"
+        ).scalar_one()
+        if (
+            actual != expected
+            or connection.exec_driver_sql("""
+            SELECT EXISTS (SELECT 1 FROM commitments c
+                LEFT JOIN subjects s ON s.id=c.subject_id
+                LEFT JOIN outbox_events e ON e.id=c.reminder_event_id
+                WHERE (c.state <> 'active' AND c.reminder_event_id IS NOT NULL)
+                OR (c.state='active' AND (
+                    e.topic IS DISTINCT FROM 'commitment.dispatch'
+                    OR e.subject_id IS DISTINCT FROM c.subject_id
+                    OR e.forget_generation IS DISTINCT FROM coalesce(s.forget_generation,0)
+                    OR e.available_at IS DISTINCT FROM c.due_at
+                    OR e.state IS DISTINCT FROM 'pending' OR e.attempts IS DISTINCT FROM 0
+                    OR e.payload::jsonb IS DISTINCT FROM jsonb_build_object(
+                        'commitment_id', c.id, 'event_id', c.reminder_event_id)
+                )))
+        """).scalar_one()
+        ):
+            raise ValueError("incorrect reminder schedule")
+    clean = json.loads(connection.exec_driver_sql(project_facts(graph["tables"])).scalar_one())
+    # Migration 0051 deliberately makes its GiST exclusion optional. Both
+    # shapes come from clean installations, independent of the restored copy.
+    if clean["shape"] not in (graph["shape"], graph.get("shape_with_btree_gist")):
+        raise ValueError("schema differs from clean installation")
+
+
 async def migrate_chain(
     url: str,
     cluster: str,
@@ -185,6 +325,7 @@ async def migrate_chain(
     chain: list[dict[str, Any]],
     before: str,
     expected: str | None,
+    graph: dict[str, Any] | None = None,
 ) -> str:
     from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -205,11 +346,15 @@ async def migrate_chain(
             ):
                 raise ValueError("database mismatch")
             head = revision(facts, {chain[0]["previous"]: before})
-            for entry in chain:
-                if entry["previous"] != head:
-                    raise ValueError("disconnected revisions")
-                await conn.run_sync(_run_step, entry, folder)
-                head = entry["revision"]
+            if graph is not None:
+                await conn.run_sync(_run_graph, folder, head, [s["revision"] for s in chain], graph)
+                head = graph["head"]
+            else:
+                for entry in chain:
+                    if entry["previous"] != head:
+                        raise ValueError("disconnected revisions")
+                    await conn.run_sync(_run_step, entry, folder)
+                    head = entry["revision"]
             after = json.loads((await conn.exec_driver_sql(FACTS)).scalar_one())
             if (
                 not after["shape"]
@@ -252,6 +397,7 @@ if __name__ == "__main__":
                 settings["chain"],
                 settings["before"],
                 settings.get("expected"),
+                settings.get("graph"),
             )
         )
     else:

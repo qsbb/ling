@@ -125,3 +125,40 @@ def test_web_handoff_requires_approved_offer_and_current_generation(tmp_path, mo
         target=rev, current=inst.base, tree="approved"
     )
     assert inst.runtime.live == inst.base and inst.runtime.switches == [inst.base]
+
+
+@pytest.mark.parametrize("mode", ["success", "failed", "queued"])
+def test_select_staged_tool_leaves_no_worker_or_dropped_request(package, mode):
+    root, create = package
+    config = root / "config"
+    requests = root / "requests"
+    requests.mkdir()
+    config.write_text(f'requests = "{requests}"')
+    body = """import os,socket
+def main():
+    assert os.environ["LING_TOOL_SELECT_ONLY"]=="1"
+    with socket.socket(fileno=int(os.environ["LING_TRIAL_FD"])) as s:
+        s.sendall(b"R")
+        assert s.recv(1)==b"A"
+"""
+    if mode == "failed":
+        body += "    raise SystemExit(3)\n"
+    data, rev, digest = create(body)
+    supervisor.stage(root, data, rev, digest)
+    active = root / "active-tool.json"
+    previous = {"current": "a" * 40, "target": "b" * 40, "tree": "c" * 64}
+    protocol.atomic_write_json(active, previous)
+    protocol.atomic_write_json(root / "deployment.json", {"current": "a" * 40})
+    queued = requests / "git-request.json"
+    if mode == "queued":
+        queued.write_text("pending")
+    if mode == "success":
+        supervisor.select_installed(config, root, rev)
+        assert protocol.read_json_file(active)["target"] == rev
+    else:
+        with pytest.raises(Refused):
+            supervisor.select_installed(config, root, rev)
+        assert protocol.read_json_file(active) == previous
+        if mode == "queued":
+            assert queued.read_text() == "pending"
+    assert not (root / "transition.json").exists()

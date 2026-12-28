@@ -402,6 +402,37 @@ def upgrade():
     return rev
 
 
+def test_operator_can_repair_bad_program_without_repeating_upgrade(site, monkeypatch):
+    failed = chain_site(site, monkeypatch)
+    site.step("check", "upgrade_ready")
+    site.db.fail = "checked"
+    channel.submit(site.requests, {**site.body("apply"), "action": "upgrade"})
+    assert site.worker.once() and site.view()["state"] == "maintenance"
+    held = protocol.read_json_file(site.worker.transition.path)
+    assert held["target"] == failed and held["phase"] == "held"
+    site.runtime.check_stopped = lambda **kw: None
+    wrong = site.commit("migrations/versions/0174_other.py", "unsupported")
+    with pytest.raises(Refused):
+        site.worker.maintain(wrong, resume=False)
+    assert protocol.read_json_file(site.worker.transition.path) == held
+    site.git("checkout", "-B", "main", failed)
+    fix = site.commit("src/app.py", "correct startup")
+    site.worker.find_repair()
+    assert protocol.read_json_file(site.worker.transition.path) == held
+    with monkeypatch.context() as m:
+        m.setattr(site.runtime, "deployment_id", lambda **kwargs: "other-volume")
+        with pytest.raises(Refused, match="maintenance"):
+            site.worker.maintain(fix, resume=False)
+    site.commit("README.md", "branch advanced")
+    site.db.fail = ""
+    site.worker.maintain(fix, resume=False)
+    assert site.view()["current"] == fix and not site.view()["can_rollback"]
+    assert site.db.revision == "0173_note" and site.db.events.count("once") == 1
+    receipt = protocol.read_json_file(site.root / ("repair-" + held["task"] + ".json"))
+    assert receipt["target"] == fix and receipt["replaced"][0]["target"] == failed
+    assert receipt["steps"] == ["0173_note"]
+
+
 @pytest.mark.parametrize("failure", ["", "commit", "checked"])
 def test_new_chain_never_reopens_the_old_writer_or_repeats_ddl(site, monkeypatch, failure):
     rev = chain_site(site, monkeypatch)

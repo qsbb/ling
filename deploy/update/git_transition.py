@@ -49,6 +49,9 @@ class Transition:
         )
 
     def _finish(self) -> None:
+        if self.job.get("replaced"):
+            receipt = self.path.with_name("repair-" + self.job["task"] + ".json")
+            protocol.atomic_write_json(receipt, {**self.job, "phase": "succeeded"}, mode=0o600)
         if not protocol.remove_file(self.path):
             raise Refused("maintenance")
 
@@ -66,7 +69,11 @@ class Transition:
         return address, int(cfg["port"])
 
     def _hold(self) -> None:
-        """A possibly used database may only be reopened with the same target."""
+        """Preserve the current data until the operator resumes or selects a compatible repair."""
+        if self.job["action"] != "upgrade":
+            self.job["destination"] = self.job["previous"]
+            if shape := self.runtime.shapes.get(self.job["previous"]):
+                self.job["shape"] = shape
         self.job.update(phase="held", may_have_opened=True)
         try:
             protocol.atomic_write_json(self.path, self.job, mode=0o600)
@@ -78,34 +85,89 @@ class Transition:
 
     def _load_shape(self) -> str:
         head = self.job.get("destination", schema.AFTER)
-        if head != schema.AFTER:
+        if head not in (schema.BEFORE, schema.AFTER):
             if not schema.valid_head(head) or not self.job.get("shape"):
                 raise Refused("maintenance")
             self.runtime.shapes[head] = self.job["shape"]
         return head
 
-    def resume(self, target: str) -> None:
+    def _held(self) -> str:
         h = self.host
         job = self.job = protocol.read_json_file(self.path) or {}
         destination = self._load_shape()
         if (
             job.get("phase") != "held"
-            or job.get("action") != "upgrade"
-            or job.get("target") != target
-            or not protocol.is_full_commit(target)
+            or job.get("action") not in ("upgrade", "apply", "rollback", "restore")
+            or not protocol.is_full_commit(job.get("target"))
             or not protocol.is_request_id(job.get("task"))
             or h._scope() != job["scope"]
+            or (job.get("binding") and self.runtime.deployment_id() != job["binding"])
+            or (job["action"] != "upgrade" and destination != job["previous"])
             or h.view["current"] != job["old"]
             or (
-                destination == schema.AFTER
-                and (h.guard.get("bridge") != job["old"] or h.guard.get("successor") != target)
+                h.guard.get("bridge")
+                and (
+                    h.guard.get("bridge") != job["old"] or h.guard.get("successor") != job["target"]
+                )
             )
-            or (destination != schema.AFTER and h.guard.get("schema") != job["previous"])
+            or (not h.guard.get("bridge") and h.guard.get("schema") != job["previous"])
             or h.guard.get("cluster") != job["cluster"]
             or backup.database(self.runtime, job["cluster"])[1] != destination
         ):
             raise Refused("maintenance")
-        h.view.update(target=target, action="upgrade", subjects=[job["subject"]])
+        return destination
+
+    def repair(self, target: str) -> None:
+        """Replace only the program of a held job. Never replay its migration or restore data."""
+        h = self.host
+        destination = self._held()
+        failed = self.job["target"]
+        if (
+            h.guard.get("bridge")
+            or not protocol.is_full_commit(target)
+            or target == failed
+            or os.path.lexists(h.request)
+        ):
+            raise Refused("maintenance")
+        self.runtime.check_stopped(require_clean_exit=False)
+        if not h.source.is_ancestor(target, h.source.fetch()):
+            raise Refused("changed")
+        h.source.verify(failed)
+        original = h.guard
+        try:
+            h.guard = {**original, "schema": destination, "shape": self.job.get("shape")}
+            info, kind = h._plan(failed, target)
+            if kind != "fast" or self.runtime.chain:
+                raise Refused("schema" if kind == "chain" else kind)
+            decision = h._decision(kind, info)
+            h.view.update(target=target, action="apply")
+            h._prepare(failed, target, info)
+            h._confirmed(target)
+            info, kind = h._plan(failed, target)
+            if kind != "fast" or decision != h._decision(kind, info):
+                raise Refused("changed")
+        finally:
+            h.guard = original
+        self.runtime.check_stopped(require_clean_exit=False)
+        self.runtime.preflight(target)
+        if self._held() != destination or self.job["target"] != failed:
+            raise Refused("maintenance")
+        # The successor and its predecessor survive a crash before check/open.
+        previous = {"target": failed, "subject": self.job["subject"], "at": protocol.iso_now()}
+        self.job.setdefault("replaced", []).append(previous)
+        self.job.update(target=target, subject=(info.get("subjects") or [""])[0])
+        if self.job["action"] != "upgrade":
+            self.job["action"] = "apply"
+        protocol.atomic_write_json(self.path, self.job, mode=0o600)
+        self.resume(target)
+
+    def resume(self, target: str) -> None:
+        h = self.host
+        destination = self._held()
+        job = self.job
+        if job["target"] != target:
+            raise Refused("maintenance")
+        h.view.update(target=target, action=job["action"], subjects=[job["subject"]])
         backup.install_boot(self.runtime)
         # A second interruption, even while waiting for the new check permit,
         # cannot undo writes from the first attempt.
@@ -171,10 +233,15 @@ class Transition:
             previous=previous,
             successor=successor,
             scope=h._scope(),
+            binding=self.runtime.deployment_id(),
             subject=(h.view.get("subjects") or [""])[0],
         )
         if chain:
             self.job["destination"] = chain[-1]["revision"]
+            self.job["steps"] = [step["revision"] for step in chain]
+        if h.accepted:
+            self.job["plan_id"] = h.plan_id
+            self.job["confirmation"] = h._token(h.accepted["kind"], h.accepted["info"])
         self._save("stopping")
         try:
             self._grant(old, previous, "closed")
@@ -198,7 +265,10 @@ class Transition:
             self._activate(target, revision)
             self._commit(revision)
         except Exception as exc:
-            if action == "upgrade" and self.job["phase"] == "verifying":
+            if (
+                action in ("upgrade", "apply", "restore", "rollback")
+                and self.job["phase"] == "verifying"
+            ):
                 self._hold()
                 raise Refused("maintenance") from exc
             reason = self.reconcile()
@@ -216,14 +286,14 @@ class Transition:
         except Exception as exc:
             if (
                 self.job.get("phase") in ("verifying", "held")
-                and self.job.get("action") == "upgrade"
+                and self.job.get("action") in ("upgrade", "apply", "restore", "rollback")
                 and (
                     (
                         self.job.get("old") == self.host.guard.get("bridge")
                         and self.job.get("target") == self.host.guard.get("successor")
                     )
                     or (
-                        self.job.get("destination")
+                        (self.job.get("destination") or self.job.get("action") != "upgrade")
                         and self.host.view["current"] == self.job.get("old")
                     )
                 )
@@ -252,6 +322,7 @@ class Transition:
             }
             or h.view["current"] not in (old, target)
             or job["scope"] != h._scope()
+            or (job.get("binding") and self.runtime.deployment_id() != job["binding"])
         ):
             raise Refused("maintenance")
         destination = job.get("destination", schema.AFTER)
@@ -286,7 +357,7 @@ class Transition:
             try:
                 self.runtime.wait_ready(target)
             except Exception:
-                if job["action"] == "upgrade" or (
+                if job["action"] in ("upgrade", "apply", "restore", "rollback") or (
                     h.view["current"] == target and (job["action"] != "attach" or h.guard)
                 ):
                     # No implicit rollback once the new schedule may have been written.
@@ -315,7 +386,9 @@ class Transition:
             and (h.guard.get("bridge") != old or h.guard.get("successor") != target)
         ):
             raise Refused("maintenance")
-        if job["action"] == "attach" and (old != target or not schema.valid_head(actual)):
+        if job["action"] == "attach" and (
+            old != target or (actual != schema.BEFORE and not schema.valid_head(actual))
+        ):
             raise Refused("maintenance")
         if job["action"] == "bridge" and old != BASE:
             raise Refused("maintenance")

@@ -15,6 +15,7 @@ LIMIT = 1024 * 1024
 SPECIAL = (
     "migrations/",
     "connectors/",
+    "src/ling/contracts/",
     "src/ling/api/guards.py",
     "src/ling/api/routes/auth.py",
     "src/ling/domains/identity/",

@@ -55,6 +55,12 @@ def database(runtime: ComposeRuntime, cluster: str | None = None) -> tuple[str, 
     facts = json.loads(_sql(db["Id"], schema.FACTS))
     if facts["database"] != "ling" or (cluster and facts["cluster"] != cluster):
         raise Refused("database")
+    if (
+        getattr(runtime, "graph", None)
+        and facts.get("segment_anchor") is False
+        and any(h.startswith(("0179_", "018")) for h in facts.get("heads") or [])
+    ):
+        raise Refused("schema_incomplete")
     try:
         return facts["cluster"], schema.revision(facts, getattr(runtime, "shapes", {}))
     except ValueError as exc:
@@ -107,6 +113,7 @@ class RecoveryPoint:
         self.captured: dict[Path, str] = {}
         self.verified = False
         self.chain = getattr(runtime, "chain", [])
+        self.graph = getattr(runtime, "graph", None)
         self.before = ""
         self.expected = ""
         self.target = getattr(runtime, "next_commit", "")
@@ -358,7 +365,9 @@ class RecoveryPoint:
     def _chain_run(self, target: str, container: str, cluster: str, db: str) -> None:
         self.runtime.source.verify(target)
         steps = self.runtime.path(target) / "migrations/versions"
-        for step in self.chain:
+        if self.graph and schema.graph_digest(steps) != self.graph["digest"]:
+            raise Refused("schema")
+        for step in [] if self.graph else self.chain:
             if _digest(steps / (step["revision"] + ".py")) != step["digest"] or (
                 step["sql"] is None
                 and self.runtime.config.get("approved_migrations", {}).get(step["revision"] + ".py")
@@ -376,6 +385,7 @@ class RecoveryPoint:
                 cluster=cluster,
                 database=db,
                 chain=self.chain,
+                graph=self.graph,
                 before=self.before,
                 expected=self.expected or None,
             ),
@@ -403,37 +413,44 @@ class RecoveryPoint:
         self._migrate(self.db["Id"], step, "/step.py", dict(url=self.url, cluster=cluster))
 
     def _migrate(self, container: str, step: Path, location: str, settings: dict[str, Any]) -> None:
-        subprocess.run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "-i",
-                "--name",
-                "ling-migrate-" + self.project,
-                "--pull",
-                "never",
-                "--network",
-                "container:" + container,
-                "--read-only",
-                "--security-opt",
-                "no-new-privileges",
-                "--cap-drop",
-                "ALL",
-                "--entrypoint",
-                "python",
-                "-v",
-                f"{Path(schema.__file__).resolve()}:/migrate.py:ro",
-                "-v",
-                f"{step}:{location}:ro",
-                self.image,
-                "-I",
-                "-B",
-                "/migrate.py",
-            ],
-            check=True,
-            timeout=600,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            input=json.dumps(settings).encode(),
-        )
+        run_migration(self.image, self.project, container, step, location, settings)
+
+
+def run_migration(
+    image: str, project: str, container: str, step: Path, location: str, settings: dict[str, Any]
+) -> None:
+    """Run the same isolated tool during release verification, rehearsal and installation."""
+    subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-i",
+            "--name",
+            "ling-migrate-" + project,
+            "--pull",
+            "never",
+            "--network",
+            "container:" + container,
+            "--read-only",
+            "--security-opt",
+            "no-new-privileges",
+            "--cap-drop",
+            "ALL",
+            "--entrypoint",
+            "python",
+            "-v",
+            f"{Path(schema.__file__).resolve()}:/migrate.py:ro",
+            "-v",
+            f"{step}:{location}:ro",
+            image,
+            "-I",
+            "-B",
+            "/migrate.py",
+        ],
+        check=True,
+        timeout=600,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        input=json.dumps(settings).encode(),
+    )

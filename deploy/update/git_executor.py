@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import os
 import subprocess
@@ -48,6 +49,7 @@ class Executor:
         self.lock = Path(config["install_lock"])
         self.instance = protocol.new_request_id()
         self.record = source.root / "deployment.json"
+        self.consent = source.root / "upgrade-consent.json"
         self.settings_file = source.root / "git-settings.json"
         # Never project a host-configured SSH URL, path or private clone credential.
         self.url = git_repository.DEFAULT if source.remote == git_repository.DEFAULT else None
@@ -170,7 +172,7 @@ class Executor:
             self.runtime.preflight(current)
             self.runtime.shapes = dict(self.config.get("approved_shapes", {}))
             cluster, revision = git_backup.database(self.runtime)
-            if not git_schema.valid_head(revision):
+            if revision != git_schema.BEFORE and not git_schema.valid_head(revision):
                 raise Refused("database")
             git_backup.RecoveryPoint(self.runtime, current)
             self.view = {**record, "action": "attach", "target": current}
@@ -221,10 +223,14 @@ class Executor:
             if self.guard.get("shape"):
                 self.runtime.shapes[self.guard["schema"]] = self.guard["shape"]
             self._settings()
-            if resume and not self.guard.get("bridge") and self.guard.get("cluster"):
+            if not self.guard.get("bridge") and self.guard.get("cluster"):
                 self.view = record
                 self.runtime.managed = self.runtime.guarded = True
-                self.transition.resume(target)
+                if resume:
+                    self.transition.resume(target)
+                else:
+                    self.transition.repair(target)
+                protocol.remove_file(self.consent)
                 self.emit("succeeded", reason=None)
                 return
             if (
@@ -296,13 +302,133 @@ class Executor:
         protocol.atomic_write_json(self.record, private, mode=0o600)
         self.view.update(data)
 
-    def _plan(self, current: str, target: str) -> tuple[dict[str, Any], str]:
+    def _plan(
+        self, current: str, target: str, *, operator: bool = False
+    ) -> tuple[dict[str, Any], str]:
         info, kind = self._impact(current, target)
-        if self._needs_checks(current, target) and kind in ("fast", "chain"):
+        if self._needs_checks(current, target) and kind != "unchanged":
             status, refusal = self._check_result(current, target, info["web_changed"])
             info["checks"] = status
-            return info, refusal or kind
+            if refusal:
+                info["blockers"] = list(dict.fromkeys([*info.get("blockers", []), refusal]))
+                if kind in ("fast", "chain"):
+                    return info, refusal
+        if kind == "chain" and self.runtime.graph and not operator:
+            reader = self.runtime.path(current) / "src/ling/updates/git_channel.py"
+            if not reader.is_file() or b"GRAPH_PROTOCOL = 1" not in reader.read_bytes():
+                # Older readers check the count against the numeric difference.
+                # Never shorten a branched path to fit an old page.
+                start = self.guard["schema"]
+                fits = git_schema.valid_head(start) and info["migration_count"] <= (
+                    int(info["migration"][:4]) - int(start[:4])
+                )
+                if not fits or self._approval(current).get("token") != self._token(kind, info):
+                    info["blockers"] = ["plan_required"]
+                    return info, "plan_required"
         return info, kind
+
+    def _approval(self, current: str) -> dict[str, Any]:
+        receipt = protocol.read_json_file(self.consent) or {}
+        if receipt.get("current") == current and receipt.get("scope") == self._scope():
+            return receipt
+        return {}
+
+    def clear_plan(self) -> None:
+        """Cancel a pinned target without changing any running program or database."""
+        with protocol.FileLock(self.lock, blocking=False):
+            if os.path.lexists(self.request) or os.path.lexists(self.transition.path):
+                raise Refused("busy")
+            protocol.remove_file(self.consent)
+
+    def find_repair(self) -> None:
+        """Inspect the configured branch while the stopped application is unavailable."""
+        self._settings()
+        job = protocol.read_json_file(self.transition.path) or {}
+        if job.get("phase") != "held" or job.get("scope") != self._scope():
+            raise Refused("maintenance")
+        print("原任务", job["task"], "已暂停，当前目标", job["target"])
+        print("同源分支", self.source.branch, self.source.branch_tip())
+        for tag, commit in self.source.stable_tags().items():
+            print(tag, commit)
+        print("仅查询远端。使用 --retarget 完整提交号 时将核实数据兼容性。")
+
+    def _token(self, kind: str, info: dict[str, Any]) -> str:
+        data = json.dumps(self._decision(kind, info), sort_keys=True).encode()
+        return hashlib.sha256(data).hexdigest()
+
+    def review(self, target: str, tag: str | None, confirm: str | None, execute: bool) -> None:
+        """Operator fallback for readers that cannot show the complete upgrade impact."""
+        with protocol.FileLock(self.lock, blocking=False):
+            if os.path.lexists(self.request) or os.path.lexists(self.transition.path):
+                raise Refused("busy")
+            record = protocol.read_json_file(self.record) or {}
+            current = record.get("current")
+            if not protocol.is_full_commit(current) or not protocol.is_full_commit(target):
+                raise Refused("request")
+            self._settings()
+            self.guard = record.pop("guard", {})
+            if not self.guard or self.guard.get("bridge"):
+                raise Refused("bridge")
+            if self.guard.get("shape"):
+                self.runtime.shapes[self.guard["schema"]] = self.guard["shape"]
+            self.runtime.managed = self.runtime.guarded = True
+            self.view = {**record, "release_tag": tag, "target": target}
+            self.runtime.verify(current)
+            self.runtime.preflight(current)
+            if tag:
+                self._confirmed(target)
+                self.source.obtain_tag(tag, target)
+            elif not self.source.is_ancestor(target, self.source.fetch()):
+                raise Refused("changed")
+            info, kind = self._plan(current, target, operator=True)
+            if kind not in ("fast", "chain"):
+                raise Refused(kind)
+            token = self._token(kind, info)
+            print(f"{current} → {target} ({tag or self.source.branch})")
+            print("更新会暂停收发，部分平台可能漏收消息。")
+            if info.get("runtime_changed"):
+                print("将准备并更换运行镜像。")
+            if self.runtime.chain:
+                print("先备份并演练恢复。改库后不能直接回退旧程序。")
+                print(
+                    " → ".join([self.guard["schema"], *(s["revision"] for s in self.runtime.chain)])
+                )
+            for effect in info.get("effects", []):
+                print(channel.EFFECTS[effect])
+            if not confirm:
+                print("核对影响后，在同一命令后追加 --confirm", token)
+                print("若旧版网页无法发起，还可追加 --execute 由宿主直接执行。")
+                return
+            if confirm != token:
+                raise Refused("changed")
+            protocol.atomic_write_json(
+                self.consent,
+                {
+                    "current": current,
+                    "target": target,
+                    "scope": self._scope(),
+                    "tag": tag,
+                    "token": token,
+                },
+                mode=0o600,
+            )
+            if not execute:
+                print("已记录本次影响。启动执行器后在网页重新检查更新。")
+                return
+            self._accept(kind, info)
+            self.emit("upgrade_ready" if kind == "chain" else "available", **info)
+        # process takes the installation lock and repeats all checks. The
+        # exclusive executor lock spans both parts of this operator command.
+        self.process(
+            {
+                "generation": self.view["generation"],
+                "current": current,
+                "target": target,
+                "created_at": protocol.iso_now(),
+                "action": "upgrade" if kind == "chain" else "apply",
+            },
+            operator=True,
+        )
 
     def _needs_checks(self, current: str, target: str) -> bool:
         return bool(current != target and self.guard and not self.guard.get("bridge"))
@@ -314,6 +440,7 @@ class Executor:
 
     def _impact(self, current: str, target: str) -> tuple[dict[str, Any], str]:
         self.runtime.chain = []
+        self.runtime.graph = None
         self.runtime.next_commit = target
         base = git_plan.BASE if self.guard.get("bridge") else current
         info = self.source.changes(base, target)
@@ -333,35 +460,57 @@ class Executor:
                 git_backup.RecoveryPoint(self.runtime, current)
             info.update(migration=git_schema.AFTER, web_changed=True)
             return info, "daily"
-        if not git_schema.valid_head(self.guard.get("schema")):
+        start = self.guard.get("schema")
+        managed = start == git_schema.BEFORE or git_schema.valid_head(start)
+        if not managed:
             kind = git_plan.classify(self.source, current, target)
         else:
             try:
-                impact, kind = git_plan.managed(self.source, current, target)
+                impact, kind = git_plan.managed(
+                    self.source,
+                    current,
+                    target,
+                    fixed_layout=bool(self.config.get("compose_files")),
+                )
             except Refused as exc:
                 return info, exc.code
             info.update(impact)
             if kind == "schema_unknown":
                 return info, "schema"
-        if kind == "schema" and git_schema.valid_head(self.guard.get("schema")):
+        if managed and (kind == "schema" or info.get("has_migrations")):
             try:
-                chain = git_chain.plan(
-                    self.source,
-                    current,
-                    target,
-                    self.guard["schema"],
-                    self.config.get("approved_migrations", {}),
-                )
+                graph = git_chain.reviewed_graph(self.source, target, start)
+                if graph:
+                    chain, self.runtime.graph = graph
+                    steps = [s["revision"] for s in chain]
+                    info["migration_steps"] = steps
+                    effects = info.setdefault("effects", [])
+                    if "0178_followup" in steps:
+                        effects.append("drafts")
+                    if "0181_commitment_clock" in steps:
+                        effects.append("reminders")
+                else:
+                    chain = git_chain.plan(
+                        self.source,
+                        current,
+                        target,
+                        start,
+                        self.config.get("approved_migrations", {}),
+                    )
+                self.runtime.chain = chain
+                info.update(migration=chain[-1]["revision"], migration_count=len(chain))
+                if git_backup.database(self.runtime, self.guard["cluster"])[1] != start:
+                    raise Refused("database")
+                git_backup.RecoveryPoint(self.runtime, current)
             except Refused as exc:
-                return info, exc.code
-            if git_backup.database(self.runtime, self.guard["cluster"])[1] != self.guard["schema"]:
-                return info, "database"
-            self.runtime.chain = chain
-            git_backup.RecoveryPoint(self.runtime, current)
-            info.update(migration=chain[-1]["revision"], migration_count=len(chain))
-            return info, "chain"
+                blockers = info.setdefault("blockers", [])
+                if exc.code not in blockers:
+                    blockers.append(exc.code)
+            return info, (info.get("blockers") or ["chain"])[0]
         if kind == "fast" and current != target:
             paths = [path for path in INPUTS if path != "README.md"]
+            if managed:
+                paths = ["src", "connectors", git_plan.WEB, *git_environment.RUNTIME]
             if not self.source.git("diff", "--name-only", current, target, "--", *paths):
                 info["unchanged"] = True
                 return info, "unchanged"
@@ -375,7 +524,9 @@ class Executor:
             "target": self.runtime.next_commit,
             "release_tag": self.view.get("release_tag"),
             "guard": self.guard.copy(),
+            "deployment": self.runtime.deployment_id(images=True) if self.runtime.graph else None,
             "chain": self.runtime.chain,
+            "graph": self.runtime.graph,
             # Observations can improve between check and apply. A blocking
             # result changes the decision kind and is rejected separately.
             "info": {k: v for k, v in info.items() if k != "checks"},
@@ -536,7 +687,7 @@ class Executor:
             self.source.prepare(target, None if info["web_changed"] else old)
         self.view["cache_hit"] = self.source.cache_hit
 
-    def process(self, body: dict[str, Any]) -> None:
+    def process(self, body: dict[str, Any], *, operator: bool = False) -> None:
         if os.path.lexists(self.transition.path):
             raise Refused("maintenance")
         created = protocol.seconds_since(body.pop("created_at", None))
@@ -549,6 +700,12 @@ class Executor:
         self.failure = "runtime"
         self.runtime.chain = []
         with protocol.FileLock(self.lock, blocking=False):
+            if os.path.lexists(self.transition.path):
+                raise Refused("maintenance")
+            if action != "preparation":
+                self.view.update(
+                    blockers=[], effects=[], migration_steps=None, has_migrations=False
+                )
             if action == "tools":
                 self._pin(target)
                 if (
@@ -578,6 +735,7 @@ class Executor:
                 protocol.atomic_write_json(self.settings_file, {"url": url}, mode=0o600)
                 self.source.select(url)
                 self.accepted = {}
+                protocol.remove_file(self.consent)
                 self.url = url
                 self.auto_prepare = False
                 self.emit(
@@ -669,7 +827,15 @@ class Executor:
                 if action == "catalog":
                     self.view["releases"] = self._catalog(old)
                 try:
-                    candidate = self.source.check_tip()
+                    approval = self._approval(old) if action == "check" else {}
+                    if approval:
+                        candidate = approval["target"]
+                        self.view["release_tag"] = approval.get("tag")
+                        self._confirmed(candidate)
+                        if self.view["release_tag"]:
+                            self.source.obtain_tag(self.view["release_tag"], candidate)
+                    else:
+                        candidate = self.source.check_tip()
                 except (Refused, OSError, subprocess.SubprocessError):
                     if action != "catalog":
                         raise
@@ -684,7 +850,10 @@ class Executor:
                 elif kind in ("fast", "daily", "chain"):
                     if self.auto_prepare and action == "check":
                         self._prepare(old, candidate, info)
-                        self._pin(candidate)
+                        if approval:
+                            self._confirmed(candidate)
+                        else:
+                            self._pin(candidate)
                         if self._same_output(old, candidate, info):
                             return
                     self.emit(
@@ -703,7 +872,7 @@ class Executor:
             if action in ("apply", "upgrade"):
                 self._confirmed(target)
                 self.failure = "runtime"
-                info, kind = self._plan(old, target)
+                info, kind = self._plan(old, target, operator=operator)
                 if kind in ("checks_required", "checks_failed", "checks_pending"):
                     self.view.update(info)
                     raise Refused(kind)
@@ -716,11 +885,14 @@ class Executor:
                 ):
                     raise Refused(kind if kind in channel.REASONS else "request")
                 self._prepare(old, target, info)
+                if self.runtime.graph and self._decision(kind, info) != self.accepted:
+                    raise Refused("changed")
                 if self._same_output(old, target, info):
                     return
             else:
                 self.source.verify(target)
             self._replace(old, target, task=body["generation"])
+            protocol.remove_file(self.consent)
 
     def _same_output(self, old: str, target: str, info: dict[str, Any]) -> bool:
         if (
@@ -768,9 +940,9 @@ class Executor:
     def _queue_due_check(self) -> bool:
         if not self.auto_prepare or time.monotonic() < self.next_check:
             return False
-        if self.view.get("release_tag") or (
-            self.view["state"] == "blocked" and self.view.get("reason") != "checks_pending"
-        ):
+        if (
+            self.view.get("release_tag") and self.view["state"] in ("available", "upgrade_ready")
+        ) or (self.view["state"] == "blocked" and self.view.get("reason") != "checks_pending"):
             return False
         if self.view["state"] in channel.ACTIVE | {
             "interrupted",
@@ -832,6 +1004,27 @@ class Executor:
         trial = "LING_TRIAL_FD" in os.environ
         if trial and (os.path.lexists(self.transition.path) or os.path.lexists(self.request)):
             raise Refused("busy")
+        if trial and os.environ.pop("LING_TOOL_SELECT_ONLY", None):
+            with protocol.FileLock(self.lock, blocking=False):
+                record = protocol.read_json_file(self.record) or {}
+                self._settings()
+                self.guard = record.get("guard", {})
+                self.runtime.managed = True
+                self.runtime.guarded = bool(self.guard)
+                if self.guard.get("shape"):
+                    self.runtime.shapes[self.guard["schema"]] = self.guard["shape"]
+                self.source.verify(record["current"])
+                self.runtime.preflight(record["current"])
+                if (
+                    self.guard
+                    and git_backup.database(self.runtime, self.guard["cluster"])[1]
+                    != self.guard["schema"]
+                ):
+                    raise Refused("database")
+                if os.path.lexists(self.transition.path) or os.path.lexists(self.request):
+                    raise Refused("busy")
+                git_supervisor.notify_ready(True)
+            return
         self.start()
         if trial:
             if self.view.get("reason") == "runtime" or self.view.get("state") == "maintenance":
@@ -884,7 +1077,15 @@ def main() -> None:
     actions.add_argument("--bridge", metavar="COMMIT")
     actions.add_argument("--retarget", metavar="COMMIT")
     actions.add_argument("--resume", metavar="COMMIT")
+    actions.add_argument("--plan", metavar="COMMIT")
+    actions.add_argument("--clear-plan", action="store_true")
+    actions.add_argument("--find-repair", action="store_true")
+    parser.add_argument("--tag")
+    parser.add_argument("--confirm", metavar="PLAN_ID")
+    parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
+    if (args.execute and not args.confirm) or ((args.tag or args.confirm) and not args.plan):
+        parser.error("use --plan COMMIT [--tag TAG] [--confirm PLAN_ID [--execute]]")
     with args.config.open("rb") as stream:
         config = tomllib.load(stream)
     root = Path(config["root"])
@@ -916,6 +1117,12 @@ def main() -> None:
             executor.attach(args.attach)
         elif args.bridge:
             executor.bridge(args.bridge)
+        elif args.clear_plan:
+            executor.clear_plan()
+        elif args.find_repair:
+            executor.find_repair()
+        elif args.plan:
+            executor.review(args.plan, args.tag, args.confirm, args.execute)
         elif args.retarget or args.resume:
             executor.maintain(args.retarget or args.resume, resume=bool(args.resume))
         else:

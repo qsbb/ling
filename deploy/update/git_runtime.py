@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import time
 import urllib.request
@@ -48,11 +49,27 @@ class ComposeRuntime:
         self.managed = False
         self.guarded = False
         self.chain: list[dict[str, Any]] = []
+        self.graph: dict[str, Any] | None = None
         self.shapes: dict[str, str] = {}
         self.next_commit = ""
         self.boot = source.root / "startup"
         self.initial = Path(config["initial_snapshot"])
         self.api_url = f"http://127.0.0.1:{int(config['port'])}"
+
+    def deployment_id(self, *, images: bool = False) -> str:
+        identity = hashlib.sha256(self.config["project"].encode())
+        for name in [self.config["env_file"], *self.config["compose_files"]]:
+            identity.update(
+                os.fsencode(name) + b"\0" + hashlib.sha256(Path(name).read_bytes()).digest()
+            )
+        for role in ("api", "worker", "db"):
+            live = self._container(role)
+            if images:
+                identity.update(live["Image"].encode())
+            for mount in sorted(live["Mounts"], key=lambda item: item["Destination"]):
+                if mount.get("Type") == "volume":
+                    identity.update(mount["Name"].encode() + b"\0" + mount["Destination"].encode())
+        return identity.hexdigest()
 
     def _initial_mount(self, rev: str) -> bool:
         # A bootstrap may replace only the Compose overlay, keeping the same commit.
@@ -105,7 +122,9 @@ class ComposeRuntime:
         return [*self.base, "-f", str(overlay)]
 
     def _container(self, role: str) -> dict[str, Any]:
-        ids = run(*self.base, "ps", "-q", role).splitlines()
+        # A failed candidate is intentionally stopped. Inspect its identity
+        # and mounts as well. Callers that require health check State explicitly.
+        ids = run(*self.base, "ps", "-a", "-q", role).splitlines()
         if len(ids) != 1:
             raise Refused("runtime")
         return json.loads(run("docker", "inspect", ids[0]))[0]

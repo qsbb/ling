@@ -116,38 +116,98 @@ def make_bridge(source: GitSource, target: str) -> str:
         return bridge
 
 
-def managed(source: GitSource, old: str, target: str) -> tuple[dict, str]:
-    """Inspect all affected inputs together, including changes spanning multiple layers."""
+# The installed Compose files stay in force. These templates are never
+# executed or merged from an application snapshot.
+TEMPLATES = {
+    "deploy/install.sh",
+    "deploy/upgrade.sh",
+    "deploy/env.example",
+    "deploy/nginx.conf",
+    "deploy/nginx-tls.conf",
+    "deploy/nginx.web-gateway.conf",
+    "deploy/releases.json",
+    "deploy/update-notes.json",
+    "deploy/web_release.py",
+    "deploy/compose.yaml",
+    "deploy/compose.image.yaml",
+    "deploy/compose.gateway.example.yaml",
+    "deploy/compose.image.ws.example.yaml",
+    "deploy/compose.ws.example.yaml",
+}
+TOOLS = ("deploy/update/", "deploy/backup/", "deploy/cli/", "deploy/release/", "deploy/updater/")
+
+
+def managed(
+    source: GitSource,
+    old: str,
+    target: str,
+    *,
+    fixed_layout: bool = False,
+) -> tuple[dict, str]:
+    """Collect independent effects. Templates and snapshots alone cannot change a running site."""
     from . import git_environment as env
 
     paths = set(
         filter(
             None,
             source.git(
-                "diff", "-z", "--no-renames", "--name-only", old, target, "--", *PROTECTED
+                "diff",
+                "-z",
+                "--no-renames",
+                "--name-only",
+                old,
+                target,
+                "--",
+                *PROTECTED,
+                "src/ling/contracts",
             ).split("\0"),
         )
     )
+    issues: list[str] = []
+    effects: set[str] = set()
     kind = "fast"
     for name in sorted(paths):
-        if name.startswith("deploy/") and name.endswith(".md"):
+        if name == "migrations/README.md" or name.startswith("contracts/"):
             continue
-        if name.startswith(("deploy/update/", "deploy/backup/")) or name in {
+        if name.startswith("src/ling/contracts/"):
+            effects.add("clients")
+        elif name == "deploy/update/git_protocol":
+            if not _installed(source, target, name):
+                issues.append("host_tool")
+        elif name.startswith(TOOLS) or name.endswith(".md") or name in TEMPLATES:
+            if not fixed_layout and not name.endswith(".md"):
+                issues.append("host_tool" if name.startswith(TOOLS) else "deployment")
+            elif name.startswith("deploy/nginx"):
+                effects.add("proxy")
+            elif name.startswith("deploy/compose."):
+                effects.add("configuration")
+        elif name in {
             "deploy/web_manifest.py",
             "deploy/Dockerfile.api",
             "deploy/configure_apt_mirror.py",
             "deploy/entrypoint.sh",
         }:
             if not _installed(source, target, name):
-                return {}, "host_tool"
+                issues.append("host_tool")
         elif name.startswith("migrations/versions/"):
             kind = "schema"
         elif name.startswith("migrations/") or name == "alembic.ini":
-            return {}, "schema_unknown"
-        elif name.startswith("contracts/"):
-            return {}, "contract"
+            issues.append("schema_unknown")
         elif name not in env.RUNTIME | env.WEB_FILES:
-            return {}, "deployment"
-    if not paths:
-        return {}, kind
-    return env.changes(source, old, target, paths), kind
+            issues.append("deployment")
+    try:
+        info = env.changes(source, old, target, paths)
+    except Refused as exc:
+        if not issues:
+            raise
+        info = {}
+        issues.append(exc.code)
+    if effects:
+        info["effects"] = sorted(effects)
+    if issues:
+        info["blockers"] = list(
+            dict.fromkeys("schema" if x == "schema_unknown" else x for x in issues)
+        )
+        info["has_migrations"] = kind == "schema"
+        return info, issues[0]
+    return info, kind

@@ -26,6 +26,14 @@ SOURCE_FIELDS = {"action", "current", "generation", "url", "trusted"}
 MAINTENANCE = frozenset({"stopping", "backing_up", "drilling", "migrating", "starting"})
 ACTIVE = MAINTENANCE | {"checking", "preparing", "building", "switching", "verifying", "reverting"}
 DAILY = "0172_daily_planning"
+GRAPH_PROTOCOL = 1
+EFFECTS = {
+    "drafts": "部分来自旧消息、尚未发送的联系草稿和推断会重置。已发送和待查回执的内容会保留。",
+    "reminders": "有效约定会生成定时提醒，已到期的约定可能在恢复收发后触发。",
+    "clients": "网页会随服务更新，完成后请刷新已打开的标签页。独立客户端需支持目标接口。",
+    "configuration": "沿用当前端口和配置，新版部署模板不会覆盖已有设置。",
+    "proxy": "使用反向代理时，请核对语音通话和设备连接所需的 WebSocket 路径。",
+}
 STATES = ACTIVE | {
     "idle",
     "available",
@@ -41,6 +49,8 @@ STATES = ACTIVE | {
     "interrupted",
 }
 REASONS = {
+    "plan_required": "当前网页无法展示完整影响，请管理员在维护工具核对并确认本次升级计划",
+    "schema_incomplete": "历史日程表缺少 anchor_source_key，请先核对 0179 的字段和唯一约束",
     "checks_failed": "这个提交的相关检查未通过，当前版本继续运行",
     "checks_pending": "涉及数据、权限或投递的检查仍在运行，完成后请重新检查",
     "checks_required": "缺少这个提交的数据、权限或投递验证，请重新检查或由管理员核准",
@@ -83,7 +93,7 @@ def _head(value: Any) -> str | None:
     if (
         isinstance(value, str)
         and re.fullmatch(r"[0-9]{4}_[a-z0-9_]{1,27}", value)
-        and (value == DAILY or int(value[:4]) > 172)
+        and (value in ("0171_relationship_settings", DAILY) or int(value[:4]) > 172)
     ):
         return value
     return None
@@ -95,6 +105,21 @@ def _upgrade(state: dict[str, Any]) -> bool:
         return True
     start = _head(state.get("schema"))
     count = state.get("migration_count")
+    steps = state.get("migration_steps")
+    if steps is not None:
+        return bool(
+            start
+            and dest
+            and dest > start
+            and steps
+            and isinstance(steps, list)
+            and type(count) is int
+            and len(steps) == count
+            and steps[-1] == dest
+            and start not in steps
+            and all(_head(s) for s in steps)
+            and len(set(steps)) == count
+        )
     return bool(
         start
         and dest
@@ -102,6 +127,14 @@ def _upgrade(state: dict[str, Any]) -> bool:
         and type(count) is int
         and 0 < count <= int(dest[:4]) - int(start[:4])
     )
+
+
+def _messages(value: Any, messages: dict[str, str]) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [
+        messages[k] for k in dict.fromkeys(k for k in value if isinstance(k, str) and k in messages)
+    ]
 
 
 def _sha(value: Any) -> str | None:
@@ -322,6 +355,9 @@ def status_view(
         if protocol.parse_iso_timestamp(state.get("checked_at"))
         else None,
         "message": REASONS.get(reason) if isinstance(reason, str) else None,
+        "effects": _messages(state.get("effects"), EFFECTS),
+        "blockers": _messages(state.get("blockers"), REASONS),
+        "migration_steps": state.get("migration_steps") if _upgrade(state) else None,
         "subjects": summary,
         "count": state.get("count") if type(state.get("count")) is int else 0,
         "checks": state.get("checks")

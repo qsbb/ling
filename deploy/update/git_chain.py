@@ -4,11 +4,35 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import re
+from pathlib import Path
 from typing import Any
 
 from .git_schema import AFTER, ID, valid_head
 from .git_source import GitSource, Refused
+
+# Installed with the independently verified tool. A candidate cannot supply
+# its own authorization to import Python modules in the migration process.
+PROFILE = Path(__file__).with_name("upgrade-0186.json")
+
+
+def reviewed_graph(
+    source: GitSource, target: str, start: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    profile = json.loads(PROFILE.read_bytes())
+    paths = profile.pop("paths")
+    if start not in paths:
+        return None
+    entry = source.git("ls-tree", target, "--", "migrations/versions")
+    if entry != f"040000 tree {profile['versions']}\tmigrations/versions":
+        return None
+    ordered = [{"revision": rev} for rev in paths[start]]
+    if not ordered or ordered[-1]["revision"] != profile["head"]:
+        raise Refused("schema")
+    ordered[0]["previous"] = start
+    return ordered, profile
+
 
 SQL_TYPES = {
     "Text": "text",
@@ -195,6 +219,8 @@ def plan(
     successors = {}
     seen = {start}
     for row in diff.splitlines():
+        if row.partition("\t")[2] == "migrations/README.md":
+            continue
         match = re.fullmatch(r"A\tmigrations/versions/([0-9]{4}_[a-z0-9_]+\.py)", row)
         if not match:
             raise Refused("schema")
