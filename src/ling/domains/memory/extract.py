@@ -39,7 +39,7 @@ from typing import Literal
 from ling.contracts.model_output import parse_model_json
 from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
-from ling.domains.memory.recall_query import speaker_request
+from ling.domains.memory.recall_query import speaker_request, without_line_directions
 from ling.domains.personal_facts import returns_to_speaker
 from ling.ports.config import allows_model_fallback
 from ling.ports.memory_extract import DossierPick
@@ -209,7 +209,7 @@ _EXTRACT_STATIC_PREFIX = (
     '"attribution": "user|third_party"}\n'
     f"slot 只能取：{_ALLOWED_SLOTS_TEXT}\n"
     "规则：\n"
-    "- 只写长期有效的事实与偏好；一次性的状态（今天很累）不要写\n"
+    "- 只写长期有效的事实与偏好。一次性的状态和场景说明不足以证明习惯，刚做过的事也未必还在做\n"
     "- 未兑现的计划（打算去、准备做）不要写\n"
     "- 别人的信息写 attribution=third_party，不要算成用户本人\n"
     "- 区分以前和现在。同一句有两个时期的事实时，按原文各列一项\n"
@@ -399,7 +399,7 @@ def _value_clause(value: str, text: str) -> str:
     return text
 
 
-def _grounded(value: str, source: str, *, min_ratio: float = 0.6) -> bool:
+def _grounded(value: str, source: str) -> bool:
     """值是否有原话依据（容忍改写，拦住编造）。
 
     以最长公共子序列占 value 的比例衡量：
@@ -420,7 +420,7 @@ def _grounded(value: str, source: str, *, min_ratio: float = 0.6) -> bool:
         for j, sch in enumerate(src, start=1):
             cur.append(prev[j - 1] + 1 if ch == sch else max(prev[j], cur[j - 1]))
         prev = cur
-    return prev[-1] / len(v) >= min_ratio
+    return prev[-1] / len(v) >= 0.6
 
 
 def _fact_clauses(text: str) -> list[tuple[str, str]]:
@@ -452,8 +452,9 @@ def _personal_fact_sources(value: str, text: str) -> list[str]:
     exact = [source for clause, source in clauses if normalized in "".join(_normalize(clause).split())]
     if exact:
         return exact
-    paraphrases = [source for clause, source in clauses if _grounded(value, clause, min_ratio=0.8)]
-    return paraphrases if len(paraphrases) == 1 else []
+    # A paraphrase accepted as evidence must still carry the source clause's
+    # attribution and tense. Multiple matches can include a valid self-report.
+    return [source for clause, source in clauses if _grounded(value, clause)]
 
 
 def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group: bool) -> str | None:
@@ -476,6 +477,8 @@ def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group:
     # 但不能要求逐字子串——模型会做合理改写（妈→母亲、省略量词），
     # 逐字匹配会把这些正常提炼全判成臆造（实测过，过拒很严重）。
     # 用最长公共子序列占比判断：改写仍高度相关，编造则几乎无重叠。
+    if cand.slot == "habit":
+        statement = speaker_request(without_line_directions(user_text))
     if _ROLEPLAY_PATTERN.search(cand.value) or (
         statement != user_text and cand.value in user_text and cand.value not in statement
     ):

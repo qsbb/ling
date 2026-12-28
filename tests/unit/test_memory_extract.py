@@ -212,6 +212,25 @@ def test_editing_a_line_cannot_supply_a_paraphrased_personal_fact() -> None:
         assert not result.accepted
 
 
+@pytest.mark.parametrize("aside", ["（打烊后在店里排练短剧。）", "(打烊后在店里排练短剧)"])
+def test_stage_direction_alone_does_not_establish_a_habit(aside: str) -> None:
+    line = f"{aside}台词是「我们现在是夫妻」，帮我改得自然点。"
+    habit = Candidate(slot="habit", value="打烊后在店里排练短剧")
+    assert not gate([habit], user_text=line).accepted
+    assert gate([habit], user_text=f"{line}我每周五打烊后在店里排练短剧。").accepted == [habit]
+    assert gate([habit], user_text="（我每周五打烊后在店里排练短剧。）你呢？").accepted == [habit]
+
+
+def test_paraphrasing_a_recent_action_cannot_turn_it_into_an_ongoing_project() -> None:
+    text = "刚才在改剧本。咱俩上周修好的是哪盏灯？我喜欢看剧本。"
+    project = Candidate(slot="ongoing_project", value="正在修改剧本")
+    interest = Candidate(slot="likes", value="看剧本")
+    result = gate([project, interest], user_text=text)
+    assert result.accepted == [interest]
+    assert result.rejected == [(project, "temporary_state")]
+    assert gate([project], user_text="我最近在改剧本。").accepted == [project]
+
+
 @pytest.mark.parametrize("hobby", ["角色扮演游戏", "角色扮演类游戏", "cosplay"])
 def test_talking_about_a_hobby_is_not_assuming_a_role(hobby: str) -> None:
     text = f"我喜欢{hobby}，我叫小秋。"

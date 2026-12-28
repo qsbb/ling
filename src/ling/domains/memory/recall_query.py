@@ -39,6 +39,9 @@ _EARLIER_CONVERSATION = re.compile(
 _QUOTATION = r'「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|"[^"]*"'
 _LINE_BODY = rf"[ \t]*(?:是|为)?[ \t]*[：:]?[ \t]*(?:{_QUOTATION})"
 _SCRIPT_LINE = rf"(?:台词|对白|旁白){_LINE_BODY}"
+_LINE_DIRECTION = re.compile(
+    rf"(?:^|(?<=[。！？!?；;\n]))[ \t]*(?:（[^（）\n]*）|\([^()\n]*\))\s*(?={_SCRIPT_LINE})"
+)
 _STANDALONE_LINE = re.compile(
     rf"(?:^|(?<=[。！？!?；;\n]))[ \t]*(?:{_SCRIPT_LINE}|"
     rf"(?:剧本|故事|小说|戏|剧情)[里中]的?(?:原话|原文|台词|对白|旁白){_LINE_BODY})"
@@ -57,6 +60,11 @@ _SUPPLIED_LINE = re.compile(
 def without_standalone_lines(text: str) -> str:
     """Keep quoted search terms. Only a separately introduced script line is out of scope."""
     return _STANDALONE_LINE.sub("", text)
+
+
+def without_line_directions(text: str) -> str:
+    """Only drop a parenthetical attached to an explicitly supplied script line."""
+    return _LINE_DIRECTION.sub("", text)
 
 
 def speaker_request(text: str) -> str:
