@@ -746,13 +746,13 @@ async def consider(
             choice = {"action": "rest"}
         else:
             visit = destination
-            kinds = visit.kinds()
+            visit_kinds = visit.kinds()
             # Choosing a group does not mean she set out to open every list.
-            goal = (
-                f"在这个群里随意看看。{'或'.join(kinds)}都可以，先挑一份感兴趣的清单。"
-                if len(kinds) > 1 else f"浏览这个群的{kinds[0]}清单，看看感兴趣的条目。"
+            visit_goal = (
+                f"在这个群里随意看看。{'或'.join(visit_kinds)}都可以，先挑一份感兴趣的清单。"
+                if len(visit_kinds) > 1 else f"浏览这个群的{visit_kinds[0]}清单，看看感兴趣的条目。"
             )
-            choice = {"action": "act", "goal": goal}
+            choice = {"action": "act", "goal": visit_goal}
     elif creative_options and choice == {"action": "independent"}:
         # A separate, stateless request. Do not copy the mixed packet, its
         # reflection menu, titles, notes or any words returned by that decision.
