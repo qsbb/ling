@@ -287,3 +287,94 @@ def test_inactive_maintenance_tools_cannot_hold_up_a_fixed_deployment(tmp_path, 
     inst.commit("deploy/update/git_protocol", "future protocol")
     info, reason = git_plan.managed(inst.source, inst.base, inst.source.fetch(), fixed_layout=True)
     assert reason == "host_tool" and info["blockers"] == ["host_tool"]
+
+
+def test_local_runtime_is_probed_by_full_id_without_pull(tmp_path, monkeypatch):
+    inst = Installation(tmp_path, monkeypatch)
+    target = versions(inst)
+    runtime = inst.runtime
+    runtime._container = lambda role: {"Image": IMAGE}
+    runtime.config = {"runtime_images": {target: NEW}}
+    calls = []
+
+    def docker(*args, **kwargs):
+        calls.append(args)
+        if args[:2] == ("docker", "run"):
+            assert "never" in args and NEW in args
+            return "0.5.4"
+        assert args[:3] == ("docker", "image", "inspect")
+        return json.dumps(
+            [
+                {
+                    "Id": args[-1],
+                    "Config": {
+                        "User": "ling",
+                        "Labels": {
+                            "org.opencontainers.image.revision": target,
+                            "org.opencontainers.image.version": "0.5.4",
+                        },
+                    },
+                }
+            ]
+        )
+
+    monkeypatch.setattr(environment, "run", docker)
+    environment.prepare(
+        runtime,
+        inst.base,
+        target,
+        dict(web_changed=True, runtime_changed=True, target_version="0.5.4"),
+    )
+    saved = environment.record(inst.source, target)
+    assert saved["reference"] == saved["image"] == NEW
+    assert any(c[:2] == ("docker", "run") for c in calls)
+    assert inst.runtime.live == inst.base
+
+
+@pytest.mark.parametrize(
+    "reference", ["latest", "registry.example.org/app:current", NEW[:23], 7, NEW]
+)
+def test_bad_pin_explained_before_build_and_only_for_runtime_change(
+    tmp_path, monkeypatch, reference
+):
+    import subprocess
+
+    inst = Installation(tmp_path, monkeypatch)
+    target = versions(inst)
+    inst.worker.guard = {"schema": "0173_intention_window"}
+    inst.config["runtime_images"] = {target: reference}
+
+    def missing(*args, **kwargs):
+        assert args[:3] == ("docker", "image", "inspect") and args[-1] == NEW
+        raise subprocess.CalledProcessError(1, "docker")
+
+    monkeypatch.setattr(environment, "run", missing)
+    info, kind = inst.worker._plan(inst.base, target)
+    expected = "runtime_missing" if reference == NEW else "runtime_reference"
+    assert kind == expected and expected in info["blockers"]
+    assert len(inst.built) == 1 and inst.runtime.live == inst.base
+    unrelated = inst.commit("src/app.py", "fix")
+    assert inst.source.fetch() == unrelated
+    inst.config["runtime_images"][unrelated] = reference
+    assert inst.worker._plan(target, unrelated)[1] == "fast"
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_registry_digest_can_be_used_offline_or_pulled_if_absent(cached, monkeypatch):
+    import subprocess
+
+    target = "e" * 40
+    reference = "registry.example.org/app@" + IMAGE
+    pinned = environment.runtime_reference({"runtime_images": {target: reference}}, target)
+    calls = []
+
+    def docker(*args, **kwargs):
+        calls.append(args[1])
+        assert args[-1] == reference
+        if not cached and len(calls) == 1:
+            raise subprocess.CalledProcessError(1, "docker")
+        return NEW
+
+    monkeypatch.setattr(environment, "run", docker)
+    assert environment._runtime(None, target, "0.5.4", pinned) == NEW
+    assert calls == (["image"] if cached else ["image", "pull", "image"])

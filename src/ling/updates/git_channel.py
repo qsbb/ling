@@ -62,6 +62,8 @@ REASONS = {
     "incompatible": "依赖、部署或迁移有变化，需要完整部署",
     "version": "版本信息不一致，请核对应用、安装包和网页版本",
     "dependencies": "运行依赖或版本信息有变化，请先准备匹配的运行镜像",
+    "runtime_reference": "请在 runtime_images 中填写仓库名@sha256:摘要或完整本机镜像 ID，自动构建请移除此条配置。",
+    "runtime_missing": "未能读取指定的本机运行镜像，请在部署主机导入该镜像或核对完整镜像 ID。",
     "web_dependencies": "网页构建依赖有变化，请先更新宿主构建镜像",
     "contract": "接口契约有变化，尚未确认现有客户端兼容",
     "deployment": "部署配置有变化，请先核对宿主部署",

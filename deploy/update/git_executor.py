@@ -344,6 +344,13 @@ class Executor:
         self, current: str, target: str, *, operator: bool = False
     ) -> tuple[dict[str, Any], str]:
         info, kind = self._impact(current, target)
+        if info.get("runtime_changed"):
+            try:
+                git_environment.runtime_reference(self.config, target)
+            except Refused as exc:
+                info.setdefault("blockers", []).append(exc.code)
+                if kind in ("fast", "chain"):
+                    kind = exc.code
         if version := info.get("target_version"):
             try:
                 notes = json.loads(self.source.blob(target, "deploy/update-notes.json"))
@@ -585,7 +592,9 @@ class Executor:
             # Observations can improve between check and apply. A blocking
             # result changes the decision kind and is rejected separately.
             "info": {k: v for k, v in info.items() if k != "checks"},
-            "image": self.config.get("runtime_images", {}).get(self.runtime.next_commit),
+            "image": self.config.get("runtime_images", {}).get(self.runtime.next_commit)
+            if info.get("runtime_changed")
+            else None,
         }
 
     def _accept(self, kind: str, info: dict[str, Any]) -> None:
@@ -1223,7 +1232,10 @@ def main() -> None:
         elif args.find_repair:
             executor.find_repair()
         elif args.plan:
-            executor.review(args.plan, args.tag, args.confirm, args.execute)
+            try:
+                executor.review(args.plan, args.tag, args.confirm, args.execute)
+            except Refused as exc:
+                parser.error(channel.REASONS.get(exc.code, exc.code))
         elif args.retarget or args.resume:
             executor.maintain(args.retarget or args.resume, resume=bool(args.resume))
         else:

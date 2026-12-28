@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import subprocess
 import tempfile
 import tomllib
 from pathlib import Path
@@ -113,16 +114,36 @@ def _builder(source: GitSource, rev: str) -> str:
         return _build(DEPLOY / "update/Dockerfile.git-web", Path(temp))
 
 
-def _runtime(rt: ComposeRuntime, target: str, version: str) -> str:
-    source = rt.source
-    pinned = rt.config.get("runtime_images", {}).get(target)
+def runtime_reference(config: dict, target: str) -> str:
+    """A local image ID is never a registry digest and cannot be pulled."""
+    images = config.get("runtime_images", {})
+    if not isinstance(images, dict):
+        raise Refused("runtime_reference")
+    if target not in images:
+        return ""
+    pinned = images[target]
+    if not isinstance(pinned, str):
+        raise Refused("runtime_reference")
+    if DIGEST.fullmatch(pinned):
+        try:
+            _inspect(pinned)
+        except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
+            raise Refused("runtime_missing") from exc
+    elif not re.fullmatch(r"[a-z0-9][a-z0-9.:-]*/[a-z0-9_./-]+@sha256:[0-9a-f]{64}", pinned):
+        raise Refused("runtime_reference")
+    return pinned
+
+
+def _runtime(source: GitSource, target: str, version: str, pinned: str) -> str:
+    if DIGEST.fullmatch(pinned):
+        return pinned
     if pinned:
-        if not re.fullmatch(
-            r"[a-z0-9.:-]+/[a-z0-9_./-]+@sha256:[0-9a-f]{64}", pinned
-        ) or pinned.startswith("-"):
-            raise Refused("dependencies")
-        run("docker", "pull", pinned, timeout=1800)
-        return run("docker", "image", "inspect", "--format", "{{.Id}}", pinned)
+        inspect = ("docker", "image", "inspect", "--format", "{{.Id}}", pinned)
+        try:
+            return run(*inspect)
+        except subprocess.CalledProcessError:
+            run("docker", "pull", pinned, timeout=1800)
+            return run(*inspect)
     with tempfile.TemporaryDirectory(dir=source.root) as tmp:
         recipe = Path(tmp) / "Dockerfile.api"
         recipe.write_text(runtime_recipe())
@@ -213,6 +234,7 @@ print(ling.__version__)""",
 
 def prepare(rt: ComposeRuntime, old: str, target: str, info: dict[str, Any]) -> None:
     source = rt.source
+    requested = runtime_reference(rt.config, target) if info.get("runtime_changed") else ""
     active = record(source, old)
     saved = record(source, target)
     if not active:
@@ -230,10 +252,9 @@ def prepare(rt: ComposeRuntime, old: str, target: str, info: dict[str, Any]) -> 
     source.prepare(target, None if info["web_changed"] else old)
     if info.get("runtime_changed"):
         version = info["target_version"]
-        requested = rt.config.get("runtime_images", {}).get(target, "")
         if not saved:
             env.update(
-                image=_runtime(rt, target, version),
+                image=_runtime(source, target, version, requested),
                 version=version,
                 origin=target,
                 reference=requested,

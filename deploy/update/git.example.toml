@@ -33,6 +33,8 @@ require_boot_marker = false
 # "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" = "https://git.example.org/deploy/ling.git"
 
 # [runtime_images]
+# 可选仓库摘要，或在部署主机已导入的完整本机镜像 ID。省略该提交时自动构建。
+# "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 # "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" = "registry.example.org/deploy/ling@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
 # [approved_migrations]
