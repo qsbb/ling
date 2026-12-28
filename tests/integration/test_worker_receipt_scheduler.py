@@ -209,6 +209,7 @@ async def test_stopping_worker_releases_query_before_generation_returns(logged_i
             await asyncio.wait_for(task, timeout=4)
     state, events, receipts, _ = await _snapshot()
     assert events["slow"] == ("pending" if shutdown == "cancel" else "done")
+    assert events["next"] == "pending"
     assert state["ready"] == "uncertain" and not receipts and connector.queried == ["ready"]
     async with independent_session_scope() as db:
         op = await db.get(Operation, "ready")
@@ -219,6 +220,9 @@ async def test_stopping_worker_releases_query_before_generation_returns(logged_i
     state, _, receipts, _ = await _snapshot()
     assert state["ready"] == "succeeded" and len(receipts) == 1
     assert recovery.queried == ["ready"] and not recovery.sent
+    if shutdown == "signal":
+        assert await worker.drain_outbox(only_topic="window.summary") == 1
+        assert (await _snapshot())[1]["next"] == "done"
 
 
 async def test_startup_lookup_stops_before_disposing_engine(logged_in, monkeypatch):

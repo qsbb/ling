@@ -9,6 +9,16 @@ from unittest.mock import AsyncMock, Mock
 from ling import worker
 
 
+async def test_media_shutdown_during_preparation_never_claims(monkeypatch):
+    stop = asyncio.Event()
+    claim = AsyncMock(return_value=None)
+    monkeypatch.setattr(worker, "refresh_memory_router_if_stale", AsyncMock(side_effect=stop.set))
+    monkeypatch.setattr(worker, "reclaim_expired_outbox_leases", AsyncMock(return_value=0))
+    monkeypatch.setattr(worker, "claim_next_outbox_event", claim)
+    await asyncio.wait_for(worker._media_worker_loop(stop, poll_seconds=0.01), timeout=2)
+    claim.assert_not_awaited()
+
+
 async def test_due_receipts_have_priority_at_serial_boundaries(monkeypatch):
     clock = SimpleNamespace(now=1000.0)
     monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock.now))

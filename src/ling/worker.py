@@ -2320,7 +2320,7 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
             for topic in MEDIA_CONSUMER_TOPICS:
                 if stop.is_set():
                     break
-                count += await drain_outbox(limit=1, only_topic=topic)
+                count += await drain_outbox(limit=1, only_topic=topic, stop=stop)
             if not stop.is_set():
                 last_progress = _poll_progress("media_poll", last_progress)
             if count:
@@ -7573,6 +7573,7 @@ async def release_outbox_leases() -> int:
 async def drain_outbox(
     limit: int = 50,
     *,
+    stop: asyncio.Event | None = None,
     between_claims: Callable[[], Awaitable[None]] | None = None,
     exclude_topics: frozenset[str] = frozenset(),
     only_topic: str | None = None,
@@ -7587,12 +7588,18 @@ async def drain_outbox(
     ——只在这里过滤是不够的：认领已经把行标成 in_flight 了，再"跳过"等于
     占着租约不干活，那条事件会白等一个租约周期。
     """
+    if stop is not None and stop.is_set():
+        return 0
     await refresh_memory_router_if_stale()
     reclaimed = await reclaim_expired_outbox_leases()
     if reclaimed:
         logger.info("回收过期 outbox 租约 %d 条", reclaimed)
     processed = 0
     for _ in range(max(0, limit)):
+        # SIGTERM lets the current claim settle. Never start another claim
+        # after a signal, including one received during a receipt lookup.
+        if stop is not None and stop.is_set():
+            break
         claim = await claim_next_outbox_event(
             exclude_topics=exclude_topics, only_topic=only_topic
         )
@@ -7802,6 +7809,8 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
 
         while not stop.is_set():
             await check_receipts()
+            if stop.is_set():
+                break
             try:
                 if _should_run_maintenance(last_maintenance, time.monotonic()):
                     await enqueue_maintenance()
@@ -7814,8 +7823,11 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
                     break
                 if job is not reconcile:
                     await check_receipts()
-                    await run_due(job)
+                    if not stop.is_set():
+                        await run_due(job)
             await check_receipts()
+            if stop.is_set():
+                break
             # 告警检查与维护分开计时：维护是小时级，告警要分钟级，
             # 否则"worker 刚挂"这类事要等一小时才发现。
             if _should_run_maintenance(last_alert_check, time.monotonic(), interval=ALERT_CHECK_SECONDS):
@@ -7829,8 +7841,11 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
                 # 日程都排在同一条队列上。媒体由 `_media_worker_loop` 这条
                 # 独立循环消费（并发 1，见上面 create_task），两条线互不影响。
                 await check_receipts()
-                count = await drain_outbox(exclude_topics=MEDIA_EXCLUDED_FROM_MAIN_WORKER, between_claims=check_receipts)
-                last_progress = _poll_progress("main_poll", last_progress)
+                count = await drain_outbox(
+                    stop=stop, exclude_topics=MEDIA_EXCLUDED_FROM_MAIN_WORKER, between_claims=check_receipts
+                )
+                if not stop.is_set():
+                    last_progress = _poll_progress("main_poll", last_progress)
                 if count:
                     logger.info("outbox 处理 %d 条", count)
             except Exception as exc:  # noqa: BLE001 - worker 不能因一次失败退出
@@ -7841,15 +7856,11 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
             except TimeoutError:
                 continue
     finally:
+        graceful = stop.is_set()
         _stop()
         if receipt_task is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await receipt_task
-        # 先停媒体线：它可能正卡在 `wait_for(stop.wait())` 或一次 drain 里。
-        # `cancel()` 之后**必须 await**——不 await 的话任务可能还在跑，而
-        # 下面已经 `dispose_engine()` 了，那条连接池被拆时会报一堆
-        # "Event loop is closed"。`suppress(CancelledError)` 是因为这里正是
-        # 我们自己取消的，那个异常是预期结果而不是错误。
         work_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await work_task
@@ -7859,7 +7870,9 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
             await onebot_reports
         with contextlib.suppress(asyncio.CancelledError):
             await intake_sync
-        media_task.cancel()
+        # On normal shutdown both consumers finish the claim they already own.
+        if not graceful:
+            media_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await media_task
         if shadow_task is not None:
