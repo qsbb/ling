@@ -355,7 +355,7 @@ def test_main_gate_rechecked_in_preview_and_tag(preview, main_workflow, workspac
 
 @pytest.mark.parametrize(
     "case",
-    ["run", "branch", "sha", "labels", "skip", "browser", "voice", "agenda", "missing", "fork", "failed", "age", "duplicate"],
+    ["run", "branch", "sha", "labels", "skip", "browser", "voice", "agenda", "recovery", "missing", "fork", "failed", "age", "duplicate"],
 )
 def test_main_gate_requires_exact_evidence(main_workflow, case):
     proof, jobs = main_workflow
@@ -374,6 +374,7 @@ def test_main_gate_requires_exact_evidence(main_workflow, case):
         "browser": ("1", "桌面与通话浏览器验收"),
         "voice": ("2", "实时通话时序验收"),
         "agenda": ("3", "日程生成与时间轴验收"),
+        "recovery": ("3", "备份恢复与事项重启验收"),
     }
     if case in required_steps:
         shard, step = required_steps[case]

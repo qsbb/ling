@@ -101,6 +101,8 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
     assert {x.split("::")[-1].rsplit("/", 1)[-1] for x in serial} == {
         *BROWSER_FILES,
         "test_migrations.py",
+        "test_backup_drill.py",
+        "test_work_restart.py",
         "test_manual_outline_job.py",
         "test_life_timeline.py",
         "test_voice_call_live.py",
@@ -137,6 +139,49 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
         "test_group_handoff_checks_bot_and_expiration_but_accepts_namespace",
     }
     assert len(serial) == len(set(serial))
+
+
+def test_parallel_workers_use_separate_databases_before_collection(jobs, monkeypatch):
+    from execnet import XSpec
+    from sqlalchemy.engine import make_url
+
+    job = jobs["test"]
+    parallel = next(step for step in job["steps"] if step.get("name") == "测试")
+    services = job["services"]
+    ports = [int(service["ports"][0].split(":")[0]) for service in services.values()]
+    assert len(set(ports)) == len(ports) > 1
+    assert all(service["env"] == services["postgres"]["env"] for service in services.values())
+    assert f"--maxprocesses={len(ports)}" in shlex.split(parallel["run"])
+    for name, value in job["env"].items():
+        monkeypatch.setenv(name, value)
+    specs = [XSpec("popen") for _ in ports]
+    ci_shards.pytest_xdist_setupnodes(specs)
+    base = make_url(job["env"]["LING_TEST_DATABASE_URL"])
+    single = XSpec("popen")
+    ci_shards.pytest_xdist_setupnodes([single])
+    assert single.env == specs[0].env
+    for spec, port in zip(specs, ports, strict=True):
+        assert spec.env["LING_DATABASE_URL"] == spec.env["LING_TEST_DATABASE_URL"]
+        assert make_url(spec.env["LING_TEST_DATABASE_URL"]) == base.set(port=port)
+
+
+def test_worker_isolation_never_falls_back_to_a_shared_database(monkeypatch):
+    from execnet import XSpec
+
+    specs = [XSpec("popen") for _ in range(2)]
+    monkeypatch.delenv("LING_CI_POSTGRES_PORTS", raising=False)
+    ci_shards.pytest_xdist_setupnodes(specs)
+    assert all(not spec.env for spec in specs)
+    for ports in ("55432", "55432 55432"):
+        monkeypatch.setenv("LING_CI_POSTGRES_PORTS", ports)
+        with pytest.raises(pytest.UsageError):
+            ci_shards.pytest_xdist_setupnodes(specs)
+        assert all(not spec.env for spec in specs)
+    monkeypatch.setenv("LING_CI_POSTGRES_PORTS", "55432 55433")
+    monkeypatch.setenv("LING_TEST_DATABASE_URL", "postgresql+asyncpg://127.0.0.1/other")
+    with pytest.raises(pytest.UsageError):
+        ci_shards.pytest_xdist_setupnodes(specs)
+    assert all(not spec.env for spec in specs)
 
 
 def test_browser_acceptance_installs_locked_console_and_chromium_on_its_runner(jobs):

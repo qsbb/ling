@@ -21,23 +21,42 @@ jobs:
         # 每组独立 runner 和 PostgreSQL。串行门禁分摊到三台机器，
         # 同机完成门禁后再启动 xdist，失败时可只重跑对应的矩阵任务。
         shard: [1, 2, 3]
-    # 集成测试要真实 PostgreSQL（测试不拿 sqlite 冒充），所以起一个服务容器。
-    # 少了这段，CI 一推就红，比没有 CI 更糟。
+    # 同名角色和连接的事务锁跨 schema 生效。串行阶段使用第一台，
+    # 并行阶段为每个 xdist 进程分配独立实例，子进程沿用所属测试的地址。
     services:
       postgres:
         image: postgres:16-alpine
-        env:
+        env: &pg_env
           POSTGRES_USER: ling
           POSTGRES_PASSWORD: ling
           POSTGRES_DB: ling_test
         ports:
           - 55432:5432
-        options: >-
+        options: &pg_health >-
           --health-cmd "pg_isready -U ling"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      postgres1:
+        image: postgres:16-alpine
+        env: *pg_env
+        ports:
+          - 55433:5432
+        options: *pg_health
+      postgres2:
+        image: postgres:16-alpine
+        env: *pg_env
+        ports:
+          - 55434:5432
+        options: *pg_health
+      postgres3:
+        image: postgres:16-alpine
+        env: *pg_env
+        ports:
+          - 55435:5432
+        options: *pg_health
     env:
+      LING_CI_POSTGRES_PORTS: "55432 55433 55434 55435"
       LING_TEST_DATABASE_URL: postgresql+asyncpg://ling:ling@127.0.0.1:55432/ling_test
       LING_DATABASE_URL: postgresql+asyncpg://ling:ling@127.0.0.1:55432/ling_test
     steps:
@@ -94,13 +113,14 @@ jobs:
         run: |
           python - <<'PY'
           import asyncio
+          import os
 
           import asyncpg
 
-          async def main() -> None:
+          async def prepare(port: int) -> None:
               conn = await asyncpg.connect(
                   host="127.0.0.1",
-                  port=55432,
+                  port=port,
                   user="ling",
                   password="ling",
                   database="ling_test",
@@ -113,7 +133,8 @@ jobs:
               finally:
                   await conn.close()
 
-          asyncio.run(main())
+          for port in os.environ["LING_CI_POSTGRES_PORTS"].split():
+              asyncio.run(prepare(int(port)))
           PY
 
       - name: 校验可信发布目录（catalog.py validate）
@@ -203,6 +224,15 @@ jobs:
           tests/integration/test_life_timeline.py
         env:
           LING_TEST_MODE: "1"
+      - name: 备份恢复与事项重启验收
+        if: matrix.shard == 3
+        # 仅允许在 55432 上进行恢复演练和跨进程重启，保留两套测试的地址校验。
+        run: >-
+          pytest --durations=10 -n 0
+          tests/integration/test_backup_drill.py
+          tests/integration/test_work_restart.py
+        env:
+          LING_TEST_MODE: "1"
       - name: 仪表盘首屏延迟验收
         if: matrix.shard == 1
         # 这两条用真实请求且断言固定的 2 秒首屏上限。
@@ -262,14 +292,16 @@ jobs:
         env:
           LING_TEST_MODE: "1"
       - name: 测试
-        # `-n auto` 用满 runner 的核；涉及同名数据库级锁和时间门槛的组已独立执行。
+        # 按物理核数启动，进程数不能超过测试数据库实例数。
         #
         # 不用 `-n logical`：那个按超线程数开，对 I/O 密集的用例收益不大，
         # 反而更容易把 PostgreSQL 连接数顶上去。
         run: >-
-          python -m pytest tests -n auto --durations=30
+          python -m pytest tests -n auto --maxprocesses=4 --durations=30
           -p scripts.ci_shards --ci-shard=${{ matrix.shard }}
           --ignore=tests/integration/test_migrations.py
+          --ignore=tests/integration/test_backup_drill.py
+          --ignore=tests/integration/test_work_restart.py
           --ignore=tests/integration/test_manual_outline_job.py
           --ignore=tests/integration/test_life_timeline.py
           --ignore=tests/integration/test_voice_call_live.py

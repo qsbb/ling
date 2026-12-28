@@ -1,14 +1,33 @@
 """只在 CI 的并行回归命令上通过 -p scripts.ci_shards 启用。"""
 
+import os
 from collections import Counter
+from collections.abc import Sequence
 
 import pytest
+from execnet import XSpec
+from sqlalchemy.engine import make_url
 
 SHARDS = (1, 2, 3)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--ci-shard", type=int, choices=SHARDS, required=True)
+
+
+def pytest_xdist_setupnodes(specs: Sequence[XSpec]) -> None:
+    """在子进程导入测试夹具前分配实例，保留用例内各连接之间的真实锁竞争。"""
+    if "LING_CI_POSTGRES_PORTS" not in os.environ:
+        return
+    ports = [int(p) for p in os.environ["LING_CI_POSTGRES_PORTS"].split()]
+    if len(ports) < len(specs) or len(set(ports)) != len(ports):
+        raise pytest.UsageError("每个并行测试进程都需要独立的 PostgreSQL 端口")
+    base = make_url(os.environ["LING_TEST_DATABASE_URL"])
+    if base.host != "127.0.0.1" or base.database != "ling_test":
+        raise pytest.UsageError("并行测试只允许使用本机 ling_test 库")
+    for index, spec in enumerate(specs):
+        url = base.set(port=ports[index]).render_as_string(hide_password=False)
+        spec.env.update(LING_TEST_DATABASE_URL=url, LING_DATABASE_URL=url)
 
 
 def assign_files(items: list[pytest.Item]) -> dict[str, int]:
