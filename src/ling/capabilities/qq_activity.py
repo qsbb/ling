@@ -134,7 +134,7 @@ def model_spec(spec: ToolSpec, *, in_group: bool, activity: bool) -> ToolSpec:
         label = "相册" if parent == "album_ref" else "文件夹"
         description += f"{parent} 填列表中所选{label}的引用。"
     elif in_group and not required and spec.tool_id == "qq_get_qun_album_list":
-        description += "列出本群有哪些相册，首页参数为 {}。"
+        description += "列出本群有哪些相册，首页不传任何参数。"
     if "attach_info_ref" in fields and not activity:
         description += "仅翻页才填 attach_info_ref。"
     if activity and in_group and "file_count" in required and "file_count" in fields:

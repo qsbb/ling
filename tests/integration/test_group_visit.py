@@ -57,8 +57,10 @@ async def free_slot(logged_in):
 
 async def choose(f, *answers, during=None):
     menus = []
+    f.prompts = []
 
     async def stream(*_, **kw):
+        f.prompts.append(kw["messages"][0].content)
         m = json.loads(kw["messages"][-1].content)
         menus.append(m)
         if during:
@@ -152,6 +154,17 @@ async def test_visit_hint_follows_current_definitions(free_slot, monkeypatch, om
     assert "纸船" in str(m)
 
 
+async def test_visit_never_unwraps_invented_album_arguments(free_slot):
+    f = free_slot
+    aid = await begin(f)
+    await decide(f, 0, ALBUMS, {"参数": "{}"}, activity_id=aid)
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        assert row.state == "paused" and row.checkpoint["outcome"] == "decision_unavailable"
+        assert not await db.scalar(select(Operation.id).where(Operation.kind == channel_actions.KIND))
+    assert not any(name == "get_qun_album_list" for name, _ in f.calls)
+
+
 async def test_visit_never_resolves_a_guessed_alias(free_slot):
     f = free_slot
     aid = await begin(f)
@@ -235,7 +248,11 @@ async def test_visit_cannot_be_inferred_from_window_grants_or_free_text(free_slo
         "decline": {"action": "stop"},
     }.get(state, ENTER)
     menus = await choose(f, first, second, during=change)
-    assert ("相册" in str(menus[0])) == (state not in ("existing", "disabled"))
+    offered = state not in ("existing", "disabled")
+    assert ("相册" in str(menus[0])) == offered
+    assert ("browse_groups" in f.prompts[0]) == offered
+    assert ("act 不能选群" in f.prompts[0]) == offered
+    assert all("browse_groups" not in prompt for prompt in f.prompts[1:])
     assert len(menus) == (1 if state in ("existing", "disabled", "rest") else 2)
     assert not f.calls and await accepted() is None
 

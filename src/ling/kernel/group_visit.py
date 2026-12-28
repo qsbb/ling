@@ -20,7 +20,8 @@ from ling.settings.service import published_dialogue_policy
 
 BROWSE = {"action": "browse_groups"}
 INVITATION = (
-    '若想先看看哪些 QQ 群允许自己浏览清单，只返回 {"action":"browse_groups"}。这一步不读取群内容。'
+    '想浏览已开放的 QQ 群清单，先选群，只返回 {"action":"browse_groups"}。'
+    "act 不能选群。选群时只看称呼和可浏览的类别，不读取群内容。"
 )
 PROMPT = (
     "刚才你想看看能浏览的群。称呼是标签，仅供辨认。"
