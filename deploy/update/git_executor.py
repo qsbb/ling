@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import logging
 import os
+import subprocess
 import threading
 import time
 import tomllib
@@ -40,6 +41,7 @@ class Executor:
         self.runtime.chain = []
         self.runtime.shapes = {}
         self.accepted: dict[str, Any] = {}
+        self.plan_id: str | None = None
         self.config = config
         self.status = Path(config["status"])
         self.request = Path(config["requests"]) / channel.REQUEST
@@ -369,6 +371,10 @@ class Executor:
         return {
             "kind": kind,
             "scope": self._scope(),
+            "current": self.view["current"],
+            "target": self.runtime.next_commit,
+            "release_tag": self.view.get("release_tag"),
+            "guard": self.guard.copy(),
             "chain": self.runtime.chain,
             # Observations can improve between check and apply. A blocking
             # result changes the decision kind and is rejected separately.
@@ -376,11 +382,32 @@ class Executor:
             "image": self.config.get("runtime_images", {}).get(self.runtime.next_commit),
         }
 
+    def _accept(self, kind: str, info: dict[str, Any]) -> None:
+        decision = self._decision(kind, info)
+        if decision != self.accepted:
+            self.plan_id = protocol.new_request_id()
+        self.accepted = decision
+        self.view["plan_id"] = self.plan_id
+
     def _pin(self, target: str, *, fetch: bool = False) -> None:
         self.failure = "fetch"
         tip = self.source.fetch() if fetch else self.source.branch_tip()
         if tip != target:
             raise Refused("changed")
+
+    def _confirmed(self, target: str) -> None:
+        """A confirmation selects a commit, never the subsequent tip of a moving branch."""
+        self.failure = "fetch"
+        if tag := self.view.get("release_tag"):
+            if self.source.stable_tags().get(tag) != target:
+                raise Refused("tag_changed")
+        elif self.guard.get("bridge"):
+            self._pin(target)
+        elif self.source.branch_tip() != target:
+            tip = self.source.fetch()
+            if not self.source.is_ancestor(target, tip):
+                raise Refused("changed")
+            self.view["newer_available"] = tip != target
 
     def _catalog(self, current: str) -> list[dict[str, Any]]:
         seen = {current, *(row["commit"] for row in channel.history(self.view))}
@@ -389,8 +416,26 @@ class Executor:
             if target in seen:
                 continue
             seen.add(target)
-            allowed = target != self.runtime.original and self.source.can_restore(current, target)
-            rows.append({"tag": tag, "commit": target, "eligible": allowed})
+            self.source.obtain_tag(tag, target)
+            forward = self.source.is_ancestor(current, target)
+            if forward:
+                # Selecting a forward release requests a separate plan. It never
+                # enters the code-only restoration path.
+                allowed = (
+                    bool(self.guard) or git_plan.classify(self.source, current, target) == "fast"
+                )
+            else:
+                allowed = target != self.runtime.original and self.source.can_restore(
+                    current, target
+                )
+            rows.append(
+                {
+                    "tag": tag,
+                    "commit": target,
+                    "eligible": allowed,
+                    **({"forward": True} if allowed and forward else {}),
+                }
+            )
             if len(rows) == channel.RELEASE_LIMIT:
                 break
         return rows
@@ -424,7 +469,10 @@ class Executor:
                 self.view["checks"] = status
                 if refusal:
                     raise Refused(refusal)
-            self._pin(target)
+            if self.view.get("action") in ("apply", "upgrade") and not first:
+                self._confirmed(target)
+            else:
+                self._pin(target)
         self.failure = "runtime"
         if self.guard:
             self.transition.execute(old, target, task)
@@ -497,11 +545,11 @@ class Executor:
         old = self.view["current"]
         action = body["action"]
         target = body.get("target")
+        release_tag = self.view.get("release_tag") if action in ("apply", "upgrade") else None
         self.failure = "runtime"
         self.runtime.chain = []
         with protocol.FileLock(self.lock, blocking=False):
             if action == "tools":
-                self.runtime.verify(old)
                 self._pin(target)
                 if (
                     self.source.remote != git_repository.DEFAULT
@@ -529,6 +577,7 @@ class Executor:
                 self.runtime.verify(old)
                 protocol.atomic_write_json(self.settings_file, {"url": url}, mode=0o600)
                 self.source.select(url)
+                self.accepted = {}
                 self.url = url
                 self.auto_prepare = False
                 self.emit(
@@ -551,6 +600,9 @@ class Executor:
                     unchanged=False,
                     cache_hit=False,
                     checks=None,
+                    plan_id=None,
+                    release_tag=None,
+                    newer_available=False,
                 )
                 return
             self.emit(
@@ -572,9 +624,35 @@ class Executor:
                 unchanged=False,
                 cache_hit=False,
                 checks=None,
+                plan_id=None,
+                release_tag=release_tag,
+                newer_available=False,
             )
-            self.runtime.verify(old)
+            if action not in ("check", "catalog", "stage"):
+                self.runtime.verify(old)
             if action in ("stage", "restore"):
+                row = next(r for r in channel.releases(self.view) if r["commit"] == target)
+                if row.get("forward"):
+                    if action != "stage":
+                        raise Refused("request")
+                    self.view["release_tag"] = row["tag"]
+                    self._confirmed(target)
+                    self.failure = "runtime"
+                    info, kind = self._plan(old, target)
+                    self._accept(kind, info)
+                    self.view.update(info, checked_at=protocol.iso_now())
+                    if kind == "unchanged":
+                        self.emit("current")
+                    elif kind in ("fast", "chain"):
+                        self._prepare(old, target, info)
+                        self._confirmed(target)
+                        if not self._same_output(old, target, info):
+                            self.emit(
+                                "available" if kind == "fast" else "upgrade_ready", prepared=True
+                            )
+                    else:
+                        self.emit("blocked", reason=kind)
+                    return
                 tag = self._pin_release(old, target)
                 self.view["subjects"] = [tag]
                 if action == "stage":
@@ -588,19 +666,27 @@ class Executor:
                 return
             if action in ("check", "catalog"):
                 self.failure = "fetch"
-                candidate = self.source.check_tip()
+                if action == "catalog":
+                    self.view["releases"] = self._catalog(old)
+                try:
+                    candidate = self.source.check_tip()
+                except (Refused, OSError, subprocess.SubprocessError):
+                    if action != "catalog":
+                        raise
+                    self.emit("blocked", reason="fetch")
+                    return
                 self.failure = "runtime"
                 info, kind = self._plan(old, candidate)
-                self.accepted = self._decision(kind, info)
+                self._accept(kind, info)
                 self.view.update(info, checked_at=protocol.iso_now(), target=candidate)
-                if action == "catalog" and not self.guard.get("bridge"):
-                    self.view["releases"] = self._catalog(old)
                 if kind == "unchanged" or (candidate == old and kind == "fast"):
                     self.emit("current")
                 elif kind in ("fast", "daily", "chain"):
                     if self.auto_prepare and action == "check":
                         self._prepare(old, candidate, info)
                         self._pin(candidate)
+                        if self._same_output(old, candidate, info):
+                            return
                     self.emit(
                         "upgrade_ready" if kind in ("daily", "chain") else "available",
                         prepared=self.auto_prepare and action == "check",
@@ -608,15 +694,14 @@ class Executor:
                 else:
                     self.tool_tree = (
                         git_supervisor.available(self.source.root, candidate)
-                        if kind == "host_tool"
-                        and self.source.remote == git_repository.DEFAULT
+                        if self.source.remote == git_repository.DEFAULT
                         and not self.guard.get("bridge")
                         else ""
                     )
                     self.emit("blocked", reason=kind, tools_ready=bool(self.tool_tree))
                 return
             if action in ("apply", "upgrade"):
-                self._pin(target)
+                self._confirmed(target)
                 self.failure = "runtime"
                 info, kind = self._plan(old, target)
                 if kind in ("checks_required", "checks_failed", "checks_pending"):
@@ -631,9 +716,23 @@ class Executor:
                 ):
                     raise Refused(kind if kind in channel.REASONS else "request")
                 self._prepare(old, target, info)
+                if self._same_output(old, target, info):
+                    return
             else:
                 self.source.verify(target)
             self._replace(old, target, task=body["generation"])
+
+    def _same_output(self, old: str, target: str, info: dict[str, Any]) -> bool:
+        if (
+            info["web_changed"]
+            and not info.get("runtime_changed")
+            and not info.get("builder_changed")
+            and not info.get("migration")
+            and self.source.same_output(old, target)
+        ):
+            self.emit("current", unchanged=True, prepared=False)
+            return True
+        return False
 
     def _log_result(self, before: dict[str, Any], started: float) -> None:
         action = self.view.get("action")
@@ -669,10 +768,13 @@ class Executor:
     def _queue_due_check(self) -> bool:
         if not self.auto_prepare or time.monotonic() < self.next_check:
             return False
+        if self.view.get("release_tag") or (
+            self.view["state"] == "blocked" and self.view.get("reason") != "checks_pending"
+        ):
+            return False
         if self.view["state"] in channel.ACTIVE | {
             "interrupted",
             "failed",
-            "blocked",
             "staged",
             "maintenance",
         }:

@@ -160,6 +160,24 @@ def test_queue_rechecks_after_preparation_and_clears_status(tmp_path, monkeypatc
     assert inst.step("check", "available")["checks"] == "unknown"
 
 
+def test_pending_checks_retry_without_installing_or_retrying_a_known_failure(tmp_path, monkeypatch):
+    inst = Installation(tmp_path, monkeypatch)
+    target = inst.commit("src/ling/api/routes/auth.py", "change")
+    inst.worker.guard = {"schema": "0172_daily_planning"}
+    inst.worker.auto_prepare = True
+    monkeypatch.setattr(git_repository, "DEFAULT", inst.source.remote)
+    results = iter(["pending", "passed", "failed"])
+    monkeypatch.setattr(checks, "github", lambda *_: next(results))
+    assert inst.step("check", "blocked")["checks"] == "pending"
+    inst.worker.next_check = 0
+    assert inst.worker.once()
+    assert inst.view()["can_apply"] and inst.view()["target"] == target
+    assert inst.step("check", "blocked")["checks"] == "failed"
+    inst.worker.next_check = 0
+    assert not inst.worker.once()
+    assert inst.runtime.live == inst.base
+
+
 def test_protected_changes_block_without_proof_and_accept_after_verification(tmp_path, monkeypatch):
     inst = Installation(tmp_path, monkeypatch)
     target = inst.commit("src/ling/api/routes/auth.py", "change")

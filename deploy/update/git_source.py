@@ -219,12 +219,53 @@ class GitSource:
             for tag in sorted(tags, key=tags.__getitem__, reverse=True)
         }
 
-    def can_restore(self, current: str, target: str) -> bool:
+    def is_ancestor(self, earlier: str, later: str) -> bool:
         try:
-            self.git("merge-base", "--is-ancestor", target, current)
+            self.git("merge-base", "--is-ancestor", earlier, later)
         except subprocess.CalledProcessError:
             return False
-        return self.compatible(current, target)
+        return True
+
+    def can_restore(self, current: str, target: str) -> bool:
+        return self.is_ancestor(target, current) and self.compatible(current, target)
+
+    def obtain_tag(self, tag: str, target: str) -> None:
+        """Fetch the advertised tag itself when the branch didn't supply its objects."""
+        if not parse_stable_tag(tag) or not is_full_commit(target):
+            raise Refused("tag_changed")
+        try:
+            self.git("cat-file", "-e", target + "^{commit}")
+        except subprocess.CalledProcessError:
+            self.git(
+                *self._remote_options(),
+                "fetch",
+                "--no-tags",
+                "--quiet",
+                "--no-recurse-submodules",
+                "--",
+                self.remote,
+                f"+refs/tags/{tag}:refs/ling/releases/{tag}",
+            )
+            if self.git("rev-parse", "--verify", f"refs/ling/releases/{tag}^{{commit}}") != target:
+                raise Refused("tag_changed") from None
+
+    def same_output(self, current: str, target: str) -> bool:
+        """Verified bundles may differ in source inputs while serving identical files."""
+        if self.git(
+            "diff",
+            "--name-only",
+            current,
+            target,
+            "--",
+            *(path for path in INPUTS if path not in (WEB, "README.md")),
+        ):
+            return False
+
+        def assets(rev: str) -> dict[str, str]:
+            self.verify(rev)
+            return json.loads((self.path(rev) / "web" / MANIFEST).read_bytes())["dist_files"]
+
+        return assets(current) == assets(target)
 
     def check_tip(self) -> str:
         # A cached reference is never evidence that a remote is up to date.

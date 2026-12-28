@@ -159,22 +159,88 @@ def test_backend_then_web_then_rollback(inst):
     assert inst.step("check", "failed")["message"] == channel.REASONS["fetch"]
 
 
-def test_changed_before_or_during_prepare(inst, monkeypatch):
+def test_confirmed_commit_survives_branch_advances_before_and_during_prepare(inst, monkeypatch):
     checked = inst.commit("src/app.py", "step1")
     inst.step("check", "available")
     second = inst.commit("src/app.py", "step2")
-    assert inst.step("apply", "failed")["message"] == channel.REASONS["changed"]
-    assert inst.source.git("rev-parse", "refs/ling/candidate") == checked
+    view = inst.step("apply", "succeeded")
+    assert view["current"] == checked and view["newer_available"]
     inst.step("check", "available")
     prepare = inst.source.prepare
 
     def move(*args):
         prepare(*args)
-        inst.commit("src/app.py", "step3")
+        inst.commit("README.md", "step3")
 
     monkeypatch.setattr(inst.source, "prepare", move)
+    view = inst.step("apply", "succeeded")
+    assert view["current"] == second and view["newer_available"]
+    assert inst.runtime.switches == [inst.base, checked, second]
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_removed_commit_is_never_installed(inst, monkeypatch, when):
+    inst.commit("src/app.py", "withdrawn")
+    inst.step("check", "available")
+    prepare = inst.source.prepare
+
+    def replace():
+        inst.git("checkout", "-B", "main", inst.base)
+        inst.commit("src/app.py", "replacement")
+
+    def move(*args):
+        prepare(*args)
+        replace()
+
+    if when == "before":
+        replace()
+    else:
+        monkeypatch.setattr(inst.source, "prepare", move)
     assert inst.step("apply", "failed")["message"] == channel.REASONS["changed"]
-    assert inst.source.git("rev-parse", "refs/ling/candidate") == second
+    assert inst.runtime.switches == [inst.base]
+
+
+def test_discovery_and_preparation_do_not_need_healthy_old_service(inst):
+    target = inst.commit("src/app.py", "repair")
+    configure(inst, action="preparation", enabled=True)
+    inst.runtime.unhealthy.add(inst.base)
+    view = inst.step("check", "available")
+    assert view["target"] == target and view["prepared"]
+    assert inst.step("apply", "failed")["message"] == channel.REASONS["runtime"]
+    assert inst.runtime.switches == [inst.base]
+
+
+def test_unchanged_real_web_output_does_not_restart(inst):
+    inst.commit(WEB + "/src/app.test.ts", "another test")
+    inst.step("check", "available")
+    assert inst.step("apply", "current")["unchanged"]
+    assert inst.runtime.switches == [inst.base]
+    inst.commit(WEB + "/src/app.ts", "real fix")
+    inst.step("check", "available")
+    assert inst.step("apply", "succeeded")["current"] != inst.base
+
+
+def test_forward_tag_is_independent_of_branch_discovery(inst, monkeypatch):
+    release = inst.commit("src/app.py", "stable")
+    inst.git("tag", "-a", "v1.0.1", release, "-m", "release")
+    inst.git("checkout", "-B", "main", inst.base)
+    inst.commit("src/app.py", "different track")
+    monkeypatch.setattr(inst.source, "check_tip", lambda: (_ for _ in ()).throw(Refused("fetch")))
+    view = configure(inst, action="catalog", target=None)
+    assert view["can_stage"] and view["releases"][0]["forward"]
+    view = configure(inst, action="stage", target=release)
+    assert view["can_apply"] and view["release_tag"] == "v1.0.1" and not view["can_restore"]
+    inst.commit("src/app.py", "next")
+    assert inst.step("apply", "succeeded")["current"] == release
+
+
+def test_forward_tag_move_invalidates_confirmation(inst):
+    release = inst.commit("src/app.py", "stable")
+    inst.git("tag", "v1.0.1", release)
+    configure(inst, action="catalog", target=None)
+    configure(inst, action="stage", target=release)
+    inst.git("tag", "-f", "v1.0.1", inst.base)
+    assert inst.step("apply", "failed")["message"] == channel.REASONS["tag_changed"]
     assert inst.runtime.switches == [inst.base]
 
 
@@ -265,6 +331,18 @@ def test_queue_lock_generation_and_restart(inst):
         restarted.once()
         assert inst.view()["message"] == channel.REASONS["busy"]
     assert inst.runtime.switches == [inst.base]
+
+
+def test_identical_recheck_keeps_plan_but_requires_fresh_request(inst):
+    inst.commit("src/app.py", "repair")
+    first = inst.step("check", "available")
+    stale = inst.body("apply")
+    second = inst.step("check", "available")
+    assert second["generation"] != first["generation"]
+    assert second["plan_id"] and second["plan_id"] == first["plan_id"]
+    assert not channel.matches(stale, second)
+    inst.commit("src/app.py", "different")
+    assert inst.step("check", "available")["plan_id"] != first["plan_id"]
 
 
 def test_no_switch_without_verified_live_commit(inst, monkeypatch):

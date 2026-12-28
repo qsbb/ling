@@ -48,7 +48,7 @@ REASONS = {
     "fetch": "无法读取仓库，请检查网络和只读权限",
     "diverged": "分支历史已分叉，需要人工核对",
     "tag_changed": "发布标签已变化，请重新查询其他发布",
-    "changed": "分支已变化，请重新检查更新",
+    "changed": "已选提交或升级条件有变化，请重新检查更新",
     "incompatible": "依赖、部署或迁移有变化，需要完整部署",
     "version": "版本信息不一致，请核对应用、安装包和网页版本",
     "dependencies": "运行依赖或版本信息有变化，请先准备匹配的运行镜像",
@@ -186,7 +186,14 @@ def releases(state: dict[str, Any]) -> list[dict[str, Any]]:
         if tag != row.get("tag") or protocol.parse_stable_tag(tag) is None:
             continue
         seen.add(rev)
-        result.append({"commit": rev, "tag": tag, "eligible": row.get("eligible") is True})
+        result.append(
+            {
+                "commit": rev,
+                "tag": tag,
+                "eligible": row.get("eligible") is True,
+                **({"forward": True} if row.get("forward") is True else {}),
+            }
+        )
     return result
 
 
@@ -289,6 +296,11 @@ def status_view(
         "current": _sha(running),
         "deployed": deployed,
         "target": target,
+        "newer_available": state.get("newer_available") is True,
+        "release_tag": state.get("release_tag")
+        if protocol.parse_stable_tag(state.get("release_tag"))
+        else None,
+        "plan_id": state.get("plan_id") if protocol.is_request_id(state.get("plan_id")) else None,
         "previous": previous,
         "history": local,
         "catalog_supported": valid and not bridge and "releases" in state,
@@ -297,7 +309,6 @@ def status_view(
             ready
             and active == "blocked"
             and not bridge
-            and reason == "host_tool"
             and state.get("tools_ready") is True
             and target
             and target != running
