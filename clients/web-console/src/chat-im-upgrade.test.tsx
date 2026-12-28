@@ -865,6 +865,38 @@ describe('ChatPage 统一抽屉、滚动胶囊、焦点恢复与图片灯箱', (
     expect(await screen.findByTestId('chat-pov-panel')).toBeTruthy();
   });
 
+  it('消息菜单忽略打开前的滚动通知，列表真正移动时仍然关闭', async () => {
+    stubChatBackend();
+    render(
+      <ChatPage
+        sessionId="s1"
+        mode="agent"
+        user={OWNER}
+        sidebarOpen={false}
+        onCloseSidebar={() => undefined}
+        onTestMode={() => undefined}
+        onOpenSettings={() => undefined}
+      />,
+    );
+    const list = screen.getByTestId('message-scroll');
+    await within(list).findByText('早安，今天想聊什么？');
+    const more = within(list).getAllByRole('button', { name: '更多消息操作' })[0]!;
+    // 浏览器已滚动到按钮，scroll 事件可以在 click 之后才到达。
+    list.scrollTop = 180;
+    fireEvent.click(more);
+    expect(screen.getByRole('menu')).toBeTruthy();
+    fireEvent.scroll(list);
+    expect(screen.getByRole('menu')).toBeTruthy();
+    list.scrollTop -= 1;
+    fireEvent.scroll(list);
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    fireEvent.click(more);
+    list.scrollLeft = 1;
+    fireEvent.scroll(list);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
   it('右侧检查器单实例切换、PromptDrawer 滚动/焦点恢复、切换会话复位及回底胶囊', async () => {
     stubChatBackend();
 

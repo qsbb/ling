@@ -18,6 +18,7 @@ export interface ChatContextMenuProps {
   items: ContextMenuItem[];
   onClose: () => void;
   ariaLabel?: string;
+  scrollOrigin?: { element: Element; top: number; left: number };
 }
 
 const VIEWPORT_MARGIN = 8;
@@ -39,6 +40,7 @@ export function ChatContextMenu({
   items,
   onClose,
   ariaLabel = '上下文菜单',
+  scrollOrigin,
 }: ChatContextMenuProps): ReactElement | null {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -96,6 +98,11 @@ export function ChatContextMenu({
     const handleScroll = (event: Event) => {
       const target = event.target;
       if (target instanceof Node && menuRef.current?.contains(target)) return;
+      // 列表在点击前已经滚到按钮处，浏览器可能在菜单打开后才派发这次滚动。
+      if (scrollOrigin && target === scrollOrigin.element) {
+        const { element, top, left } = scrollOrigin;
+        if (element.scrollTop === top && element.scrollLeft === left) return;
+      }
       onClose();
     };
     const handleResize = () => {
@@ -114,7 +121,7 @@ export function ChatContextMenu({
       window.removeEventListener('scroll', handleScroll, true);
       window.removeEventListener('resize', handleResize);
     };
-  }, [open, onClose]);
+  }, [open, onClose, scrollOrigin]);
 
   if (!open || items.length === 0) return null;
 

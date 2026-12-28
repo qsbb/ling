@@ -7,7 +7,7 @@ import type { RecallProposalView } from '../recall';
 import type { LiveTurn, TypingTarget, UiMessage } from '../useChat';
 import { useTypingText } from './chat/useTypingText';
 import type { MessageAttachment, TurnView } from '../types';
-import { ChatContextMenu, type ContextMenuItem } from './chat/ChatContextMenu';
+import { ChatContextMenu, type ChatContextMenuProps, type ContextMenuItem } from './chat/ChatContextMenu';
 import { QuoteBlock, parseQuotedMessageText, type QuoteReference } from './chat/QuoteBlock';
 import { AlertIcon, CheckIcon, PinIcon, RefreshIcon, StopIcon } from './Icons';
 import { PROMPT_DRAWER_ID, PROMPT_ENTRY_LABEL } from './PromptDrawer';
@@ -1062,6 +1062,7 @@ export function MessageList({
     x: number;
     y: number;
     triggerEl: HTMLElement | null;
+    scrollOrigin: ChatContextMenuProps['scrollOrigin'];
   } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
@@ -1170,7 +1171,11 @@ export function MessageList({
     y: number,
     triggerEl: HTMLElement | null,
   ) => {
-    setContextMenu({ messageKey, x, y, triggerEl });
+    const list = triggerEl?.closest('.messages');
+    setContextMenu({
+      messageKey, x, y, triggerEl,
+      scrollOrigin: list ? { element: list, top: list.scrollTop, left: list.scrollLeft } : undefined,
+    });
   };
 
   const activeMenuRow = contextMenu
@@ -1953,6 +1958,7 @@ export function MessageList({
           open={true}
           x={contextMenu.x}
           y={contextMenu.y}
+          scrollOrigin={contextMenu.scrollOrigin}
           items={activeMenuItems}
           onClose={() => setContextMenu(null)}
           ariaLabel="消息操作菜单"
