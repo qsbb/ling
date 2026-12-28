@@ -717,6 +717,10 @@ boundaries?, scenario_prompts?, typing_chars_per_second?}`。`persona_id` **由�
 | POST | `/v1/persona-profiles/{id}/versions/{revision}/restore` | 带当前 `expected_revision` 将历史档案恢复为一个新修订 |
 | POST | `/v1/media/feed/select` | 为最多八个 B 站候选按兴趣排序，保留分集和起点。传 `preview: true` 可只看排序。单次字幕读取与下方的片库浏览独立 |
 
+「相处倾向」使用既有档案条目。方向为 `section=relationships`，类型为 `kind=preference`。`condition` 描述适用情境，`text` 描述角色自己的倾向。控制台快捷添加时使用 `audience=private` 和 `purposes=["dialogue"]`。私聊范围覆盖所有私聊对象，个人背景由关系设定单独提供。
+
+草稿预览接受可选的 `situation`。当 `purpose=dialogue`、`audience` 为 `private` 或 `group` 且 `message` 非空时，模型分别收到作者虚构的情境和对方来信。每项最多 2,000 个字符。省略情境时只发送原有来信。只填情境不会调用模型。隔离试用沿用 `expected_revision`、`model_ref` 和必要的 `allow_model_transfer` 确认，不读取真实关系或历史，不写入会话或档案。
+
 #### 5.3.1 视频应用与片库
 
 以下均限所有者。路径相对 `/v1/media/videos`，`{platform}` 取 `bilibili` 或 `douyin`。读取列表、历史、缩略图和当前状态只访问本地数据。涉及原站、提交建议或邀请的操作由显式 POST 发起。使用流程见[视频应用与片库](VIDEO-APPS.md)。
