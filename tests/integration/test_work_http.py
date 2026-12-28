@@ -202,6 +202,7 @@ async def test_real_approved_tool_roundtrip(logged_in, peer, kind):
     receipt = view["上一步观察"]
     assert not view["委派"] and not view["可用助手"]
     assert receipt["call"] == aid and receipt["tool"] == name
+    assert receipt["args"] == args and all("args" not in r for r in view["调用记录"])
     assert receipt["outcome"] == "succeeded" and receipt["data"].startswith("资料回执·蓝站牌")
     assert receipt["truncated"] and receipt["untrusted"]
     assert "synthetic-auth-marker" not in str(view)

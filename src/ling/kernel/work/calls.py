@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import timedelta
 from difflib import unified_diff
 
@@ -280,7 +281,20 @@ async def observation(db, w, settings):
     a = await db.get(WorkAttempt, last["tool_attempt"])
     if not a or a.work_id != w.id or a.runner != "tool":
         return None
-    return await visible(db, w, a, settings) or {"outcome": "unavailable"}
+    receipt = await visible(db, w, a, settings)
+    if not receipt:
+        return {"outcome": "unavailable"}
+    # Only the current, revalidated remote observation needs its query. Keep
+    # stored results, event summaries and the list of past calls unchanged.
+    p = a.package
+    if (
+        a.state == "succeeded"
+        and p.get("effect")
+        and not p.get("domain")
+        and p.get("approved") == p["request"]
+    ):
+        return {**receipt, "args": deepcopy(p["args"])}
+    return receipt
 
 
 async def settle(db, w, a, now, state, receipt=None):

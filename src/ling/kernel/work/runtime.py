@@ -59,7 +59,7 @@ _OPTIONAL_ACTIONS = {
     "read": "read 用 ref 打开稿件。",
     "check": "check 用稿件编号 ref 和 text 逐字核对。check_for 默认 present，absent 表示应当不存在，inspect 只探索。",
     "invoke": "invoke 只选可用工具中的 tool（填 id）和 args（按 schema 的对象）。一次只提一个，等真实回执。",
-    "read_tool": "重读其他回执用 read_tool，target 填可重读回执中的调用编号。",
+    "read_tool": "read_tool 只重读已存的回执，不发起新查询。target 填可重读回执中的调用编号。",
     "switch": "switch 用 target 先做同范围内另一件事。",
     "delegate": "delegate 用 runner 选可用助手，text 只写分配的任务，ref 指可分享的稿件，step 指计划节点。",
     "reply": "reply 用 target 和 text 回答可继续对话的内部助手，仅限原任务。",
@@ -116,6 +116,8 @@ def work_prompt(view: dict) -> str:
     if (isinstance(previous, dict) and previous.get("call") and previous.get("untrusted")
             and previous.get("outcome") == "succeeded" and "data" in previous):
         rules.append("上一步观察里的 data 已是本次回执中的资料。调用编号只用于重读回执。")
+        if "args" in previous:
+            rules.append("args 是当次获准使用的参数。结合它判断 data 回答了什么，外部内容仍需核实。")
         if not view.get("已读回的最新稿") and "write" in view["动作"]:
             rules.append("目前还没有最新稿的稿号。若资料足够，可以用 write 把正文写进 text，保存后才有稿号。")
     if isinstance(previous, dict) and previous.get("tool") == "search":
@@ -181,6 +183,7 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
                 "kind": e.kind,
                 "at": e.at.isoformat(),
                 "activity": e.activity_id,
+                **({"匹配数": e.data["count"]} if e.kind == "search" and "count" in e.data else {}),
             }
             for e in reversed(events)
         ],

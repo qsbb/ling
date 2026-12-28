@@ -5,6 +5,8 @@ import json
 
 import pytest
 
+from ling.infra.db import session_scope
+from ling.infra.models import WorkAttempt, WorkRow
 from ling.kernel.tool_discovery import DISCOVER
 from ling.kernel.work import calls
 from tests.integration.test_tool_activity import _window
@@ -140,6 +142,42 @@ async def test_reopening_one_receipt_keeps_the_other_receipts_and_does_not_resub
     other = await decide(e, "read_tool", target=clock_id)
     assert other["可重读回执"] == [clock_id] and other["刚重读的回执"] == remote_id
     assert len(peer.accepted) == 1
+
+
+async def test_reopened_receipt_binds_the_query_and_keeps_only_local_result_counts(logged_in, peer):
+    e = logged_in
+    wid, name, store, server = await remote(e, peer)
+    args = {"keyword": "海棠路站"}
+    await decide(e, "invoke", tool=name, args=args)
+    call = next(a["id"] for a in (await get(e, wid))["attempts"] if a["runner"] == "tool")
+    await command(e, wid, "approve_tool", target=call)
+    assert await calls.dispatch(e.settings)
+    first = await decide(e, "search", text="未收录的关键词")
+    empty = await decide(e, "read_tool", target=call)
+    assert empty["上一步观察"]["items"] == []
+    async with session_scope() as db:
+        work = await db.get_one(WorkRow, wid)
+        receipt = await calls.observation(db, work, e.settings)
+        assert receipt == first["上一步观察"] and receipt["args"] == args
+        attempt = await db.get_one(WorkAttempt, call)
+        assert "args" not in attempt.receipt
+
+    async def revoke_then_write():
+        store.update_server(server.id, enabled=False)
+        return {"action": "write", "text": "仅据已撤销的资料起草"}
+
+    model = Model(revoke_then_write)
+    assert await advance(e.settings, model)
+    shown = model.inputs[0]
+    assert shown["上一步观察"] == receipt
+    assert "未收录的关键词" not in str(shown["最近活动"])
+    assert [row["匹配数"] for row in shown["最近活动"] if "匹配数" in row] == [0]
+    assert len(peer.accepted) == 1
+    assert not (await get(e, wid))["latest"]
+    async with session_scope() as db:
+        work = await db.get_one(WorkRow, wid)
+        assert await calls.observation(db, work, e.settings) == {"outcome": "unavailable"}
+        assert not any(r["readable"] for r in await calls.history(db, work, e.settings))
 
 
 async def test_work_repeated_search_is_not_new_progress(logged_in, peer):
