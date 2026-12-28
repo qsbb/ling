@@ -48,7 +48,7 @@ def read_manifest(bundle: ZipFile) -> dict[str, Any]:
     files = manifest.get("files")
     images = manifest.get("images")
     expected_images = set(SERVICES)
-    allowed = (FILES, FILES | {"web.tar"})
+    allowed: tuple[set[str], ...] = (FILES, FILES | {"web.tar"})
     if manifest["format"] == PORTABLE:
         source = manifest.get("source")
         layout = manifest.get("layout")

@@ -3028,7 +3028,8 @@ async def configure_git_update(
     auth: OwnerWriteUpdate, settings: SettingsDep, request: Request, response: Response
 ) -> dict[str, bool]:
     """仅排队更改宿主更新设置。此入口不能安装或切换版本。"""
-    return await _submit_git_action(auth, settings, request, response, configure=True)
+    receipt = await _submit_git_action(auth, settings, request, response, configure=True)
+    return {"queued": receipt["queued"] is True}
 
 
 async def _submit_git_action(

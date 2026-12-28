@@ -297,7 +297,8 @@ async def test_prepare_setting_never_becomes_install(git_env: TestEnv, tmp_path:
             await client.post(endpoint, json={**body, **extra}, headers=HEADERS)
         ).status_code == 422
     assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 422
-    assert (await client.post(endpoint, json=body, headers=HEADERS)).status_code == 202
+    receipt = await client.post(endpoint, json=body, headers=HEADERS)
+    assert receipt.status_code == 202 and receipt.json() == {"queued": True}
     queued = json.loads((tmp_path / "requests" / channel.REQUEST).read_text())
     assert queued["action"] == "preparation" and "target" not in queued
 
