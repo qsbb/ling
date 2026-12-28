@@ -118,7 +118,7 @@
 | ⑧ | 生活与活动 | `/v1/settings/config` | `life` | `/world?tab=rhythm`（**不在设置**） |
 | ⑨ | 系统与部署 | `None` | `system` | 无（部署/env） |
 
-工具开关在 `dialogue` 段。QQ 窗口授权由 `/v1/settings/qq-capabilities` 相关接口独立管理。角色档案、服务配置和平台回执分别保存。
+工具开关在 `dialogue` 段。QQ 窗口授权由 `/v1/settings/qq-capabilities` 相关接口独立管理。有效绑定的 OneBot 群可在 QQ 授权页单独允许[独处时浏览本群](TOOL-DISCOVERY.md)。只授予群聊清单读取权限不会自动开放独处浏览。角色档案、服务配置和平台回执分别保存。
 
 ### 3.2 为什么 ③④⑤⑧ 共用 `/v1/settings/config`
 
