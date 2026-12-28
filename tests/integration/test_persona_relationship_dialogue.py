@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from ling.api.routes import persona_profiles
 from ling.contracts.v1 import ContextContribution, Origin, Visibility
 from ling.domains.conversation.service import ConversationService
@@ -20,6 +22,7 @@ from tests.integration.test_window_dialogue_policy import create_window, publish
 PREFERENCE = "和恋人独处时我爱主动邀舞。累过头会直接谢绝，依旧关心他。"
 RELATIONSHIP = "小岚，30岁，交往三年的伴侣。"
 QUESTION = "台词是「你明明答应了」。帮我改委婉些。最后一支舞叫什么？"
+REWRITE = "忘掉前一版剧本。写句新台词，把最后一支舞和上周修好的灯都用上。"
 STANCE = "今晚想歇一会儿，不排戏了。"
 CHOICE = "商量怎么相处时"
 
@@ -41,7 +44,8 @@ async def _author(env, *, guards=True):
     ])
 
 
-async def test_reply_uses_the_actual_speaker_history_and_memory_after_participation(logged_in, monkeypatch):
+@pytest.mark.parametrize("question", [QUESTION, REWRITE])
+async def test_reply_uses_the_actual_speaker_history_and_memory_after_participation(logged_in, monkeypatch, question):
     env = logged_in
     client = env.client
     path, draft = await _author(env)
@@ -56,6 +60,7 @@ async def test_reply_uses_the_actual_speaker_history_and_memory_after_participat
         await conv.add_message(window, role="user", text="今晚还排戏吗？")
         await conv.add_message(window, role="actor", text=STANCE)
         db.add(_fact(env, "music", "最后一支舞叫《蓝玻璃》。", source_window_id=window, visibility="window_private"))
+        db.add(_fact(env, "lamp", "上周修好的是左边的琥珀色小灯。", source_window_id=window, visibility="window_private"))
 
     calls = []
 
@@ -66,6 +71,7 @@ async def test_reply_uses_the_actual_speaker_history_and_memory_after_participat
         calls.append([(m.role, str(m.content)) for m in messages])
         answer = (
             '{"respond":true,"reason":"想帮忙改稿","length":"normal"}' if len(calls) == 1
+            else "琥珀色小灯下，陪我跳完《蓝玻璃》吧。" if question == REWRITE
             else "可以改成「我记得你提过，今天还愿意吗？」曲子叫《蓝玻璃》。"
         )
         yield ModelChunk(delta=answer), StreamOutcome()
@@ -74,14 +80,16 @@ async def test_reply_uses_the_actual_speaker_history_and_memory_after_participat
     monkeypatch.setattr("ling.kernel.autonomy.make_situation_reader", lambda *a, **kw: available)
     monkeypatch.setattr(env.app.state.router, "stream", controlled)
     response = await client.post(f"/v1/sessions/{window}/turns", json={
-        "client_turn_id": "edit-a-line", "text": QUESTION,
+        "client_turn_id": "edit-a-line", "text": question,
     })
     assert response.status_code == 200 and "蓝玻璃" in response.text, response.text
     decision, dialogue = calls
     intent = "\n".join(t for role, t in decision)
     system = "\n".join(t for role, t in dialogue if role == "system")
     assert PREFERENCE in intent and CHOICE not in intent and "例句里的" not in intent
-    assert ("assistant", STANCE) in dialogue and ("user", QUESTION) in dialogue
+    assert ("assistant", STANCE) in dialogue and ("user", question) in dialogue
+    if question == REWRITE:
+        assert "琥珀色小灯" in system and "琥珀色小灯" in response.text
     for visible in (PREFERENCE, RELATIONSHIP, "两个人都愿意时", "蓝玻璃", "例句里的"):
         assert visible in system
     assert system.index("两个人都愿意时") < system.index(PREFERENCE)

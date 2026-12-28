@@ -34,6 +34,15 @@ _QUOTED_SOURCE = re.compile(
     r"(?:『([^』]+)』|「([^」]+)」|“([^”]+)”)"
     r"(?:这(?:句|条)(?:话|记忆)?)?"
 )
+# A discarded draft followed by a new writing direction is an edit. Leave
+# ambiguous withdrawals, including material inside a quotation, on the
+# clarification path. These exceptions never select anything for erasure.
+_DRAFT_EDIT = re.compile(
+    r"(?:(?:[上前这那]一?[版稿]|旧版)(?:的?(?:剧本|台词|对白|分镜|文案|草稿|设定))?"
+    r"|(?:刚才|之前|前面|原来|旧)的?(?:剧本|台词|对白|分镜|文案|草稿|设定))"
+    r"[，,。.!！；;\s]+(?:请)?(?:帮我|我们|咱们)?(?:再|重新)?(?:写|改|换|按|用|把|重来|重写|重画)"
+)
+_EVERYDAY_LAPSE = re.compile(r"忘记(?:带|拿|说|问|告诉|关|开)[^，,。.!！；;\n]*了(?:[，,。.!！；;\s]|$)")
 _FACT_TARGETS = {
     "住址": "lives_in", "地址": "lives_in", "我住哪": "lives_in", "住在哪里": "lives_in",
     "工作地点": "works_at", "工作单位": "works_at",
@@ -59,6 +68,8 @@ def parse_forget_request(text: str) -> ForgetRequest | None:
         phrase = next(part.strip() for part in quoted.groups() if part is not None)
         if len(phrase) >= 2:
             return ForgetRequest(quote=phrase)
+    if _DRAFT_EDIT.match(target) or _EVERYDAY_LAPSE.match(match[0]):
+        return None
     return ForgetRequest(slot=_FACT_TARGETS.get(target.removeprefix("我的")))
 
 

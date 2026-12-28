@@ -288,6 +288,7 @@ async def test_using_two_shared_memories_in_one_new_line(logged_in):
 
     for request in (
         "忘掉前一版剧本。写句新台词，把最后一支舞和上周修好的灯都带上。",
+        "忘掉前一版剧本。写句新台词，把最后一支舞和上周修好的灯都用上。",
         "请把最后一支舞和上周修好的灯写成一句台词。",
         "把「最后一支舞」与「上周修好的灯」加到这段独白里。",
     ):
