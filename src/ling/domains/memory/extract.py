@@ -353,7 +353,7 @@ def parse_candidates(
 # A model may return just the object of a request ("提我前任"). Restore only
 # a directly attached qualifier, never unrelated detail from the message.
 _BOUNDARY_PREFIX = re.compile(
-    r"(?:我|请你?|麻烦你)?(?:别|不要|不许|不想|不希望|不喜欢|不愿意|只想|只希望)(?:你)?(?:再|当众|在我面前)?"
+    r"(?:我|请你?|麻烦你)?(?:别|不要|不许|不想|不希望|不喜欢|不愿意|只想|只希望)(?:你)?(?:再|当众|在我面前)?$"
 )
 _LIMITED_CHOICE = re.compile(
     r"^(?:[我你]们?|请你?)?(?:(?:先)?(?:别|不要)在?|只限?|仅限?|就)?"
@@ -371,13 +371,17 @@ def _one_time_choice(text: str) -> bool:
     )
 
 
-def _complete_boundary(cand: Candidate, statement: str) -> Candidate:
+def _complete_boundary(cand: Candidate, statement: str) -> Candidate | None:
     sources = _personal_fact_sources(cand.value, statement)
     if len(sources) == 1:
         clause = sources[0]
-        if (len(clause) <= MAX_VALUE_CHARS and clause.endswith(cand.value)
-                and _BOUNDARY_PREFIX.fullmatch(clause.removesuffix(cand.value))):
-            return replace(cand, value=clause)
+        prefix, matched, tail = clause.rpartition(cand.value)
+        if matched and tail in {"", "吧", "啊", "呀"} and _BOUNDARY_PREFIX.search(prefix):
+            # “以后别叫我宝贝” may be shortened to “叫我宝贝”. Keep the
+            # condition with the negation, without copying a masked line.
+            if "□" in prefix or len(prefix) + len(matched) > MAX_VALUE_CHARS:
+                return None
+            return replace(cand, value=prefix + matched)
     return cand
 
 
@@ -393,8 +397,12 @@ def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False)
         reason = _reject_reason(cand, user_text=user_text, statement=statement, is_group=is_group)
         if reason:
             result.rejected.append((cand, reason))
-        else:
-            result.accepted.append(_complete_boundary(cand, statement) if cand.slot == "boundary" else cand)
+            continue
+        grounded = _complete_boundary(cand, statement) if cand.slot == "boundary" else cand
+        if grounded is None:
+            result.rejected.append((cand, "不能省略限定语来缩短边界"))
+            continue
+        result.accepted.append(grounded)
         if len(result.accepted) >= MAX_CANDIDATES:
             break
     return result

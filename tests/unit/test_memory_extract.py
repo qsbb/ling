@@ -17,6 +17,7 @@ import pytest
 
 from ling.domains.memory.extract import (
     ALLOWED_SLOTS,
+    MAX_VALUE_CHARS,
     Candidate,
     build_prompt,
     fact_operation,
@@ -238,11 +239,29 @@ def test_talking_about_a_hobby_is_not_assuming_a_role(hobby: str) -> None:
     assert {item.value for item in result.accepted} == {hobby, "小秋"}
 
 
+def test_boundary_cannot_fit_by_dropping_the_speakers_negation() -> None:
+    action = "提起" + "旧" * (MAX_VALUE_CHARS - 4) + "名字"
+    candidate = Candidate("boundary", action)
+    decision = gate([candidate], user_text=f"以后别{action}。")
+    assert not decision.accepted and decision.rejected[0][0] == candidate
+
+    # Do not turn a condition depending on a specific quoted line into
+    # a blanket ban, or store a placeholder in the person's record.
+    decision = gate([Candidate("boundary", "跟我开玩笑")], user_text="看完台词「没关系」以后别跟我开玩笑。")
+    assert not decision.accepted
+
+
 @pytest.mark.parametrize(("value", "statement", "expected"), [
     ("不喜欢在别人面前被叫宝贝", "我平时不喜欢在别人面前被叫宝贝，喊我周宁吧。", "不喜欢在别人面前被叫宝贝"),
     ("先问我", "先问我。", "先问我"),
     ("只叫我周宁", "在外面只叫我周宁。", "只叫我周宁"),
     ("随便抱我", "请不要随便抱我。", "请不要随便抱我"),
+    ("叫我宝贝", "以后别叫我宝贝。", "以后别叫我宝贝"),
+    ("替我答应", "平时不要替我答应。", "平时不要替我答应"),
+    ("替我答应", "从现在开始别替我答应。", "从现在开始别替我答应"),
+    ("叫我宝贝", "以后别叫我宝贝吧。", "以后别叫我宝贝"),
+    ("提我的前任", "单独聊天时也别提我的前任。", "单独聊天时也别提我的前任"),
+    ("叫我周宁", "别跟着他们起哄，叫我周宁。", "叫我周宁"),
     ("提我前任", "别在我面前提我前任，我还在赶稿。", "别在我面前提我前任"),
     ("别说出去", "别说出去。", "别说出去"),
 ])
