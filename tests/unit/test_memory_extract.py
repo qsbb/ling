@@ -333,6 +333,34 @@ def test_opposing_limits_cannot_fit_by_dropping_one_of_them() -> None:
     assert [c.value for c in result.accepted] == ["白芷"]
 
 
+@pytest.mark.parametrize(("source", "value", "expected"), [
+    ("我叫周宁。戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。",
+     "私下可以叫我“阿宁”；当众别叫我“阿宁”。", "私下可以叫我阿宁，当众别叫我阿宁"),
+    ("平时私下就叫我「阿宁」吧，不要叫我“宝贝”。",
+     "叫我“阿宁”，不要叫我「宝贝」", "平时私下就叫我阿宁，不要叫我宝贝"),
+    ("私下可以叫我阿宁，当众别叫我阿宁。", "叫我“阿宁”", "私下可以叫我阿宁，当众别叫我阿宁"),
+    ("当众别叫我“阿宁”。", "叫我“阿宁”", "当众别叫我阿宁"),
+])
+def test_quoted_names_in_the_extraction_preserve_each_condition(source, value, expected):
+    proposal = Candidate("boundary", value)
+    result = gate([proposal], user_text=source)
+    assert [item.value for item in result.accepted] == [expected]
+    assert not gate([proposal], user_text=source, is_group=True).accepted
+
+
+@pytest.mark.parametrize(("source", "value"), [
+    ("台词是「好。私下叫我“阿宁”。当众别叫我“阿宁”。」", "私下叫我“阿宁”，当众别叫我“阿宁”"),
+    ("她说，私下叫我“阿宁”。", "私下叫我“阿宁”"),
+    ("私下叫我“阿宁”。今晚别叫我小宁。", "私下叫我“阿宁”；别叫我“小宁”"),
+    ("私下可以叫我“阿宁”。", "私下可以叫我“阿宁”；当众别叫我“阿宁”。"),
+    ("私下请叫我“阿宁”。", "私下请叫我“阿明”"),
+    ("当众别叫我“阿宁”。", "当众叫我“阿宁”"),
+])
+def test_quoted_name_extraction_needs_independent_support_for_every_clause(source, value):
+    result = gate([Candidate("boundary", value)], user_text=source)
+    assert not result.accepted
+
+
 @pytest.mark.parametrize(("text", "value"), [
     ("今晚我不想牵手。", "不想牵手"),
     ("这次先别替我点餐。", "别替我点餐"),

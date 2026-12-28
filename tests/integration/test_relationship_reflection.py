@@ -123,15 +123,18 @@ async def test_ending_tonights_activity_keeps_independent_facts_and_the_roles_im
         assert view and json.loads(view.note)["view"] == "我喜欢对方直接说出自己的想法。"
 
 
+@pytest.mark.parametrize(("text", "proposal"), [
+    ("戏里叫我阿宁。私下可以叫我阿宁，当众别叫我阿宁。", "叫我阿宁"),
+    ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以叫我“阿宁”；当众别叫我“阿宁”。"),
+])
 async def test_extraction_separates_a_script_and_two_real_uses_of_the_same_name(
-    logged_in: TestEnv, extractor: Router,
+    logged_in: TestEnv, extractor: Router, text: str, proposal: str,
 ) -> None:
     env = logged_in
     window = (await env.client.post("/v1/sessions", json={})).json()["session_id"]
-    text = "戏里叫我阿宁。私下可以叫我阿宁，当众别叫我阿宁。"
     packet = await _packet(env, window, text)
     extractor.answer = json.dumps([
-        {"slot": "boundary", "value": "叫我阿宁", "attribution": "user"},
+        {"slot": "boundary", "value": proposal, "attribution": "user"},
         {"relationship": "我喜欢对方把私下和公开的称呼说清楚。"},
     ], ensure_ascii=False)
     await worker.handle_memory_extract(packet)

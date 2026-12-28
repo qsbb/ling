@@ -371,6 +371,7 @@ def _one_time_choice(text: str) -> bool:
     )
 
 
+_LITERAL_TERM = re.compile(r"[\w· -]+")
 _TERM_INTRO = {
     "name": re.compile(r"我叫|我的名字[叫是]"),
     "likes": re.compile(r"我(?:很|更)?喜欢"),
@@ -388,7 +389,7 @@ def _literal_evidence(cand: Candidate, text: str, masked: str) -> str:
     offset = 0
     for quote in QUOTED_TEXT.finditer(text):
         term = quote[0][1:-1]
-        if not term or not cand.value.endswith(term) or not re.fullmatch(r"[\w· -]+", term):
+        if not cand.value.endswith(term) or not _LITERAL_TERM.fullmatch(term):
             continue
         # The predicate must be outside all supplied lines, including nested quotes.
         preceding = masked[offset:quote.start()]
@@ -407,7 +408,7 @@ def _literal_evidence(cand: Candidate, text: str, masked: str) -> str:
     return "".join(pieces) + masked[offset:]
 
 
-def _complete_boundary(cand: Candidate, statement: str) -> Candidate | None:
+def _boundary_clauses(cand: Candidate, statement: str) -> list[str] | None:
     # The same action can occur in a line of dialogue, a one-off exception
     # and a standing request. Only the speaker's durable clauses can qualify it.
     qualified: list[str] = []
@@ -421,11 +422,50 @@ def _complete_boundary(cand: Candidate, statement: str) -> Candidate | None:
             if "□" in prefix or any(marker in prefix for marker in _OTHERS_MARKERS):
                 return None
             qualified.append(prefix + matched)
-    if not qualified:
-        return cand
+    return qualified or [cand.value]
+
+
+def _quoted_address_parts(value: str) -> list[str]:
+    """An extraction can quote the name in each clause, just as the speaker did."""
+    if not QUOTED_TEXT.search(value):
+        return []
+    parts: list[str] = []
+    for clause in _CLAUSE_SPLIT.split(value):
+        clause = clause.strip()
+        if not clause:
+            continue
+        intro = _TERM_INTRO["boundary"].match(clause)
+        literal = QUOTED_TEXT.fullmatch(clause, intro.end()) if intro else None
+        if not intro or not literal or not _LITERAL_TERM.fullmatch(literal[0][1:-1]):
+            return []
+        parts.append(intro[0] + literal[0][1:-1])
+    return parts
+
+
+def _checked_candidate(cand: Candidate, text: str, masked: str, is_group: bool) -> Candidate | str:
+    parts = _quoted_address_parts(cand.value) if cand.slot == "boundary" else []
+    values: list[str] = []
+    for value in parts or [cand.value]:
+        part = replace(cand, value=value) if parts else cand
+        statement = _literal_evidence(part, text, masked)
+        # Do not let a fuzzy match on one name, or on another clause, supply
+        # a missing condition. Keep the whole request or leave it out.
+        if parts and value not in statement:
+            return "称呼或适用条件缺少原话依据"
+        reason = _reject_reason(part, user_text=text, statement=statement, is_group=is_group)
+        if reason:
+            return reason
+        if part.slot != "boundary":
+            return part
+        grounded = _boundary_clauses(part, statement)
+        if grounded is None:
+            return "不能省略限定语来缩短边界"
+        values.extend(grounded)
     # Keep both sides of “私下可以叫我宝贝，当众别叫我宝贝” together.
-    value = "，".join(dict.fromkeys(qualified))
-    return replace(cand, value=value) if len(value) <= MAX_VALUE_CHARS else None
+    combined = "，".join(dict.fromkeys(values))
+    if len(combined) > MAX_VALUE_CHARS:
+        return "不能省略限定语来缩短边界"
+    return replace(cand, value=combined)
 
 
 def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False) -> GateResult:
@@ -437,14 +477,9 @@ def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False)
     result = GateResult()
     masked = speaker_request(user_text)
     for cand in candidates:
-        statement = _literal_evidence(cand, user_text, masked)
-        reason = _reject_reason(cand, user_text=user_text, statement=statement, is_group=is_group)
-        if reason:
-            result.rejected.append((cand, reason))
-            continue
-        grounded = _complete_boundary(cand, statement) if cand.slot == "boundary" else cand
-        if grounded is None:
-            result.rejected.append((cand, "不能省略限定语来缩短边界"))
+        grounded = _checked_candidate(cand, user_text, masked, is_group)
+        if isinstance(grounded, str):
+            result.rejected.append((cand, grounded))
             continue
         result.accepted.append(grounded)
         if len(result.accepted) >= MAX_CANDIDATES:
