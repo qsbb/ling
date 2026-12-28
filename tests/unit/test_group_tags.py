@@ -30,6 +30,7 @@ def offered(*, preselected=False, can_note=True, silence=True):
 
 def test_menu_teaches_complete_executable_examples_for_actions_that_need_reply():
     menu = offered()
+    assert "发言以 <<<REPLY/>>> 结束" in menu.prompt
     assert all(re.fullmatch(r"[A-Z_]+/?", head) for head in re.findall(r"<<<([^<>]+)>>>", menu.prompt))
     for name, expected in [
         ("QUOTE", [Action("引用", "82"), Action("引用", "83")]),
@@ -137,6 +138,9 @@ def test_group_delay_is_an_explicit_capability_and_exclusive():
         "<<引用 m1>>\n关不了呀。",
         "<<旁听 | 打算 话题 等小林冒头>>",
         "<<<REPLY>>>只写了一半",
+        "<<<REPLY>>>结束标记缺斜杠<<<REPLY>>>",
+        "<<<MENTION>>>U83<<<MENTION>>><<<REPLY>>>想法不错<<<REPLY/>>>",
+        "<<<REPLY>>>想法不错<<<REPLY/>>><<<TOPIC_NOTE>>>稍后再想想<<<TOPIC_NOTE/>>>",
         "<<<REPLY>>>结尾错<<<NOTE/>>>",
         "<<<REPLY>>>一<<<REPLY/>>>二",
         "<<<REPLY>>>一<<<REPLY/>>><<<REPLY>>>二<<<REPLY/>>>",
