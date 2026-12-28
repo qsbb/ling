@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -1121,14 +1122,19 @@ class Executor:
         elif os.environ.pop("LING_TOOL_RESTORED", None):
             self.emit("failed", reason="tool_restored")
 
+        # A normal stop finishes the already accepted task before releasing
+        # executor.lock. Do not take another request during a handover.
+        done = threading.Event()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda _signum, _frame: done.set())
+
         def pulse() -> None:
-            while True:
-                time.sleep(4)
+            while not done.wait(4):
                 self.heartbeat()
 
         thread = threading.Thread(target=pulse, daemon=True)
         thread.start()
-        while thread.is_alive():
+        while thread.is_alive() and not done.is_set():
             if self.view["state"] == "maintenance":
                 # Keep the read-only status available until the operator stops
                 # the service to resume. No pending request can reopen writers.
@@ -1143,9 +1149,10 @@ class Executor:
                 break
             if not self.once():
                 time.sleep(0.5)
-            if self.handoff:
+            if self.handoff and not done.is_set():
                 raise SystemExit(git_supervisor.SWITCH)
-        raise Refused("runtime")
+        if not done.is_set():
+            raise Refused("runtime")
 
 
 def main() -> None:

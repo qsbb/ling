@@ -6,12 +6,15 @@ import argparse
 import hashlib
 import os
 import select
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 import tomllib
+from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
 from ling.updates import protocol
@@ -142,7 +145,12 @@ def start(
 
 
 def activate(
-    root: Path, config: Path, request: dict, *, select_only: bool = False
+    root: Path,
+    config: Path,
+    request: dict,
+    *,
+    select_only: bool = False,
+    on_start: Callable[[subprocess.Popen], None] | None = None,
 ) -> subprocess.Popen:
     if (
         os.path.lexists(root / "transition.json")
@@ -157,6 +165,8 @@ def activate(
         process = start(config, release, child.fileno(), select_only=select_only)
         child.close()
         try:
+            if on_start:
+                on_start(process)
             if not select.select([parent], [], [], 120)[0] or parent.recv(1) != b"R":
                 raise Refused("host_tool")
             protocol.atomic_write_json(root / "active-tool.json", request, mode=0o600)
@@ -205,7 +215,25 @@ def select_installed(config: Path, root: Path, commit: str) -> None:
 
 
 def supervise(config: Path, root: Path) -> int:
-    with protocol.FileLock(root / "supervisor.lock", blocking=False):
+    process: subprocess.Popen | None = None
+    stopping = False
+
+    def stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+        if process is not None:
+            process.terminate()
+
+    def track(child: subprocess.Popen) -> None:
+        nonlocal process
+        process = child
+        if stopping:
+            child.terminate()
+
+    with protocol.FileLock(root / "supervisor.lock", blocking=False), ExitStack() as signals:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            original = signal.signal(sig, stop)
+            signals.callback(signal.signal, sig, original)
         active = root / "active-tool.json"
         intent = root / "tool-request.json"
         previous = protocol.read_json_file(active)
@@ -215,23 +243,28 @@ def supervise(config: Path, root: Path) -> int:
         # A crash before the durable selection leaves the old package selected.
         if intent.exists():
             protocol.remove_file(intent)
-        process = start(config, package)
-        while (rc := process.wait()) == SWITCH:
+        track(start(config, package))
+        while True:
+            assert process is not None
+            rc = process.wait()
+            if stopping or rc != SWITCH:
+                return 0 if stopping else rc
             request = protocol.read_json_file(intent) or {}
             if not protocol.remove_file(intent):
                 raise Refused("host_tool")
             try:
-                process = activate(root, config, request)
+                activate(root, config, request, on_start=track)
             except (OSError, KeyError, Refused, protocol.ProtocolError):
                 if previous:
                     protocol.atomic_write_json(active, previous, mode=0o600)
                 elif active.exists():
                     protocol.remove_file(active)
-                process = start(config, package, failed=True)
+                if stopping:
+                    return 0
+                track(start(config, package, failed=True))
             else:
                 previous = request
-                package = resolve(root, previous["target"], previous["tree"])
-        return rc
+                package = root / "tools" / previous["tree"]  # already resolved by activate()
 
 
 def main() -> int:
