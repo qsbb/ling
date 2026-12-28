@@ -11,6 +11,14 @@ import pytest
 from scripts import ci_shards
 
 ROOT = Path(__file__).resolve().parents[2]
+BROWSER_FILES = {
+    "test_computer_companion.py",
+    "test_computer_console.py",
+    "test_computer_reconnect.py",
+    "test_computer_reports.py",
+    "test_computer_revisions.py",
+    "test_voice_call_console.py",
+}
 
 
 @pytest.mark.parametrize("fixture", ["web_env", "postgres_session_factory"])
@@ -91,6 +99,7 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
     assert len(parallel) == 1
     assert Counter(serial) == Counter(excluded)
     assert {x.split("::")[-1].rsplit("/", 1)[-1] for x in serial} == {
+        *BROWSER_FILES,
         "test_migrations.py",
         "test_login_hardening.py",
         "test_shared_arrangements.py",
@@ -125,6 +134,22 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
         "test_group_handoff_checks_bot_and_expiration_but_accepts_namespace",
     }
     assert len(serial) == len(set(serial))
+
+
+def test_browser_acceptance_installs_locked_console_and_chromium_on_its_runner(jobs):
+    steps = jobs["test"]["steps"]
+    setup = next(i for i, step in enumerate(steps) if step.get("name") == "安装浏览器依赖")
+    check = next(i for i, step in enumerate(steps) if step.get("name") == "桌面与通话浏览器验收")
+    assert setup < check
+    assert steps[setup]["if"] == steps[check]["if"] == "matrix.shard == 1"
+    assert steps[setup]["working-directory"] == "clients/web-console"
+    assert steps[setup]["run"].splitlines()[:2] == [
+        "pnpm install --frozen-lockfile",
+        "pnpm exec playwright install --with-deps chromium",
+    ]
+    args = shlex.split(steps[check]["run"])
+    assert args[args.index("-n") + 1] == "0"
+    assert {a for a in args if a.startswith("tests/")} == {f"tests/integration/{f}" for f in BROWSER_FILES}
 
 
 def test_web_build_still_runs_the_type_checker_once(jobs):

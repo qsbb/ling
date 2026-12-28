@@ -215,6 +215,37 @@ jobs:
           tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
         env:
           LING_TEST_MODE: "1"
+      # 每台运行机都有独立的文件系统。真实浏览器用例与服务端放在同一台，避免按文件分组后缺少 Playwright。
+      - uses: pnpm/action-setup@v4
+        if: matrix.shard == 1
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        if: matrix.shard == 1
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: clients/web-console/pnpm-lock.yaml
+      - name: 安装浏览器依赖
+        if: matrix.shard == 1
+        working-directory: clients/web-console
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+          test -f node_modules/vite/bin/vite.js
+          test -d node_modules/playwright
+      - name: 桌面与通话浏览器验收
+        if: matrix.shard == 1
+        run: >-
+          pytest --durations=10 -n 0
+          tests/integration/test_computer_companion.py
+          tests/integration/test_computer_console.py
+          tests/integration/test_computer_reconnect.py
+          tests/integration/test_computer_reports.py
+          tests/integration/test_computer_revisions.py
+          tests/integration/test_voice_call_console.py
+        env:
+          LING_TEST_MODE: "1"
       - name: 测试
         # `-n auto` 用满 runner 的核；涉及同名数据库级锁和时间门槛的组已独立执行。
         #
@@ -224,6 +255,12 @@ jobs:
           python -m pytest tests -n auto --durations=30
           -p scripts.ci_shards --ci-shard=${{ matrix.shard }}
           --ignore=tests/integration/test_migrations.py
+          --ignore=tests/integration/test_computer_companion.py
+          --ignore=tests/integration/test_computer_console.py
+          --ignore=tests/integration/test_computer_reconnect.py
+          --ignore=tests/integration/test_computer_reports.py
+          --ignore=tests/integration/test_computer_revisions.py
+          --ignore=tests/integration/test_voice_call_console.py
           --ignore=tests/integration/test_login_hardening.py
           --ignore=tests/integration/test_inbound_diagnostic_status.py
           --ignore=tests/integration/test_turn_mention_feedback.py
