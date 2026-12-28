@@ -160,11 +160,12 @@ async def test_reverse_ws_paused_group_explains_missing_messages_without_archivi
     logged_in: TestEnv, caplog: pytest.LogCaptureFixture,
 ) -> None:
     import json
+    import logging
 
     from connectors.onebot.ws_server import OneBotWsServer
 
     from ling.infra.models import ConsoleEvent
-    from ling.ops.event_archive import archive_events
+    from ling.ops.event_archive import ArchiveHandler
 
     env = logged_in
     async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
@@ -175,12 +176,16 @@ async def test_reverse_ws_paused_group_explains_missing_messages_without_archivi
             token="test-ws", trusted_instance_key=("onebot", "default"),
         )
         payload = json.dumps(_message(123, "private_text_not_for_logs"))
-        async with archive_events("api"):
-            # Same connection and payload, distinct causes. Only a paused binding produces this alert.
-            assert (await server.handle_raw(payload))["reason"] == "transport_unverified"
-            env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
-            result = await server.handle_raw(payload, recovery_transport_verified=True)
-            assert result["reason"] == "bound_group_intake_paused" and not result["accepted"]
+        # The live app already archives API events. A second writer duplicates warnings on its next tick.
+        handler, = (h for h in logging.getLogger().handlers if isinstance(h, ArchiveHandler))
+        assert handler.process == "api"
+        # Same connection and payload, distinct causes. Only a paused binding produces this alert.
+        assert (await server.handle_raw(payload))["reason"] == "transport_unverified"
+        assert not any(getattr(r, "event_name", None) == "bound_group_intake_paused" for r in caplog.records)
+        env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
+        result = await server.handle_raw(payload, recovery_transport_verified=True)
+        assert result["reason"] == "bound_group_intake_paused" and not result["accepted"]
+        await handler.flush_batch()
         async with session_scope() as db:
             assert not await db.scalar(select(OneBotRecoveryInput.id))
             assert not await db.scalar(select(Message.id))
