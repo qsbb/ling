@@ -338,6 +338,26 @@ async def test_sleep_and_work(logged_in, monkeypatch, when):
         assert (await get(env, wid))["latest"] is not None
 
 
+@pytest.mark.parametrize(("result", "outcome"), [
+    (DONE, "done"),
+    ({**DONE, "outcome": "blocked"}, "blocked"),
+    ({**DONE, "action": "body", "kind": "rest"}, "unknown"),
+])
+async def test_rest_observation_is_a_separate_result_not_an_echoed_action(logged_in, monkeypatch, result, outcome):
+    env = logged_in
+    await start(env, monkeypatch)
+    payload = await bedtime(env)
+    choice = dict(action="body", kind="rest", movement="靠着沙发小休", minutes=10)
+    model = Model(choice, result)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_bedtime(payload)
+    view = await state(env)
+    assert view["mode"] == ("rest" if outcome == "done" else "awake")
+    assert [event["outcome"] for event in view["events"]] == [outcome]
+    assert model.inputs[-1]["尝试的动作"]["movement"] == choice["movement"]
+    assert "必填字段只有 subject、recipient、outcome" in model.rules[-1]
+
+
 @pytest.mark.parametrize("end", ["interrupt", "withdraw", "elapsed", "renewal"])
 async def test_rest_scene_ends_without_another_tick(logged_in, monkeypatch, end):
     env = logged_in

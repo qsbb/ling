@@ -85,6 +85,7 @@ REST_ONSET = (
     "这次模拟中确实睡着（sleep）或已开始小休（rest）用 done，仅代表开始。"
     "明确未能开始用 blocked，模拟后结果仍不明用 unknown。"
     + _SENSATION
+    + "JSON 必填字段只有 subject、recipient、outcome。只给出结果，不要复述输入动作，不加代码块。"
 )
 SIMULATE = (
     _OBSERVE
