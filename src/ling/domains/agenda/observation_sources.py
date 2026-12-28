@@ -7,11 +7,10 @@ from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from datetime import datetime, timedelta
-from hashlib import sha256
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from ling.domains.agenda.intents import IntentService
 from ling.domains.agenda.observation import (
@@ -30,6 +29,12 @@ from ling.infra.agenda_source_refs import (
     authored_version,
     install_plan_resolver,
 )
+from ling.infra.agenda_source_refs import (
+    autonomous_life_epoch as autonomous_life_epoch,
+)
+from ling.infra.agenda_source_refs import (
+    lock_agenda_observation as lock_agenda_observation,
+)
 from ling.infra.models import (
     AgendaObservationControlRow,
     AgendaObservationItemRow,
@@ -43,12 +48,6 @@ if TYPE_CHECKING:
 
 ExtraSource = Callable[["AsyncSession", "Settings | None"], ObservationSource]
 _extra_sources: dict[str, ExtraSource] = {}
-
-
-async def lock_agenda_observation(db: AsyncSession, actor_id: str) -> None:
-    # Same lock as owner writes, including the case where no control row exists yet.
-    token = int.from_bytes(sha256(f"agenda-observations:{actor_id}".encode()).digest()[:8], "big", signed=True)
-    await db.execute(select(func.pg_advisory_xact_lock(token)))
 
 
 def register_agenda_source(identity: str, factory: ExtraSource, *, track_plan_inputs: bool = True) -> None:
@@ -114,13 +113,6 @@ async def _current_plan_links(
 
 async def autonomous_life_paused(db: AsyncSession, actor_id: str) -> bool:
     return await autonomous_life_epoch(db, actor_id) is None
-
-
-async def autonomous_life_epoch(db: AsyncSession, actor_id: str, *, lock: bool = False) -> int | None:
-    if lock:
-        await lock_agenda_observation(db, actor_id)
-    row = await db.get(AgendaObservationControlRow, actor_id, populate_existing=True)
-    return None if row and row.autonomous_paused else int(row.autonomous_epoch if row else 0)
 
 
 async def agenda_contact_paused(db: AsyncSession, actor_id: str) -> bool:

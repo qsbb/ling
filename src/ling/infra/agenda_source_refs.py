@@ -7,9 +7,13 @@ from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
-from ling.infra.models import AgendaObservationItemRow, ScheduleSegmentRow
+from ling.infra.models import (
+    AgendaObservationControlRow,
+    AgendaObservationItemRow,
+    ScheduleSegmentRow,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +25,19 @@ PlanResolver = Callable[["AsyncSession", str, datetime, frozenset[str]], Awaitab
 CalendarResolver = Callable[["AsyncSession", ScheduleSegmentRow, datetime], Awaitable[bool]]
 _resolve_modules: PlanResolver | None = None
 _resolve_calendar: CalendarResolver | None = None
+
+
+async def lock_agenda_observation(db: AsyncSession, actor_id: str) -> None:
+    # Same lock as owner writes, including the case where no control row exists yet.
+    token = int.from_bytes(hashlib.sha256(f"agenda-observations:{actor_id}".encode()).digest()[:8], "big", signed=True)
+    await db.execute(select(func.pg_advisory_xact_lock(token)))
+
+
+async def autonomous_life_epoch(db: AsyncSession, actor_id: str, *, lock: bool = False) -> int | None:
+    if lock:
+        await lock_agenda_observation(db, actor_id)
+    row = await db.get(AgendaObservationControlRow, actor_id, populate_existing=True)
+    return None if row and row.autonomous_paused else int(row.autonomous_epoch if row else 0)
 
 
 def install_plan_resolver(resolve: PlanResolver, *, calendar: CalendarResolver) -> None:

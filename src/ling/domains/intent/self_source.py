@@ -8,6 +8,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.schedule_sources import segment_visibility
+from ling.infra.agenda_source_refs import autonomous_life_epoch
 from ling.infra.models import (
     ActorIntentNote,
     IntentRow,
@@ -88,8 +89,6 @@ async def source_visibility(
     if prefix == "group_visit" and window_id and subject_id and kind == "act":
         # An existing conversation grant is not permission to start a visit.
         # Older hosts do not recognize this source and will refuse to resume it.
-        from ling.domains.agenda.observation_sources import autonomous_life_epoch
-
         epoch, _, rest = key.partition(":")
         revision, _, segment = rest.partition(":")
         window = await session.get(Window, window_id, populate_existing=True)
