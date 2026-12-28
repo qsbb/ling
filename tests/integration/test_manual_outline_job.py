@@ -854,7 +854,10 @@ async def test_night_review_respects_settings_and_next_day(logged_in, monkeypatc
         await _seed_routine()  # Interpreting the same clock times as "no setting" would be wrong.
     router, reader = _install_interfaces(logged_in, monkeypatch=monkeypatch)
     day, later = TARGET_DAY, TARGET_DAY + timedelta(days=1)
-    await _run_job((await _post(logged_in, plan_day=day)).json()["job_id"])
+    first = (await _post(logged_in, plan_day=day)).json()["job_id"]
+    await _run_job(first)
+    generated = (await logged_in.client.get(f"/v1/life/outline-jobs/{first}")).json()
+    assert generated["state"] == "ready" and generated["revision"] == 1, generated
     router._payload = _valid_outline(later, TZ)
     async with session_scope() as db:
         initial = await timeline.ensure_day_plan(

@@ -355,7 +355,7 @@ def test_main_gate_rechecked_in_preview_and_tag(preview, main_workflow, workspac
 
 @pytest.mark.parametrize(
     "case",
-    ["run", "branch", "sha", "labels", "skip", "browser", "missing", "fork", "failed", "age", "duplicate"],
+    ["run", "branch", "sha", "labels", "skip", "browser", "agenda", "missing", "fork", "failed", "age", "duplicate"],
 )
 def test_main_gate_requires_exact_evidence(main_workflow, case):
     proof, jobs = main_workflow
@@ -370,9 +370,10 @@ def test_main_gate_requires_exact_evidence(main_workflow, case):
         jobs[0]["labels"] = ["self-hosted"]
     if case == "skip":
         jobs[1]["steps"][-2]["conclusion"] = "skipped"
-    if case == "browser":
-        match = next(job for job in jobs if job["name"] == "test (py3.13, 1)")
-        match["steps"] = [s for s in match["steps"] if s["name"] != "桌面与通话浏览器验收"]
+    if case in {"browser", "agenda"}:
+        shard, step = ("1", "桌面与通话浏览器验收") if case == "browser" else ("3", "日程生成与时间轴验收")
+        match = next(job for job in jobs if job["name"] == f"test (py3.13, {shard})")
+        match["steps"] = [s for s in match["steps"] if s["name"] != step]
     if case == "missing":
         jobs.pop()
     if case == "fork":

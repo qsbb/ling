@@ -188,6 +188,15 @@ jobs:
           tests/integration/test_tools_turn_wiring.py::test_cancel_after_first_continuation_frame_keeps_tool_snapshot
         env:
           LING_TEST_MODE: "1"
+      - name: 日程生成与时间轴验收
+        if: matrix.shard == 3
+        # 同一角色和日期的夜间锁跨 schema 生效。保留真实锁及仪表盘日程读取时限。
+        run: >-
+          pytest --durations=10 -n 0
+          tests/integration/test_manual_outline_job.py
+          tests/integration/test_life_timeline.py
+        env:
+          LING_TEST_MODE: "1"
       - name: 仪表盘首屏延迟验收
         if: matrix.shard == 1
         # 这两条用真实请求且断言固定的 2 秒首屏上限。
@@ -255,6 +264,8 @@ jobs:
           python -m pytest tests -n auto --durations=30
           -p scripts.ci_shards --ci-shard=${{ matrix.shard }}
           --ignore=tests/integration/test_migrations.py
+          --ignore=tests/integration/test_manual_outline_job.py
+          --ignore=tests/integration/test_life_timeline.py
           --ignore=tests/integration/test_computer_companion.py
           --ignore=tests/integration/test_computer_console.py
           --ignore=tests/integration/test_computer_reconnect.py
