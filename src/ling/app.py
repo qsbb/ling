@@ -125,7 +125,7 @@ async def _bootstrap(settings: Settings) -> None:
             password=password,
             role="owner",
             display_name=settings.bootstrap_admin_user,
-            must_change_password=generated,
+            must_change_password=generated or settings.bootstrap_admin_temporary,
         )
         if generated:
             logger.warning(

@@ -158,9 +158,7 @@ async def test_change_password_revokes_other_sessions_but_keeps_current(
         )
 
     # 另一个浏览器（独立 cookie jar）
-    other = AsyncClient(
-        transport=ASGITransport(app=web_env.app), base_url="http://testserver"
-    )
+    other = AsyncClient(transport=ASGITransport(app=web_env.app), base_url="http://testserver")
     async with other:
         r = await other.post(
             "/v1/auth/login",
@@ -276,3 +274,37 @@ async def test_rename_revokes_other_sessions_but_keeps_current(logged_in) -> Non
     if other is not None:
         stale = await other.get("/v1/auth/me")
         assert stale.status_code == 401, "其它会话没有被吊销"
+
+
+async def test_installer_generated_password_requires_change_without_logging_again(
+    web_env, monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from sqlalchemy import delete
+
+    from ling.app import _bootstrap
+    from ling.infra.db import session_scope
+    from ling.infra.models import User
+
+    password = "Only-A-Fixture-Password-2948"
+    monkeypatch.setenv("LING_BOOTSTRAP_ADMIN_TEMPORARY", "1")
+    settings = Settings(
+        env="test",
+        database_url=web_env.settings.database_url,
+        db_search_path=web_env.settings.db_search_path,
+        data_dir=web_env.settings.data_dir,
+        bootstrap_admin_user="initial",
+        bootstrap_admin_password=password,
+        root_key=web_env.settings.root_key,
+        test_mode=True,
+    )
+    async with session_scope() as session:
+        await session.execute(delete(User))
+    with caplog.at_level(logging.INFO, logger="ling.app"):
+        await _bootstrap(settings)
+    assert password not in caplog.text
+    assert password not in repr(settings)
+    login = await web_env.client.post(
+        "/v1/auth/login", json={"username": "initial", "password": password}
+    )
+    assert login.status_code == 200 and login.json()["user"]["must_change_password"]
+    assert (await web_env.client.get("/v1/sessions")).status_code == 403

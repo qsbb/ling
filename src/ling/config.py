@@ -132,7 +132,10 @@ class Settings:
         default_factory=lambda: os.environ.get("LING_BOOTSTRAP_ADMIN", "ling")
     )
     bootstrap_admin_password: str = field(
-        default_factory=lambda: os.environ.get("LING_BOOTSTRAP_ADMIN_PASSWORD", "")
+        default_factory=lambda: os.environ.get("LING_BOOTSTRAP_ADMIN_PASSWORD", ""), repr=False
+    )
+    bootstrap_admin_temporary: bool = field(
+        default_factory=lambda: _bool("LING_BOOTSTRAP_ADMIN_TEMPORARY", False)
     )
 
     # 根加密密钥（用于加密供应商密钥）。缺省时使用数据目录下的本地文件，
