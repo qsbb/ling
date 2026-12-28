@@ -217,3 +217,54 @@ def test_restore_preserves_private_onebot_directory_and_key(tmp_path):
     assert (data / "run").stat().st_mode & 0o777 == 0o700
     assert (data / "root.key").stat().st_mode & 0o777 == 0o600
     assert (data / "root.key").read_text() == "example"
+
+
+@pytest.mark.parametrize("origin", ["image", "source"])
+def test_restore_overrides_previous_program_digest_for_both_update_routes(
+    tmp_path, monkeypatch, origin
+):
+    root = tmp_path / "restore"
+    root.mkdir()
+    old = "ghcr.io/qsbb/ling-api@sha256:" + "1" * 64
+    tag = "ghcr.io/qsbb/ling-api@sha256:" + "2" * 64
+    project = stack(tmp_path)
+    project.group.env_file.write_text("LING_APP_IMAGE=" + old + "\n")
+    live = {"app": {"Config": {"Env": ["LING_APP_IMAGE=" + old]}, "Mounts": []}}
+    volumes = {"db-data": "fresh-pg", "app-data": "fresh-data"}
+    monkeypatch.setattr(rf.portable, "unpack_folder", lambda _, folder: folder.mkdir())
+
+    def render(group):
+        services = {
+            "app": {"image": old, "environment": {"LING_APP_IMAGE": old}},
+            "db": {"image": "db", "environment": {}},
+        }
+        if group.group.files:
+            settings = json.loads(group.group.files[-1].read_bytes())
+            for name, change in settings["services"].items():
+                env = services[name]["environment"]
+                env.update(change["environment"])
+                services[name].update(change, environment=env)
+        for name in services:
+            key = "app-data" if name == "app" else "db-data"
+            destination = "/data" if name == "app" else rf.DB_PATH
+            services[name]["volumes"] = [{"type": "volume", "source": key, "target": destination}]
+        return dict(services=services, volumes={k: {"name": v} for k, v in volumes.items()})
+
+    monkeypatch.setattr(rf.Stack, "config", render)
+    target, _ = rf.recovery_overlay(
+        project,
+        root,
+        tmp_path,
+        {"source": origin, "files": {}},
+        {"api": tag, "worker": tag, "db": "db"},
+        volumes,
+        {},
+        {"POSTGRES_PASSWORD": "fake", "PGDATA": rf.DB_PATH},
+        live,
+        None,
+    )
+    service = target.config()["services"]["app"]
+    assert service["image"] == tag
+    assert service["environment"]["LING_APP_IMAGE"] == (tag if origin == "image" else "")
+    assert service["environment"]["LING_PROCESS_SOURCE"] == origin
+    assert service["environment"]["LING_RUN_MIGRATIONS"] == "0"

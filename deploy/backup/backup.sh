@@ -975,6 +975,12 @@ fi
 if [ -n "$COMPOSE_ENV_FILE_USED" ]; then
   COMPOSE_ARGS+=(--env-file "$COMPOSE_ENV_FILE_USED")
 fi
+BACKUP_APP_SERVICE=api
+COMPOSE_EXTRA_LABEL=""
+if [ "$VIA_COMPOSE" = 1 ] && [ -n "$COMPOSE_ENV_FILE_USED" ] &&
+   { [ -f "$(dirname "$COMPOSE_ENV_FILE_USED")/.ling-runtime.json" ] || [ -L "$COMPOSE_ENV_FILE_USED" ]; }; then
+  . "$(dirname "${BASH_SOURCE[0]}")/managed.sh"
+fi
 
 if [ "$VIA_COMPOSE" = "1" ]; then
   if ! command -v docker >/dev/null 2>&1; then
@@ -997,7 +1003,7 @@ if [ "$VIA_COMPOSE" = "1" ]; then
       "显式指错时 exit 2，而不是让 compose 用空值/默认值继续" >&2
     exit 2
   fi
-  echo "[backup] compose 文件组：${COMPOSE_FILE}${COMPOSE_OVERRIDE:+ + ${COMPOSE_OVERRIDE}}" \
+  echo "[backup] compose 文件组：${COMPOSE_FILE}${COMPOSE_OVERRIDE:+ + ${COMPOSE_OVERRIDE}}${COMPOSE_EXTRA_LABEL}" \
     "（项目名 ${COMPOSE_PROJECT:-（空，按目录名推导）}，env 文件 ${COMPOSE_ENV_FILE_USED:-（无）}）"
 
   # ---- 前置静态校验：compose 文件必须能被解析 ----
@@ -1052,8 +1058,8 @@ if [ "$VIA_COMPOSE" = "1" ]; then
   # 逐字节一致（回归用例 `test_single_compose_file_stays_byte_identical_to_legacy`
   # 锁住这一点）。探测失败一律 exit 2：不知道有没有 HTTP 写者时不能猜。
   API_RUNNING=0
-  if ! api_probe_out="$(docker compose "${COMPOSE_ARGS[@]}" ps -q api)"; then
-    echo "[backup] 无法确认 api 是否在运行（docker compose ps -q api 失败）：" \
+  if ! api_probe_out="$(docker compose "${COMPOSE_ARGS[@]}" ps -q "$BACKUP_APP_SERVICE")"; then
+    echo "[backup] 无法确认 $BACKUP_APP_SERVICE 是否在运行（docker compose ps -q $BACKUP_APP_SERVICE 失败）：" \
       "备份必须知道当前有没有 HTTP 写者，不确定时 fail closed" >&2
     echo "[backup]   → 检查 docker daemon 与项目名（当前 ${COMPOSE_PROJECT:-（空，按目录名推导）}）" >&2
     exit 2
@@ -1061,7 +1067,7 @@ if [ "$VIA_COMPOSE" = "1" ]; then
   if [ -n "$api_probe_out" ]; then
     API_RUNNING=1
     APP_DATA_READ=compose_exec
-    APP_DATA_READ_LABEL="docker compose exec -T api"
+    APP_DATA_READ_LABEL="docker compose exec -T $BACKUP_APP_SERVICE"
   else
     # api 未运行：用**受信任的一次性只读取数工具**读同一个 app-data 卷。
     # 卷名必须解析成实际名字，且必须**本地已存在**：`docker run -v` 对不存在的
@@ -1120,7 +1126,12 @@ if [ "$VIA_COMPOSE" = "1" ]; then
   read_app_data() {
     local script="$1" out="$2" err="$3"
     if [ "$API_RUNNING" = "1" ]; then
-      docker compose "${COMPOSE_ARGS[@]}" exec -T api sh -c "$script" >"$out" 2>"$err"
+      if [ "$BACKUP_APP_SERVICE" = app ]; then
+        # The combined supervisor has no permission to read the business user's 0600 files.
+        docker compose "${COMPOSE_ARGS[@]}" exec -T --user 10001:10001 app sh -c "$script" >"$out" 2>"$err"
+      else
+        docker compose "${COMPOSE_ARGS[@]}" exec -T api sh -c "$script" >"$out" 2>"$err"
+      fi
     elif [[ -n "${LING_PREVIOUS_MEDIA:-}" && "$out" == "${MEDIA_TMP:-}" ]]; then
       docker run --rm --network none --read-only --pull=never --entrypoint sh \
         -v "${APP_DATA_VOLUME}:/data:ro" "$APP_DATA_IMAGE" -c "$script" 2>"$err" |

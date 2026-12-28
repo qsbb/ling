@@ -53,10 +53,21 @@ def recovery_tools(target: Path) -> None:
     # Do not include a checkout wholesale. Private deployment state, build
     # caches, update requests and unrelated credentials must stay off the bundle.
     inputs = (
+        "ling",
         "deploy/backup/*.py",
+        "deploy/backup/backup.sh",
+        "deploy/backup/managed.sh",
+        "deploy/backup/restore_drill.sh",
         "deploy/cli/ling.py",
         "deploy/maintenance/*.py",
         "deploy/update/git*.py",
+        "deploy/update/executor.py",
+        "deploy/update/Dockerfile.git-web",
+        "deploy/updater/*.py",
+        "deploy/release/*.py",
+        "deploy/Dockerfile.api",
+        "deploy/releases.json",
+        "deploy/update-notes.json",
         "deploy/update/upgrade-*.json",
         "deploy/update/git_protocol",
         "deploy/compose.yaml",

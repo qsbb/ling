@@ -61,6 +61,12 @@ fi
 if [[ -n "$COMPOSE_ENV_FILE_USED" ]]; then
   COMPOSE_ARGS+=(--env-file "$COMPOSE_ENV_FILE_USED")
 fi
+BACKUP_APP_SERVICE=api
+COMPOSE_EXTRA_LABEL=""
+if [ "$VIA_COMPOSE" = 1 ] && [ -n "$COMPOSE_ENV_FILE_USED" ] &&
+   { [ -f "$(dirname "$COMPOSE_ENV_FILE_USED")/.ling-runtime.json" ] || [ -L "$COMPOSE_ENV_FILE_USED" ]; }; then
+  . "$(dirname "${BASH_SOURCE[0]}")/managed.sh"
+fi
 
 STAMP="$(basename "$DUMP" | sed -E 's/^ling-(.*)\.dump$/\1/')"
 DIR="$(dirname "$DUMP")"
@@ -186,7 +192,7 @@ if [ "$VIA_COMPOSE" = "1" ]; then
     echo "[drill] 拒绝执行：LING_COMPOSE_ENV_FILE 指向的不是一个存在的文件（${COMPOSE_ENV_FILE}）" >&2
     exit 2
   fi
-  echo "[drill] compose 文件组：${COMPOSE_FILE}${COMPOSE_OVERRIDE:+ + ${COMPOSE_OVERRIDE}}" \
+  echo "[drill] compose 文件组：${COMPOSE_FILE}${COMPOSE_OVERRIDE:+ + ${COMPOSE_OVERRIDE}}${COMPOSE_EXTRA_LABEL}" \
     "（项目名 ${COMPOSE_PROJECT:-（空，按目录名推导）}，env 文件 ${COMPOSE_ENV_FILE_USED:-（无）}）"
   DRILL_DB="${TARGET:-ling_drill}"
   PG_USER="${LING_DB_USER:-ling}"

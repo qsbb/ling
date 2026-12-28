@@ -1279,19 +1279,18 @@ def current_image_ref() -> str | None:
     return value
 
 
-def image_mode_active(settings: Settings) -> bool:
-    """当前进程是否处于镜像模式部署（API 读不到宿主 compose，只能看容器内信号）。
-
-    三个信号任一成立即按镜像模式处理（宁可保守）：
-
-    1. ``LING_APP_IMAGE`` 非空：镜像模式 compose 的必填插值（设计指定用它固定摘要）；
-    2. ``LING_RUN_MIGRATIONS=0``：镜像模式 compose 对 api **写死**这一项（迁移改成
-       一次显式动作），源码模式 compose 从不设置，entrypoint 缺省为 1；
-    3. 更新器 ``status.json`` 存在：独立更新器只在镜像模式运行，它写的状态即证据。
-    """
+def _image_environment() -> bool:
+    """受管源码与恢复实例也由维护程序执行迁移。旧布局保留原有识别方式。"""
     if os.environ.get("LING_APP_IMAGE", "").strip():
         return True
-    if os.environ.get("LING_RUN_MIGRATIONS", "").strip() == "0":
+    return (
+        os.environ.get("LING_RUN_MIGRATIONS", "").strip() == "0"
+        and os.environ.get("LING_PROCESS_SOURCE") != "source"
+    )
+
+
+def image_mode_active(settings: Settings) -> bool:
+    if _image_environment():
         return True
     state, _ = _read_image_status(Path(settings.update_status_dir) / IMAGE_UPDATER_STATUS_FILE)
     return state != _IMAGE_STATUS_MISSING
@@ -2156,11 +2155,7 @@ class ImageUpdateChannel:
             state, payload = _IMAGE_STATUS_INVALID, None
         self.status_state = state
         self._status = payload
-        self.image_mode = (
-            bool(os.environ.get("LING_APP_IMAGE", "").strip())
-            or os.environ.get("LING_RUN_MIGRATIONS", "").strip() == "0"
-            or presence
-        )
+        self.image_mode = _image_environment() or presence
         raw_task = None if payload is None else payload.get("task")
         self.task = _image_task_view(raw_task)
         self.task_unreadable = raw_task is not None and self.task is None

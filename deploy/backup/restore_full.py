@@ -1008,6 +1008,10 @@ def recovery_overlay(
     git = portable.read_only_mount(app, "/app") if app else None
     if app and bool(git) != (source == "git"):
         raise BackupError("备份与原机使用不同的 Git 挂载方式，请在独立项目中离线恢复")
+    if app:
+        active = read_runtime(env, stack.group.project)
+        if active.get("maintainer") and active.get("source") != source:
+            raise BackupError("备份与现有维护程序的更新来源不同，请在独立项目中离线恢复")
     if app and port:
         raise BackupError("原机恢复保留原端口，仅空机可指定端口")
     settings = archived.copy()
@@ -1107,8 +1111,14 @@ def recovery_overlay(
                     LING_UPDATE_STATUS_DIR="/run/ling-update/status",
                 )
         else:
+            # An earlier program overlay may pin the last image in the role
+            # environment independently of the Compose image reference.
+            options["environment"] = {
+                "LING_APP_IMAGE": tags[name] if source == "image" else "",
+                "LING_PROCESS_SOURCE": source,
+            }
             if name != "worker":
-                options["environment"] = {"LING_RUN_MIGRATIONS": "0"}
+                options["environment"]["LING_RUN_MIGRATIONS"] = "0"
             if name != "worker" and (source == "source" or web):
                 if not (root / "web").exists():
                     docker(
@@ -1146,6 +1156,11 @@ def recovery_overlay(
         destination = DB_PATH if name == "db" else "/data"
         if (
             service.get("image") != tags[name]
+            or (
+                name != "db"
+                and service["environment"].get("LING_APP_IMAGE", "")
+                != (tags[name] if source == "image" else "")
+            )
             or config["volumes"][key]["name"] != volumes[key]
             or not any(
                 m.get("type") == "volume"

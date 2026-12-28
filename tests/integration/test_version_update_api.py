@@ -864,3 +864,23 @@ def test_tag_resolution_stops_on_redirect(monkeypatch: pytest.MonkeyPatch) -> No
         version_routes, "_github_client", lambda: _mock_github_client(handler)
     )
     assert asyncio.run(version_routes._resolve_tag_commit("v1.2.0")) is None
+
+
+async def test_maintained_source_api_can_update_with_startup_migrations_disabled(
+    logged_in: TestEnv, tmp_path: Path, release: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = _configure(logged_in, tmp_path)
+    _heartbeat(base)
+    monkeypatch.setenv("LING_PROCESS_SOURCE", "source")
+    monkeypatch.setenv("LING_RUN_MIGRATIONS", "0")
+    monkeypatch.setenv("LING_APP_IMAGE", "")
+    view = (await logged_in.client.get("/v1/version/image-update")).json()
+    assert not view["image_mode"] and not view["git_mode"]
+    response = await _post(logged_in)
+    assert response.status_code == 201, response.text
+    assert response.json()["state"] == "queued"
+    assert (base / "requests" / protocol.PENDING_FILE).is_file()
+    monkeypatch.setenv("LING_APP_IMAGE", "ghcr.io/qsbb/ling-api@sha256:" + "e" * 64)
+    view = (await logged_in.client.get("/v1/version/image-update")).json()
+    assert view["image_mode"]
+    assert (await _post(logged_in)).json()["error"]["detail"] == "image_mode_requires_image_channel"
