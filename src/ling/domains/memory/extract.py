@@ -40,6 +40,7 @@ from ling.contracts.model_output import parse_model_json
 from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
 from ling.domains.memory.recall_query import speaker_request
+from ling.domains.personal_facts import returns_to_speaker
 from ling.ports.config import allows_model_fallback
 from ling.ports.memory_extract import DossierPick
 from ling.ports.model import ChatMessageIn, ModelChunk, ModelChunkKind, ModelError
@@ -80,7 +81,6 @@ _NON_PLANNABLE_SLOTS = {"name", "birthday", "family", "has_pet"}
 # 而不是整条消息。同一个句子里并列两件事很常见。
 _CLAUSE_SPLIT = re.compile(r"[，,。.！!？?；;\n]+")
 _SENTENCE_SPLIT = re.compile(r"[。.！!？?；;\n]+")
-_OWN_FACT_RESET = re.compile(r"^(?:但(?:是)?|不过|事实上|实际上|其实|我(?:其实|实际|本人)|(?:在)?现实[中里]|戏外)")
 
 # 第三人称标记：他人信息不能归入当前用户档案。
 # 注意区分两类——
@@ -426,7 +426,7 @@ def _fact_clauses(text: str) -> list[tuple[str, str]]:
             clause = part.strip()
             if not clause:
                 continue
-            continues = prefix and not _OWN_FACT_RESET.match(clause) and (
+            continues = prefix and not returns_to_speaker(clause) and (
                 prefix_reason == "role_play" or prefix.endswith("说") or not clause.startswith("我")
             )
             source = f"{prefix}，{clause}" if continues else clause

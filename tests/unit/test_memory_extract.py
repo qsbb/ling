@@ -145,7 +145,7 @@ def test_gate_rejects_roleplay_quote() -> None:
     assert "台词" in result.rejected[0][1]
 
 
-@pytest.mark.parametrize("intro", ["剧本里", "剧本里，", "在故事中, ", "戏里", "台词是：", "小说里"])
+@pytest.mark.parametrize("intro", ["剧本里", "剧本里，", "在故事中, ", "戏里", "台词是：", "小说里", "旁白说，"])
 def test_fiction_is_local_to_the_scene_not_the_person(intro: str) -> None:
     text = f"{intro}我叫青舟，住在临川。现实里我叫白芷，我喜欢海岛。"
     for candidates in (

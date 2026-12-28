@@ -10,13 +10,15 @@ _ROLE_PLAY_RE = re.compile(
     # “我在戏里叫…” and “剧本里的主角…” locate the assertion in a
     # scene. A reference inside an ordinary preference can be its object.
     rf"^(?:(?:[我你他她]们?)?在)?{_SCENE}|{_SCENE}\s*(?:的?[我你他她]|[，,：:]|$)|"
-    r"(?:台词|对白|旁白)(?:是|为|[：:])",
+    r"(?:台词|对白|旁白)(?:是|为|说|改[成为]|[：:])|"
+    r"(?:^|改写?|写|念)(?:这句)?(?:台词|对白|旁白)(?:\s|$)",
     re.IGNORECASE,
 )
 _ROLE_PLAY_HOBBY = re.compile(
     r"(?:我(?:很|更|也)?(?:喜欢|爱|讨厌)|我的爱好是)(?:玩)?(?:角色扮演(?:类?游戏)?|cosplay)[。.!！]?",
     re.IGNORECASE,
 )
+_OWN_FACT_RESET = re.compile(r"^(?:但(?:是)?|不过|事实上|实际上|其实|我(?:其实|实际|本人)|(?:在)?现实[中里]|戏外)")
 _REPORTED_SPEECH_RE = re.compile(
     r"(?:朋友|同事|同学|室友|闺蜜|家人|妈妈|爸爸|我妈|我爸|老板|老师|别人|网友|有人|对方|[他她]们?)说"
     r"|(?:对|跟|向)[我你他她]说|(?:说|写道)[：:「“\"]|听说|听人说|据说"
@@ -33,6 +35,14 @@ def reported_speech(text: str) -> bool:
     return bool(_REPORTED_SPEECH_RE.search(text))
 
 
+def describes_scene(clause: str) -> bool:
+    return bool(_ROLE_PLAY_RE.search(clause) and not _ROLE_PLAY_HOBBY.fullmatch(clause))
+
+
+def returns_to_speaker(clause: str) -> bool:
+    return bool(_OWN_FACT_RESET.match(clause))
+
+
 def clause_level_personal_fact_gate(source_clause: str) -> tuple[bool, str]:
     """针对引用的原始从句做个人事实准入校验。
 
@@ -46,7 +56,7 @@ def clause_level_personal_fact_gate(source_clause: str) -> tuple[bool, str]:
     if not clause:
         return False, "empty_clause"
 
-    if _ROLE_PLAY_RE.search(clause) and not _ROLE_PLAY_HOBBY.fullmatch(clause):
+    if describes_scene(clause):
         return False, "role_play"
     if reported_speech(clause):
         return False, "reported_speech"

@@ -13,6 +13,7 @@ from ling.domains.world.open_loops import (
     extract_user_loops_from_turn,
     render_open_loops_context,
     select_loops_for_context,
+    user_loop_changes,
 )
 
 NOW = datetime(2026, 11, 29, 12, tzinfo=UTC)
@@ -71,6 +72,15 @@ def test_context_prefers_due_window_boundaries_and_caps_actor_arcs(tmp_path):
         ))
     result = select_loops_for_context(store, subject_id="subject-a", is_group=False, now=NOW)
     assert [loop.loop_id for loop in result] == ["soon", "just-past", "current-arc"]
+
+
+def test_remembered_first_person_belongs_to_the_speaker_only():
+    own = _loop("我想再画一张", owner="actor", subject_id=None, visibility="actor_private")
+    user = _loop("我周三要答辩了")
+    prompt = render_open_loops_context([user, own])
+    remembered, plan = prompt.splitlines()[-2:]
+    assert "对方" in remembered and user.title in remembered
+    assert "对方" not in plan and own.title in plan
 
 
 def test_actor_arc_steps_round_trip_and_resolve(tmp_path):
@@ -178,6 +188,30 @@ def test_extract_ignores_chitchat_completed_questions_and_duplicates():
 def test_extract_distinguishes_reports_past_and_cancelled_events(own, excluded):
     assert len(extract_user_loops_from_turn(own, now=NOW)) == 1
     assert extract_user_loops_from_turn(excluded, now=NOW) == []
+
+
+@pytest.mark.parametrize("scene", [
+    "我在戏里明天要约会", "剧本里我周三要答辩", "故事里答辩过了", "旁白说，明天要答辩",
+    "演一个店主，我明天要约会", "改这句台词：我明天要约会", "对白是，我取消了明天的约会",
+    "台词改成我明天要约会", "帮我改这句台词 我明天要约会", "改台词，我明天要约会",
+    "剧本里我明天有场演出", "台词是我明天有场cosplay比赛",
+])
+def test_scene_neither_schedules_nor_resolves_personal_events(scene):
+    assert user_loop_changes(scene, now=NOW) == ([], set())
+
+
+@pytest.mark.parametrize(("line", "event"), [
+    ("戏里我明天要去约会，戏外我明天要面试", "面试"),
+    ("我明天要约会，剧本里约会取消了", "约会"),
+    ("明天的演出我要背台词", "演出"),
+    ("我明天的演出要扮演医生", "演出"),
+    ("我明天有场cosplay比赛", "比赛"),
+    ("我的爱好是角色扮演，明天有比赛", "比赛"),
+])
+def test_own_plans_survive_talk_about_the_play(line, event):
+    [opened], closed = user_loop_changes(line, now=NOW)
+    assert event in opened["title"]
+    assert not closed
 
 
 def test_schedule_arcs_extend_only_dynamic_tail():

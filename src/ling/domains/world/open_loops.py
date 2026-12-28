@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
+from ling.domains.personal_facts import describes_scene, returns_to_speaker
 from ling.domains.world.diary import _atomic_write_json
 from ling.infra.json_store import lock_json
 
@@ -182,6 +183,7 @@ class OpenLoopStore:
 
 
 _EVENT = re.compile(r"面试|体检|考试|补考|期末考|感冒|发烧|上线|出差|约会|看医生|看病|复诊|手术|汇报|答辩|比赛|演出")
+_PERFORMANCE = re.compile(r"(?:角色扮演|cosplay)?(?:比赛|演出)", re.IGNORECASE)
 _RELATIONS = r"朋友|同事|同学|室友|队友|家人|爸妈|妈妈|爸爸|孩子|老板|客户"
 _THIRD_PARTY = re.compile(
     rf"(?:我的?|别人家)(?:{_RELATIONS})|^(?:{_RELATIONS})|(?<!其)(?:他|她|你|别人)|听说|据说"
@@ -297,12 +299,20 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
     for sentence in re.findall(r"[^。！？!?；;\n]+[？?]?", unquoted_text):
         if sentence.endswith(("？", "?")) or re.search(r"[“”‘’「」『』\"]", sentence):
             continue
-        if re.search(r"假如|如果|要是|假设|例如|台词|举个例子|听人说", sentence):
+        if re.search(r"假如|如果|要是|假设|例如|举个例子|听人说", sentence):
             continue
+        in_scene = False
         attributed_to_other = False
         pending_quote = False
         for raw_clause in re.split(r"[，,]", sentence):
             clause = raw_clause.strip()
+            # “戏里明天有演出” lives in the story. “明天的演出要扮演医生”
+            # describes a real performance, including the role to be played.
+            setting = _PERFORMANCE.split(clause, maxsplit=1)[0]
+            in_scene = describes_scene(setting) or (in_scene and not returns_to_speaker(clause))
+            if in_scene:
+                last_event = None
+                continue
             if _THIRD_PARTY.search(clause):
                 last_event = None
                 attributed_to_other = True
@@ -394,5 +404,7 @@ def render_open_loops_context(loops: list[OpenLoop]) -> str:
         title = " ".join(loop.title.split())
         note = loop.progress_steps[-1] if loop.owner == "actor" and loop.progress_steps else loop.context_note
         note = " ".join(note.split())
-        lines.append(f"- {title}：{note}" if note and note != title else f"- {title}")
+        detail = f"{title}：{note}" if note and note != title else title
+        # Preserve the original first person without assigning the plan to the actor.
+        lines.append(f"- 对方早先的自述（“我”指对方）：{detail}" if loop.owner == "user" else f"- {detail}")
     return "\n".join(lines)
