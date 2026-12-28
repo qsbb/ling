@@ -151,6 +151,9 @@ async def test_last_batch_keeps_matches_without_offering_an_unreachable_next_pag
         assert earlier["executed"] is False
         assert "next_cursor" not in earlier and "换词" not in str(earlier)
         assert "无法续查" in receipts["browse"]["detail"]
+        assert (earlier.get("partial") is True) == bool(prior.get("next_cursor"))
+        assert ("还有" in receipts["browse"]["detail"]) == bool(prior.get("next_cursor"))
+        assert "partial" not in json.loads(receipts["exact"]["data"])
     assert target in names(last) and calls == [(target, {})]
     assert results(answer)["invoke"]["data"] == "蓝莓冰茶"
 

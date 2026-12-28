@@ -822,10 +822,15 @@ def without_paging(message: ChatMessageIn) -> ChatMessageIn:
         return message
     if not isinstance(page, dict) or not ("next_cursor" in page or "hint" in page):
         return message
-    page.pop("next_cursor", None)
+    # Losing the ability to turn the page does not make the page exhaustive.
+    if page.pop("next_cursor", None):
+        page["partial"] = True
+        detail = "当时此页之后还有匹配项。"
+    else:
+        detail = "仅查看过目录，"
     page.pop("hint", None)
     receipt["data"] = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
-    receipt["detail"] = "仅查看过目录，未执行列出的操作。本步无法续查目录。"
+    receipt["detail"] = detail + "未执行列出的操作。本步无法续查目录。"
     return replace(message, content=json.dumps(receipt, ensure_ascii=False))
 
 
