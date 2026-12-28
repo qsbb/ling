@@ -306,3 +306,22 @@ async def test_using_two_shared_memories_in_one_new_line(logged_in):
     ):
         prompt = await _ask(env, window, unrelated)
         assert light not in prompt and dance not in prompt
+
+
+async def test_the_question_in_a_line_does_not_replace_the_speakers_own_question(logged_in):
+    env = logged_in
+    window = await _window(env)
+    light = "上周修好的是左边的琥珀色小灯。"
+    dance = "最后一支舞叫《蓝玻璃》。"
+    gift = "雪松码头的礼物是一只蓝色风铃。"
+    async with session_scope() as db:
+        for idx, value in enumerate((light, dance, gift)):
+            db.add(_fact(env, f"line-{idx}", value, visibility="window_private", source_window_id=window))
+
+    for line in ("「雪松码头的礼物是什么？」", "“雪松码头的礼物是海螺吗？”"):
+        question = await _ask(env, window, f"台词是{line}。最后一支舞叫什么？")
+        assert dance in question and gift not in question
+        materials = await _ask(env, window, f"改一下{line}这句台词，把最后一支舞和上周修好的灯都写进开场白。")
+        assert light in materials and dance in materials and gift not in materials
+    title = await _ask(env, window, "「雪松码头」的礼物是什么？")
+    assert gift in title and dance not in title

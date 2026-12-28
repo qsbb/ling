@@ -171,29 +171,31 @@ _CONJUNCTION = re.compile("以及|和|与|、")
 
 
 def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
+    # Locate questions and requests outside supplied lines. Read their terms
+    # from the same offsets in the original, which may name a title in quotes.
+    request = speaker_request(query)
     # Confirmation questions often have no question mark. Drop their framing
     # only from the lexical query, keeping each clause's own subject matter.
-    if _CONFIRMATION.search(query):
+    if _CONFIRMATION.search(request):
         parts = [
             terms
-            for sentence in re.findall(r"[^\n。.!！;；?？]+[?？]?", query)
-            if _CONFIRMATION.search(sentence) or _QUESTION_CUE.search(sentence)
-            for part in _QUERY_CLAUSES.findall(sentence)
-            if (terms := _topic_tokens(_CONFIRM_FILLER.sub(" ", question_body(part))))
+            for sentence in re.finditer(r"[^\n。.!！;；?？]+[?？]?", request)
+            if _CONFIRMATION.search(sentence[0]) or _QUESTION_CUE.search(sentence[0])
+            for part in _QUERY_CLAUSES.finditer(request, *sentence.span())
+            if (terms := _topic_tokens(_CONFIRM_FILLER.sub(" ", question_body(query[part.start():part.end()]))))
         ]
         if parts:
             return parts
     if not explicit:
         questions = [
             terms
-            for part in _QUERY_CLAUSES.findall(query)
-            if _QUESTION_CUE.search(part) and (terms := _topic_tokens(question_body(part)))
+            for part in _QUERY_CLAUSES.finditer(request)
+            if _QUESTION_CUE.search(part[0]) and (terms := _topic_tokens(question_body(query[part.start():part.end()])))
         ]
         if questions:
             return questions
         # “把 A 和 B 写进…” names two inputs. Score their combined terms without
         # the framing prose, retaining the ordinary relevance and visibility checks.
-        request = speaker_request(query)
         for clause in _QUERY_CLAUSES.finditer(request):
             materials = _COMBINED_MATERIAL.match(request, *clause.span())
             if not materials:
