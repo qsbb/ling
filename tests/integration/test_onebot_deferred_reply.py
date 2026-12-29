@@ -79,7 +79,7 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
 
                 menu = next(m.content for m in messages if m.role == "system" and "附加动作只在第一行写" in m.content)
                 code = re.search(r"<<动作 ([A-Z2-9]{4}) ", menu)
-                assert code and "延后 90" in menu
+                assert code and "延后 N" in menu
                 answer = f"<<动作 {code[1]} 延后 1>>"
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer, finish_reason="stop")

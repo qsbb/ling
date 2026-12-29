@@ -76,7 +76,7 @@ async def test_web_delivery_matches_persisted_reply(
     output = _script(logged_in, monkeypatch, template, finish=finish)
     events = await _send(logged_in.client, sid, "在吗")
     ((generated, menu),) = output
-    assert "延后 90" in menu and "提及 u1" not in menu
+    assert "延后 N" in menu and "提及 u1" not in menu
     texts = await _actor_texts(sid)
     pending = await _deferred_rows(sid)
     stream, final = _both_outs(events)

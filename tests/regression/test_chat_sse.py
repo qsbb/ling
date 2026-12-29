@@ -198,7 +198,7 @@ async def test_deferred_sse_then_worker_delivery(
         if len(provider.generations) == 1:
             menu = next(m.content for m in _request.messages if m.role == "system" and "<<动作 " in m.content)
             match = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu)
-            assert match and "延后 90" in menu
+            assert match and "延后 N" in menu
             yield ModelChunk(delta=f"<<动作 {match[1]} 延后 300>>")
         else:
             yield ModelChunk(delta=answer)

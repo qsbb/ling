@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 from ling.capabilities.chunking import marker_in_protected_text
 from ling.capabilities.tag_specs import MAX_TARGETS
+from ling.domains.deferred.state import MAX_DELAY_SECONDS
 
 _REPLY = "<<<REPLY>>>"
 _END = "<<<REPLY/>>>"
@@ -108,6 +109,8 @@ def group_prompt(
             example = values[0].partition(" ")[2]
             for target in reversed(targets):
                 lines.append(f"贴表情  {_tag(name, target + ':' + example)}，表情可选{emojis}。")
+        elif verb == "延后":
+            lines.append(f"延后  {_tag(name, 'N')}，N 用 1 到 {MAX_DELAY_SECONDS} 的整数表示秒数。")
         elif verb in ("引用", "提及", "语音"):
             # Give all targets the same complete example, in conversation order.
             targets_in_order = reversed(values) if verb == "引用" else iter(values)

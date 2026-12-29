@@ -346,7 +346,7 @@ async def test_current_reply_knows_if_a_later_contact_was_recorded(
     [words] = dialogue
     assert ("另行记下" in words) == (mode in ("saved", "both"))
     if mode in ("saved", "both"):
-        assert words.index("延后 90") < words.index("另行记下") < words.index(words_from_reader)
+        assert words.index("延后 N") < words.index("另行记下") < words.index(words_from_reader)
     assert ("当时已经定稿" in words) == (mode != "ordinary")
     assert "蓝风筝" not in words and LAST not in words and EXCERPT not in words
     async with session_scope() as db:
@@ -370,7 +370,7 @@ async def test_current_reply_knows_if_a_later_contact_was_recorded(
         [again] = answer.prompts
         assert "作品邀请" in again and "当时已经定稿" in again, again
         assert again.count(words_from_reader) == 1
-        assert "延后 90" not in again and "蓝风筝" not in again and LAST not in again
+        assert "延后 N" not in again and "蓝风筝" not in again and LAST not in again
         async with session_scope() as db:
             done = await db.get_one(DeferredReply, delayed.id)
             assert done.state == "delivered" and done.delivered_turn_id

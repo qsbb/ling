@@ -200,9 +200,13 @@ def test_code_excludes_both_visible_text_and_recent_decisions(monkeypatch):
 def test_private_delay_prompt_never_advertises_unoffered_actions():
     menu = ActionMenu(delay=True)
     prompt = menu.issue([])
-    assert prompt.count("延后 90") == 1 and "原文" in prompt and "300 整秒" in prompt
-    hold = menu.parse(f"<<动作 {menu.code} 延后 90>>")
-    assert hold.actions == (Action("延后", "90"),) and hold.revisit is None
+    template = f"<<动作 {menu.code} 延后 N>>"
+    assert template in prompt and "原文" in prompt and f"1 到 {MAX_DELAY_SECONDS}" in prompt
+    assert "延后 90" not in prompt and menu.parse(template).rejected
+    for seconds in (1, 37, 90, MAX_DELAY_SECONDS):
+        hold = menu.parse(f"<<动作 {menu.code} 延后 {seconds}>>")
+        assert hold.actions == (Action("延后", str(seconds)),) and hold.revisit is None
+        assert menu.parse(f"<<动作 {menu.code} 延后 {seconds}>>\n我在。").rejected
     assert menu.parse(f"<<动作 {menu.code} 再提 20 作品>>\n好。").rejected
     for disabled in ("戳", "提及", "沉默", "看视频", "撤回", "语音", "表情包", "再提"):
         assert disabled not in prompt
@@ -218,6 +222,7 @@ def test_private_reply_keeps_ordinary_words_separate_from_selected_actions(may_l
     prompt = menu.issue([])
     assert ("沉默" in prompt) is may_listen
     assert "再提" in prompt and "原文" in prompt
+    assert "延后 N" in prompt and "延后 90" not in prompt
     for text in ("沉默", "原文", "「缺口转向窗外」里的动词我还想留着。"):
         selection = menu.parse(text)
         assert selection.body == text and not selection.actions and not selection.literal

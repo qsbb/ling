@@ -296,7 +296,7 @@ async def test_a_scheduled_reply_does_not_start_a_second_wait(web_env, monkeypat
     async with session_scope() as session:
         assert await session.scalar(select(func.count()).select_from(DeferredReply)) == 1
     [prompt] = router.prompts
-    assert "延后 90" not in prompt and "到了你选的回复时间" in prompt
+    assert "延后 N" not in prompt and "到了你选的回复时间" in prompt
     assert not await _actor_messages("win_def")
 
 

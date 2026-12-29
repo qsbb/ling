@@ -110,7 +110,10 @@ def test_group_delay_is_an_explicit_capability_and_exclusive():
         TurnEnvironment(channel="onebot", is_group=True),
         sender=None, group=True, silence=True, can_react=False, voice=False, delay=True,
     )
-    assert "<<<DELAY>>>90<<<DELAY/>>>" in menu.issue([])
+    prompt = menu.issue([])
+    template = "<<<DELAY>>>N<<<DELAY/>>>"
+    assert template in prompt and f"1 到 {MAX_DELAY_SECONDS}" in prompt
+    assert "<<<DELAY>>>90" not in prompt and menu.parse(template).rejected
     for seconds in ("1", "90", str(MAX_DELAY_SECONDS)):
         tag = f"<<<DELAY>>>{seconds}<<<DELAY/>>>"
         assert menu.parse(tag).actions == (Action("延后", seconds),)

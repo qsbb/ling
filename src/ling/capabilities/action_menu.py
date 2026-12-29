@@ -197,14 +197,14 @@ class ActionMenu:
                 self.prompt = retry_prompt(allow_silence="旁听" in self.choices)
                 return self.prompt
             if self.delay:
-                entries.append("延后 90")
+                entries.append("延后 N")
             self.prompt = group_prompt(
                 entries, self.labels, can_note=self.can_note, preselected=self.preselected,
             )
             return self.prompt
         self.code = issue_code("\n".join(str(row.content) for row in messages)) or ""
         if self.delay:
-            entries.append(f"延后 90（1 到 {MAX_DELAY_SECONDS} 整秒）")
+            entries.append(f"延后 N（N 用 1 到 {MAX_DELAY_SECONDS} 的整数表示秒数）")
         if self.revisit:
             entries.append("再提 分钟数 话题")
         if self.call:
@@ -216,9 +216,11 @@ class ActionMenu:
         start = f"{_PREFIX}{self.code} "
         if self.delay and len(entries) == 1:
             self.prompt = (
-                f"普通回复直接写给对方。仅在暂时不回复、打算过几秒再处理这条消息时，附加动作只在第一行写 {start}延后 90>>，"
-                f"把 90 换成 1 到 {MAX_DELAY_SECONDS} 整秒，不附正文。延后只针对本轮，不能安排未来主动联系。"
-                "展示指令时可用动作名「原文」，下一行写示例。"
+                "选择本轮的回复形式。\n"
+                f"如果暂时不回复，想等几秒再处理本条消息，附加动作只在第一行写 {start}延后 N>>，"
+                f"N 用 1 到 {MAX_DELAY_SECONDS} 的整数表示秒数，不带单位。到此结束输出，计时只在本轮有效。\n"
+                "展示指令时可用动作名「原文」，下一行写示例。\n"
+                "普通聊天直接写给对方，不加动作。"
             )
             return self.prompt
         # Show the grammar without making the first available action the
