@@ -225,13 +225,9 @@ class ActionMenu:
             return self.prompt
         # Show the grammar without making the first available action the
         # example to copy on every reply.
-        rules = [f"普通回复直接说话。附加动作只在第一行写 {start}动作名和参数>>，正文另起一行。"]
+        rules = [f"如果需要用动作，附加动作只在第一行写 {start}动作名和参数>>，正文另起一行。"]
         can_listen = "沉默" in entries
-        if can_listen:
-            rules.append(f"若要保持沉默，单独写 {start}沉默>>。")
-        options = [item for item in entries if item != "沉默"]
-        if options:
-            rules.append(("其他可选动作：" if can_listen else "可选动作：") + "、".join(options) + "。")
+        rules.append("可选动作：" + "、".join(entries) + "。")
         if self.labels:
             rules.append("，".join(self.labels) + "。")
         verbs = {item.split(" ", 1)[0] for item in entries}
@@ -269,8 +265,9 @@ class ActionMenu:
                 f"私下留个念头可用「再提 分钟数 话题」配文字{quiet}。"
                 "限1至1440分钟，话题摘自本条原文，最多60字。这个念头不代表已经约定或联系。"
             )
-        rules.append("只有展示动作指令本身时才用动作名「原文」。不需要动作时，从第一句想说的话开始，直接写给对方。")
-        self.prompt = "".join(rules)
+        rules.append("展示动作指令本身时可用动作名「原文」，下一行写示例。")
+        rules.append("普通聊天直接写给对方，不加动作。")
+        self.prompt = "\n".join(rules)
         return self.prompt
 
     def parse(self, text: str) -> Selection:

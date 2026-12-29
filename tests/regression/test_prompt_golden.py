@@ -284,9 +284,10 @@ async def test_prompt_native_tool_round(
     codes = []
     for transcript in transcripts:
         menu, = [row for row in transcript if row["role"] == "system" and "附加动作只在第一行写" in row["content"]]
-        issued = re.findall(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu["content"])
-        assert len(issued) >= 2 and len(set(issued)) == 1
-        codes.append(issued[0])
-        menu["content"] = menu["content"].replace(f"<<动作 {issued[0]} ", "<<动作 {code} ")
+        # The menu describes syntax once. No example should contain an executable action.
+        (issued,) = re.findall(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu["content"])
+        assert f"<<动作 {issued} 动作名和参数>>" in menu["content"]
+        codes.append(issued)
+        menu["content"] = menu["content"].replace(f"<<动作 {issued} ", "<<动作 {code} ")
     assert codes[0] != codes[1]
     snapshot("prompt-native-tool", transcripts)

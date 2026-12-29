@@ -1,6 +1,7 @@
 """Only the first line of this candidate can select actions from this request."""
 
 import asyncio
+import re
 
 import pytest
 
@@ -221,6 +222,9 @@ def test_private_reply_keeps_ordinary_words_separate_from_selected_actions(may_l
     )
     prompt = menu.issue([])
     assert ("沉默" in prompt) is may_listen
+    # Copying the menu's syntax example must not commit a real choice.
+    for sample in re.findall(r"<<动作 [^>]+>>", prompt):
+        assert menu.parse(sample).rejected
     assert "再提" in prompt and "原文" in prompt
     assert "延后 N" in prompt and "延后 90" not in prompt
     for text in ("沉默", "原文", "「缺口转向窗外」里的动词我还想留着。"):
