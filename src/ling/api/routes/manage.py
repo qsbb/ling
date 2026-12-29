@@ -145,13 +145,24 @@ class MemoryRecallDebugRequest(BaseModel):
 
 
 @router.get("/memory/recall-debug/windows")
-async def recall_windows(auth: CurrentAuth, session: DbSession, config: ConfigDep, response: Response) -> dict:
+async def recall_windows(
+    auth: CurrentAuth, session: DbSession, config: ConfigDep, response: Response, settings: SettingsDep,
+) -> dict:
     from ling.domains.memory.archive_gists import destinations
+    from ling.domains.memory.recall_access import group_targets
 
     response.headers["Cache-Control"] = "private, no-store"
     policy = (await config.effective()).memory
     return {
-        "windows": [item.public() for item in await destinations(session, auth.user.subject_id)],
+        "windows": [
+            item.public() | {"instance": item.window.origin_instance_id, "receiver": item.window.platform_account_ref}
+            for item in await destinations(session, auth.user.subject_id, actor=settings.actor_id)
+        ],
+        "groups": [
+            {"id": w.id, "title": w.display_name_override or w.title, "channel": w.channel,
+             "instance": w.origin_instance_id, "receiver": w.platform_account_ref}
+            for w in await session.scalars(group_targets(auth.user.subject_id, settings.actor_id))
+        ],
         "gist_mode": policy.gist_mode, "budget": policy.max_injected_memories,
     }
 
@@ -159,9 +170,11 @@ async def recall_windows(auth: CurrentAuth, session: DbSession, config: ConfigDe
 @router.post("/memory/recall-debug")
 async def memory_recall_debug(
     body: MemoryRecallDebugRequest, auth: CurrentAuth, session: DbSession, config: ConfigDep, response: Response,
+    settings: SettingsDep, request: Request,
 ) -> dict:
     from ling.domains.audience import AudienceSnapshot, visibility_set
     from ling.domains.memory.archive_gists import choose, destinations
+    from ling.domains.memory.recall_access import group_targets, inventory
     from ling.domains.memory.recall_query import personal_fact_question
 
     response.headers["Cache-Control"] = "private, no-store"
@@ -171,23 +184,41 @@ async def memory_recall_debug(
     effective = await config.effective()
     audience = None
     limit = body.limit
+    checked = None
     if body.window_id:
-        dest = choose(await destinations(session, auth.user.subject_id), body.window_id)
-        if body.scope != "private" or not dest:
-            raise LingError(ErrorCode.not_found, "此私聊已不可用于召回，请重新选择", status_code=404)
+        if body.scope == "private":
+            dest = choose(await destinations(session, auth.user.subject_id, actor=settings.actor_id), body.window_id)
+            if not dest:
+                raise LingError(ErrorCode.not_found, "此私聊已不可用于召回，请重新选择", status_code=404)
+        else:
+            from ling.capabilities.channels import connector_for_instance
+            from ling.infra.models import Window
+            from ling.kernel.group_history import verified_history
+
+            group = await session.scalar(group_targets(auth.user.subject_id, settings.actor_id).where(
+                Window.id == body.window_id,
+            ))
+            if not group or not group.trusted_instance_key:
+                raise not_found("此群接入已不可用于召回，请重新选择")
+            connector = connector_for_instance(request.app, *group.trusted_instance_key)
+            checked = await verified_history(
+                session, window=group, window_ref=group.platform_reference, connector=connector, policy=effective.memory,
+            )
         audience = await AudienceSnapshot.freeze(
             session, subject_id=auth.user.subject_id, window_id=body.window_id,
-            window_visibility=dest.window.visibility,
+            window_visibility="subject_private" if body.scope == "private" else "group_scope",
+            whole_group_source_ids=checked.source_ids if checked else frozenset(),
         )
         allowed = visibility_set(audience)
-        limit = min(limit, effective.memory.max_injected_memories)
+        limit = min(limit, effective.memory.max_injected_memories) if audience.allows_long_term_memory() else 0
+        await disable_memory_read_jit(session)
     provider_ids = {
         binding.provider_id for name in (EMBED_PROFILE, RERANK_PROFILE)
         if (binding := effective.profiles.get(name)) and binding.enabled
     }
     secrets = {key: await config.read_secret(key) for key in provider_ids}
     service = MemoryService(session, config=effective, policy=effective.memory, secret_reader=secrets.get)
-    fact_request = personal_fact_question(body.query) if audience else None
+    fact_request = personal_fact_question(body.query) if audience and not audience.is_group else None
     history = body.include_history or (fact_request.past if fact_request else wants_history(body.query))
     result = await service.recall(
         subject_id=auth.user.subject_id, query=body.query, visibility_allow=allowed,
@@ -201,6 +232,9 @@ async def memory_recall_debug(
         "query": body.query, "scope": body.scope, "strategy": result.strategy,
         "skipped_reason": "low_information_greeting" if should_skip_automatic_recall(body.query) else None,
         "history_mode": history, "diagnostics": asdict(result.diagnostics),
+        **({"access": await inventory(
+            session, audience, history_status=checked.status if checked else None,
+        )} if audience else {}),
         "hits": [
             {
                 "memory_id": hit.memory_id, "kind": hit.kind,

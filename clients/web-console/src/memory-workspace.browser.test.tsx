@@ -1388,3 +1388,86 @@ describe('记忆工作区：独立浏览器验收', () => {
     }
   }, 90_000);
 });
+
+
+it.each([[375, true], [375, false], [1366, true], [1366, false]] as const)(
+  '按同名私聊或群接入核对可用范围，切换后清空旧结果（宽 %i 深色 %s）', async (width, dark) => {
+    const { page } = await openWorkspace({ mobile: width === 375 });
+    await page.addInitScript(value => localStorage.setItem('ling.theme', value), dark ? 'dark' : 'light');
+    const rows = (scope: string) => ['default', 'other'].map((instance, i) => ({
+      id: scope + i, title: '美术社的读书笔记和写生讨论', instance, channel: 'onebot', receiver: '10000' + (i + 1),
+    }));
+    const calls: Array<{ scope: string; window_id?: string }> = [];
+    await page.route('**/v1/memory/recall-debug/windows', route => route.fulfill(json({
+      windows: rows('priv'), groups: rows('grp'), gist_mode: 'active', budget: 5,
+    })));
+    await page.route('**/v1/memory/recall-debug', route => {
+      const request = route.request().postDataJSON();
+      calls.push(request);
+      const group = request.scope === 'group';
+      return route.fulfill(json({
+        ...request, strategy: 'rrf', skipped_reason: null, history_mode: false,
+        access: group ? { state: 'group', history: request.window_id === 'grp1' ? 'verified' : 'unavailable',
+          originals: 3, other_routes: 1, other_originals: 2 }
+          : { state: 'private', mode: 'continuous', directions: 1, cross_device: true,
+            imports: { total: 28, proof_missing: 2, not_shared: 14, statements: 1, in_scope: 12 } },
+        diagnostics: { assertion_paths: { recent: 1, hot: 0, keyword: 0, entity: 0, union_total: 1 },
+          episode_fetched: 0, episode_deduped: 0, filtered_out: 0, absolute_gate_rejected: 1,
+          relative_floor_rejected: 0, budget_truncated: 0 },
+        hits: [], rendered_evidence: '',
+      }));
+    });
+    await page.goto(baseUrl + '/memory?tab=debug', { waitUntil: 'domcontentloaded' });
+    const details = page.getByTestId('recall-debug-access');
+    const input = page.getByRole('textbox', { name: '模拟召回消息' });
+    const submit = page.getByTestId('recall-debug-submit');
+    const choose = page.getByLabel('模拟私聊窗口');
+    await visible(choose);
+    expect(await choose.inputValue()).toBe('');
+    expect(await choose.textContent()).toContain('接收号 100002');
+    await input.fill('之前说的绘画时间是哪天？');
+    await page.getByTestId('recall-debug-limit').focus();
+    await page.keyboard.press('Tab');
+    expect(await choose.evaluate(el => document.activeElement === el)).toBe(true);
+    await choose.selectOption('priv1');
+    await visible(page.locator('.mem-debug__target').filter({ hasText: '接收号 100002 · other · 美术社' }));
+    await input.press('Enter');
+    await visible(details);
+    expect(calls[0]).toMatchObject({ scope: 'private', window_id: 'priv1' });
+    expect(await details.innerText()).toMatch(/可用 12 条.*明确陈述 1 条/u);
+    expect(await details.innerText()).toContain('原证明失效或不完整 2 条');
+    expect(await details.innerText()).toContain('未向此窗口开放 14 条');
+    const inspect = async (name: string) => {
+      await notWiderThanViewport(page, width);
+      for (const control of [details, page.locator('.mem-debug__window')]) {
+        expect(await control.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      }
+      if (process.env.LING_WEB_SCREENSHOTS) await page.getByTestId('memory-recall-debugger').screenshot({
+        path: process.env.LING_WEB_SCREENSHOTS + '/' + name + '-' + width + '-' + dark + '.png',
+      });
+    };
+    await inspect('recall-private');
+    await page.getByTestId('recall-debug-scope-group').press('Enter');
+    await hidden(details);
+    const group = page.getByLabel('模拟群聊接入');
+    expect(await group.inputValue()).toBe('');
+    await group.selectOption('grp1');
+    await submit.click();
+    await visible(details);
+    expect(calls[1]).toMatchObject({ scope: 'group', window_id: 'grp1' });
+    expect(await details.innerText()).toContain('2 条来自其他 1 个接入');
+    await inspect('recall-group');
+    await group.selectOption('grp0');
+    await hidden(details);
+    await submit.click();
+    await visible(details);
+    expect(await details.innerText()).toContain('本次不引用其他接入的原件');
+    expect(await details.innerText()).not.toContain('其他 1 个接入');
+    await input.fill('换个问题');
+    await hidden(details);
+    await page.reload();
+    await visible(choose);
+    expect(await choose.inputValue()).toBe('');
+    await hidden(details);
+  }, CASE_TIMEOUT,
+);

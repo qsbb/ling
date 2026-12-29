@@ -517,6 +517,8 @@ export type GistMode = 'off' | 'shadow' | 'active' | 'records';
 
 export interface ArchiveWindow {
   id: string;
+  instance?: string | null;
+  receiver?: string | null;
   title: string;
   channel: string;
 }
@@ -3419,8 +3421,17 @@ export interface RecallDebugHit {
   source_event_ids: string[];
 }
 
+export type MemoryRecallAccess =
+  | { state: 'isolated' | 'clearing' }
+  | { state: 'group'; history: string | null; originals: number; other_routes: number; other_originals: number }
+  | {
+    state: 'private'; mode: string; cross_device: boolean; directions: number | null;
+    imports: { total: number; proof_missing: number; not_shared: number; in_scope: number; statements: number };
+  };
+
 export interface MemoryRecallDebugResponse {
   query: string;
+  access?: MemoryRecallAccess;
   scope: MemoryRecallDebugScope;
   strategy: string;
   skipped_reason: string | null;

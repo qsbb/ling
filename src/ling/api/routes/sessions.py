@@ -1048,14 +1048,15 @@ def _prompt_attempts(records: list[dict]) -> tuple[str, bool | None]:
             state = "未调用模型"
         elif step.get("response_received") or step.get("result") == "returned":
             state = "收到响应"
-            if "evidence_included" in step:
-                received.append(step["evidence_included"])
+            included = step.get("evidence_included")
+            received.append(included if isinstance(included, bool) else None)
         else:
             state = "未确认收到模型响应"
         if len(steps) > 1 or cuts or state != "收到响应":
             detail = "，窗口限制移除了" + "、".join(cuts) if cuts else ""
             notes.append(f"第 {i} 次尝试{state}{detail}。")
-    return "".join(notes), any(received) if received else None
+    included_state = True if any(received) else False if received and None not in received else None
+    return "".join(notes), included_state
 
 
 @router.get("/messages/{message_id}/prompt", response_model=PromptSnapshotOut)
@@ -1200,6 +1201,20 @@ async def get_message_prompt(
         }.get(status) if isinstance(status, str) else None
         if reason:
             note = (note or "") + reason
+        chosen = raw_context.get("evidence_selected")
+        dropped = raw_context.get("evidence_dropped")
+        if type(chosen) is int and type(dropped) is int and min(chosen, dropped) >= 0:
+            note = (note or "") + f"记忆检索命中 {chosen + dropped} 条，编入本轮提示 {chosen} 条。"
+            if chosen and raw_context.get("experience_direct_reply") is not True:
+                note += {
+                    True: "至少一次有响应的请求包含记忆线索。",
+                    False: "有响应的请求均未带入记忆线索。",
+                    None: "缺少记忆线索随请求发出的记录。",
+                }[received]
+        count = raw_context.get("group_originals_verified")
+        others = raw_context.get("group_other_sources_verified")
+        if type(count) is int and type(others) is int and count >= 0 and others >= 0:
+            note = (note or "") + f"已核验全群可读的原件 {count} 条，涉及其他接入 {others} 个。"
     return PromptSnapshotOut(
         state=PromptSnapshotState.available,
         message_id=message_id,

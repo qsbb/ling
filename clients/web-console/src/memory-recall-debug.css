@@ -273,3 +273,33 @@
     flex-direction: column;
   }
 }
+
+
+.mem-debug__window,
+.mem-debug__access,
+.mem-debug__access > div {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.mem-debug__window .mem-field, .mem-debug__window select {
+  min-width: 0;
+  max-width: 100%;
+}
+.mem-debug__access {
+  border-left: 3px solid var(--accent);
+  padding: 2px 12px;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.mem-debug__access > div, .mem-debug__window small, .mem-debug__explain {
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.mem-debug__explain {
+  margin: 10px 0 14px;
+}
+.mem-debug__seg-btn:focus-visible { outline-offset: -3px; }

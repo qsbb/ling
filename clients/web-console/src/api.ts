@@ -2484,7 +2484,9 @@ export const api = {
     return request<DesktopActivityStatus>('/v1/desktop/autonomy', { method: 'DELETE' });
   },
 
-  recallWindows(signal: AbortSignal): Promise<{ windows: ArchiveWindow[]; gist_mode: GistMode; budget: number }> {
+  recallWindows(signal: AbortSignal): Promise<{
+    windows: ArchiveWindow[]; groups?: ArchiveWindow[]; gist_mode: GistMode; budget: number;
+  }> {
     return request('/v1/memory/recall-debug/windows', { signal, cache: 'no-store' });
   },
 
