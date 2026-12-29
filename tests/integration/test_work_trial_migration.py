@@ -4,9 +4,10 @@ import asyncio
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from ling.infra.models import Message, User, Window, WorkEvent, WorkRow, utcnow
+from ling.infra.models import User, Window, WorkEvent, WorkRow, utcnow
 from ling.infra.work_trial import WorkTrial
 from tests.integration.test_migrations import (
     _current_version,
@@ -41,11 +42,15 @@ async def _seed(url, *, trial=False):
                 objective="旧稿", requirements="", budget=5, spent=2,
             ))
             await db.flush()
-            db.add(Message(id="sent", window_id="chat", role="actor", text="来读一读？"))
+            # Seed the 0176 schema without fields introduced by later revisions.
+            await db.execute(text("""
+                INSERT INTO messages (id, window_id, role, text, sequence, state, origin, attempt,
+                                      created_at, reply_to_message_id)
+                VALUES ('sent', 'chat', 'actor', '来读一读？', 1, 'completed', 'model_inference', 1, now(), NULL),
+                       ('reply', 'chat', 'user', '雨声很好', 2, 'completed', 'user_statement', 1, now(), 'sent')
+            """))
             db.add(WorkEvent(work_id="w", seq=1, revision=1, kind="write", data={"body": "雨滴"}))
             db.add(WorkEvent(work_id="w", seq=2, revision=1, kind="invitation_allowed", data={"ref": 1}))
-            await db.flush()
-            db.add(Message(id="reply", window_id="chat", role="user", text="雨声很好", reply_to_message_id="sent"))
     finally:
         await engine.dispose()
 
