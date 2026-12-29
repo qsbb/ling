@@ -25,6 +25,7 @@ from ling.api.routes.onebot_claims import router as claims_router
 from ling.api.routes.onebot_identity import router as identity_router
 from ling.api.routes.onebot_intake import intake_status, participation_status, reverse_status
 from ling.api.routes.onebot_intake import router as intake_router
+from ling.api.routes.onebot_transfer import router as transfer_router
 from ling.api.routes.onebot_transport import router as transport_router
 from ling.contracts.v1 import ErrorCode
 from ling.infra.models import (
@@ -40,6 +41,7 @@ logger = logging.getLogger("ling.api.onebot")
 router = APIRouter(prefix="/v1/onebot", tags=["onebot"])
 router.include_router(intake_router)
 router.include_router(transport_router)
+router.include_router(transfer_router)
 router.include_router(claims_router)
 router.include_router(identity_router)
 router.include_router(archive_router)

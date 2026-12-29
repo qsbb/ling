@@ -273,3 +273,22 @@ def explanation(reason: str) -> str:
         "unknown_quote": "无法核对被引用的原件，仅保留这份收件",
         "already_handled": "同一群事件已有处置记录",
     }.get(reason, "这份收件只供查阅")
+
+
+def effect_route(actor: str, instance: str, receiver: str, reference: str) -> str:
+    return _key("onebot-group-effect", actor, instance, receiver, reference)
+
+
+async def claimable_effect(db: AsyncSession, *, actor: str, instance: str, reference: str) -> bool:
+    """Serialize the committed send claim with an explicit transfer. Never used for receipt queries."""
+    from ling.infra.group_identity import on_hold
+    from ling.infra.platform_window import split_window_ref
+
+    parts = split_window_ref(reference)
+    if not parts or parts[1] != "group":
+        return True
+    group = await db.scalar(select(GroupIdentity).where(
+        GroupIdentity.actor_id == actor, GroupIdentity.namespace == "qq",
+        GroupIdentity.external_id == parts[2], GroupIdentity.ended_at.is_(None),
+    ).with_for_update(read=True).execution_options(populate_existing=True))
+    return not group or not on_hold(group.settings, instance)

@@ -77,6 +77,8 @@ async def detail(
             reason = "此来源只供查阅"
         elif not entry.enabled:
             reason = "接入已停用"
+        elif entry.held:
+            reason = "换接期间此账号只留档"
         sources.append({
             "id": s.id, "window_id": w.id, "receiver": s.receiver,
             "instance": s.instance, "generation": entry.generation, "origin_generation": s.generation,
@@ -135,6 +137,8 @@ async def participate(
         session, subject=auth.user.subject_id, actor=settings.actor_id, group_id=group_id, edit=True,
     )
     if (group.revision != body.revision or group.ended_at
+            or ((group.settings or {}).get("handover", {}).get("state") in ("preparing", "offline")
+                and body.primary != group.primary_window)
             or (body.primary and body.primary not in {r.window.id for r in entries if r.usable})):
         raise changed()
     if group.primary_window != body.primary or group.paused != body.paused:

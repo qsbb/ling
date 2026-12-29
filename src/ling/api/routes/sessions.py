@@ -602,6 +602,15 @@ async def _session_records(
         ):
             if parent_id:
                 previous.setdefault(parent_id, []).append(child_id)
+    held: set[str] = set()
+    if group_ids := [w.id for w in windows if w.channel == "onebot" and w.visibility == "group_scope"]:
+        from ling.infra.group_identity import current_sources, on_hold
+        from ling.infra.models import GroupIdentity
+
+        links = await conversation.session.execute(current_sources().where(
+            Window.id.in_(group_ids), GroupIdentity.settings["held_instances"].is_not(None),
+        ))
+        held = {window.id for group, source, window in links if on_hold(group.settings, source.instance)}
     records = []
     for window in windows:
         record = conversation.to_session_record(
@@ -610,6 +619,8 @@ async def _session_records(
         )
         if window.channel != "web":
             connector, reason = _platform_sender(request, window)
+            if window.id in held:
+                connector, reason = None, "换接期间此账号只留档"
             record = record.model_copy(update={
                 "historical_session_ids": previous.get(window.id, []),
                 "current_session_id": window.historical_parent_id,

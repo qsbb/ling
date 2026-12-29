@@ -183,9 +183,14 @@ class Route:
     window: Window
     enabled: bool
     generation: int | None
+    held: bool = False
 
     @property
     def usable(self) -> bool:
+        return self.available and not self.held
+
+    @property
+    def available(self) -> bool:
         return bool(
             self.enabled and not self.window.archived and self.window.trusted_instance_key
             and not self.window.contact_unavailable and not self.window.onebot_receive_only and not self.source.excluded
@@ -201,7 +206,7 @@ class Route:
 async def routes(db: AsyncSession, group: str, *, visible_to: str | None = None, history: bool = False) -> list[Route]:
     slot = ConnectorInstance
     head = ConnectorConfigHead
-    query = (select(GroupSource, Window, slot.enabled, slot.deleted_at, head.generation)
+    query = (select(GroupSource, Window, slot.enabled, slot.deleted_at, head.generation, GroupIdentity.settings)
              .select_from(GroupSource).join(GroupIdentity, GroupIdentity.id == GroupSource.group_id)
              .join(Window, Window.id == GroupSource.window_id)
              .outerjoin(slot, and_(slot.scope == Window.channel, slot.instance_id == GroupSource.instance))
@@ -213,7 +218,13 @@ async def routes(db: AsyncSession, group: str, *, visible_to: str | None = None,
         query = query.where(GroupSource.through_sequence.is_(None))
     rows = await db.execute(query.order_by(GroupSource.instance, GroupSource.receiver, Window.id, GroupSource.from_sequence)
                             .execution_options(populate_existing=True))
-    return [Route(s, w, bool(enabled and not deleted), gen) for s, w, enabled, deleted, gen in rows]
+    return [Route(s, w, bool(enabled and not deleted), gen, on_hold(settings, s.instance))
+            for s, w, enabled, deleted, gen, settings in rows]
+
+
+def on_hold(settings: dict | None, instance: str | None) -> bool:
+    """A transfer only retires the selected receiver in this specific group."""
+    return instance in (settings or {}).get("held_instances", [])
 
 
 def primary(group: GroupIdentity, sources: list[Route]) -> Route | None:

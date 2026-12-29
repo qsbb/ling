@@ -631,6 +631,17 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
         ))
         session = await stack.enter_async_context(session_scope())
         conversation = ConversationService(session)
+        if (not _resume and not preclaimed and trusted_instance_key and trusted_instance_key[0] == "onebot"
+                and hasattr(connector, "_ling_config_generation") and group_id):
+            from ling.infra.models import ConnectorConfigHead, ConnectorInstance
+
+            slot = await session.get(ConnectorInstance, trusted_instance_key)
+            head = await session.get(ConnectorConfigHead, trusted_instance_key)
+            if ((slot and (slot.deleted_at or not slot.enabled))
+                    or (head.generation if head else 0) != getattr(connector, "_ling_config_generation", 0)
+                    or getattr(connector, "_ling_runtime_active", True) is False):
+                cast(Any, connector)._ling_stale_inputs = getattr(connector, "_ling_stale_inputs", 0) + 1
+                return {"accepted": False, "reason": "instance_generation_changed"}
         claimed = None if _resume or preclaimed else await conversation.claim_event(
             scope=event_scope,
             key=envelope.external_event_id,

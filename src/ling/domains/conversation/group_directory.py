@@ -96,7 +96,9 @@ async def grouped(
     members: dict[str, list[groups.Route]] = defaultdict(list)
     for group, source, window, enabled, deleted, generation in rows:
         identities[group.id] = group
-        members[group.id].append(groups.Route(source, window, bool(enabled and not deleted), generation))
+        members[group.id].append(groups.Route(
+            source, window, bool(enabled and not deleted), generation, groups.on_hold(group.settings, source.instance),
+        ))
     if not members:
         return records
     active_ids = {r.window.id for sources in members.values() for r in sources if r.usable}

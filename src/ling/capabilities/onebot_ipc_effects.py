@@ -170,6 +170,17 @@ async def once(
     try:
         async with independent_session_scope() as db:
             await db.execute(text("SET LOCAL lock_timeout = '250ms'"))
+            if msg.is_group:
+                from ling.infra.group_routing import claimable_effect, effect_route
+
+                if not await claimable_effect(db, actor=origin.actor, instance=instance, reference=msg.window_ref):
+                    previous = await db.get(Attempt, key)
+                    if previous and previous.state != "not_written":
+                        return _recover(previous, binding, msg.operation_id, settings)
+                    raise ChannelError(ChannelErrorKind.unauthorized, "本群已停止由此接入发言")
+                values["group_route"] = effect_route(
+                    origin.actor, instance, getattr(connector, "configured_account_id", "") or "", msg.window_ref,
+                )
             won = await db.scalar(
                 insert(Attempt)
                 .values(effect_key=key, **values)
@@ -258,6 +269,13 @@ async def deliver(
     try:
         if origin and not getattr(connector, "_onebot_worker", False):
             return await once(connector, msg, origin)
+        if not origin and msg.is_group:
+            from ling.infra.group_routing import claimable_effect
+
+            async with independent_session_scope() as db:
+                if not await claimable_effect(db, actor=actor, instance=connector._ling_instance_key[1],
+                                              reference=msg.window_ref):
+                    raise ChannelError(ChannelErrorKind.unauthorized, "本群已停止由此接入发言")
         return await connector.send(msg)
     except Rejected:
         raise ChannelError(ChannelErrorKind.unauthorized, "无法确认本次投递来源") from None

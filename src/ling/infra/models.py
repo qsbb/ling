@@ -4471,6 +4471,7 @@ class OneBotEffectAttempt(Base):
         Index("ix_onebot_effect_state_updated", "state", "updated_at"),
     )
     effect_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    group_route: Mapped[str | None] = mapped_column(String(64), index=True)
     binding: Mapped[str] = mapped_column(String(64))
     operation_id: Mapped[str] = mapped_column(String(64), index=True)
     generation: Mapped[int] = mapped_column(Integer)
@@ -4649,6 +4650,19 @@ class InboundDiagnostic(Base):
     asr_id: Mapped[str | None] = mapped_column(String(64))
     phases: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class GroupTransfer(Base):
+    """A confirmed change of a single group's receiving responsibility and its cutoff."""
+
+    __tablename__ = "group_transfers"
+    __table_args__ = (Index("ix_group_transfer_time", "group_id", "at"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    group_id: Mapped[str] = mapped_column(ForeignKey("group_identities.id", ondelete="RESTRICT"))
+    user_id: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(24))
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    outcome: Mapped[dict] = mapped_column(JSONB)
 
 
 class OneBotConnection(Base):
