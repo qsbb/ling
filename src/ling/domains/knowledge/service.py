@@ -15,7 +15,7 @@ from types import EllipsisType
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from sqlalchemy import ColumnElement, SQLColumnExpression, inspect, or_, select, update
+from sqlalchemy import ColumnElement, SQLColumnExpression, func, inspect, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.memory_privacy import open_purge_exists
@@ -314,34 +314,30 @@ class KnowledgeService:
             return []
         now = datetime.now(UTC)
 
+        # A complete topic anywhere in the question outranks incidental
+        # fragments. Spread the existing fuzzy lookup budget across the text.
+        explicit = (func.length(KnowledgeItem.topic) > 0) & (
+            func.strpos(func.lower(query), func.lower(KnowledgeItem.topic)) > 0
+        )
+        width = 8
+        if len(terms) > width:
+            terms = [terms[i * (len(terms) - 1) // (width - 1)] for i in range(width)]
         conditions = [
             or_(
                 KnowledgeItem.topic.icontains(t, autoescape=True),
                 KnowledgeItem.claim.icontains(t, autoescape=True),
             )
-            for t in terms[:8]
+            for t in terms
         ]
         stmt = select(KnowledgeItem).where(
-            or_(*conditions), current_knowledge(now),
+            or_(explicit, *conditions), current_knowledge(now),
             work_knowledge_visible_to(subject_id) if for_work else knowledge_visible_to(subject_id),
         )
-        if for_work:
-            # At equal confidence a recently corrected entry must be discoverable even
-            # when the earlier hits already filled the search result.
-            stmt = stmt.order_by(
-                KnowledgeItem.confidence.desc(), KnowledgeItem.updated_at.desc(), KnowledgeItem.id,
-            ).limit(limit)
-            return [self._view(row, now) for row in await self._session.scalars(stmt)]
-        rows = list(
-            (
-                await self._session.execute(
-                    stmt.order_by(KnowledgeItem.observed_at.desc()).limit(limit * 5)
-                )
-            ).scalars()
-        )
-        out = [self._view(r, now) for r in rows]
-        out.sort(key=lambda v: (-v.confidence, v.observed_at))
-        return out[:limit]
+        recent = KnowledgeItem.updated_at if for_work else KnowledgeItem.observed_at
+        stmt = stmt.order_by(
+            explicit.desc(), KnowledgeItem.confidence.desc(), recent.desc(), KnowledgeItem.id,
+        ).limit(limit)
+        return [self._view(row, now) for row in await self._session.scalars(stmt)]
 
     async def work_search_available(self, *, subject_id: str | None) -> bool:
         """Do not suggest a lookup when this audience has no searchable material."""

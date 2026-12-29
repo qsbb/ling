@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 from typing import TypeGuard
@@ -89,8 +90,9 @@ async def _topics(db, config) -> list[str]:
     )
     # A public topic name is a candidate. Never export the narrative, notes, title or goal.
     return [
-        entry.topic.name for entry in entries
-        if entry.topic and not entry.condition and entry.topic.preference != "avoid" and _valid_query(entry.topic.name)
+        query for entry in entries
+        if entry.topic and not entry.condition and entry.topic.preference != "avoid"
+        and (query := _public_topic(entry.topic.name))
     ]
 
 
@@ -126,6 +128,19 @@ def _valid_query(query: object) -> TypeGuard[str]:
             and not any(part.isdigit() and len(part) > 5 for part in query.split()))
 
 
+def _public_topic(query: object) -> str:
+    """Normalize explicit public notation without opening URL or identifier syntax."""
+    if not isinstance(query, str):
+        return ""
+    ratio = re.fullmatch(r"(画面比例|画幅比例|宽高比|纵横比|长宽比|比例)\s*([1-9]\d*):([1-9]\d*)", query.strip())
+    meter = re.fullmatch(r"(节拍|拍号)\s*([1-9]\d*)/([1-9]\d*)", query.strip())
+    match = ratio or meter
+    if match and len(match[2] + match[3]) <= 5:
+        value = f"{match[2]}比{match[3]}" if ratio else f"{match[3]}分之{match[2]}"
+        query = f"{match[1]} {value}"
+    return query.strip() if _valid_query(query) else ""
+
+
 async def _new_topic(settings, router, clock) -> str:
     # No reuse of the main decision prompt or transcript. In particular, an output
     # field from the caller that saw private context can never be sent as a query.
@@ -141,8 +156,7 @@ async def _new_topic(settings, router, clock) -> str:
                '不含个人信息、账号、地址或链接。可以返回 {} 放弃。',
         observation={"日期": clock().date().isoformat()},
     )
-    query = picked.get("query")
-    return query.strip() if _valid_query(query) else ""
+    return _public_topic(picked.get("query"))
 
 
 @asynccontextmanager

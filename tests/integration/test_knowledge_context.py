@@ -137,6 +137,22 @@ async def test_knowledge_reaches_context(logged_in: TestEnv) -> None:
     assert compiled.meta.get("knowledge_items", 0) >= 1
 
 
+@pytest.mark.parametrize("text", [
+    "麻烦你帮我查一下资料，青桐街在哪里？", "青桐街在哪里？麻烦你帮我查一下资料。",
+    "能不能先帮我看看这份资料的地名，特别是青桐街，我想知道该从哪个方向出车站。",
+])
+async def test_explicit_topic_survives_polite_prefaces_and_competing_hits(logged_in, text):
+    await _add(logged_in, topic="青桐街", claim="位于南站东侧")
+    for index in range(4):
+        await _add(logged_in, topic=f"资料{index}", claim="资料整理方式", confidence=1.0)
+    async with session_scope() as session:
+        compiled = await ContextCompiler(session).compile(
+            subject_id=logged_in.subject_id, window_id=await _window(logged_in),
+            user_text=text, current_turn_id="turn_kb_polite",
+        )
+    assert "位于南站东侧" in "\n".join(message.content for message in compiled.messages)
+
+
 async def test_knowledge_marked_as_external_not_memory(logged_in: TestEnv) -> None:
     """必须标注是"外部说法"，不能与本人记忆混为一谈。"""
     await _add(logged_in, topic="展览", claim="市美术馆周三闭馆")

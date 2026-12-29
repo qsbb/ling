@@ -398,3 +398,28 @@ async def test_switch_requires_an_intact_observation_for_this_activity(logged_in
         row.state, row.checkpoint = "running", original
     await act(env, aid, router, 1)
     assert external == [("browser", TOPIC), ("bilibili", TOPIC)]
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("画面比例 16:9", "画面比例 16比9"), ("节拍 3/4", "节拍 4分之3"),
+    ("https://example.org/3/4", ""), ("账号 123456:78", ""), ("节拍 3/4 @someone", ""),
+])
+async def test_public_notation_keeps_the_isolated_source_and_address_checks(logged_in, monkeypatch, raw, expected):
+    aid = await activity(logged_in)
+    queries = []
+
+    async def browser(query):
+        queries.append(query)
+        return []
+
+    async def stream(config, *, messages, **kwargs):
+        context = json.loads(messages[-1].content)
+        answer = PUBLIC
+        if "日期" in context:
+            assert set(context) == {"日期"} and PRIVATE not in str(messages)
+            answer = {"query": raw}
+        yield ModelChunk(delta=json.dumps(answer), done=True, finish_reason="stop"), StreamOutcome()
+
+    monkeypatch.setattr(web_search, "search_browser", browser)
+    await act(logged_in, aid, SimpleNamespace(stream=stream), 0)
+    assert queries == ([expected] if expected else [])
