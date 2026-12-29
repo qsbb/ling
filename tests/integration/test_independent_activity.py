@@ -211,7 +211,20 @@ async def test_a_place_reference_is_a_clue_and_does_not_change_the_preference(lo
         decision = await _share_context_now(db, share, item, persona=None, now=now)
         clue = decision.context["当时聊过"]
         assert preference in clue and "蓝绣球" not in clue and "旧书店" not in clue
-        assert ("指代" in clue and "未确认" in clue) == (context != "direct")
+        from ling.kernel.proactive.bound_draft import _initiative
+
+        assert decision.context["模拟活动"] == "散步"
+        wish, raw, _ = _initiative(share, decision)
+        story = json.loads(raw)
+        assert "新的见闻" not in wish
+        assert story["我的模拟经历"]["模拟活动"] == "散步"
+        assert story["以前聊过"] == clue
+        if context == "direct":
+            assert "我还不确定的事" not in decision.context and "我还不确定的事" not in story
+        else:
+            assert "青桐街" not in clue
+            uncertainty = decision.context["我还不确定的事"]
+            assert "青桐街" in uncertainty and story["我还不确定的事"] == uncertainty
         # A withdrawal affects only the associations that actually used this source.
         previous = await db.scalar(select(Message).where(Message.window_id == window, Message.text == earlier))
         previous.retracted_at = now
@@ -392,7 +405,7 @@ async def test_same_activity_candidate_reaches_only_allowed_qq_delivery(
     assert len(model.prompts) == 1
     assert len(model.expressions) == 1 and "青桐街" in model.expressions[0]
     context = json.loads(model.prompts[0])
-    assert context["地点"] == "青桐街" and context["模拟活动"] == "walking"
+    assert context["地点"] == "青桐街" and context["模拟活动"] == "散步"
     assert context["最近的话题"] == FACT and "青桐街" in context["当时聊过"]
     async with session_scope() as session:
         before = await session.get(ProactiveOpportunity, candidate.id)

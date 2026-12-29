@@ -208,13 +208,15 @@ def _initiative(
             **({"author_background": material["author_background"]} if "author_background" in material else {}),
         }
     elif "模拟活动" in material:
-        wish = "我在模拟生活里有了新的见闻，想和对方分享"
+        wish = "我想和对方聊聊自己的这次经历"
         story: dict[str, object] = {"以前聊过": material["当时聊过"]}
         if remark := material.get("最近的话题"):
             story["对方在这段私聊里说过"] = {"当时": material.get("最近交谈时间"), "原话": remark}
         if current := material.get("当前活动"):
             story["我现在的活动"] = current
         story["我的模拟经历"] = {key: material[key] for key in ("模拟活动", "地点", "结束时间")}
+        if uncertainty := material.get("我还不确定的事"):
+            story["我还不确定的事"] = uncertainty
         material = story
     scoped = activity.decision_context is not None or bool(
         activity.references.get("segment") or activity.references.get("experience")

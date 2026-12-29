@@ -109,6 +109,13 @@ def simulation_text(row: ActivityRow, *, ended: bool) -> str:
     return f"模拟生活中{verb}{name}。"
 
 
+def shared_simulation(row: ActivityRow) -> str:
+    """A completed scheduled segment confirms participation, never its planned outcome."""
+    if row.schedule_segment_id:
+        return simulation_text(row, ended=True)
+    return _ACTIVITIES.get(row.kind, row.kind)
+
+
 def displayed_evidence(row: ActivityRow) -> tuple[EvidenceKind, str]:
     """Project old automatic summaries on read. Preserve authored receipts verbatim."""
     kind, text = parse_completion_evidence(row.completion_evidence)

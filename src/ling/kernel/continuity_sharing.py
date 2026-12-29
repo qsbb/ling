@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import get_settings
 from ling.contracts.v1 import TurnState
-from ling.domains.activity_phrasing import simulation_text
+from ling.domains.activity_phrasing import shared_simulation
 from ling.domains.agenda.contacts import CONTACT_PLAN_REF
 from ling.domains.consent.service import ConsentService
 from ling.domains.delivery_keys import digest
@@ -369,10 +369,8 @@ async def _share_context_now(
         refs["remark"] = digest([latest.id, latest.created_at.isoformat(), latest.text])
     if item.experience:
         refs["experience"] = item.experience
-    conversation = item.conversation
     if item.place_reference:
         refs["place_reference"] = item.place_reference
-        conversation = f"前文提到了{item.place.name}。后文的地点指代未确认。{conversation}"
     from ling.kernel.relationship_setting import background
 
     setting = await background(
@@ -385,10 +383,11 @@ async def _share_context_now(
         {
             **({"作者设定": setting.text} if setting else {}),
             **({"上次在这里分享活动": previous} if previous else {}),
-            "模拟活动": simulation_text(item.activity, ended=True) if item.activity.schedule_segment_id else item.activity.kind,
+            "模拟活动": shared_simulation(item.activity),
             "地点": item.place.name,
             "结束时间": item.activity.ended_at.astimezone(local).isoformat() if item.activity.ended_at else None,
-            "当时聊过": conversation,
+            "当时聊过": item.conversation,
+            **({"我还不确定的事": f"对方提过{item.place.name}，喜欢的是不是这里？"} if item.place_reference else {}),
             "最近的话题": latest.text if latest else None,
             **({"最近交谈时间": latest.created_at.astimezone(local).isoformat()} if latest else {}),
             "当前活动": current.attention.render() if current else None,
@@ -726,11 +725,11 @@ async def _conversation_share(
         if row.expires_at <= now or not item.activity.ended_at:
             continue
         if item.activity.schedule_segment_id:
-            context = f"{simulation_text(item.activity, ended=True)}关联地点是{place}。"
+            context = f"{shared_simulation(item.activity)}关联地点是{place}。"
         elif item.activity.kind == "walking":
             context = f"在模拟活动中经过{place}。"
         else:
-            context = f"模拟活动「{item.activity.kind}」已结束。关联地点是{place}。"
+            context = f"模拟活动「{shared_simulation(item.activity)}」已结束。关联地点是{place}。"
         if blocks_topic(context, boundaries):
             continue
         zone, _ = await load_user_timezone(session, subject_id=subject_id, env=get_settings().user_timezone)
