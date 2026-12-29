@@ -917,6 +917,21 @@ async def test_persona_projection_marks_unknowns_and_never_leaks_system_prompt(
     assert projection.truncated is False
 
 
+async def test_replan_keeps_complete_projected_conditions(web_env: TestEnv) -> None:
+    from ling.domains.agenda.timeline import agenda_persona_summary
+
+    boundaries = [f"周{day}临时换地方时会先回家取相机和备用电池，还要带三脚架和镜头" for day in "一二三四五"]
+    boundaries.append("临时变动时我会留在家里，不参加夜场")
+    await _seed_persona(system_prompt="我喜欢跑步。雨天就改在家练琴。", boundaries=boundaries)
+    async with session_scope() as db:
+        projection = await build_persona_projection(db, "persona_ling", actor_id=ACTOR, now=NOW)
+        summary = await agenda_persona_summary(db, actor_id=ACTOR, now=NOW)
+    assert len(summary) > 360
+    assert json.loads(summary) == projection.as_dict()
+    assert all(text in summary for text in boundaries)
+    assert "我喜欢跑步。雨天就改在家练琴" in summary
+
+
 async def test_persona_projection_keeps_motives_and_exceptions(web_env: TestEnv) -> None:
     for motive in ("我最喜欢清晨独自看书，不过周末想和朋友去散步", "我最喜欢晚上结伴跳舞"):
         await _seed_persona(system_prompt="私下的身份说明。" * 250 + motive + "。")
@@ -1575,6 +1590,19 @@ async def test_completion_claim_in_title_is_rejected_and_repaired(
         "写代码",
         "睡觉",
     }
+
+
+@pytest.mark.parametrize("title", ["整理已经拍好的照片", "预留一定时间练琴", "退保证金", "已经写完报告"])
+async def test_one_disputed_title_preserves_other_plans(web_env: TestEnv, title: str) -> None:
+    await _seed()
+    response = _valid_outline().replace("写代码", title)
+    outcome, _ = await _work(PHASE_DUE, responses=[response, response], now=NOW)
+    titles = {row.title for row in await _segments() if row.status == "current"}
+    assert "吃早饭" in titles
+    if title == "已经写完报告":
+        assert outcome.calls == 2 and title not in titles
+    else:
+        assert outcome.calls == 1 and title in titles
 
 
 async def test_model_proposal_cannot_escalate_to_confirmed(

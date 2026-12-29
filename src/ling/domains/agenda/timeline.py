@@ -388,19 +388,20 @@ _SCENE_LABELS: dict[str, str] = {
 #
 # 这一小节全是**纯函数**：不碰 DB、不调模型，单测直接打表。
 
-# "完成/承诺"声称：模型把这些词组写进段标题，等于把"可能"说成"已定/已做"。
+# 标题只检查明确的完成或承诺措辞。名词修饰和数量描述不代表履约。
 # 清单是**工程初值**——它只能挡住最常见的措辞，不能证明语义上没在声称；所以
 # 引用了意向的段还必须在标题里用"可能/打算"语气，并只许引用输入给出的短 ID。
 # 否定形式（"不一定"/"不保证"）不算声称。
 _CLAIM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("答应了", re.compile(r"答应了")),
     ("已经", re.compile(r"已经")),
-    ("一定", re.compile(r"(?<!不)一定")),
+    ("一定", re.compile(r"(?<!不)一定(?=会|要|得|能|去|来|做到|按时|准时|陪|完成)")),
     ("必须", re.compile(r"(?<!不)必须")),
     ("说好了", re.compile(r"说好了")),
     ("约好了", re.compile(r"约好了")),
     ("已确认", re.compile(r"已确认")),
-    ("保证", re.compile(r"(?<!不)保证")),
+    ("保证", re.compile(r"(?<!不)保证(?!金|书|人|期|函|单|险)")),
+    ("订妥了", re.compile(r"订妥了")),
     ("买好了", re.compile(r"买好了")),
     ("做完了", re.compile(r"做完了")),
     ("完成了", re.compile(r"完成了")),
@@ -423,7 +424,15 @@ def find_claim_marker(title: str) -> str | None:
     """标题里"完成/承诺"声称的命中词；没有命中返回 ``None``。"""
     text = " ".join(str(title).split())
     for marker, pattern in _CLAIM_PATTERNS:
-        if pattern.search(text):
+        for hit in pattern.finditer(text):
+            # In “整理已经读过的书” the verb describes the object. A later
+            # independent assertion still needs its own check.
+            before = re.split(r"[，。！？；、,!?;]", text[:hit.start()])[-1].strip()
+            if (
+                before and before not in {"我", "我俩", "我们", "她", "他", "他们"}
+                and re.match(r"[^，。！？；、,!?;的]*的[^\s，。！？；、,!?;]", text[hit.end():])
+            ):
+                continue
             return marker
     return None
 
@@ -1385,21 +1394,23 @@ def validate_outline(
     planning: PlanningContext | None = None,
     observed_protocol: bool = False,
     calendar_targets: dict[str, FixedTime] | None = None,
+    final_attempt: bool = False,
 ) -> list[PlannedBlock]:
-    """把模型输出校验成可入库的块；任何一条不合就整份拒收。
+    """把模型输出校验成可入库的块，校验整份的时间、引用和权限。
 
     拒收的类别（设计 §3 / §8 / §3A）：
 
     1. 过去时间、越界、互相重叠、压锚点、未知地点、字段/枚举不合；
-    2. **把"可能"说成"已定"**：模型段永远不是 confirmed 锚点，所以标题里出现
-       "答应了/已经/一定/必须"这类完成或承诺声称就整份拒收（规则兜底的锚点段
+    2. **把"可能"说成"已定"**：模型段永远不是 confirmed 锚点，所以标题不能声称
+       已履约或代表新的对外承诺（规则兜底的锚点段
        不走本函数，它们才是"来源是 confirmed 锚点"的那一类）；
     3. **引用意向只能用它给出的短 ID**：``intention_id`` 必须出现在本次输入的
        ``future_intents.items[].id`` 里；编造的 ID 与自由文本都拒收；
     4. **引用 ``proposed`` / ``planned`` 的候选时，标题必须带"可能/打算"语气**
        （无语气词就拒收，因为那等于把候选写成了已定）。
 
-    **不"只提交前半段"**：半份时间轴比没有更难解释。
+    仅当最后一次修复仍有独立活动的标题误称完成时，略过该活动。
+    所有段仍须一起通过时序和来源检查，不能用标题问题绕过校验。
     """
     problems: list[str] = []
     if not isinstance(segments, list):
@@ -1419,6 +1430,7 @@ def validate_outline(
 
     blocks: list[PlannedBlock] = []
     selected_calendar: set[str] = set()
+    disputed: dict[int, str] = {}
     for index, raw in enumerate(segments):
         label = f"segments[{index}]"
         if not isinstance(raw, dict):
@@ -1443,11 +1455,14 @@ def validate_outline(
             continue
         claim = find_claim_marker(clean_title)
         if claim is not None and not (observed_protocol and raw.get("contact") is not None):
-            problems.append(
+            problem = (
                 f"{label}.title 把意向写成了完成或承诺（出现「{claim}」）："
-                "计划段不是已发生的事，也不是对外承诺；请改成打算/可能的语气"
+                "计划段不是已发生的事，也不是对外承诺；请仅修改该标题，保留其他有效安排"
             )
-            continue
+            if not final_attempt or any(raw.get(key) for key in ("contact", "prepare_for", "intention_id")):
+                problems.append(problem)
+                continue
+            disputed[len(blocks)] = problem
         try:
             detail = plan_detail(raw.get("detail"))
         except ValueError as exc:
@@ -1581,6 +1596,10 @@ def validate_outline(
 
     if problems:
         raise OutlineValidationError(problems)
+    if disputed:
+        if len(disputed) == len(blocks):
+            raise OutlineValidationError(list(disputed.values()))
+        blocks = [block for index, block in enumerate(blocks) if index not in disputed]
     return blocks
 
 
@@ -1947,6 +1966,7 @@ class PersonaProjection:
             "scenario_rules": list(self.scenario_rules),
             "relationships": list(self.relationships),
             "situation": list(self.situation),
+            **({"truncated": True} if self.truncated else {}),
         }
 
 
@@ -2012,7 +2032,8 @@ def motivation_excerpts(narrative: str) -> list[str]:
         for j in range(i + 1, len(sentences)):
             following = sentences[j]
             if not (re.match(r"^(?:但|不过|只是|除非|只有|只在|仅在|如果|可是|然而|唯独)", following)
-                    or following.endswith(("除外", "例外"))):
+                    or following.endswith(("除外", "例外"))
+                    or re.search(r"(?:时|天|日|的话)就(?:改|不|只|留)", following)):
                 break
             text += "。" + following
             if len(text) > PERSONA_MAX_ITEM_CHARS:
@@ -2060,7 +2081,7 @@ async def build_persona_projection(
             too_long = _estimate_projection_tokens(
                 {"name": name, "identity": identity, **minimal}
             ) > PERSONA_TOKEN_LIMIT
-        if not text or too_long or len(sections[key]) >= PERSONA_MAX_ITEMS:
+        if not text or too_long or (key != "boundaries" and len(sections[key]) >= PERSONA_MAX_ITEMS):
             truncated = True
             if not sections[key] and key in {"values", "habits", "boundaries"}:
                 sections[key].append(omitted)
@@ -2075,7 +2096,7 @@ async def build_persona_projection(
         entries = visible_entries(profile, purpose="agenda", audience="background")
         for item in persona.boundaries or []:
             if str(item).strip():
-                include("boundaries", str(item).strip())
+                include("boundaries", str(item).strip(), authored=True)
         for entry in entries:
             if entry.expression_only or (entry.topic and not entry.condition):
                 continue
@@ -2107,7 +2128,12 @@ async def build_persona_projection(
             sections[key] = [PERSONA_UNKNOWN]
 
     def payload() -> dict[str, object]:
-        return {"name": name, "identity": identity, **{k: list(v) for k, v in sections.items()}}
+        return {
+            "name": name,
+            "identity": identity,
+            **{k: list(v) for k, v in sections.items()},
+            **({"truncated": True} if truncated else {}),
+        }
 
     estimate = _estimate_projection_tokens(payload())
 
@@ -3922,7 +3948,7 @@ async def _create_intention_proposals(
 
 async def agenda_persona_summary(session: AsyncSession, *, actor_id: str, now: datetime) -> str:
     persona = await build_persona_projection(session, await _resolve_persona_id(session), actor_id=actor_id, now=now)
-    return json.dumps(persona.as_dict(), ensure_ascii=False, separators=(",", ":"))[:360]
+    return json.dumps(persona.as_dict(), ensure_ascii=False, separators=(",", ":"))
 
 
 async def ensure_day_plan(
@@ -4157,6 +4183,7 @@ async def ensure_day_plan(
                 planning=planning,
                 observed_protocol=output.observed_protocol,
                 calendar_targets=day.targets if day else None,
+                final_attempt=_attempt + 1 == OUTLINE_ATTEMPTS_PER_JOB,
             )
             validation_stage = "proposals"
             proposals = validate_intention_proposals(

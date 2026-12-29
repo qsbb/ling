@@ -788,6 +788,11 @@ def test_claim_markers_ignore_negations_and_hedges() -> None:
     assert find_claim_marker("不保证能到") is None
     assert find_claim_marker("可能去杭州") is None
     assert find_claim_marker("已经回来了") == "已经"
+    assert find_claim_marker("整理已经读过的书，已经写完报告") == "已经"
+    assert find_claim_marker("我已经完成了我的报告") == "已经"
+    assert find_claim_marker("票订妥了") == "订妥了"
+    for ordinary in ("整理已经读过的书", "整理已经拍好的照片", "退保证金", "预留一定时间练琴"):
+        assert find_claim_marker(ordinary) is None
     assert has_hedge_marker("也许去看看") is True
     assert has_hedge_marker("去杭州看展") is False
 
