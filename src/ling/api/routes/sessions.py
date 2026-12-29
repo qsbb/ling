@@ -801,10 +801,10 @@ async def list_messages(
                 )
             )).tuples().all())
     messages = []
-    for view in views:
-        fields = view.to_contract(operator=operator).model_dump()
-        if view.role == "user" and view.sender_subject_id == auth.user.subject_id and view.turn_id:
-            key = keys.get(view.turn_id)
+    for message in views:
+        fields = message.to_contract(operator=operator).model_dump()
+        if message.role == "user" and message.sender_subject_id == auth.user.subject_id and message.turn_id:
+            key = keys.get(message.turn_id)
             if key and not key.startswith(("call:", "asr:", "device:")):
                 fields["client_turn_id"] = key
         messages.append(HistoryMessage(**fields))

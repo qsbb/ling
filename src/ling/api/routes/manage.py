@@ -1423,7 +1423,7 @@ async def edit_relationship_preference(
         constraint = (
             getattr(exc.orig, "constraint_name", None)
             or getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
-            or getattr(exc.orig.__cause__, "constraint_name", None)
+            or getattr(getattr(exc.orig, "__cause__", None), "constraint_name", None)
         )
         if constraint != "uq_relationship_preference":
             raise
