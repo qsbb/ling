@@ -220,7 +220,7 @@ class PhoneService:
             return False
         return view.next_look_at <= (now or utcnow())
 
-    async def reserve_opportunity(self, *, now: datetime, minutes: int) -> bool:
+    async def reserve_opportunity(self, *, now: datetime, minutes: float) -> bool:
         """多个 worker 可领取不同群。只允许一个为同一角色发起选择。"""
         from sqlalchemy.dialects.postgresql import insert
 
@@ -263,7 +263,9 @@ class PhoneService:
             )
         stmt = insert(PhoneStateRow).values(actor_id=self._actor_id, **values)
         await self._session.scalar(stmt.on_conflict_do_update(
-            index_elements=[PhoneStateRow.actor_id], set_=values,
+            # ON CONFLICT does not invoke the column's onupdate. Even an
+            # observation without a new schedule supersedes a pending choice.
+            index_elements=[PhoneStateRow.actor_id], set_={**values, "updated_at": utcnow()},
             where=(PhoneStateRow.state == IDLE)
             & (PhoneStateRow.last_looked_at.is_(None) | (PhoneStateRow.last_looked_at <= at)),
         ).returning(PhoneStateRow), execution_options={"populate_existing": True})

@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Protocol
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Visibility
@@ -332,15 +332,34 @@ class GroupAttentionScheduler:
     async def defer_claim(self, window_id: str, *, now: datetime) -> None:
         """放回未选择的窗口。期间新到的点名、跟进和其他 worker 的租约优先。"""
         claim = self._claims.pop(window_id, None)
+        if claim is None:
+            return
         cursor = await self._session.get(
             AttentionCursorRow, window_id, with_for_update=True, populate_existing=True,
         )
-        if cursor is None or claim is None or cursor.lease_until != claim:
+        if cursor is None or cursor.lease_until != claim:
             return
         cursor.lease_until = None
         if cursor.updated_at <= now and cursor.next_due_at <= now:
             cursor.next_due_at = now + self._interval(cursor, now)
         await self._session.flush()
+
+    async def reclaim_notification(self, window_id: str, *, now: datetime) -> bool:
+        """Reopen just the chosen ordinary window, without preempting a newer owner or mention."""
+        row = await self._session.scalar(select(AttentionCursorRow).where(
+            AttentionCursorRow.window_id == window_id,
+            or_(AttentionCursorRow.lease_until.is_(None), AttentionCursorRow.lease_until <= now),
+            or_(AttentionCursorRow.focused_until.is_(None), AttentionCursorRow.focused_until <= now),
+            or_(AttentionCursorRow.mention_deadline.is_(None), AttentionCursorRow.mention_deadline <= now),
+            or_(AttentionCursorRow.last_call_at.is_(None), AttentionCursorRow.last_call_at <= now - self._min_llm),
+        ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+        if row is None:
+            return False
+        self._claims[window_id] = now + timedelta(seconds=LEASE_SECONDS)
+        row.lease_until = self._claims[window_id]
+        row.updated_at = now
+        await self._session.flush()
+        return True
 
     async def focus(self, window_id: str, *, now: datetime | None = None) -> None:
         """把某窗口标成"正在看"（带 TTL）。由 @ / 刚回复过 / 显式设定触发。"""
@@ -388,7 +407,6 @@ class GroupAttentionScheduler:
         self, window_id: str, subject_id: str, *, selection_key: str, retry: bool,
     ) -> tuple[str, ...]:
         """只续接同一发言人还在等正文的协议点名。用原事件键关联重试。"""
-        from sqlalchemy import or_
 
         moment = utcnow()
         claim = selection_key + ":mention"

@@ -4706,12 +4706,25 @@ async def handle_attention_tick(payload: dict) -> None:
         )
         # 上限由 attention 域统一管（MAX_WINDOWS_PER_TICK）：
         # 单次 tick 里串行打太多次模型调用会拖慢整个循环。
-        from ling.kernel.phone_attention import record_qq_view, select_phone_window
-
-        due_windows, notice = await select_phone_window(
-            session, scheduler=scheduler, due=await scheduler.due_windows(unread_only=True),
-            config=config, settings=settings, router=router,
+        from ling.kernel.phone_attention import (
+            PhoneChoices,
+            Selection,
+            finish_choice,
+            record_qq_view,
+            select_phone_window,
         )
+
+        pending = payload.get("_notification")
+        if isinstance(pending, Selection):
+            due_windows, notice = await finish_choice(
+                session, selection=pending, scheduler=scheduler, config=config, settings=settings,
+            )
+        else:
+            due_windows, notice = await select_phone_window(
+                session, scheduler=scheduler, due=await scheduler.due_windows(unread_only=True),
+                config=config, settings=settings, router=router,
+                background=pending if isinstance(pending, PhoneChoices) else None,
+            )
         # 是否真的发出去看**已发布配置**，不看 payload。
         # 只在真有窗口到期时读一次：tick 每 5 秒一次，空轮询不该多一次查询。
         reply_delivery_enabled: bool | None = False
@@ -7827,7 +7840,14 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
     # 第二套信号处理器，也不用重复 init（见 `_media_worker_loop` 的说明）。
     from ling.kernel.onebot_intake import run_sync
     from ling.kernel.onebot_ipc import report_worker
+    from ling.kernel.phone_attention import PhoneChoices, Selection
     from ling.kernel.work.runtime import run as run_work
+
+    async def resume_notification(selection: Selection) -> None:
+        if not stop.is_set():
+            await _guarded("attention.tick", handle_attention_tick, {"_notification": selection})
+
+    notifications = PhoneChoices(resume_notification)
 
     work_task = asyncio.create_task(run_work(stop, settings, lambda: _MEMORY_ROUTER), name="work-worker")
     intake_sync = asyncio.create_task(run_sync(settings), name="onebot-intake-worker")
@@ -7875,7 +7895,8 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
             if job.topic in last_run and not _should_run_maintenance(last_run[job.topic], now, interval=job.interval):
                 return
             last_run[job.topic] = now
-            await dispatch(job, job.payload)
+            payload = {**job.payload, "_notification": notifications} if job.topic == "attention.tick" else job.payload
+            await dispatch(job, payload)
 
         # 主循环和计时器共享同一次认领。慢处理期间只有查证到期，续发仍等串行边界。
         # 在事件循环内先认领再 await，两个入口不会同时运行整批，也不会积攒待执行的 tick。
@@ -7964,6 +7985,7 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
     finally:
         graceful = stop.is_set()
         _stop()
+        await notifications.close()
         if receipt_task is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await receipt_task

@@ -407,3 +407,108 @@ async def test_group_notification_uses_only_configured_action_backup(logged_in, 
         assert message.attention_state == ("seen" if expected else "unseen")
     assert bool((await _phone(logged_in)).last_looked_at) == expected
     assert not any(item["action"].startswith("send_") for item in fake.sent)
+
+
+async def test_notification_uses_action_timeout_and_returns_ordinary_cursors(logged_in, monkeypatch, endpoint):
+    await _prepare(logged_in, monkeypatch)
+    mid, wid = await _enqueue(logged_in)
+    original = phone_attention.request_behavior
+    active = []
+
+    async def during_choice(router, effective, **kwargs):
+        async with session_scope() as db:
+            cursor = await db.get(AttentionCursorRow, wid, with_for_update={"nowait": True})
+            timeout = effective.model_timeout("life.action")
+            active.append((kwargs.get("timeout", timeout), timeout, cursor.lease_until))
+        return await original(router, effective, **kwargs)
+
+    monkeypatch.setattr(phone_attention, "request_behavior", during_choice)
+    endpoint.script.extend([LOOK, PASS])
+    await worker.handle_attention_tick({})
+    assert len(active) == 1 and active[0][0] == active[0][1] and active[0][2] is None, active
+    async with session_scope() as db:
+        assert (await db.get(Message, mid)).attention_state == "seen"
+
+
+@pytest.mark.parametrize("outcome", ["slow_success", "timeout", "new_mention", "shutdown", "expired", "new_view"])
+async def test_notification_wait_is_independent_and_resumes_only_its_own_choice(
+    logged_in, monkeypatch, endpoint, outcome, caplog,
+):
+    from ling.infra.models import PhoneStateRow
+    from ling.models.router import ModelRouter
+    from ling.ports.config import EffectiveConfig
+
+    env = logged_in
+    await _prepare(env, monkeypatch)
+    mid, wid = await _enqueue(env)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_stream = ModelRouter.stream
+    original_timeout = EffectiveConfig.model_timeout
+
+    async def delayed(self, config, **kwargs):
+        if kwargs["profile"] == "life.action":
+            entered.set()
+            await release.wait()
+            if outcome == "slow_success":
+                await asyncio.sleep(5.1)
+        async for item in original_stream(self, config, **kwargs):
+            yield item
+
+    def configured(self, profile):
+        if profile == "life.action":
+            return 0.5 if outcome == "timeout" else 12
+        return original_timeout(self, profile)
+
+    monkeypatch.setattr(ModelRouter, "stream", delayed)
+    monkeypatch.setattr(EffectiveConfig, "model_timeout", configured)
+    endpoint.script.extend([LOOK, PASS])
+    finished = []
+
+    async def resume(selection):
+        finished.append(selection.status)
+        await worker.handle_attention_tick({"_notification": selection})
+
+    jobs = phone_attention.PhoneChoices(resume)
+    try:
+        await worker.handle_attention_tick({"_notification": jobs})
+        await asyncio.wait_for(entered.wait(), 2)
+        assert jobs.busy
+        async with session_scope() as db:
+            cursor = await db.get(AttentionCursorRow, wid, with_for_update={"nowait": True})
+            assert cursor.lease_until is None
+            cursor.next_due_at = utcnow()
+            assert (await db.get(Message, mid)).attention_state == "unseen"
+        # Another worker has no access to this process's pending task.
+        await worker.handle_attention_tick({})
+        assert not endpoint.requests
+        async with session_scope() as db:
+            phone = await db.get(PhoneStateRow, env.settings.actor_id)
+            cursor = await db.get(AttentionCursorRow, wid)
+            if outcome == "new_mention":
+                cursor.mention_deadline = utcnow() + timedelta(minutes=1)
+            if outcome == "expired":
+                newer = utcnow() + timedelta(minutes=5)
+                phone.next_look_at = newer
+                cursor.lease_until = newer
+            if outcome == "new_view":
+                await PhoneService(db, actor_id=env.settings.actor_id).observe_qq_view(message_count=1)
+        if outcome != "shutdown":
+            if outcome != "timeout":
+                release.set()
+            await asyncio.wait_for(jobs.task, timeout=15)
+    finally:
+        await jobs.close()
+    assert not jobs.busy
+    if outcome == "timeout":
+        assert finished == ["timeout"] and "群通知暂未打开 status=timeout" in caplog.text
+        assert (await _phone(env)).next_look_at - utcnow() < timedelta(minutes=1)
+    elif outcome == "shutdown":
+        assert not finished
+    else:
+        assert finished == ["look"]
+    async with session_scope() as db:
+        assert (await db.get(Message, mid)).attention_state == ("seen" if outcome == "slow_success" else "unseen")
+        if outcome == "expired":
+            assert (await db.get(AttentionCursorRow, wid)).lease_until == newer
+            assert (await db.get(PhoneStateRow, env.settings.actor_id)).next_look_at == newer
+    assert len(endpoint.requests) == (2 if outcome == "slow_success" else 0 if outcome in {"timeout", "shutdown"} else 1)
