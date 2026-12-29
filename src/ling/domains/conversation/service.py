@@ -35,7 +35,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
-from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.attributes import InstrumentedAttribute, flag_modified
 
 from ling.api.errors import LingError, not_found
 from ling.contracts.v1 import (
@@ -82,6 +82,7 @@ from ling.infra.models import (
     MessageAttachment as AttachmentRow,
 )
 from ling.infra.platform_messages import (
+    FOCUSED_OBSERVE_ONLY,
     ONEBOT_ANONYMOUS_SENDER,
     ONEBOT_ANONYMOUS_SENDER_IDS,
     ONEBOT_VIEW_SOURCE_SCOPE,
@@ -223,6 +224,23 @@ class WindowSummary:
 SEEN_ATTENTION_STATES: frozenset[str] = frozenset({"seen"})
 NOT_SEEN_HANDLED_AS: frozenset[str] = frozenset({"missed"})
 UNREAD_ATTENTION_STATES = ("unseen", "missed")
+
+
+def pending_group_input(after: int | InstrumentedAttribute[int] = 0) -> ColumnElement[bool]:
+    """A successful look advances ordinary attention, never a pending mention or follow-up.
+
+    A message behind the last decision remains in history with its actual seen_at.
+    Keep the scheduler, notification count and admitted page on the same predicate.
+    """
+    from ling.infra.group_claims import eligible_for_group_poll
+
+    return and_(
+        eligible_for_group_poll(), Message.role == "user", Message.attention_state == "unseen",
+        Message.handled_reason.is_distinct_from("media_only_no_turn"),
+        Message.handled_reason.is_distinct_from(FOCUSED_OBSERVE_ONLY),
+        (Message.sequence > after) | Message.handled_reason.is_not(None),
+        Message.retracted_at.is_(None), Message.recalled_at.is_(None), visible_to_model(),
+    )
 
 
 def _tracked_inbound() -> ColumnElement[bool]:
@@ -1488,9 +1506,19 @@ class ConversationService:
         ).distinct())
         return {speaker for speaker in speakers if speaker}
 
+    async def unviewed_inputs(self, window_id: str, candidate_ids: set[str]) -> set[str]:
+        """Unopened messages do not belong to automatic short-term history on a native screen."""
+        if not candidate_ids:
+            return set()
+        return set(await self._session.scalars(select(Message.id).where(
+            Message.window_id == window_id, Message.id.in_(candidate_ids),
+            _tracked_inbound(), Message.seen_at.is_(None),
+        )))
+
     async def unseen_messages(
         self, window_id: str, *, limit: int = 20, since: datetime | None = None,
         only_reasons: tuple[str, ...] = (), exclude_reasons: tuple[str, ...] = (),
+        after: int = 0, latest: bool = False,
     ) -> list[MessageView]:
         """这个窗口里等待注意力调度的用户消息，按时间正序。
 
@@ -1502,16 +1530,11 @@ class ConversationService:
         而撤回的语义是"等同没看见"。留在队列里会让她在下一轮刷到时
         把一条已经不存在的消息读进决策——那正是"撤回没生效"。
         """
-        from ling.infra.group_claims import eligible_for_group_poll
         from ling.settings.connector_overrides import visible_group_sender
 
         query = select(Message).where(
-            eligible_for_group_poll(), await visible_group_sender(self._session, window_id),
-            Message.window_id == window_id,
-            Message.role == "user",
-            Message.attention_state == "unseen",
-            Message.handled_reason.is_distinct_from("media_only_no_turn"),
-            visible_to_model(),
+            Message.window_id == window_id, pending_group_input(after),
+            await visible_group_sender(self._session, window_id),
         )
         if since is not None:
             query = query.where(Message.created_at >= since)
@@ -1519,8 +1542,10 @@ class ConversationService:
             query = query.where(Message.handled_reason.in_(only_reasons))
         if exclude_reasons:
             query = query.where(Message.handled_reason.is_(None) | Message.handled_reason.not_in(exclude_reasons))
-        rows = await self._session.scalars(query.order_by(Message.sequence).limit(limit))
-        return [self._to_view(r) for r in rows]
+        order = Message.sequence.desc() if latest else Message.sequence.asc()
+        rows = await self._session.scalars(query.order_by(order).limit(limit))
+        page = [self._to_view(r) for r in rows]
+        return page[::-1] if latest else page
 
     async def mark_seen(
         self, window_id: str, *, message_ids: list[str], keep_pending: bool = False,

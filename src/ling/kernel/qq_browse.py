@@ -24,6 +24,7 @@ from ling.ports.model import ChatMessageIn
 if TYPE_CHECKING:
     from ling.infra.security import SecretBox
     from ling.kernel.qq_open_content import OpenedContent
+    from ling.models.call_evidence import Calls
     from ling.models.router import ModelRouter
     from ling.ports.config import EffectiveConfig
 
@@ -111,6 +112,7 @@ class QQBrowse:
         self.poll_target: str | None = None
         self.chosen_source: tuple[str, str] | None = None
         self._read_group_ids: list[str] | None = None
+        self.model_calls: Calls | None = None
         self.question = ""
         self.current_mid: str | None = None
         self.current_source_id: str | None = None
@@ -247,12 +249,14 @@ class QQBrowse:
             if anchor_id is not None and (view.get("state") != "ok" or anchor_id not in self.viewport.seen_message_ids):
                 from ling.ports.model import ModelError, ModelErrorKind
 
-                raise ModelError(ModelErrorKind.error, "本次待查看的群消息已不可用", retriable=False)
+                raise ModelError(ModelErrorKind.error, "本次待查看的群消息已不可用", retriable=False,
+                                 diagnostic_code="group_target_changed")
             if view.get("state") == "ok" and view.get("messages"):
                 self._last_page_size = len(view["messages"])
                 through = max(snapshot, self.viewport.page_end_sequence)
-                # 成功进入就消角标，无需等发言或 finish。预选附件时还没向角色展示整屏。
-                if self.native_tools and through > self._opened_through:
+                # A worker's tentative page is not yet a successful look. Its
+                # badge and ordinary cursor commit together with the decision.
+                if self.native_tools and not self.poll_claim and through > self._opened_through:
                     await conversation.record_platform_open(self.window_id, through_sequence=through)
                 self._opened_through = max(self._opened_through, through)
         return view
@@ -457,21 +461,36 @@ class QQBrowse:
     def read_group_ids(self) -> tuple[str, ...]:
         return tuple(self._read_group_ids or ())
 
+    def discard_group_read(self) -> None:
+        """The decision transaction rolled back after the claim ran."""
+        self._read_group_ids = None
+        self.chosen_source = None
+
     async def claim_group_read(self, session, turn_id: str, *, selected_id: str | None = None) -> bool:
         """Only consume admitted originals, even when a later page shows a concurrent question."""
+        from sqlalchemy.dialects.postgresql import insert
+
         from ling.domains.conversation.service import ConversationService, visible_to_model
         from ling.infra.group_claims import eligible_for_group_poll
-        from ling.infra.models import AttentionCursorRow
+        from ling.infra.models import AttentionCursorRow, utcnow
         from ling.settings.connector_overrides import visible_group_sender
 
         seen = self.viewport.seen_message_ids.union(self.mention_ids)
-        if self.poll_claim is not None:
+        opening = getattr(self, "_opening_page_end", 0)
+        cursor = None
+        if opening and self.poll_claim is None:
+            # A direct mention may be the first visit to a room.
+            await session.execute(insert(AttentionCursorRow).values(
+                window_id=self.window_id, next_due_at=utcnow(),
+            ).on_conflict_do_nothing(index_elements=[AttentionCursorRow.window_id]))
+        if opening or self.poll_claim is not None:
             cursor = await session.get(
                 AttentionCursorRow, self.window_id, with_for_update=True, populate_existing=True,
             )
-            if cursor is None or cursor.lease_until != self.poll_claim:
-                return False
-            cursor.lease_until = None
+        if self.poll_claim is not None and (
+            cursor is None or cursor.lease_until != self.poll_claim or (opening and cursor.last_sequence > opening)
+        ):
+            return False
         query = select(Message.id).where(
             Message.window_id == self.window_id, Message.id.in_(seen), Message.role == "user",
             Message.retracted_at.is_(None), Message.recalled_at.is_(None),
@@ -503,6 +522,13 @@ class QQBrowse:
         # Scrolling can show an independently claimed question. Preserve its chance
         # to be answered while recording that it really appeared on this screen.
         await conversation.mark_seen(self.window_id, message_ids=sorted(seen.difference(ids)), keep_pending=True)
+        if cursor is not None:
+            if self.poll_claim is not None:
+                cursor.lease_until = None
+                await conversation.record_platform_open(self.window_id, through_sequence=opening)
+            # Browsing old pages or refreshing for a new correction must not
+            # consume that correction's independent chance or rewind attention.
+            cursor.last_sequence = max(cursor.last_sequence, opening)
         self._read_group_ids = ids
         return True
 

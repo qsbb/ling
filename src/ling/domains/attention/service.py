@@ -9,8 +9,8 @@
 
 ## 三条硬规则
 
-1. **一次轮询最多一次 LLM 调用**。20 条未读也是 1 次。这是省钱的唯一来源，
-   不是"优化项"。
+1. **一次看群合并一批消息**。原生浏览时更正、翻页和工具调用可能产生多次请求，
+   按实际请求记录。
 2. **先决策成功，再标 `seen`**。顺序反了会在模型失败时凭空"看过"——
    那批消息再也不会被看到，而且没人知道。
 3. **失败不推进游标**。未读留在队列里下次再试。
@@ -55,10 +55,10 @@ from ling.domains.conversation.service import (
     ConversationService,
     MessageView,
     completed_actor_message,
+    pending_group_input,
     visible_to_model,
 )
 from ling.domains.group_audience import speech_binding as speech_binding
-from ling.infra.group_claims import eligible_for_group_poll
 from ling.infra.group_limits import RECENT_MINUTES, period
 from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
 from ling.ports.channel import GroupJargonAudience
@@ -169,7 +169,7 @@ class PollResult:
     diagnostic_next_check: datetime | None = None
     browse_claim: datetime | None = None
     participation: str | None = None
-    # **决策**调用次数（0 或 1）。
+    # 核对实际发起的决策请求，包含原生浏览中的补看。
     # 注意：这里只统计"要不要说话"的判断。"说什么"的生成是另一次调用，
     # 发生在决定要回之后——所以省下来的是**决策次数**，不是总调用数。
     # 把两者混为一个数字会让"省了成本"变成一句无法核对的空话。
@@ -282,12 +282,8 @@ class GroupAttentionScheduler:
         effective_limit = min(limit or MAX_WINDOWS_PER_TICK, MAX_WINDOWS_PER_TICK)
         # Idle windows retain their schedule but need no connector or model snapshot.
         unread = select(Message.id).where(
-            eligible_for_group_poll(),
             Message.window_id == AttentionCursorRow.window_id,
-            Message.role == "user",
-            Message.attention_state == "unseen",
-            Message.handled_reason.is_distinct_from("media_only_no_turn"),
-            visible_to_model(),
+            pending_group_input(AttentionCursorRow.last_sequence),
         ).exists()
         active_group = select(Window.id).where(
             Window.id == AttentionCursorRow.window_id, Window.actor_id == self._actor_id,
@@ -511,6 +507,7 @@ class GroupAttentionScheduler:
         watch_pending = recheck_interest is not None and await self.has_interest_watch(window_id)
         # 先取末尾再读候选，避免把取候选后才进来的消息当作打开时已有。
         opened_through = await conversation.latest_sequence(window_id)
+        ordinary_after = cursor.last_sequence
         focused = False
         unseen = []
         if focused_chooser is not None and not watch_pending:
@@ -519,8 +516,11 @@ class GroupAttentionScheduler:
             )
             focused = bool(unseen)
         if not focused:
+            # Start ordinary QQ browsing at the current discussion. Keep the
+            # designated watch/mention paths independent of the ordinary cursor.
             unseen = await conversation.unseen_messages(
-                window_id, limit=MAX_BATCH,
+                window_id, limit=MAX_BATCH, after=ordinary_after,
+                latest=(browse_current or phone_sources is not None) and not watch_pending,
                 since=moment - timedelta(seconds=30) if watch_pending else None,
                 exclude_reasons=(*FOCUSED_REASONS, FOCUSED_OBSERVE_ONLY),
             )
@@ -652,9 +652,14 @@ class GroupAttentionScheduler:
                 return PollResult(window_id=window_id, decision="skipped")
             target = unseen[-1]
         elif not focused:
-            batch_text = build_batch_text(
-                [m.attention_text for m in unseen], names=names, senders=senders,
-            ) or MENTION_ONLY_HINT
+            # Native viewing has its own page. Do not inject the rest of the
+            # scheduler's candidates as an extra "current message".
+            if browse_current and not interest_watch:
+                batch_text = target.attention_text or MENTION_ONLY_HINT
+            else:
+                batch_text = build_batch_text(
+                    [m.attention_text for m in unseen], names=names, senders=senders,
+                ) or MENTION_ONLY_HINT
         # 末条可能没有可核实的来源，不能沿用前一条的发言人。
         speaker = target.sender_subject_id
 
@@ -667,6 +672,7 @@ class GroupAttentionScheduler:
             result = PollResult(
                 window_id=window_id, unseen_count=len(unseen), decision="browse", browse_claim=claim,
                 target_message_id=target.message_id, batch_text=batch_text,
+                batch_first_sequence=target.sequence + 1, batch_opened_through=opened_through,
                 speaker_subject_id=speaker, baseline_calls=len(unseen),
                 diagnostic_candidates=tuple(m.message_id for m in unseen),
                 diagnostic_expired=tuple(m.message_id for m in stale),
@@ -692,7 +698,8 @@ class GroupAttentionScheduler:
             if claim is None or exchange or phone_sources is not None or watch_pending:
                 return True
             latest = await conversation.unseen_messages(
-                window_id, limit=MAX_BATCH, since=moment - timedelta(minutes=RELEVANCE_TTL_MINUTES),
+                window_id, limit=MAX_BATCH, after=ordinary_after,
+                since=moment - timedelta(minutes=RELEVANCE_TTL_MINUTES),
                 exclude_reasons=(*FOCUSED_REASONS, FOCUSED_OBSERVE_ONLY),
             )
             latest_names = await _sender_names(self._session, [m.sender_subject_id for m in latest])
@@ -984,14 +991,25 @@ class GroupAttentionScheduler:
 
     async def finish_browse(
         self, result: PollResult, *, read_ids: tuple[str, ...], action: str | None,
-        delivered: bool, status: str, reason: str,
+        delivered: bool, status: str, reason: str, calls: int | None = None,
     ) -> PollResult:
-        """Only the viewed, claimed portion has a decision. Leave the remaining inbox intact."""
+        """Settle the request even when the view changed before any claim committed."""
         from ling.infra.models import AttentionPollLogRow
 
-        if not read_ids or result.target_message_id not in read_ids:
-            return result
-        if delivered:
+        claimed = bool(read_ids and result.target_message_id in read_ids)
+        actual = int(claimed) if calls is None else calls
+        if not claimed:
+            # Failed reads cannot mark the other candidates as ignored or
+            # unlock another worker's later lease.
+            read_ids = ()
+            if result.browse_claim is not None and status != "waiting":
+                cursor = await self._session.get(
+                    AttentionCursorRow, result.window_id, with_for_update=True, populate_existing=True,
+                )
+                if cursor is not None and cursor.lease_until == result.browse_claim:
+                    cursor.lease_until = None
+            outcome = "checking" if status == "waiting" else "failed"
+        elif delivered:
             outcome = "reacted" if action == "react" else "replied"
         elif status == "waiting":
             outcome = "checking"
@@ -1009,9 +1027,12 @@ class GroupAttentionScheduler:
         if result.poll_log_id:
             row = await self._session.get(AttentionPollLogRow, result.poll_log_id)
             if row is not None:
-                row.decision, row.reason, row.llm_calls = outcome, reason, 1
+                row.decision, row.reason, row.llm_calls = outcome, reason, actual
+                row.baseline_calls = len(read_ids)
+        targets = read_ids or ((result.target_message_id,) if result.target_message_id else ())
         return replace(
-            result, read_count=len(read_ids), diagnostic_candidates=read_ids, llm_calls=1,
+            result, read_count=len(read_ids), diagnostic_candidates=targets,
+            llm_calls=actual, baseline_calls=len(read_ids),
             decision=outcome, reason=reason, participation=action,
         )
 

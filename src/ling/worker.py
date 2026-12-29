@@ -3538,11 +3538,15 @@ async def _reply_in_group_window(  # noqa: ANN001
                 )
             if name == "turn.failed":
                 if evidence is not None:
+                    from ling.inbound_diagnostics import GENERATION_FAILURES
                     from ling.kernel.bridge import _PROVIDER_FAILURE_CODES
 
                     error = data.get("error")
                     code = error.get("code") if isinstance(error, dict) else None
-                    if isinstance(code, str) and code in _PROVIDER_FAILURE_CODES:
+                    diagnostic = error.get("diagnostic_code") if isinstance(error, dict) else None
+                    if isinstance(diagnostic, str) and diagnostic in GENERATION_FAILURES:
+                        evidence.status, evidence.reason = "generation_failed", diagnostic
+                    elif isinstance(code, str) and code in _PROVIDER_FAILURE_CODES:
                         evidence.status, evidence.reason = "provider_failed", code
                 # 与入站桥同一段说明（`describe_turn_failure`）：``ModelError``
                 # 那条路不填 ``detail``，只读 detail 会让日志只剩
@@ -4679,8 +4683,8 @@ async def handle_attention_tick(payload: dict) -> None:
     diagnostic_updates: list[dict[str, Any]] = []
     async with session_scope() as session:
         from ling.domains.attention.participation import expire_intentions
+        from ling.domains.conversation.service import pending_group_input
         from ling.infra.group_budget import expire_reservations
-        from ling.infra.group_claims import eligible_for_group_poll
 
         await expire_intentions(session)
         await expire_reservations(session)
@@ -4697,8 +4701,7 @@ async def handle_attention_tick(payload: dict) -> None:
         ).where(
             Window.actor_id == actor_id, Window.visibility == GROUP_VISIBILITY,
             Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
-            Message.role == "user",
-            Message.attention_state == "unseen", eligible_for_group_poll(),
+            pending_group_input(),
             ~select(AttentionCursorRow.window_id).where(
                 AttentionCursorRow.window_id == Message.window_id,
             ).exists(),
@@ -4827,7 +4830,8 @@ async def handle_attention_tick(payload: dict) -> None:
             } or watched_reaction
             polls += 1
             calls += result.llm_calls
-            baseline += result.baseline_calls
+            if result.decision != "browse":
+                baseline += result.baseline_calls
             failure = ""
             text_delivered: bool | None = None
             if result.decision == "browse" and browse is not None and window is not None:
@@ -4901,8 +4905,11 @@ async def handle_attention_tick(payload: dict) -> None:
                     result, read_ids=browse.read_group_ids, action=browse.participation,
                     delivered=bool(text_delivered), status=delivery_evidence.status,
                     reason=delivery_evidence.reason,
+                    calls=browse.model_calls.attempted if browse.model_calls is not None else 0,
                 )
                 calls += result.llm_calls
+                baseline += result.baseline_calls
+                reply_failed += int(result.decision == "failed")
             light_delivered = None
             reaction_delivery: bool | None = None
             if result.focused_action == "react" and can_send and window is not None:
@@ -4951,7 +4958,7 @@ async def handle_attention_tick(payload: dict) -> None:
                 if target and target in candidates:
                     setting = ([{"key": "dialogue.group_reply_delivery_enabled", "source": "global",
                                  "value": reply_delivery_enabled}] if reply_delivery_enabled is not None else None)
-                    if not can_send and delivery_evidence.status != "model_silence":
+                    if not can_send and delivery_evidence.status not in {"model_silence", "generation_failed", "provider_failed"}:
                         delivery_evidence.status = "rule_skip" if reply_delivery_enabled is not None else "unknown"
                         delivery_evidence.reason = (
                             "group_reply_config_unavailable" if reply_delivery_enabled is None else

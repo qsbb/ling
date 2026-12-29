@@ -8,6 +8,7 @@ from sqlalchemy.orm import aliased
 
 from ling.infra.models import IdempotencyKey, Message, Window
 
+FOCUSED_OBSERVE_ONLY = "qq_focused_participation_passive"
 FOCUSED_ACCOUNT_KEY = "qq_focused_group_sender"
 PLATFORM_MESSAGE_ID_SCOPE = "platform_msgid"
 PLATFORM_MESSAGE_ORIGIN_SCOPE = "platform_message_origin"

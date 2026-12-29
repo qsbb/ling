@@ -28,6 +28,13 @@ class Calls:
     endpoint: str | None = None
     rows: list[tuple[datetime, dict[str, Any]]] = field(default_factory=list)
 
+    @property
+    def attempted(self) -> int:
+        """Count dispatched requests, including retries, tools and actual fallback calls."""
+        return sum(
+            1 for _, entry in self.rows for step in entry.get("attempts", ()) if step.get("called")
+        )
+
     async def save(
         self, reference: str, *, sources: Sequence[str] = (), attempt: int | None = None,
     ) -> None:
@@ -67,10 +74,10 @@ def collect_calls(purpose: str, endpoint: str | None = None) -> Iterator[Calls]:
 async def track_calls(
     purpose: str, reference: str, *, sources: Sequence[str] = (), attempt: int | None = None,
     endpoint: str | None = None,
-) -> AsyncIterator[None]:
+) -> AsyncIterator[Calls]:
     with collect_calls(purpose, endpoint) as calls:
         try:
-            yield
+            yield calls
         finally:
             await calls.save(reference, sources=sources, attempt=attempt)
 

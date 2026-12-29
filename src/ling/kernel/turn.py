@@ -1938,11 +1938,26 @@ class TurnCoordinator:
                             skip_quotes = not (reply_reference and (
                                 reply_reference.attachments or reply_reference.voice_text or reply_reference.voice_note
                             ))
+                            offscreen = set()
+                            if group_view is not None and compiled.meta.get("history_scope") != "earlier":
+                                # Pending sources may have supplied reply locators for the
+                                # viewport. They must not also supply another unseen page.
+                                offscreen = await conversation.unviewed_inputs(window_id, {
+                                    line.source_message_id for line in compiled.annotated
+                                    if line.lane == "history" and line.source_message_id
+                                    and line.source_message_id not in shown_members
+                                })
                             kept_messages, kept_annotations = [], []
                             for request, annotation in zip(messages, compiled.annotated, strict=True):
                                 if annotation.source_attachment_id in qq_browse.viewport.picture_attachments:
                                     continue
                                 local_id = annotation.source_message_id
+                                if annotation.lane == "history" and local_id in offscreen:
+                                    if hidden_token := annotation.source_reply_token:
+                                        replyable_ids.pop(hidden_token, None)
+                                        compiled.action_sources.pop(hidden_token, None)
+                                        compiled.action_senders.pop(hidden_token, None)
+                                    continue
                                 if (annotation.role == "assistant" and annotation.lane == "history"
                                         and compiled.meta.get("history_scope") != "earlier"):
                                     # This screen, not an unscoped cached assistant row, owns prior QQ speech.
@@ -2644,7 +2659,9 @@ class TurnCoordinator:
 
                     with collect_wire() as wire_rows:
                         purpose = "combined" if choose_in_reply else "group_reply" if is_group_window else "reply"
-                        async with track_calls(purpose, turn_id, attempt=attempt), batches:
+                        async with track_calls(purpose, turn_id, attempt=attempt) as model_calls, batches:
+                            if qq_browse is not None and group_view is not None:
+                                qq_browse.model_calls = model_calls
                             await self._stream_main_text(
                                 messages=messages,
                                 window_id=window_id,
@@ -2707,6 +2724,7 @@ class TurnCoordinator:
                                         )
                                         if not valid:
                                             await decision_tx.rollback()
+                                            qq_browse.discard_group_read()
                                     if not valid:
                                         raise stream_state.action_error("group_target_changed", "本群选择依据已经变化", denied=True)
                                     qq_browse.participation = selection.participation or (
@@ -6832,7 +6850,12 @@ def describe_turn_failure(data: dict[str, Any] | None) -> str:
     "过一会儿再试"。
     """
     error = (data or {}).get("error") or {}
+    from ling.inbound_diagnostics import GENERATION_FAILURES
+
     code = str(error.get("code") or "").strip()
+    diagnostic = str(error.get("diagnostic_code") or "")
+    if diagnostic in GENERATION_FAILURES:
+        code = diagnostic
     message = str(error.get("message") or "").strip()
     detail = str(error.get("detail") or "").strip()
     retriable = error.get("retriable")

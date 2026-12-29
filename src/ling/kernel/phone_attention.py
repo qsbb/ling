@@ -11,7 +11,7 @@ from functools import partial
 from time import monotonic
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
@@ -19,22 +19,22 @@ from ling.domains.agenda.observation import Observation, ObserveRequest
 from ling.domains.agenda.observation_sources import autonomous_life_paused, read_observation
 from ling.domains.agenda.timeline import load_day_plan, plan_day_for, resolve_plan_timezone
 from ling.domains.attention.exchange import FOLLOWING
-from ling.domains.attention.focused import FOCUSED_OBSERVE_ONLY, FOCUSED_REASONS
+from ling.domains.attention.focused import FOCUSED_REASONS
 from ling.domains.attention.participation import has_intention
 from ling.domains.attention.service import (
+    AWAITING_MENTION,
     INTEREST_WATCH_REASON,
     MAX_BATCH,
     MIN_LLM_INTERVAL_SECONDS,
     RELEVANCE_TTL_MINUTES,
     GroupAttentionScheduler,
 )
-from ling.domains.conversation.service import visible_to_model
+from ling.domains.conversation.service import pending_group_input, visible_to_model
 from ling.domains.fallback import DependencyValue
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.phone.service import DEFAULT_IDLE_MINUTES, PhoneService, ScheduleNow, schedule_at
 from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.service import _in_quiet_hours
-from ling.infra.group_claims import eligible_for_group_poll
 from ling.infra.models import (
     AttentionCursorRow,
     Message,
@@ -131,6 +131,7 @@ class Notification:
     latest: datetime
     observation: PhoneObservation | None = None
     attention: AttentionNow | None = None
+    unread_count: int | None = None
 
     def matches(self, window: Window, actor_id: str) -> bool:
         return (
@@ -151,8 +152,7 @@ class Notification:
             return False
         ids = tuple(await session.scalars(select(Message.id).where(
             Message.window_id == window.id, Message.role == "user", Message.id.in_(self.message_ids),
-            Message.attention_state == "unseen", eligible_for_group_poll(), Message.retracted_at.is_(None),
-            Message.recalled_at.is_(None), visible_to_model(),
+            pending_group_input(),
         ).order_by(Message.sequence)))
         if ids != self.message_ids:
             return False
@@ -160,6 +160,28 @@ class Notification:
             if not await current_worker_source(session, window, mid):
                 return False
         return True
+
+
+async def _resume_seen_position(session: AsyncSession, window: Window) -> None:
+    """Pre-cursor native turns recorded the room open even on failure. Require a confirmed read."""
+    if window.channel != "onebot" or not window.actor_read_sequence:
+        return
+    cursor = await session.get(AttentionCursorRow, window.id)
+    if cursor is None or cursor.last_sequence >= window.actor_read_sequence:
+        return
+    from ling.infra.group_routing import eligible
+    from ling.infra.platform_messages import group_input_after
+
+    position = await session.scalar(select(func.max(Message.sequence)).where(
+        Message.window_id == window.id, Message.role == "user",
+        Message.attention_state == "seen", Message.seen_at.is_not(None),
+        group_input_after(cursor.last_sequence), Message.sequence <= window.actor_read_sequence,
+        Message.retracted_at.is_(None), Message.recalled_at.is_(None), eligible(),
+        await visible_group_sender(session, window.id), visible_to_model(),
+    ))
+    if position is not None:
+        cursor.last_sequence = position
+        await session.flush()
 
 
 async def _notification(
@@ -174,21 +196,25 @@ async def _notification(
         cursor.mention_deadline and cursor.mention_deadline > now
     ):
         return None
-    rows = (await session.execute(select(Message.id, Message.created_at, Message.handled_reason).where(
-        Message.window_id == window.id, Message.role == "user", Message.attention_state == "unseen", eligible_for_group_poll(),
+    cutoff = now - timedelta(minutes=RELEVANCE_TTL_MINUTES)
+    # Count the visible notification, not the page of IDs retained for revalidation.
+    priority = Message.handled_reason.in_((*FOCUSED_REASONS, INTEREST_WATCH_REASON, AWAITING_MENTION)) | (
+        Message.handled_reason.startswith(FOLLOWING, autoescape=True)
+    )
+    rows = (await session.execute(select(
+        Message.id, Message.created_at,
+        func.count().filter(Message.created_at >= cutoff, Message.seen_at.is_(None)).over().label("unread"),
+        func.count().filter(priority).over().label("priority_count"),
+    ).where(
+        Message.window_id == window.id, pending_group_input(cursor.last_sequence),
         await visible_group_sender(session, window.id),
-        Message.handled_reason.is_distinct_from("media_only_no_turn"),
-        Message.handled_reason.is_distinct_from(FOCUSED_OBSERVE_ONLY), visible_to_model(),
-    ).order_by(Message.sequence).limit(MAX_BATCH))).all()
-    if any(reason in (*FOCUSED_REASONS, INTEREST_WATCH_REASON)
-           or (reason or "").startswith(FOLLOWING) for _, _, reason in rows):
-        return None
-    fresh = [(mid, at) for mid, at, _ in rows if at >= now - timedelta(minutes=RELEVANCE_TTL_MINUTES)]
-    if not rows:
+    ).order_by(Message.sequence.desc()).limit(MAX_BATCH))).all()
+    if not rows or rows[0].priority_count:
         return None
     return Notification(
         window.id, instance, window.platform_account_ref, window.platform_reference,
-        tuple(mid for mid, _ in fresh), rows[-1][1],
+        tuple(row.id for row in reversed(rows) if row.created_at >= cutoff), rows[0].created_at,
+        unread_count=rows[0].unread,
     )
 
 
@@ -280,11 +306,17 @@ async def finish_choice(
             or not await scheduler.reclaim_notification(window.id, now=now)
         ):
             notice = None
-        elif (current := await _notification(session, window, now)) is None or not set(
-            notice.message_ids
-        ).issubset(current.message_ids):
+        elif (
+            (current := await _notification(session, window, now)) is None or not current.message_ids
+            or notice.latest < now - timedelta(minutes=RELEVANCE_TTL_MINUTES)
+            or (current.message_ids != notice.message_ids and not await current.authorized(session, actor_id))
+        ):
             await scheduler.defer_claim(window.id, now=now)
             notice = None
+        else:
+            # The choice concerns this room. The original sources still have
+            # to be valid, but a busy room may have gained a new page by now.
+            notice = replace(current, observation=notice.observation, attention=notice.attention)
     # Genuine leave uses the normal schedule. Errors and invalidated choices only
     # delay another attempt by the scheduler's minimum model interval.
     delay = (timedelta(minutes=selection.interval) if selection.status == "leave"
@@ -359,7 +391,8 @@ async def _choose(
         **attention.for_choice(),
         "当前计划类别": schedule.value.kind if schedule.value else None,
         "群通知": [
-            {"序号": i, "未读条数": len(n.message_ids), "还有自己的打算": interests[i - 1],
+            {"序号": i, "未读条数": n.unread_count if n.unread_count is not None else len(n.message_ids),
+             "还有自己的打算": interests[i - 1],
              "最近一条距今分钟": max(0, int((now - n.latest).total_seconds() // 60))}
             for i, n in enumerate(notices, 1)
         ],
@@ -454,7 +487,16 @@ async def _select_phone_window(
         if focused_mode(settings, window) == "off":
             # Retire before the page limit and use the same unread set when opening.
             await retire_previous_connection(session, window, settings)
+            await _resume_seen_position(session, window)
             notice = await _notification(session, window, now)
+            if notice is None and window.channel in {"onebot", "qqbot"}:
+                cursor = await session.get(AttentionCursorRow, key)
+                if not cursor or not await session.scalar(select(Message.id).where(
+                    Message.window_id == key, pending_group_input(cursor.last_sequence),
+                    await visible_group_sender(session, key),
+                ).limit(1)):
+                    await scheduler.defer_claim(key, now=now)
+                    continue
         if notice is None:
             immediate.append(key)
             continue
