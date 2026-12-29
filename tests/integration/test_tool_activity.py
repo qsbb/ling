@@ -201,14 +201,27 @@ async def test_original_text_tool_is_called_over_wire_only_when_needed(logged_in
     endpoint.tool_name = "memory_experience"
     endpoint.arguments = {"query": "见面"}
     question = "帮我查一下第一次说到见面时的原话"
-    await _web_reply(logged_in, text=question)
-    assert not endpoint.requests and not handler.await_count
+    # The dialogue model can respond directly from the scoped recall result.
+    # Providing that result neither replaces the question nor forces a tool.
+    endpoint.script = [({"content": "还记得在哪里见的吗？"}, "stop")]
+    assert await _web_reply(logged_in, text=question) == "还记得在哪里见的吗？"
+    assert not handler.await_count
+    assert any(question in m["content"] for m in endpoint.requests[-1]["messages"] if m["role"] == "user")
+    assert all(m["role"] != "tool" for m in endpoint.requests[-1]["messages"])
+    endpoint.requests.clear()
+    endpoint.script.clear()
     await _web_reply(logged_in, text=question + "，后来怎么了？")
     names = {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
     assert "memory_experience" in names and "memory_shared_arrangement" not in names
     handler.assert_awaited_once()
     assert any(m["role"] == "tool" and "synthetic-original-receipt" in m["content"]
                for m in endpoint.requests[-1]["messages"])
+
+    endpoint.requests.clear()
+    endpoint.script = [({"content": "好。"}, "stop")]
+    await _web_reply(logged_in, text="不用查原话，给我写一段见面时的开场白。")
+    assert all(t["function"]["name"] != "memory_experience" for r in endpoint.requests for t in r.get("tools", []))
+    handler.assert_awaited_once()
 
 
 async def test_private_lore_excludes_available_tools_only_in_granted_window(logged_in, endpoint, monkeypatch):
