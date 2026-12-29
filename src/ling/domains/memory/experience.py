@@ -575,6 +575,11 @@ async def _project_facts(
     projected = {}
     for ident, source, message_id, text, value, revision, grant in rows:
         hit = hits[ident]
+        if current.private and (
+            source.id not in current.private.grants or not audience.private
+            or audience.private.grants.get(source.id) != current.private.grants[source.id]
+        ):
+            continue
         if not value or source.contact_unavailable or source.id != hit.source_window_id:
             continue
         bindings = []
@@ -593,6 +598,7 @@ async def _project_facts(
         # Keep previous one-item receipts valid while binding each value separately.
         basis = (
             audience.subject_id, current.revision, grant.id, grant.revision, bindings,
+            *([current.private.grants[source.id]] if current.private else []),
             message_id, text, ident, revision, slot, value,
         )
         projection = f"{CURRENT_FACT_PREFIX}{slot}:{hashlib.sha256(repr(basis).encode()).hexdigest()}"

@@ -67,7 +67,7 @@ async def recall_current_fact(
     if context_sources is not None:
         context_sources.update(
             ref for hit in result.hits for ref in hit.source_event_ids
-            if ref.startswith(("message:", "gist:", "gist_recent:", CURRENT_FACT_PREFIX))
+            if ref.startswith(("message:", "gist:", "gist_recent:", "archive:", "private_scope:", CURRENT_FACT_PREFIX))
         )
     return render_evidence(result.hits) or empty
 
@@ -224,6 +224,8 @@ async def recall_memory_lookup(
         policy = await published_memory_policy(session)
         if not current.allows_long_term_memory() or policy.max_injected_memories <= 0:
             return empty
+        if current.private != audience.private:
+            return empty
         result = await MemoryService(session, policy=policy).recall(
             subject_id=audience.subject_id,
             query=query.strip(),
@@ -236,6 +238,7 @@ async def recall_memory_lookup(
         )
     if context_sources is not None:
         context_sources.update(
-            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith(("message:", "gist:", "gist_recent:"))
+            ref for hit in result.hits for ref in hit.source_event_ids
+            if ref.startswith(("message:", "gist:", "gist_recent:", "archive:", "private_scope:"))
         )
     return render_evidence(result.hits) or empty

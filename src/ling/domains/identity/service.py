@@ -665,6 +665,12 @@ class IdentityService:
     ) -> ActorAccount:
         """渠道账号绑定。``proof=pending`` 表示尚未完成控制证明，不能用于跨端召回。"""
         await lock_account(self._session, connector_instance, external_account_id)
+        if proof in self.PROVEN_LEVELS and await self._session.scalar(select(Window.id).where(
+            Window.subject_id == subject_id, Window.visibility == "subject_private", Window.channel == "onebot",
+        ).limit(1)):
+            from ling.infra.platform_window import begin_private_scope
+
+            await begin_private_scope(self._session, subject_id)
         existing = (
             await self._session.execute(
                 select(ActorAccount).where(
@@ -905,6 +911,7 @@ class IdentityService:
         external_account_id: str,
         *,
         display_name: str | None = None,
+        independent_only: bool = False,
     ) -> str | None:
         """解析身份；解析不到就**自动建一个 known 级 subject**。
 
@@ -926,7 +933,7 @@ class IdentityService:
         # 已证明的优先（可能是待绑定升级之后的老记录）
         proven = await self.resolve_account(connector_instance, account)
         if proven is not None:
-            return proven
+            return None if independent_only else proven
 
         await lock_account(self._session, connector_instance, account)
 
@@ -942,6 +949,13 @@ class IdentityService:
         if existing is not None:
             if existing.revoked_at:
                 return None
+            if independent_only:
+                # A pending claim or alias must never auto-register a private
+                # sender into an account belonging to a login, even after a race.
+                owner = await self._session.get(Subject, existing.subject_id, populate_existing=True)
+                if (existing.proof != "pending" or not owner or owner.merged_into or
+                        await self._session.scalar(select(User.id).where(User.subject_id == owner.id).limit(1))):
+                    return None
             if existing.proof in self.PROVEN_LEVELS:
                 return await self.canonical_subject(existing.subject_id)
             return existing.subject_id
@@ -1172,6 +1186,9 @@ class IdentityService:
                     updated_at=ActorAccount.updated_at,
                 ))
                 await self._session.refresh(row)
+                from ling.infra.platform_window import begin_private_scope
+
+                await begin_private_scope(self._session, subject)
         if row.private_route:
             if subject != row.private_route.get("subject", subject):
                 return None
@@ -1205,6 +1222,14 @@ class IdentityService:
             query.with_only_columns(ActorAccount.external_account_id).distinct()
         ))
 
+    async def login_choices(
+        self, subject_id: str, connector_instances: set[str], external_account_id: str,
+    ) -> list[ActorAccount]:
+        query = self._proven_login_bindings(subject_id, connector_instances)
+        return list(await self._session.scalars(query.where(
+            ActorAccount.external_account_id == external_account_id,
+        ).order_by(ActorAccount.connector_instance, ActorAccount.id)))
+
     async def owns_private_window(self, window: Window, subject_id: str) -> bool:
         """Verify the current owner of a proven private platform window."""
         if window.visibility != "subject_private" or window.subject_id != subject_id or window.archived:
@@ -1228,6 +1253,7 @@ class IdentityService:
         subject_id: str,
         connector_instances: set[str],
         external_account_id: str,
+        binding_id: str | None = None,
         lock: bool = False,
     ) -> tuple[Subject, ActorAccount]:
         """Find a proven account owned by this login or a directly merged channel identity."""
@@ -1241,10 +1267,16 @@ class IdentityService:
         query = (
             self._proven_login_bindings(subject_id, connector_instances)
             .where(ActorAccount.external_account_id == external_account_id)
-            .order_by(ActorAccount.subject_id != subject_id, ActorAccount.id)
-            .limit(1)
+            .order_by(ActorAccount.id)
+            .limit(2)
         )
-        binding = await session.scalar(query)
+        if binding_id:
+            query = query.where(ActorAccount.id == binding_id)
+        matches = list(await session.scalars(query))
+        if len(matches) > 1:
+            raise LingError(ErrorCode.conflict, "同一本人 QQ 有多条有效证明，请选择来源并重新预览",
+                            status_code=409, detail="qq_binding_ambiguous")
+        binding = matches[0] if matches else None
         if lock and binding is not None:
             # Use the same subject lock order as merge_subjects. Recheck membership
             # and proof after waiting for an in-flight merge, split or revoke.

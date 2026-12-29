@@ -1880,6 +1880,17 @@ class SpeakLeaseRow(Base):
 # ------------------------------------------------------------------ 会话隔离与跨会话意识
 
 
+class PrivateContinuity(Base):
+    """A bounded legacy endpoint set plus explicit, directed choices by this person."""
+
+    __tablename__ = "private_continuity"
+    subject_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    original: Mapped[dict] = mapped_column(JSON, default=dict)
+    choices: Mapped[dict] = mapped_column(JSON, default=dict)
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class SessionPolicyRow(Base, TimestampMixin):
     """每个 subject 的会话隔离模式（ADR-0004）。
 
@@ -1994,6 +2005,8 @@ class MemoryRow(Base, TimestampMixin):
     __tablename__ = "memories"
     __table_args__ = (
         Index("ix_memories_subject_kind", "subject_id", "kind"),
+        Index("ix_private_import_batch", "subject_id", "import_batch",
+              postgresql_where=sa.text("import_batch IS NOT NULL")),
         # The rendered assertion is never a key. A preference uses its
         # structured value; other slots still get one record per turn/phase.
         Index(
@@ -2014,6 +2027,7 @@ class MemoryRow(Base, TimestampMixin):
     source_message_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     import_source: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     import_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    import_batch: Mapped[str | None] = mapped_column(String(64))
     # 来源窗口与来源可见范围：跨受众过滤必须能判断"这是哪个群说的"
     # 没有这两列就只能按 visibility 粗过滤，"群 A 的内容进群 B" 拦不住。
     source_window_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)

@@ -222,5 +222,8 @@ async def confirm(db: AsyncSession, row: QQAccountClaim, receiver: Receiver) -> 
         target.proof = "proven"
         target.revoked_at = None
     row.status, row.account_id, row.confirmed_at = "confirmed", target.id, utcnow()
+    from ling.infra.platform_window import begin_private_scope
+
+    await begin_private_scope(db, row.subject_id)
     await db.flush()
     return view(row)

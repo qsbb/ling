@@ -52,6 +52,7 @@ class HandoffView:
 
 def _authorization(
     row: HandoffCapsuleRow, source: Window, target: Window, access: SessionPolicyRow | None, revision: int,
+    scope: str | None = None,
 ) -> str:
     """Bind one answer to what was allowed, without copying that text into message metadata."""
     def route(window: Window) -> tuple:
@@ -66,6 +67,7 @@ def _authorization(
         row.recent_topic, row.open_questions, row.short_quote, row.expires_at, row.delivery_until,
         row.consent_revision, row.publish_consent_revision, revision, route(source), route(target),
         (access.mode, access.revision) if access else None,
+        *([scope] if scope else []),
     )
     # A 64-character capsule id and a full SHA-256 must fit the 128-character source id.
     digest = hashlib.sha256(json.dumps(facts, ensure_ascii=False, default=str).encode()).digest()
@@ -210,6 +212,11 @@ class HandoffService:
         if access and access.mode == "sealed":
             return None
         target = await self._session.get(Window, current_window_id, populate_existing=True)
+        from ling.domains.private_continuity import limits
+
+        private = await limits(self._session, subject_id, current_window_id) if (
+            not target or target.visibility == "subject_private"
+        ) else None
         if validate_window and (
             target is None or target.archived or target.contact_unavailable or target.actor_id != self._actor_id
         ):
@@ -244,6 +251,13 @@ class HandoffService:
         try:
             async for row, source in rows:
                 manual = row.source_message_id is None
+                if private and (not source or source.id not in private.grants) and (
+                    manual or not source or source.visibility != "group_scope"
+                    or not target or not private.account or not source.platform_account_ref
+                    or source.platform_account_ref != target.platform_account_ref
+                    or source.trusted_instance_key != target.trusted_instance_key
+                ):
+                    continue
                 legacy_excerpt = False
                 if not manual and user_text is not None and not (
                     any(cue in user_text for cue in ("接着聊", "刚才那个", "群里说的"))
@@ -316,7 +330,9 @@ class HandoffService:
                     ).values(expires_at=now, delivery_until=row.expires_at).returning(HandoffCapsuleRow.id))
                     if claimed is None:
                         continue
-                view = self._view(row, _authorization(row, source, target, access, grant.revision))
+                view = self._view(row, _authorization(
+                    row, source, target, access, grant.revision, private.grants.get(source.id) if private else None,
+                ))
                 return replace(view, recent_topic=f"{row.recent_topic}…（后文省略）") if legacy_excerpt else view
         finally:
             await rows.close()

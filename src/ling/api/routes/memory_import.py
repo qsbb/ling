@@ -68,6 +68,8 @@ _ERRORS = {
 
 class PreviewOut(importer.ImportCounts):
     destination: importer.Destination
+    binding_id: str
+    binding_namespace: str
     accepted: int
     sample: list[importer.ImportSample]
     confirmation_token: str | None
@@ -80,6 +82,10 @@ class PreviewOut(importer.ImportCounts):
 
 class SourceChoicesOut(BaseModel):
     sources: list[dict[str, str]]
+
+
+class BindingChoicesOut(BaseModel):
+    bindings: list[dict[str, str]]
 
 
 class CommitOut(importer.ImportCounts):
@@ -215,11 +221,13 @@ async def _onebot_namespaces(session: DbSession, settings: Settings) -> set[str]
 async def _resolve_target(
     session: DbSession, auth: AuthContext, source: importer.SourcePair, onebot_namespaces: set[str],
     settings: Settings, *, persona_id: str, include_group: bool, library: str, lock: bool = False,
+    binding_id: str | None = None,
 ) -> importer.ImportTarget:
     subject, binding = await IdentityService(session).resolve_proven_login_binding(
         subject_id=auth.user.subject_id,
         connector_instances=onebot_namespaces,
         external_account_id=source.owner_qq,
+        binding_id=binding_id,
         lock=lock,
     )
     if await has_open_purge(session, subject_id=subject.id):
@@ -240,11 +248,12 @@ async def _resolve_target(
     )
 
 
-@router.post("/preview", response_model=PreviewOut | SourceChoicesOut, openapi_extra=_FILE_BODY)
+@router.post("/preview", response_model=PreviewOut | SourceChoicesOut | BindingChoicesOut, openapi_extra=_FILE_BODY)
 async def preview(
     request: Request, response: Response, auth: OwnerImport, session: DbSession, config: ConfigDep,
     include_group: bool = False, window_id: str | None = None,
-) -> PreviewOut | SourceChoicesOut:
+    binding_id: str | None = None,
+) -> PreviewOut | SourceChoicesOut | BindingChoicesOut:
     settings: Settings = request.app.state.settings
     response.headers["Cache-Control"] = "no-store"
     timing, started = importer.ArchiveTiming(), perf_counter()
@@ -261,10 +270,21 @@ async def preview(
                 source = selection
             archive = importer.open_archive(file, digest=digest, header=header, source=source, inventory=inventory)
             with timing.stage("authorization"):
+                if not binding_id:
+                    bindings = await IdentityService(session).login_choices(
+                        auth.user.subject_id, namespaces, archive.source.owner_qq,
+                    )
+                    if len(bindings) > 1:
+                        outcome = "choose_source"
+                        return BindingChoicesOut(bindings=[{
+                            "id": item.id, "namespace": item.connector_instance,
+                            "receiver": (item.private_route or {}).get("receiver") or "",
+                            "account": item.external_account_id,
+                        } for item in bindings])
                 effective = await config.effective()
                 target = await _resolve_target(
                     session, auth, archive.source, namespaces, settings, persona_id=effective.persona_id,
-                    include_group=include_group, library=_library(request),
+                    include_group=include_group, library=_library(request), binding_id=binding_id,
                 )
                 reviewed_at = utcnow().replace(microsecond=0)
                 target, windows = await _destination(session, target, effective.memory.can_consolidate, window_id, archive)
@@ -284,6 +304,7 @@ async def preview(
     return PreviewOut(
         **result.counts.model_dump(),
         destination=target.destination,
+        binding_id=target.binding_id, binding_namespace=target.instance_id,
         windows=windows, window_id=target.window_id,
         gist_mode=effective.memory.gist_mode, can_consolidate=effective.memory.can_consolidate,
         accepted=result.accepted,
@@ -302,6 +323,7 @@ async def commit(
     request: Request, response: Response, auth: OwnerImport, session: DbSession, config: ConfigDep,
     token: Annotated[str, Header(alias="X-Ling-Import-Token")] = "",
     include_group: bool = False, window_id: str | None = None,
+    binding_id: str | None = None,
 ) -> CommitOut:
     settings: Settings = request.app.state.settings
     submitted_at = utcnow()
@@ -325,7 +347,8 @@ async def commit(
                 effective = await config.effective()
                 target = await _resolve_target(
                     session, auth, archive.source, namespaces,
-                    settings, persona_id=effective.persona_id, include_group=include_group, library=_library(request), lock=True,
+                    settings, persona_id=effective.persona_id, include_group=include_group, library=_library(request),
+                    binding_id=binding_id, lock=True,
                 )
                 target, _ = await _destination(session, target, effective.memory.can_consolidate, window_id, archive)
                 retention = MemoryService(session, policy=effective.memory).write_retention_days()

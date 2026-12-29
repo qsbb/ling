@@ -244,6 +244,9 @@ class AwarenessService:
             ).scalars()
         )
         is_group = window_visibility == "group_scope"
+        from ling.domains.private_continuity import limits
+
+        scope = None if is_group else await limits(self._session, subject_id, window_id)
         out: list[AwarenessView] = []
         for row in rows:
             # 模式切换过就不再采信旧修订的派生（ADR-0004 修正）：
@@ -265,7 +268,7 @@ class AwarenessService:
                     continue
             else:
                 # 私聊：只能用 subject_scoped；别的群的内容不进私聊
-                if audience is not Audience.subject_scoped:
+                if audience is not Audience.subject_scoped or (scope and row.source_window_id != window_id):
                     continue
             out.append(
                 AwarenessView(

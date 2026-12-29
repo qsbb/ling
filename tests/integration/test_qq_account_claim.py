@@ -80,6 +80,8 @@ async def test_verify_private_after_group_does_not_move_history_or_replay(logged
     assert (await transmit(env, command)).get("duplicate")
     observed = (await env.client.get(path)).json()
     assert observed["status"] == "received" and "command" not in observed
+    identity = (await env.client.get("/v1/onebot/private-identity")).json()
+    assert identity["endpoints"][0]["pending"] == observed and command not in str(identity)
     async with session_scope() as db:
         assert await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER) is None
         assert not await db.scalar(select(Message.id).where(Message.text.contains(command)))
@@ -109,6 +111,11 @@ async def test_verify_private_after_group_does_not_move_history_or_replay(logged
             assert (await db.get(ActorAccount, aid)).subject_id == owner
             assert await db.scalar(select(Message.sender_subject_id).where(Message.text == "一起去看灯")) == owner
     assert any(row["action"] == "send_private_msg" and str(row["body"]["user_id"]) == QQ_USER for row in peer.sent)
+    overview = (await env.client.get("/v1/onebot/private-identity")).json()
+    mine = next(i for i in overview["accounts"] if i["id"] == result["account_id"])
+    assert mine["window"] == win.id and mine["receiver"] == CFG.self_id
+    impact = (await env.client.get(f"/v1/onebot/private-identity/{mine['id']}/impact")).json()
+    assert impact["windows"] == 1 and impact["personal"] == impact["groups"] == 0
     bindings = (await env.client.get("/v1/accounts")).json()["accounts"]
     assert {row["connector_instance"] for row in bindings} == {"onebot-old", CFG.instance_id}
     assert (await env.client.delete(f"/v1/accounts/{result['account_id']}")).status_code == 200
@@ -269,3 +276,20 @@ async def test_unsigned_event_needs_native_private_message_and_operator_login(lo
             assert received["accepted"] is ok
     assert (await env.client.get(path)).json()["status"] == "received"
     assert (await env.client.post(path + "/confirm")).status_code == 200
+
+
+async def test_auto_registration_respects_pending_and_independent_accounts(logged_in):
+    env = logged_in
+    async with session_scope() as db:
+        identity = IdentityService(db)
+        await identity.bind_account(
+            subject_id=env.subject_id, connector_instance=CFG.instance_id, external_account_id=QQ_USER, proof="pending",
+        )
+        assert await identity.resolve_or_provision(CFG.instance_id, QQ_USER, independent_only=True) is None
+        other = await identity.resolve_or_provision(CFG.instance_id, "5723056", independent_only=True)
+        assert other and other != env.subject_id
+        assert await identity.resolve_or_provision(CFG.instance_id, "5723056", independent_only=True) == other
+        (await db.get_one(Subject, other)).merged_into = env.subject_id
+        await db.flush()
+        assert await identity.resolve_or_provision(CFG.instance_id, "5723056", independent_only=True) is None
+        assert await identity.resolve_or_provision(CFG.instance_id, "5723056") == other

@@ -189,6 +189,7 @@ class CoreMemoryService:
 
     async def _active(
         self, subject_id: str, *, limit: int | None = None, is_group: bool = False,
+        private_window: str | None = None,
     ) -> AsyncGenerator[CoreMemoryView]:
         if await has_open_purge(self._session, subject_id=subject_id):
             return
@@ -210,6 +211,11 @@ class CoreMemoryService:
         )
         if is_group:
             stmt = stmt.where(CoreMemoryRow.scope.in_(("group", "global")))
+        elif private_window:
+            stmt = stmt.where(or_(
+                (CoreMemoryRow.scope == "global") & CoreMemoryRow.source_memory_id.is_(None),
+                MemoryRow.source_window_id == private_window,
+            ))
         if limit is not None:
             stmt = stmt.limit(limit)
         # Stream candidates in priority order. A page of long entries must not
@@ -222,7 +228,8 @@ class CoreMemoryService:
             await rows.close()
 
     async def render(
-        self, *, subject_id: str, is_group: bool = False, budget: int = DEFAULT_CHAR_BUDGET
+        self, *, subject_id: str, is_group: bool = False, budget: int = DEFAULT_CHAR_BUDGET,
+        private_window: str | None = None,
     ) -> str:
         """渲染成可注入的文本块。
 
@@ -230,7 +237,7 @@ class CoreMemoryService:
         "用户怕黑""用户在吃抗抑郁药"这类私聊才该说的内容。
         """
         lines: list[str] = []
-        async with aclosing(self._active(subject_id, is_group=is_group)) as items:
+        async with aclosing(self._active(subject_id, is_group=is_group, private_window=private_window)) as items:
             async for item in items:
                 if budget < len("- [] "):
                     break

@@ -33,7 +33,7 @@ from ling.settings.service import published_memory_policy
 
 def uses_projection(sources: Collection[str]) -> bool:
     return uses_gist(sources) or any(
-        ref.startswith(("archive:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
+        ref.startswith(("archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
                         PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
         for ref in sources
     )
@@ -48,6 +48,13 @@ async def projections_current(
     session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
     group_sources: frozenset[str] | None = None,
 ) -> bool:
+    private_refs = {ref for ref in sources if ref.startswith("private_scope:")}
+    if private_refs:
+        from ling.domains.private_continuity import limits
+
+        scope = await limits(session, subject_id, window_id)
+        if group_sources is not None or scope is None or private_refs != {scope.receipt}:
+            return False
     local = {ref for ref in sources if ref.startswith(LOCAL_LOOKUP)}
     if local and not await local_lookups_current(
         session, sources=local, subject_id=subject_id, window_id=window_id,

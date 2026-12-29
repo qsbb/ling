@@ -36,6 +36,7 @@ from ling.api.routes import (
     activity_continuity,
     body,
     memory_gists,
+    private_continuity,
     relationship_settings,
     relationship_views,
     saved_results,
@@ -103,6 +104,7 @@ if TYPE_CHECKING:  # 仅为类型标注：core 在端点内按需导入，避免
 
 router = APIRouter(tags=["manage"])
 router.include_router(memory_gists.router)
+router.include_router(private_continuity.router)
 router.include_router(activity_continuity.router)
 router.include_router(work.router)
 router.include_router(body.router)

@@ -1872,3 +1872,39 @@ def test_native_private_receivers_are_backfilled_only_with_unambiguous_evidence(
         """)) == [("10001", "31001", None), ("10002", None, "true"), ("10003", None, "true")]
         with pytest.raises(RuntimeError, match="旧版无法保留"):
             _run_alembic("downgrade", url, "0187_topic_scope")
+
+
+def test_upgrade_freezes_only_existing_grants_and_keeps_the_local_source() -> None:
+    with _fresh_db_at("0188_qq_claims") as url:
+        for statement in (
+            """INSERT INTO subjects (id, display_name, proof_level, created_at, updated_at)
+                VALUES ('me', '小鹿', 'password', now(), now()), ('other', '小竹', 'password', now(), now())""",
+            """INSERT INTO connector_instances (scope, instance_id, display_name, created_at)
+                VALUES ('onebot', 'verified', '收件号', now())""",
+            """INSERT INTO actor_accounts
+                (id, connector_instance, external_account_id, subject_id, proof,
+                 consent_revision, private_route, created_at, updated_at)
+                SELECT val, 'qq', val, owner, 'proven', rev,
+                    json_build_object('instance', 'verified', 'receiver', '31001', 'subject', owner), now(), now()
+                FROM (VALUES ('10001','me',0), ('10002','me',1), ('10003','other',0)) AS t(val, owner, rev)""",
+            """INSERT INTO windows (id, actor_id, persona_id, subject_id, title, channel, visibility,
+                archived, message_count, created_at, updated_at, connector_window_ref, origin_scope,
+                origin_instance_id, origin_status, platform_account_ref)
+                SELECT id, 'actor', 'p', subject_id, '窗口', 'onebot', 'subject_private', false, 1, now(), now(),
+                    'qq:private:' || id, 'onebot', 'verified', 'known', '31001' FROM actor_accounts""",
+            """INSERT INTO session_policies (subject_id, mode, revision, created_at, updated_at)
+                VALUES ('me','continuous',2,now(),now())""",
+            """INSERT INTO consent_rules (id, subject_id, scope, granted, revision, created_at, updated_at)
+                VALUES ('rule','me','memory.cross_device',true,1,now(),now())""",
+        ):
+            asyncio.run(_execute(url, statement))
+        _run_alembic("upgrade", url, "0189_private_continuity")
+        assert asyncio.run(_fetch(url, """
+            SELECT subject_id, key, value ->> 'grant', value ->> 'binding', value ->> 'policy'
+            FROM private_continuity, json_each(original) ORDER BY key
+        """)) == [
+            ("me", "10001", "rule", "10001", "2"), ("me", "10002", None, "10002", "2"),
+            ("other", "10003", None, "10003", None),
+        ]
+        with pytest.raises(RuntimeError, match="已有按来源限定"):
+            _run_alembic("downgrade", url, "0188_qq_claims")

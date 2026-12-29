@@ -6,6 +6,7 @@ import hashlib
 import json
 
 from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.models import (
@@ -14,9 +15,17 @@ from ling.infra.models import (
     MemoryRow,
     Message,
     MessageAttachment,
+    PrivateContinuity,
     Window,
+    utcnow,
 )
 from ling.infra.security import new_id
+
+
+async def begin_private_scope(db: AsyncSession, subject: str) -> None:
+    await db.execute(insert(PrivateContinuity).values(
+        subject_id=subject, original={}, choices={}, revision=0, updated_at=utcnow(),
+    ).on_conflict_do_nothing(index_elements=[PrivateContinuity.subject_id]))
 
 
 def split_window_ref(ref: str) -> tuple[str, str, str] | None:
@@ -124,6 +133,8 @@ async def resolve_platform_window(
         raise ValueError("平台会话缺少账号或对端")
     _, kind, target = parts
     visibility = "group_scope" if kind == "group" else "subject_private"
+    if channel == "onebot" and kind == "private" and instance_key is not None:
+        await begin_private_scope(db, subject_id)
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                      {"key": f"ling-platform-window:{identity}"})
     preferred = await db.scalar(select(Window).where(Window.platform_identity == identity))

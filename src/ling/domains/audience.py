@@ -28,6 +28,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from ling.contracts.v1 import Visibility
 from ling.domains.awareness.service import AwarenessService, IsolationMode
 from ling.domains.consent.service import ConsentService
+from ling.domains.private_continuity import Bounds, limits
 from ling.domains.visibility import readable_visibilities
 from ling.infra.models import MemoryEpisode, MemoryRow
 
@@ -51,6 +52,7 @@ class AudienceSnapshot:
     cross_device_granted: bool
     frozen_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     whole_group_source_ids: frozenset[str] = frozenset()
+    private: Bounds | None = None
 
     @property
     def is_group(self) -> bool:
@@ -70,25 +72,27 @@ class AudienceSnapshot:
         return self.mode is not IsolationMode.sealed and not self.is_group
 
     def memory_row_visible(self, row: MemoryRow) -> bool:
-        return self._source_allowed(
+        return (not self.private or self.private.visible(row)) and self._source_allowed(
             row.visibility, row.source_visibility, row.source_window_id, row.source_message_id,
         )
 
     def episode_visible(self, episode: MemoryEpisode) -> bool:
-        return self._source_allowed(
+        return (not self.private or episode.window_id == self.window_id) and self._source_allowed(
             episode.visibility, episode.source_visibility, episode.window_id, episode.source_message_id,
         )
 
     def memory_row_predicate(self) -> ColumnElement[bool]:
-        return self._source_predicate(
+        predicate = self._source_predicate(
             MemoryRow.visibility, MemoryRow.source_visibility, MemoryRow.source_window_id, MemoryRow.source_message_id,
         )
+        return predicate & self.private.predicate() if self.private else predicate
 
     def episode_predicate(self) -> ColumnElement[bool]:
-        return self._source_predicate(
+        predicate = self._source_predicate(
             MemoryEpisode.visibility, MemoryEpisode.source_visibility, MemoryEpisode.window_id,
             MemoryEpisode.source_message_id,
         )
+        return predicate & (MemoryEpisode.window_id == self.window_id) if self.private else predicate
 
     def _source_predicate(
         self, visibility: SQLColumnExpression[str], source: SQLColumnExpression[str],
@@ -161,6 +165,7 @@ class AudienceSnapshot:
             revision=policy.revision,
             cross_device_granted=cross_device,
             whole_group_source_ids=whole_group_source_ids,
+            private=await limits(session, subject_id, window_id) if window_visibility == "subject_private" else None,
         )
 
     def describe(self) -> dict[str, object]:

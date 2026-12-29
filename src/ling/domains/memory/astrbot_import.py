@@ -694,7 +694,7 @@ async def process_archive(
             with timing.stage("write"):
                 inserted_ids, inserted_scopes = await _insert_memories(
                     session, source=archive.source, target=target, candidates=candidates,
-                    retention_days=retention_days, roots=roots,
+                    retention_days=retention_days, roots=roots, digest=archive.digest,
                 )
             inserted = len(inserted_ids)
             summaries = [
@@ -946,6 +946,7 @@ async def _insert_memories(
     candidates: dict[str, ArchiveRecord],
     retention_days: int,
     roots: dict[str, str],
+    digest: str,
 ) -> tuple[list[str], Counter[str]]:
     rows = []
     from ling.domains.memory.archive_formats import LM_SOURCE
@@ -953,6 +954,10 @@ async def _insert_memories(
     from ling.domains.memory.entities import EntityService
 
     entity_service = EntityService(session)
+    batch = hashlib.sha256(json.dumps([
+        digest, target.destination.subject_id, target.binding_id, source.owner_qq, source.bot_qq,
+        target.library, target.source_persona, target.actor_id, target.persona_id, target.window_id,
+    ]).encode()).hexdigest()
     group_windows: dict[str, str] = {}
     group_entities: dict[str, str] = {}
     for record in candidates.values():
@@ -998,7 +1003,9 @@ async def _insert_memories(
             "updated_at": record.updated_at,
             "retention_days": retention_days,
             "import_key": roots[memory_id],
+            "import_batch": batch,
             "import_source": {
+                "batch_version": "1",
                 "source": LM_SOURCE if living else SOURCE,
                 "source_plugin": record.source_plugin,
                 "export_format": record.export_format,
@@ -1010,7 +1017,7 @@ async def _insert_memories(
                 "replaces": replaced_keys(source, target.library, record),
                 "target_actor": target.actor_id,
                 "target_persona": target.persona_id,
-                "target_window": target.window_id if record.is_summary and not is_group else None,
+                "target_window": target.window_id if not is_group else None,
                 "sayability": record.sayability,
                 "record_id": record.id,
                 "memory_type": record.memory_type,

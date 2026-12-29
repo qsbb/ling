@@ -600,8 +600,11 @@ async def cross_window_grants(
     """Resolve both endpoints before ranking. The returned stamp binds a draft to this grant."""
     import hashlib
 
+    from ling.domains.private_continuity import limits
     from ling.infra.models import ConsentRule, SessionPolicyRow, Subject, Window, utcnow
 
+    if (scope := await limits(session, subject_id, window_id)) is not None:
+        return scope.grants
     target = await session.get(Window, window_id, populate_existing=True)
     if (
         not target or target.subject_id != subject_id or target.visibility != "subject_private"
@@ -672,11 +675,15 @@ async def _gist_hits(
     group_sources = audience.whole_group_source_ids if group else None
     if group and not group_sources:
         return []
-    grants = {}
+    grants: dict[str, str] = {}
+    private = getattr(audience, "private", None)
     if not group and getattr(audience, "cross_device_granted", False) and audience.window_visibility == "subject_private":
-        grants = await cross_window_grants(session, subject_id=audience.subject_id, window_id=audience.window_id)
+        grants = private.grants if private else await cross_window_grants(
+            session, subject_id=audience.subject_id, window_id=audience.window_id,
+        )
     same = Batch.window_id == audience.window_id
     scope = (
+        *([private.gist_predicate()] if private else []),
         Batch.visibility == audience.window_visibility, Batch.visibility.in_(allowed),
         same if group else and_(
             Batch.subject_id == audience.subject_id,
@@ -908,6 +915,11 @@ async def _unchanged_sources(
     from ling.domains.memory.service import active_source
 
     session = service._session
+    if audience is not None and not audience.is_group:
+        from ling.domains.private_continuity import limits
+
+        if await limits(session, subject_id, audience.window_id) != getattr(audience, "private", None):
+            return set()
     owners = subjects & await _recall_subjects(session, subject_id)
     if not owners or await open_purge_subjects(session, subject_ids=list(owners)):
         return set()
@@ -1139,6 +1151,15 @@ async def recall(
     diag.budget_truncated = max(0, len(above_floor) - limit)
     result.filtered_out = diag.filtered_out + diag.relative_floor_rejected
     result.hits = above_floor[:limit]
+    private = getattr(audience, "private", None)
+    if private:
+        # Borrowed text may affect this answer only. Keep an independently
+        # verifiable reference on the answer, never on the user's next input.
+        for hit in result.hits:
+            if hit.source_window_id in private.grants or (
+                private.grants and any(r.startswith("archive:") for r in hit.source_event_ids)
+            ):
+                hit.source_event_ids.append(private.receipt)
     result.strategy = (
         "rrf+mmr (assertion+gist)" if use_gists else
         "rrf+mmr (assertion)" if records_on_request else "rrf+mmr (assertion+episode)"

@@ -71,7 +71,13 @@ async def current_sources(
     ):
         return False
     now = utcnow()
+    from ling.domains.audience import AudienceSnapshot
+
+    audience = await AudienceSnapshot.freeze(
+        db, subject_id=subject, window_id=window, window_visibility=target.visibility,
+    )
     rows = await db.scalars(select(MemoryRow).where(
+        audience.memory_row_predicate(),
         MemoryRow.id.in_([ref.split(":")[1] for ref in refs]),
         usable_import(now, subject=subject, assertions=True),
         MemoryRow.created_at > now - timedelta(days=policy.max_retention_days),

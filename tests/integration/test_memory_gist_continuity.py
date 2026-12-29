@@ -237,6 +237,16 @@ async def test_real_private_binding_crosses_only_as_gist_and_is_rechecked(
     assert gist.gist not in remote and "青桐街" not in remote
     async with session_scope() as db:
         await ConsentService(db).grant(subject_id=subject, scope="memory.cross_device")
+    remote, _ = await ask(target)
+    assert gist.gist not in remote and "青桐街" not in remote
+    # The general grant alone cannot enroll a newly verified platform account.
+    route = "/v1/consents/private-continuity"
+    options = (await logged_in.client.get(route, params={"target": target})).json()
+    source = next(item for item in options["sources"] if item["id"] == origin)
+    consent = await logged_in.client.put(route, json={
+        "source": origin, "target": target, "preview": source["preview"], "enabled": True,
+    })
+    assert consent.status_code == 200, consent.text
     remote, refs = await ask(target)
     assert gist.gist in remote and "青桐街" not in remote
     assert any(ref.startswith("gist:") for ref in refs)

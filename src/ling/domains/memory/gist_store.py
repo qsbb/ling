@@ -306,6 +306,11 @@ async def projections_current(
     if group_sources is not None and (not group_sources or policy.shared_events != "enabled"):
         return False
     grants: dict[str, str] | None = None
+    from ling.domains.private_continuity import limits
+
+    private = await limits(session, subject_id, window_id) if group_sources is None else None
+    if private:
+        grants = private.grants
     for ref in sources:
         if not ref.startswith(_PROJECTIONS):
             continue
@@ -335,6 +340,7 @@ async def projections_current(
         version, _, grant = tail.partition(":")
         batch = await session.scalar(select(Batch).where(
             Batch.id == batch_id,
+            *([private.gist_predicate()] if private else []),
             available_batch(group_sources=group_sources, retention_days=policy.max_retention_days),
         ).execution_options(populate_existing=True))
         if not batch or str(batch.version) != version:
