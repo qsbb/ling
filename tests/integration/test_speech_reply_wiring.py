@@ -237,11 +237,6 @@ class _Registry(ProviderRegistry):
         super().__init__(lambda _pid: None)
 
 
-@pytest.fixture(autouse=True)
-def _router_ready(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(worker_module, "_MEMORY_ROUTER", ModelRouter(_Registry()))
-
-
 async def _make_window(env, *, channel: str = "onebot") -> Window:  # noqa: ANN001
     """一个群窗口（`channel="onebot"` 才走投递；`web` 会被短路）。"""
     from ling.domains.conversation.service import ConversationService
@@ -265,6 +260,7 @@ def _patch_turn_coordinator(monkeypatch: pytest.MonkeyPatch, reply_text: str) ->
     """`_reply_in_group_window` 在函数体内 import，所以补丁打在那条 import 路径上。"""
     import ling.kernel.turn as turn_module
 
+    monkeypatch.setattr(worker_module, "_MEMORY_ROUTER", ModelRouter(_Registry()))
     monkeypatch.setattr(turn_module, "TurnCoordinator", lambda **kw: _FakeCoordinator(reply_text))
 
 
