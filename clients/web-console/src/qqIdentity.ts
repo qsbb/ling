@@ -7,7 +7,7 @@ export type Claim = {
 };
 export type LoginAccount = {
   id: string; account: string; namespace: string; receiver: string | null; instance: string | null;
-  proof: string; revoked: boolean; window: string | null; archive?: boolean;
+  proof: string; revoked: boolean; window: string | null; archive?: boolean; binding_revision?: string;
 };
 export type Receiver = {
   id: string; receiver: string; name: string; namespace: string; pending: Claim | null;

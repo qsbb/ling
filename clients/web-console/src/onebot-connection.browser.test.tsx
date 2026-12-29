@@ -686,3 +686,46 @@ it('解绑影响不可用或绑定变化时先重新核对，确认只提交最�
   expect(writes).toEqual(['"preview-2"','"preview-3"']);
   expect(errors).toEqual([]);
 },30000);
+
+
+it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
+  '统计无法读取时仍可单独撤销核对过的绑定，保留或冲突都不会自动解绑（宽 %i 深色 %s）',
+  async (width,dark) => {
+    let revoked = false;
+    const identity = () => ({endpoints:[],subject:'小鹿',subject_id:'owner',
+      accounts:[{account:'200300400',namespace:'first',receiver:'100200100',instance:'old',id:'first',
+        binding_revision:'binding-one',proof:'proven',revoked,window:'old',archive:false}]});
+    const {page,button,errors} = await open({width,dark,identity});
+    const writes: string[] = [];
+    await page.route('**/v1/onebot/private-identity/first/impact',route =>
+      route.fulfill({status:503,json:{error:{code:'internal',message:'暂时无法统计'}}}));
+    await page.route('**/v1/accounts/first',route => {
+      expect(route.request().method()).toBe('DELETE');
+      writes.push(route.request().headers()['if-match'] ?? '');
+      if (!dark) return route.fulfill({status:409,json:{
+        error:{code:'conflict',message:'绑定已变化，请刷新本人账号后重新核对'}}});
+      revoked = true;
+      return route.fulfill({json:{revoked:true}});
+    });
+    await page.goto(origin + '/settings/account');
+    await button('查看解绑影响').press('Enter');
+    await button('仍要解绑').waitFor({timeout:5000});
+    await button('仍要解绑').press('Enter');
+    await page.getByText(/无法统计受影响的旧档/).waitFor();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await button('保留绑定').press('Enter');
+    expect(writes).toEqual([]);
+    await button('查看解绑影响').click();
+    await button('仍要解绑').click();
+    await button('确认停止使用这份证明').press('Enter');
+    if (dark) await page.getByText(/200300400.*已解绑/).waitFor();
+    else {
+      await button('重新核对解绑影响').waitFor();
+      expect(await button('仍要解绑').count()).toBe(0);
+      expect(await button('确认停止使用这份证明').count()).toBe(0);
+      expect(await page.getByText(/200300400.*已解绑/).count()).toBe(0);
+    }
+    expect(writes).toEqual(['"binding-one"']);
+    expect(errors).toEqual([]);
+  },30000,
+);

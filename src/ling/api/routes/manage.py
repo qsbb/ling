@@ -2937,10 +2937,15 @@ async def unbind_account(
 
     service = IdentityService(session)
     await session.get(ActorAccount, account_id, with_for_update=True, populate_existing=True)
-    if if_match is None:
+    if if_match is None or if_match.startswith('"binding-'):
+        from ling.api.routes.onebot_identity import binding_revision
+
         accounts = await service.list_accounts(auth.user.subject_id)
-        if not any(a.id == account_id for a in accounts):
+        account = next((a for a in accounts if a.id == account_id), None)
+        if account is None:
             raise LingError(ErrorCode.not_found, "账号绑定不存在", status_code=404)
+        if if_match is not None and if_match != f'"{binding_revision(auth.user.subject_id, account)}"':
+            raise LingError(ErrorCode.conflict, "绑定已变化，请刷新本人账号后重新核对", status_code=409)
     else:
         from ling.api.routes.onebot_identity import removal_impact
 

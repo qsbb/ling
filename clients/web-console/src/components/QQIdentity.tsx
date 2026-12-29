@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { ApiError } from '../api';
 import { copyPlainText } from '../clipboard';
 import { explainError } from '../errors';
 import { identityApi, type Claim, type Identity, type Impact, type LoginAccount, type Receiver } from '../qqIdentity';
@@ -124,19 +125,27 @@ function RemoveAccount({ account, refresh }: { account: LoginAccount; refresh: (
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [review, setReview] = useState(false);
+  const [direct, setDirect] = useState<'offer' | 'confirm'>();
   async function run(confirm: boolean) {
     if (busy) return;
-    setBusy(true); setError(''); setReview(true);
+    const revision = direct === 'confirm' ? account.binding_revision : impact?.revision;
+    setBusy(true); setError(''); setReview(true); setDirect(undefined);
     try {
       if (confirm) {
-        if (impact?.revision && (await identityApi.remove(account.id, impact.revision)).revoked) refresh();
+        if (revision && (await identityApi.remove(account.id, revision)).revoked) refresh();
       } else {
         setImpact(undefined);
         const details = await identityApi.impact(account.id);
         if (details.revision) setImpact(details);
         else setError('未能取得当前绑定的版本，请刷新后重试。');
       }
-    } catch (e) { setImpact(undefined); setError(explainError(e).reason); }
+    } catch (e) {
+      setImpact(undefined);
+      setError(explainError(e).reason);
+      if (!confirm && account.binding_revision && e instanceof ApiError && (e.status === 0 || e.status >= 500)) {
+        setDirect('offer');
+      }
+    }
     finally { setBusy(false); }
   }
   if (!review) return <button type="button" className="ghost-button" onClick={() => void run(false)}>查看解绑影响</button>;
@@ -145,11 +154,15 @@ function RemoveAccount({ account, refresh }: { account: LoginAccount; refresh: (
       （其中 {impact.statements} 条明确陈述）、{impact.groups} 条群档，另有 {impact.segments} 段派生经历。</p>}
     <p>解除 {account.account} 在 {account.namespace} 的绑定会停止依赖这份证明的使用。只想停止收发时，可在渠道与设备里停用接入。</p>
     {error && <span role="alert">{error}</span>}
+    {direct === 'confirm' && <p>无法统计受影响的旧档。解绑后，这个账号的私聊接入、接续和依赖这份证明的旧导入会停止使用。原件保留。</p>}
     <div className="qq-identity__line">
-      {impact ? <button type="button" className="button" onClick={() => void run(true)} disabled={busy}>确认解绑</button>
+      {direct === 'confirm' ? <button type="button" className="button" disabled={busy}
+        onClick={() => void run(true)}>确认停止使用这份证明</button> : impact ? <button type="button" className="button" onClick={() => void run(true)} disabled={busy}>确认解绑</button>
         : <button type="button" className="button" onClick={() => void run(false)} disabled={busy}>
           {busy ? '正在核对…' : '重新核对解绑影响'}</button>}
-      <button type="button" className="ghost-button" onClick={() => { setReview(false); setImpact(undefined); }}
+      {direct === 'offer' && <button type="button" className="ghost-button" disabled={busy}
+        onClick={() => setDirect('confirm')}>仍要解绑</button>}
+      <button type="button" className="ghost-button" onClick={() => { setReview(false); setImpact(undefined); setDirect(undefined); }}
         disabled={busy}>保留绑定</button>
     </div>
   </div>;

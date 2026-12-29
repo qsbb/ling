@@ -309,3 +309,39 @@ async def test_auto_registration_respects_pending_and_independent_accounts(logge
         await db.flush()
         assert await identity.resolve_or_provision(CFG.instance_id, "5723056", independent_only=True) is None
         assert await identity.resolve_or_provision(CFG.instance_id, "5723056") == other
+
+
+async def test_revoke_when_counts_unavailable_requires_the_current_binding(logged_in, monkeypatch):
+    from ling.api.routes import onebot_identity
+
+    env = logged_in
+    _install(env, Peer())
+    command, path = await issue(env)
+    assert (await transmit(env, command))["accepted"]
+    response = await env.client.post(path + "/confirm")
+    assert response.status_code == 200
+    aid = response.json()["account_id"]
+
+    async def tag():
+        overview = (await env.client.get("/v1/onebot/private-identity")).json()
+        row = next(a for a in overview["accounts"] if a["id"] == aid)
+        assert row.get("binding_revision")
+        return {"If-Match": f'"{row["binding_revision"]}"'}
+
+    async def unavailable(*args, **kwargs):
+        raise AssertionError("direct revocation must not wait for import counts")
+
+    monkeypatch.setattr(onebot_identity, "removal_impact", unavailable)
+    stale = await tag()
+    async with session_scope() as db:
+        binding = await db.get_one(ActorAccount, aid)
+        binding.updated_at += timedelta(seconds=1)
+    url = f"/v1/accounts/{aid}"
+    assert (await env.client.delete(url, headers=stale)).status_code == 409
+    async with session_scope() as db:
+        assert (await db.get_one(ActorAccount, aid)).revoked_at is None
+    fresh = await tag()
+    assert fresh != stale
+    assert (await env.client.delete(url, headers=fresh)).status_code == 200
+    async with session_scope() as db:
+        assert (await db.get_one(ActorAccount, aid)).revoked_at is not None

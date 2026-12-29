@@ -13,6 +13,7 @@ from ling.domains.identity import qq_claim
 from ling.domains.identity.service import IdentityService
 from ling.domains.private_continuity import digest
 from ling.infra.models import (
+    ActorAccount,
     ConnectorInstance,
     MemoryGist,
     MemoryGistBatch,
@@ -25,6 +26,14 @@ from ling.infra.models import (
 from ling.kernel.qq_verification import receiver_for
 
 router = APIRouter()
+
+
+def binding_revision(subject: str, account: ActorAccount) -> str:
+    """Allow revoking this binding without depending on a successful archive inventory."""
+    return "binding-" + digest(
+        subject, account.id, account.subject_id, account.connector_instance, account.external_account_id,
+        account.proof, account.private_route, account.revoked_at, account.updated_at,
+    )
 
 
 @router.get("/private-identity")
@@ -82,6 +91,7 @@ async def current_identity(
         accounts.append({
             "id": row.id, "account": account, "namespace": row.connector_instance,
             "instance": path[0], "receiver": path[1], "proof": row.proof,
+            "binding_revision": binding_revision(user.subject_id, row),
             "revoked": row.revoked_at is not None, "window": windows.get((ref, *path)), "archive": archive,
         })
     return {"subject": user.display_name, "subject_id": user.subject_id, "endpoints": endpoints, "accounts": accounts}
@@ -126,7 +136,5 @@ async def removal_impact(session: DbSession, subject: str, account_id: str) -> d
     result = {"personal": personal, "groups": groups, "statements": facts, "segments": segments,
               "windows": len(windows), "directions": links}
     return {**result, "revision": digest(
-        subject, account.id, account.subject_id, account.connector_instance, account.external_account_id,
-        account.proof, account.private_route, account.revoked_at, account.updated_at,
-        sorted(windows), ledger.revision if ledger else None, result,
+        binding_revision(subject, account), sorted(windows), ledger.revision if ledger else None, result,
     )}
