@@ -2545,6 +2545,7 @@ class ConversationService:
         confirmed_replies: bool = False,
         setting_source: str | None = None,
         speech_origins: Collection[str] = (),
+        awareness_receipts: Collection[str] = (),
         speaker_id: str | None = None,
     ) -> list[MessageView]:
         """取**尚未摘要过**的已完成消息作为模型上下文。
@@ -2586,7 +2587,10 @@ class ConversationService:
             #
             # 放在 SQL 条件里而不是取回来再过滤：Python 里过滤等于
             # "读出来了但没发出去"，调用方拿到的 `dropped` 会把它算进摘要。
-            visible_to_model(group_sources=group_sources, setting_source=setting_source, speech_origins=speech_origins),
+            visible_to_model(
+                group_sources=group_sources, setting_source=setting_source, speech_origins=speech_origins,
+                checked_awareness=(window_id, awareness_receipts),
+            ),
             ~other_persona_reply(speaker_id),
         ]
         window = await self._session.get(Window, window_id)

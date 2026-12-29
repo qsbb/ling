@@ -106,10 +106,7 @@ async def projections_current(
 
         if group_sources is not None:
             return False
-        items = await AwarenessService(session).visible_for_window(
-            subject_id=subject_id, window_id=window_id, window_visibility="subject_private",
-        )
-        if not facts_in_view.issubset({item.receipt for item in items if item.receipt}):
+        if not facts_in_view.issubset(await AwarenessService(session).current_receipts(subject_id, window_id)):
             return False
     core = {ref for ref in sources if ref.startswith("private_core:")}
     if core:

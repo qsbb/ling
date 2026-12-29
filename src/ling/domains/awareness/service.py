@@ -234,16 +234,17 @@ class AwarenessService:
         if not policy.allows_awareness:
             return []
         now = now or datetime.now(UTC)
-        rows = list(
-            (
-                await self._session.execute(
-                    select(AwarenessItemRow).where(
-                        AwarenessItemRow.subject_id == subject_id,
-                        AwarenessItemRow.invalidated_at.is_(None),
-                    )
-                )
-            ).scalars()
+        query = select(AwarenessItemRow).where(
+            AwarenessItemRow.subject_id == subject_id, AwarenessItemRow.invalidated_at.is_(None),
         )
+        # Refresh even when the previous prompt still holds an ORM object. A
+        # read-only preview must not overwrite an in-flight edit or deletion.
+        if not self._session.autoflush:
+            pending = [item.id for item in (*self._session.dirty, *self._session.deleted)
+                       if isinstance(item, AwarenessItemRow)]
+            if pending:
+                query = query.where(AwarenessItemRow.id.not_in(pending))
+        rows = list(await self._session.scalars(query.execution_options(populate_existing=True)))
         is_group = window_visibility == "group_scope"
         from ling.domains.private_continuity import limits
 
@@ -287,6 +288,13 @@ class AwarenessService:
             )
         out.sort(key=lambda v: v.created_at)
         return out
+
+    async def current_receipts(self, subject_id: str, window_id: str) -> set[str]:
+        """Rebuild private fact receipts under the current grant, expiry and original input."""
+        items = await self.visible_for_window(
+            subject_id=subject_id, window_id=window_id, window_visibility="subject_private",
+        )
+        return {item.receipt for item in items if item.receipt}
 
     async def _shared_facts(
         self, subject_id: str, rows: list[AwarenessItemRow], grants: dict[str, str],

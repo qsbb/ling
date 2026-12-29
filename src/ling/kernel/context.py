@@ -2074,6 +2074,7 @@ class ContextCompiler:
         # --- 跨会话意识（ADR-0004）---
         # 只在 continuous 模式注入；过滤在**数据层**完成：
         # 群聊窗口根本拿不到 subject_fact，因此模型看不到、也就说不出。
+        awareness_receipts: set[str] = set()
         try:
             from ling.domains.awareness.service import AwarenessService as _AS
 
@@ -2087,7 +2088,7 @@ class ContextCompiler:
                 awareness_items = []
             else:
                 awareness_items = await awareness_service.visible_for_window(
-                subject_id=subject_id,
+                    subject_id=subject_id,
                     window_visibility="group_scope" if is_group else "subject_private",
                     window_id=window_id,
                 )
@@ -2107,6 +2108,7 @@ class ContextCompiler:
                     subject_id
                 )
             if awareness_items:
+                awareness_receipts = {item.receipt for item in awareness_items if item.receipt}
                 lines = [
                     "以下是你在别处做过的事和这个人说过的事实，仅作背景。",
                     "它们不是本轮对话内容，不要逐字复述，也不要当成对方刚说的话：",
@@ -2512,6 +2514,7 @@ class ContextCompiler:
                 confirmed_replies=records_on_request or is_group,
                 speaker_id=speaker_id,
                 setting_source=setting.source if setting else None, speech_origins=origins,
+                awareness_receipts=awareness_receipts,
             )
             if not page:
                 break
@@ -2598,6 +2601,7 @@ class ContextCompiler:
                 window_id, limit=1, after_sequence=resumed_reply.sequence - 1,
                 before_sequence=resumed_reply.sequence + 1, confirmed_replies=records_on_request,
                 setting_source=setting.source if setting else None, speech_origins=origins,
+                awareness_receipts=awareness_receipts,
             )
             anchor = next((m for m in original if m.message_id == resumed_reply.message_id and m.role == "user"), None)
         if anchor is not None and not any(row.message_id == anchor.message_id for row in usable):
@@ -2623,6 +2627,7 @@ class ContextCompiler:
                     window_id, limit=limit, oldest_first=True, after_sequence=after, before_sequence=before,
                     group_sources=group_memory_sources, confirmed_replies=records_on_request or is_group,
                     speaker_id=speaker_id, setting_source=setting.source if setting else None, speech_origins=origins,
+                    awareness_receipts=awareness_receipts,
                 )
                 return [m for m in rows if not (
                     (current_turn_id and m.turn_id == current_turn_id)

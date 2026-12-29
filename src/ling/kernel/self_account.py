@@ -29,6 +29,7 @@ from ling.domains.persona.self_canon import (
 from ling.infra.models import ActivityCompletionNotice, Message, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.living_effects import (
+    AWARENESS_PREFIX,
     ORIGIN_PREFIX,
     SHARE_PREFIX,
     SpokenText,
@@ -259,7 +260,7 @@ async def sayings(
                 or_(
                     (Message.window_id == setting.window_id) & Message.context_sources.overlap([setting.source])
                     if setting else false(),
-                    func.array_to_string(Message.context_sources, ",").op("~")("(^|,)speech_share:")
+                    func.array_to_string(Message.context_sources, ",").op("~")("(^|,)(speech_share|awareness):")
                     if can_share else false(),
                 ),
                 Message.id == any_(literal(list(scoped), type_=ARRAY(String))),
@@ -329,6 +330,7 @@ def _evidence(
     return (
         f"{SPEECH_PREFIX}{key}:{'p' if progress else ''}{stamp}",
         *original.origins(key),
+        *(ref for ref in original.parents if ref.startswith(AWARENESS_PREFIX)),
         f"message:{key}", *(f"message:{ref}" for ref in original.source_ids),
         *((original.setting_source,) if original.setting_source else ()),
     )

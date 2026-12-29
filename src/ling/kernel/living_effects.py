@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.audience import AudienceSnapshot
+from ling.domains.awareness.service import AwarenessService
 from ling.domains.conversation.service import (
     ReplyReceiptTarget,
     completed_actor_message,
@@ -63,6 +64,7 @@ logger = logging.getLogger(__name__)
 TOPIC = "living.project"
 ORIGIN_PREFIX = "speech_origin:"
 SHARE_PREFIX = "speech_share:"
+AWARENESS_PREFIX = "awareness:"
 
 
 def _digest(*parts: object) -> str:
@@ -146,7 +148,18 @@ def origin_ids(refs: set[str]) -> set[str]:
 
 def shared_scope(refs: Collection[str]) -> str | None:
     """A private index stores only a lookup key for replies dependent on shared routes."""
-    return ",".join(sorted(ref for ref in refs if ref.startswith(SHARE_PREFIX))) or None
+    return ",".join(sorted(ref for ref in refs if ref.startswith((SHARE_PREFIX, AWARENESS_PREFIX)))) or None
+
+
+async def _checked_awareness(
+    session: AsyncSession, audience: AudienceSnapshot | None, refs: set[str],
+) -> set[str]:
+    requested = {ref for ref in refs if ref.startswith(AWARENESS_PREFIX)}
+    if (not requested or not audience or audience.window_visibility != "subject_private"
+            or not audience.allows_awareness() or not audience.cross_device_granted):
+        return set()
+    current = await AwarenessService(session).current_receipts(audience.subject_id, audience.window_id)
+    return requested & current
 
 
 async def speech_dependencies(
@@ -178,7 +191,8 @@ async def speech_dependencies(
         return set()
     refs = rows.subquery().c.ref
     return set(await session.scalars(select(refs).where(
-        refs.startswith(ORIGIN_PREFIX, autoescape=True) | refs.startswith(SHARE_PREFIX, autoescape=True),
+        refs.startswith(ORIGIN_PREFIX, autoescape=True) | refs.startswith(SHARE_PREFIX, autoescape=True)
+        | refs.startswith(AWARENESS_PREFIX, autoescape=True),
     ).distinct()))
 
 
@@ -186,7 +200,7 @@ async def verified_origins(
     session: AsyncSession, *, refs: set[str], actor_id: str, audience: AudienceSnapshot,
     setting: Background | None, persona_id: str | None = None,
 ) -> set[str]:
-    if not refs or audience.window_visibility != "subject_private" or not audience.allows_long_term_memory():
+    if not origin_ids(refs) or audience.window_visibility != "subject_private" or not audience.allows_long_term_memory():
         return set()
     if persona_id is None:
         persona_id, _ = await dialogue_persona(session, audience.window_id)
@@ -205,6 +219,7 @@ async def visible_statements(
     """Check the exact originals recorded for each private reply, including merged inputs."""
     # The references are candidates only. Check the entire chain in one batch.
     parents = await speech_dependencies(session, message_ids=message_ids, recursive=True)
+    facts = await _checked_awareness(session, audience, parents)
     candidates = message_ids | origin_ids(parents)
     if examined is not None:
         # Within a single history read, later pages can reuse negative results
@@ -222,7 +237,10 @@ async def visible_statements(
         Message.output_modality == "text", (attempt.persona_id.is_(None) | (attempt.persona_id == persona_id)),
         Message.id == any_(literal(list(candidates), type_=ARRAY(String))), Message.recovery_record_only.is_(False),
         Message.recall_attempted_at.is_(None), active_message(), delivered_reply(),
-        completed_actor_message(setting_source=setting.source if setting else None, speech_origins=parents),
+        completed_actor_message(
+            setting_source=setting.source if setting else None, speech_origins=parents,
+            checked_awareness=(audience.window_id, facts) if audience and facts else None,
+        ),
         Window.visibility == "subject_private", Window.actor_id == actor_id, Window.subject_id == subject_id,
         Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
         ~forgotten, ~open_purge_exists(subject_id),
@@ -290,7 +308,7 @@ async def visible_statements(
             at = reply.delivery_confirmed_at or reply.created_at
             inputs = tuple(sorted(ref for _, ref in ids))
             inherited = tuple(sorted(
-                ref for ref in reply.context_sources or () if ref.startswith((ORIGIN_PREFIX, SHARE_PREFIX))
+                ref for ref in reply.context_sources or () if ref.startswith((ORIGIN_PREFIX, SHARE_PREFIX, AWARENESS_PREFIX))
             ))
             result[reply.id] = SpokenText(
                 text, at, version, inputs,
@@ -303,7 +321,9 @@ async def visible_statements(
     # A cycle invalidates its dependants but not independent statements.
     with suppress(CycleError):
         graph.prepare()
-    actual: set[str] = set()
+    # Quoted messages form a graph. A fact is an independent leaf that has
+    # already been checked against this recipient, never another quoted edge.
+    actual = set(facts)
     visible = {}
     while batch := graph.get_ready():
         for key in batch:
@@ -558,6 +578,7 @@ async def _reply(
         delivered_reply() if window.channel == "web" else true(),
     ).with_for_update()
     origins: set[str] = set()
+    awareness: set[str] = set()
     permission = None
     if window.visibility == "subject_private":
         refs = await speech_dependencies(session, message_ids={message_id})
@@ -565,6 +586,7 @@ async def _reply(
             audience = await AudienceSnapshot.freeze(
                 session, window_id=window.id, subject_id=subject_id, window_visibility=window.visibility,
             )
+            awareness = await _checked_awareness(session, audience, refs)
             permission = await background(
                 session, actor_id=window.actor_id, window_id=window.id, subject_id=subject_id,
                 group=False, snapshot=audience,
@@ -572,9 +594,10 @@ async def _reply(
             origins = await verified_origins(
                 session, refs=refs, actor_id=window.actor_id, audience=audience, setting=permission,
             )
+    checked = (window.id, awareness) if awareness else None
     reply = await session.scalar(original.where(
         (context_sources_available(Message, speech_origins=origins) & delivered_reply()) if stopped
-        else completed_actor_message(speech_origins=origins),
+        else completed_actor_message(speech_origins=origins, checked_awareness=checked),
     ))
     scoped = None
     if (not reply and not stopped and window.visibility == "subject_private"
@@ -586,7 +609,7 @@ async def _reply(
         )
         if scoped:
             bound = await session.scalar(original.where(completed_actor_message(
-                setting_source=scoped.source, speech_origins=origins,
+                setting_source=scoped.source, speech_origins=origins, checked_awareness=checked,
             )))
             if bound and scoped.source in (bound.context_sources or []):
                 reply = bound
@@ -601,13 +624,16 @@ async def _reply(
         text = "\n".join(parts[:ordinal])
     if reply.output_modality == "voice":
         text = ""
-    if statement_only or scoped:
-        confirmed = (ordinal and reply.delivery_confirmed_at) or (scoped and window.channel == "web")
+    if statement_only or scoped or awareness:
+        # A borrowed fact permits a scoped reference, never a new independent draft or note.
+        confirmed = (statement_only and ordinal and reply.delivery_confirmed_at) or (
+            window.channel == "web" and packet.get("allow_self") is True and not stopped
+        )
         if confirmed and not group and text and await _still_allowed(session, turn, subject_id):
             remember_self_statements(
                 data_dir=data_dir, reply_text=text, actor_id=window.actor_id, subject_id=subject_id,
                 is_group=False, now=reply.delivery_confirmed_at or reply.created_at, source_message_id=reply.id,
-                setting_source=scoped.source if scoped else shared_scope(origins),
+                setting_source=scoped.source if scoped else shared_scope(origins | awareness),
             )
         return
     _record_draft(data_dir, subject_id, packet, text)

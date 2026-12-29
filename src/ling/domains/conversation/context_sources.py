@@ -55,6 +55,7 @@ def context_sources_available(
     owner: type[Message] | type[WindowContext], *, group_sources: Collection[str] = (),
     delivery_projections: Collection[str] = (), setting_source: str | None = None,
     speech_origins: Collection[str] = (),
+    checked_awareness: tuple[str, Collection[str]] | None = None,
 ) -> ColumnElement[bool]:
     from ling.domains.knowledge.service import current_knowledge, knowledge_visible_to
 
@@ -141,6 +142,15 @@ def context_sources_available(
             kind.in_(("speech_origin", "speech_share"))
             & (refs.c.ref == any_(literal(list(speech_origins), type_=ARRAY(String)))),
         )
+    # Sharing a fact with a window never lets another window borrow this reply.
+    # Only freshly revalidated receipts may admit the original local history.
+    if checked_awareness and checked_awareness[1]:
+        target, verified = checked_awareness
+        available = or_(
+            available,
+            (owner.window_id == target) & (kind == "awareness")
+            & (refs.c.ref == any_(literal(list(verified), type_=ARRAY(String)))),
+        )
     if delivery_projections:
         available = or_(
             available,
@@ -170,6 +180,7 @@ def other_persona_reply(persona_id: str | None) -> ColumnElement[bool]:
 
 def visible_to_model(
     *, group_sources: Collection[str] = (), setting_source: str | None = None, speech_origins: Collection[str] = (),
+    checked_awareness: tuple[str, Collection[str]] | None = None,
 ) -> ColumnElement[bool]:
     """**能进模型上下文的消息**的 SQL 条件（唯一判据，三处共用）。
 
@@ -193,6 +204,7 @@ def visible_to_model(
     ).correlate(Message).exists()
     return ~excluded & ~withdrawn & Message.recovery_record_only.is_(False) & Message.memory_hidden_at.is_(None) & context_sources_available(
         Message, group_sources=group_sources, setting_source=setting_source, speech_origins=speech_origins,
+        checked_awareness=checked_awareness,
     ) & or_(
         Message.retracted_at.is_(None),
         Message.retracted_after_seen.is_(True),
@@ -238,6 +250,7 @@ def delivered_reply() -> ColumnElement[bool]:
 def completed_actor_message(
     *, group_sources: Collection[str] = (), setting_source: str | None = None,
     speech_origins: Collection[str] = (),
+    checked_awareness: tuple[str, Collection[str]] | None = None,
 ) -> ColumnElement[bool]:
     # Use the retained final reply from the completed attempt.
     return and_(
@@ -248,6 +261,7 @@ def completed_actor_message(
         Message.recalled_at.is_(None),
         context_sources_available(
             Message, group_sources=group_sources, setting_source=setting_source, speech_origins=speech_origins,
+            checked_awareness=checked_awareness,
         ),
         _current_attempt(),
     )
