@@ -204,6 +204,7 @@ class _PendingReply:
     instance: tuple[str, str] | None
     account: str | None = field(repr=False)
     passive: str | None = field(repr=False)
+    push_only: bool
 
 
 class _ChangedReply(Exception):
@@ -276,10 +277,20 @@ async def _actor_reply(
     body = original_text(row, box)
     if not body or row.output_modality != "text":
         raise _ChangedReply
+    # Standalone pending sends predate reply binding. They have neither an
+    # inbound turn nor reply metadata. Never reclassify a lost reply as a push.
+    push_only = bool(
+        window.channel == "qqbot" and turn
+        and op.payload.get("reason") != "turn_checking"
+        and not {"reply_attempt", "reply_window_id", "reply_message_id", "passive_reply"}.intersection(op.payload)
+        and not await session.scalar(select(Message.id).where(
+            Message.window_id == window.id, Message.turn_id == turn_id, Message.role == "user",
+        ).limit(1))
+    )
     return _PendingReply(
         window.id, row.id, row.attempt, body, window.group_reply_max_parts,
         tuple(row.context_sources or ()), group, window.trusted_instance_key, window.platform_account_ref,
-        op.payload.get("passive_reply"),
+        op.payload.get("passive_reply"), push_only,
     )
 
 
@@ -586,7 +597,13 @@ async def reconcile_deliveries(
         if connector is None:
             continue
         reply_to = None
-        if channel == "qqbot":
+        if reply.push_only:
+            push = getattr(connector, "push_only", None)
+            if not callable(push):
+                await _settle_pending(operation_id, ok=False, detail="当前连接不支持独立推送")
+                continue
+            connector = push()
+        elif channel == "qqbot":
             resumed = _resume_passive(connector, reply, turn_id, window_ref, reply_box, now)
             if not resumed:
                 await _settle_pending(operation_id, ok=False, detail="原消息的被动回复窗口不可用，不再续发")

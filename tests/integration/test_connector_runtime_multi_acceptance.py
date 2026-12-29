@@ -2038,3 +2038,42 @@ async def test_onebot_http_blank_receiver_keeps_history_after_restart(logged_in:
                 assert windows[0].platform_account_ref == (None if lost_source else "10001")
     finally:
         init_engine(env.settings)
+
+
+@pytest.mark.parametrize("mode", ["granted", "revoked", "missing_reply", "unbound_inbound"])
+async def test_pending_push_never_borrows_newer_passive_permission(
+    logged_in: TestEnv, protocol_wire: ProtocolWire, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from ling.domains.goals.delivery_reconcile import reconcile_deliveries
+
+    env = logged_in
+    runtime = await _pair_for_delivery(env, "qqbot")
+    await _chat(env, monkeypatch)
+    await _bind(env, "qqbot")
+    connector = runtime.connector("qqbot", "alpha")
+    received = await _post(env, "qqbot", "alpha", _event("qqbot", "今天是周五"))
+    wid = await _window_for_turn(received.json()["turn_id"])
+    marker, tid = await _pending_delivery(env, wid, "晚点去看花")
+    if mode == "revoked":
+        await _push_event(env, "alpha", allowed=False)
+    async with session_scope() as db:
+        op = await db.get_one(Operation, marker)
+        if mode == "missing_reply":
+            op.payload = {**op.payload, "reply_attempt": 1, "reply_window_id": wid}
+        if mode == "unbound_inbound":
+            db.add(Message(
+                id="pending-question", window_id=wid, turn_id=tid, role="user", text="在吗",
+                state="completed", sequence=100, origin="user_statement",
+            ))
+    later = connector.normalize_inbound(json.loads(_event("qqbot", "第二条", message_id=7878)))
+    before = connector.remaining_private_replies(later.window_ref)
+    assert before
+    protocol_wire.calls.clear()
+    await reconcile_deliveries(connector_for=lambda _: connector, phase="pending", pause=lambda _: asyncio.sleep(0))
+    assert connector.remaining_private_replies(later.window_ref) == before
+    sent = protocol_wire.sends()
+    if mode == "granted":
+        assert len(sent) == 1 and "msg_id" not in sent[0]["body"]
+        assert sent[0]["body"]["content"] == "晚点去看花"
+    else:
+        assert not sent

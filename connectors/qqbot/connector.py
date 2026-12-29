@@ -446,6 +446,12 @@ class QQBotConnector(ChannelConnector):
             "expires": opened + ttl, "maximum": count,
         }
 
+    def push_only(self) -> QQBotConnector:
+        """A queued push must use the recipient's live grant, never a newer inbound."""
+        scoped = copy(self)
+        scoped._passive = {}
+        return scoped
+
     def resume_reply(self, ref: str, group: bool, saved: dict) -> tuple[QQBotConnector, str] | None:
         """Scope this copy to one verified reply. Never replace a live connector's latest window."""
         if (saved.get("ref") != ref or saved.get("group") is not group
