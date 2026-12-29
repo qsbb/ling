@@ -1,0 +1,271 @@
+"""A private proof must belong to the login, the QQ sender and the actual bot."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import timedelta
+
+import httpx
+import pytest
+from sqlalchemy import func, select
+
+from ling.domains.identity.service import IdentityService
+from ling.infra.db import session_scope
+from ling.infra.models import ActorAccount, Message, Subject, Window, utcnow
+from tests.integration.test_onebot_loop import (
+    CFG,
+    GROUP,
+    QQ_USER,
+    FakeOneBot,
+    _event_body,
+    _install,
+    _post,
+)
+
+pytestmark = pytest.mark.w0_web
+
+CLAIMS = "/v1/onebot/instances/default/private-claims"
+
+
+class Peer(FakeOneBot):
+    account = CFG.self_id
+
+    async def handler(self, request: httpx.Request):
+        if request.url.path.endswith("/get_login_info"):
+            return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"user_id": int(self.account)}})
+        return await super().handler(request)
+
+
+async def issue(env):
+    response = await env.client.post(CLAIMS, json={"account": QQ_USER})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["account"] == QQ_USER and result["receiver"] == CFG.self_id
+    assert result["status"] == "waiting" and result["command"]
+    return result["command"], f"{CLAIMS}/{result['id']}"
+
+
+async def transmit(env, command, mid=750, **kw):
+    body = _event_body(**({"message_id": mid, "message": command, "raw_message": command} | kw))
+    return (await _post(env, body)).json()
+
+
+@pytest.mark.parametrize("method", ["fresh", "group", "merged"])
+async def test_verify_private_after_group_does_not_move_history_or_replay(logged_in, method, caplog):
+    env = logged_in
+    peer = Peer()
+    _install(env, peer)
+    async with session_scope() as db:
+        await IdentityService(db).bind_account(
+            subject_id=env.subject_id, connector_instance="onebot-old", external_account_id=QQ_USER, proof="proven",
+        )
+    refused = await transmit(env, "私聊先到", 701)
+    assert not refused["accepted"] and "绑定" in refused["reason"]
+    if method != "fresh":
+        assert (await transmit(env, "一起去看灯", 702, message_type="group",
+                               group_id=int(GROUP), sub_type="normal"))["accepted"]
+        async with session_scope() as db:
+            row = (await db.scalars(select(ActorAccount).where(ActorAccount.connector_instance == CFG.instance_id))).one()
+            assert row.proof == "pending" and row.subject_id != env.subject_id
+            aid, owner = row.id, row.subject_id
+        if method == "merged":
+            assert (await env.client.post("/v1/accounts/subjects/merge", json={
+                "source_id": owner, "target_id": env.subject_id,
+            })).status_code == 200
+            assert (await env.client.post(f"/v1/accounts/{aid}/prove")).status_code == 404
+    command, path = await issue(env)
+    assert (await env.client.post(path + "/confirm")).status_code == 409
+    assert (await transmit(env, command))["accepted"]
+    assert (await transmit(env, command)).get("duplicate")
+    observed = (await env.client.get(path)).json()
+    assert observed["status"] == "received" and "command" not in observed
+    async with session_scope() as db:
+        assert await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER) is None
+        assert not await db.scalar(select(Message.id).where(Message.text.contains(command)))
+        assert not await db.scalar(select(Window.id).where(Window.channel == "onebot", Window.visibility == "subject_private"))
+    confirmations = await asyncio.gather(*(env.client.post(path + "/confirm") for _ in range(2)))
+    assert all(r.status_code == 200 for r in confirmations)
+    assert confirmations[0].json() == confirmations[1].json()
+    result = confirmations[0].json()
+    assert result["status"] == "confirmed" and result["subject_id"] == env.subject_id
+    assert command not in caplog.text
+    assert (await transmit(env, "私聊先到", 701)).get("duplicate")
+    assert not (await transmit(env, "另一个人", 703, user_id=30004))["accepted"]
+    accepted = await transmit(env, "今天继续", 704)
+    assert accepted["accepted"] and accepted["delivered"], accepted
+    async with session_scope() as db:
+        assert await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER) == env.subject_id
+        assert await IdentityService(db).resolve_account("onebot-old", QQ_USER) == env.subject_id
+        win = (await db.scalars(select(Window).where(
+            Window.channel == "onebot", Window.visibility == "subject_private",
+        ))).one()
+        assert win.subject_id == env.subject_id and win.platform_account_ref == CFG.self_id
+        texts = list(await db.scalars(select(Message.text).where(Message.window_id == win.id, Message.role == "user")))
+        assert texts == ["今天继续"]
+        if method != "fresh":
+            assert aid == result["account_id"]
+            assert (await db.get(Subject, owner)).merged_into == env.subject_id
+            assert (await db.get(ActorAccount, aid)).subject_id == owner
+            assert await db.scalar(select(Message.sender_subject_id).where(Message.text == "一起去看灯")) == owner
+    assert any(row["action"] == "send_private_msg" and str(row["body"]["user_id"]) == QQ_USER for row in peer.sent)
+    bindings = (await env.client.get("/v1/accounts")).json()["accounts"]
+    assert {row["connector_instance"] for row in bindings} == {"onebot-old", CFG.instance_id}
+    assert (await env.client.delete(f"/v1/accounts/{result['account_id']}")).status_code == 200
+    assert not (await transmit(env, "解绑之后", 705))["accepted"]
+
+
+async def test_verification_command_is_private_and_does_not_enter_chat(logged_in, caplog):
+    env = logged_in
+    peer = Peer()
+    _install(env, peer)
+    command, path = await issue(env)
+    for mid, change in enumerate([
+        {"user_id": 33333}, {"message_type": "group", "group_id": int(GROUP)},
+        {"user_id": int(CFG.self_id)}, {"sub_type": "group"},
+        {"message": [{"type": "reply", "data": {"id": 22}}, {"type": "text", "data": {"text": command}}]},
+        {"message": [{"type": "text", "data": {"text": command}}, {"type": "image", "data": {"file": "img"}}]},
+        {"message": f"转述 {command}"},
+    ], 811):
+        await transmit(env, command, mid, **change)
+        assert (await env.client.get(path)).json()["status"] == "waiting"
+    async with session_scope() as db:
+        for model in (ActorAccount, Message):
+            assert await db.scalar(select(func.count()).select_from(model)) == 0
+    assert not peer.sent and command not in caplog.text
+    assert (await env.client.delete(path)).status_code == 200
+    await transmit(env, command, 825)
+    assert (await env.client.post(path + "/confirm")).status_code == 409
+
+
+@pytest.mark.parametrize("state", ["wrong_bot", "expired", "recall", "new_command", "changed_config"])
+async def test_confirm_rechecks_proof(logged_in, state):
+    env = logged_in
+    peer = Peer()
+    connector = _install(env, peer)
+    command, path = await issue(env)
+    await transmit(env, command)
+    assert (await env.client.get(path)).json()["status"] == "received"
+    if state == "wrong_bot":
+        peer.account = "12345"
+    elif state == "expired":
+        from ling.infra.models import QQAccountClaim
+
+        async with session_scope() as db:
+            (await db.get(QQAccountClaim, path.rsplit("/", 1)[1])).expires_at = utcnow() - timedelta(seconds=1)
+    elif state == "recall":
+        await _post(env, json.dumps({
+            "post_type": "notice", "notice_type": "friend_recall", "message_id": 750,
+            "user_id": int(QQ_USER), "self_id": int(CFG.self_id), "time": int(utcnow().timestamp()),
+        }).encode())
+    elif state == "changed_config":
+        connector._ling_config_generation = 11
+    else:
+        await issue(env)
+    assert (await env.client.post(path + "/confirm")).status_code == 409
+    async with session_scope() as db:
+        assert not await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER)
+
+
+@pytest.mark.parametrize("conflict", ["extra_account", "other_login", "group_during_verification", "private"])
+async def test_mixed_holder_and_new_assignment_require_review(logged_in, conflict):
+    env = logged_in
+    _install(env, Peer())
+    if conflict == "group_during_verification":
+        command, path = await issue(env)
+        await transmit(env, command)
+    async with session_scope() as db:
+        identity = IdentityService(db)
+        if conflict == "other_login":
+            holder = (await identity.create_user(username="holder", password="sample-login-password")).subject_id
+            await identity.bind_account(subject_id=holder, connector_instance=CFG.instance_id,
+                                        external_account_id=QQ_USER, proof="proven")
+        else:
+            holder = await identity.resolve_or_provision(CFG.instance_id, QQ_USER)
+            if conflict == "extra_account":
+                await identity.bind_account(subject_id=holder, connector_instance="other",
+                                            external_account_id="987654")
+            elif conflict == "private":
+                db.add(Window(id="existing", subject_id=holder, actor_id="actor",
+                              persona_id="persona", visibility="subject_private"))
+    response = await (env.client.post(path + "/confirm") if conflict == "group_during_verification"
+                      else env.client.post(CLAIMS, json={"account": QQ_USER}))
+    assert response.status_code == 409 and holder not in response.text
+    async with session_scope() as db:
+        assert not (await db.get(Subject, holder)).merged_into
+        assert await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER) != env.subject_id
+
+
+async def test_recheck_same_path_does_not_change_proof_split_uses_only_claim_period(logged_in):
+    from ling.infra.models import MemoryRow
+
+    env = logged_in
+    _install(env, Peer())
+    label = f"{CFG.instance_id}:{QQ_USER}"
+
+    async def mark(key):
+        async with session_scope() as db:
+            db.add(MemoryRow(
+                id=key, subject_id=env.subject_id, source_account=label, kind="assertion",
+                text=key, origin="user_statement", source_event_ids=[f"message:{key}"],
+                source_window_id="private", source_visibility="window_private", visibility="window_private",
+            ))
+
+    async with session_scope() as db:
+        alias = await IdentityService(db).resolve_or_provision(CFG.instance_id, QQ_USER)
+    await mark("before")
+    for mid in (840, 841):
+        command, path = await issue(env)
+        assert (await transmit(env, command, mid))["accepted"]
+        receipt = (await env.client.post(path + "/confirm")).json()
+        async with session_scope() as db:
+            row = await db.get(ActorAccount, receipt["account_id"])
+            if mid == 840:
+                stamp = row.updated_at
+            else:
+                assert row.updated_at == stamp
+            for instance, receiver in (("other", CFG.self_id), ("default", "10009")):
+                assert not await IdentityService(db).resolve_account(
+                    CFG.instance_id, QQ_USER, private_path=(instance, receiver),
+                )
+    await mark("during")
+    account = "/v1/accounts/" + receipt["account_id"]
+    assert (await env.client.delete(account)).status_code == 200
+    assert (await env.client.post(account + "/prove")).status_code == 409
+    await mark("after")
+    split = await env.client.post(f"/v1/accounts/subjects/{alias}/unmerge")
+    assert split.status_code == 200 and split.json()["restored_memories"] == 1
+    async with session_scope() as db:
+        assert dict((await db.execute(select(MemoryRow.id, MemoryRow.subject_id))).all()) == {
+            "before": env.subject_id, "during": alias, "after": env.subject_id,
+        }
+        assert not await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER)
+    command, path = await issue(env)
+    assert (await transmit(env, command, 842))["accepted"]
+    assert (await env.client.post(path + "/confirm")).json()["account_id"] == receipt["account_id"]
+
+
+async def test_unsigned_event_needs_native_private_message_and_operator_login(logged_in, monkeypatch):
+    from ling.kernel.inbound_intake import process_inbound_payload
+
+    env = logged_in
+    connector = _install(env, Peer())
+    command, path = await issue(env)
+    event = json.loads(_event_body(message=command, raw_message=command, message_id=900))
+    native = event | {"sender": {"user_id": 22222}}
+
+    async def get_message(method, payload):
+        assert method == "get_msg" and str(payload["message_id"]) == "900"
+        return native
+
+    with monkeypatch.context() as patch:
+        patch.setattr(connector, "_call", get_message)
+        for ok in (False, True):
+            if ok:
+                native["sender"]["user_id"] = int(QQ_USER)
+            received = await process_inbound_payload(
+                env.app, connector, event, trusted_instance_key=("onebot", "default"),
+            )
+            assert received["accepted"] is ok
+    assert (await env.client.get(path)).json()["status"] == "received"
+    assert (await env.client.post(path + "/confirm")).status_code == 200

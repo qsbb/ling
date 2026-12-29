@@ -855,9 +855,17 @@ class InboundBridge:
         # 之后 turn.py / worker.py 全都跟着错。
         is_group = is_group_window_ref(envelope.window_ref)
         identity = IdentityService(self._session)
+        private_path = None
+        if not is_group and getattr(self._connector, "connector_id", "") == "onebot":
+            private_path = (
+                self._trusted_instance_key[1] if self._trusted_instance_key else "",
+                getattr(self._connector, "configured_account_id", "") or "",
+            )
         subject_id = await identity.resolve_account(
-            envelope.connector_instance, envelope.account_ref or ""
+            envelope.connector_instance, envelope.account_ref or "", private_path=private_path,
+            pin_route=not (resume_message_id or ticket),
         )
+        self._verified_private_path = private_path if subject_id else None
         if subject_id is None and is_group:
             subject_id = await identity.resolve_or_provision(
                 envelope.connector_instance,
@@ -874,7 +882,11 @@ class InboundBridge:
         # 是两件事。前者只是让消息有个主体可挂，后者会**共享主人的全部记忆**
         # ——那是安全决定，必须由管理员在后台看过是谁之后手动做
         # （`/relationships` 页的合并/拆开），不能由一条私聊自动达成。
-        if subject_id is None and not is_group and self._auto_register_private:
+        if subject_id is None and not is_group and self._auto_register_private and not (
+            private_path is not None and await identity.binding_proof(
+                envelope.connector_instance, envelope.account_ref or "",
+            ) in identity.PROVEN_LEVELS
+        ):
             subject_id = await identity.resolve_or_provision(
                 envelope.connector_instance,
                 envelope.account_ref or "",
@@ -4295,6 +4307,16 @@ class InboundBridge:
         projection: tuple[str, tuple[str, ...]] | None = None
 
         async def projection_allowed() -> bool:
+            route = getattr(self, "_verified_private_path", None)
+            if not is_group and route and (
+                getattr(self._connector, "_ling_runtime_active", True) is False
+                or getattr(self._connector, "login_account_mismatch", False)
+                or (getattr(self._connector, "configured_account_id", "") or "") != route[1]
+                or await IdentityService(self._session).resolve_account(
+                    envelope.connector_instance, envelope.account_ref or "", private_path=route,
+                ) != subject_id
+            ):
+                return False
             # A permission can change while the delivery ledger claims the
             # first part. Recheck exactly what this response was built from.
             if projection is None:

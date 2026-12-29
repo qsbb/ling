@@ -17,6 +17,7 @@ async def unmerge_subject(session: AsyncSession, source_id: str) -> dict:
 
     restored = await restore_account_memories(
         session, subject_id=source_id, source_accounts=list(detached.source_accounts),
+        previous=detached.previous, claimed=detached.claimed,
     )
     logger.info(
         "拆分 subject：%s（从 %s 拆出，归位 %d 条记忆）", source_id, detached.previous, restored,

@@ -186,7 +186,39 @@ class ActorAccount(Base, TimestampMixin):
     subject_id: Mapped[str] = mapped_column(String(64), index=True)
     proof: Mapped[str] = mapped_column(String(32), default="pending")  # pending|proven|admin
     consent_revision: Mapped[int] = mapped_column(Integer, default=0)
+    # Verification is about this receiver, not every bot using the same namespace.
+    # The proof remains separate from the user's revocable memory choices.
+    private_route: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class QQAccountClaim(Base, TimestampMixin):
+    """A short-lived login request, its native private event and the resulting receipt."""
+
+    __tablename__ = "qq_account_claims"
+    __table_args__ = (
+        Index("ix_qq_claim_login", "user_id", "instance_id", "status"),
+        Index("uq_qq_claim_digest", "digest", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[str] = mapped_column(String(64))
+    subject_id: Mapped[str] = mapped_column(String(64))
+    instance_id: Mapped[str] = mapped_column(String(16))
+    namespace: Mapped[str] = mapped_column(String(64))
+    receiver: Mapped[str] = mapped_column(String(32))
+    account: Mapped[str] = mapped_column(String(32))
+    generation: Mapped[int] = mapped_column(Integer)
+    candidate_id: Mapped[str | None] = mapped_column(String(64))
+    candidate_version: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    digest: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    platform_message_id: Mapped[str | None] = mapped_column(String(64))
+    account_id: Mapped[str | None] = mapped_column(String(64))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Persona(Base, TimestampMixin):

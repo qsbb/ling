@@ -1592,6 +1592,26 @@ class OneBotV11Connector(ChannelConnector):
             self._recovery_receiver_cache = (now + 10.0, verified)
             return verified
 
+    async def verify_private_message(self, mid: str, sender: str, command: str) -> bool:
+        """Verify a local unsigned report against a native, unquoted private message."""
+        try:
+            row = await self._call("get_msg", {"message_id": mid})
+        except ChannelError:
+            return False
+        if not isinstance(row, dict) or not isinstance(row.get("sender"), dict):
+            return False
+        message = row.get("message")
+        if isinstance(message, list) and len(message) == 1:
+            item = message[0]
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("data"), dict):
+                message = item["data"].get("text")
+        return (
+            str(row.get("message_id")) == mid and row.get("message_type") == "private"
+            and not row.get("group_id") and str(row["sender"].get("user_id")) == sender
+            and ("self_id" not in row or str(row["self_id"]) == self._config.self_id)
+            and isinstance(message, str) and message.strip() == command
+        )
+
     def normalize_recovery(self, payload: dict) -> InteractionEnvelope | RecallEvent | ContactStatusEvent:
         return self.normalize_inbound(payload, remember_platform_id=False)
 

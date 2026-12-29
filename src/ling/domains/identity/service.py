@@ -13,12 +13,21 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import Select, and_, delete, exists, func, or_, select
+from sqlalchemy import Select, and_, delete, exists, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.api.errors import LingError, not_found, unauthorized
 from ling.contracts.v1 import ErrorCode
-from ling.infra.models import ActorAccount, AuthSession, ConsentRule, Subject, User, Window, utcnow
+from ling.infra.models import (
+    ActorAccount,
+    AuthSession,
+    ConsentRule,
+    QQAccountClaim,
+    Subject,
+    User,
+    Window,
+    utcnow,
+)
 from ling.infra.security import (
     DUMMY_PASSWORD_HASH,
     hash_password,
@@ -29,6 +38,13 @@ from ling.infra.security import (
 )
 
 logger = logging.getLogger("ling.domains.identity")
+
+
+async def lock_account(db: AsyncSession, namespace: str, account: str) -> None:
+    """Serialize first contact and manual/verified creation even before an account row exists."""
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {
+        "key": f"ling-account:{len(namespace)}:{namespace}:{account}",
+    })
 
 # 绝不能当成人名写进 ``subjects.display_name`` 的占位符。
 #
@@ -310,6 +326,7 @@ class DetachedSubject:
 
     previous: str
     source_accounts: tuple[str, ...]
+    claimed: tuple[tuple[str, datetime, datetime], ...] = ()
 
 
 class IdentityService:
@@ -647,6 +664,7 @@ class IdentityService:
         proof: str = "pending",
     ) -> ActorAccount:
         """渠道账号绑定。``proof=pending`` 表示尚未完成控制证明，不能用于跨端召回。"""
+        await lock_account(self._session, connector_instance, external_account_id)
         existing = (
             await self._session.execute(
                 select(ActorAccount).where(
@@ -656,6 +674,10 @@ class IdentityService:
             )
         ).scalar_one_or_none()
         if existing is not None:
+            if existing.private_route and existing.private_route.get("instance") and (
+                existing.revoked_at or existing.proof != proof
+            ):
+                raise LingError(ErrorCode.conflict, "请从对应接入重新验证本人 QQ", status_code=409)
             if existing.subject_id != subject_id:
                 raise LingError(
                     ErrorCode.conflict,
@@ -854,16 +876,28 @@ class IdentityService:
         if source not in locked.all() or source.merged_into != previous:
             raise ValueError("身份归属已变化，请刷新后重试")
 
-        # 与合并、导入一致，先锁主体再锁账号。等待中的解绑提交后应排除该号。
-        accounts = await self._session.execute(
-            select(ActorAccount.connector_instance, ActorAccount.external_account_id)
-            .where(ActorAccount.subject_id == source_id, ActorAccount.revoked_at.is_(None))
-            .order_by(ActorAccount.id).with_for_update()
+        # A native claim records the exact ownership period. A plain merge
+        # still has no such evidence for previously revoked accounts.
+        accounts = await self._session.scalars(
+            select(ActorAccount)
+            .where(ActorAccount.subject_id == source_id)
+            .order_by(ActorAccount.id).with_for_update().execution_options(populate_existing=True)
         )
-        labels = tuple(f"{instance}:{account}" for instance, account in accounts)
+        labels = []
+        claimed: list[tuple[str, datetime, datetime]] = []
+        for binding in accounts:
+            label = f"{binding.connector_instance}:{binding.external_account_id}"
+            if (binding.private_route or {}).get("subject") == previous:
+                await self.revoke_account(binding.id)
+                periods = (await self._session.execute(select(
+                    QQAccountClaim.confirmed_at, QQAccountClaim.ended_at,
+                ).where(QQAccountClaim.account_id == binding.id, QQAccountClaim.subject_id == previous))).all()
+                claimed.extend((label, begin, end) for begin, end in periods if begin and end)
+            elif binding.revoked_at is None:
+                labels.append(label)
         source.merged_into = None
         await self._session.flush()
-        return DetachedSubject(previous, labels)
+        return DetachedSubject(previous, tuple(labels), tuple(claimed))
 
     async def resolve_or_provision(
         self,
@@ -894,17 +928,22 @@ class IdentityService:
         if proven is not None:
             return proven
 
+        await lock_account(self._session, connector_instance, account)
+
         # 已存在但未证明：复用它的 subject，不重复建
         existing = (
             await self._session.execute(
                 select(ActorAccount).where(
                     ActorAccount.connector_instance == connector_instance,
                     ActorAccount.external_account_id == account,
-                    ActorAccount.revoked_at.is_(None),
-                )
+                ).execution_options(populate_existing=True)
             )
         ).scalars().first()
         if existing is not None:
+            if existing.revoked_at:
+                return None
+            if existing.proof in self.PROVEN_LEVELS:
+                return await self.canonical_subject(existing.subject_id)
             return existing.subject_id
 
         import uuid as _uuid
@@ -1073,10 +1112,15 @@ class IdentityService:
         """
         from ling.infra.models import utcnow
 
-        row = await self._session.get(ActorAccount, account_id)
+        row = await self._session.get(ActorAccount, account_id, with_for_update=True, populate_existing=True)
         if row is None:
             raise LingError(ErrorCode.not_found, "账号绑定不存在", status_code=404)
-        row.revoked_at = utcnow()
+        if not row.revoked_at:
+            row.revoked_at = utcnow()
+            await self._session.execute(update(QQAccountClaim).where(
+                QQAccountClaim.account_id == row.id, QQAccountClaim.ended_at.is_(None),
+                QQAccountClaim.status == "confirmed",
+            ).values(ended_at=row.revoked_at))
         await self._session.flush()
         return row
 
@@ -1086,6 +1130,8 @@ class IdentityService:
         external_account_id: str,
         *,
         require_proven: bool = True,
+        private_path: tuple[str, str] | None = None,
+        pin_route: bool = False,
     ) -> str | None:
         """把渠道账号解析为 subject_id。
 
@@ -1107,12 +1153,33 @@ class IdentityService:
         )
         if require_proven:
             stmt = stmt.where(ActorAccount.proof.in_(self.PROVEN_LEVELS))
-        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        row = await self._session.scalar(stmt.execution_options(populate_existing=True))
         if row is None:
             return None
         # 跟随合并指针：账号仍挂在原来的 subject 上，但**解析结果**必须是
         # 合并后的那个人——否则合并之后两个号还是两个人。
-        return await self.canonical_subject(row.subject_id)
+        subject = await self.canonical_subject(row.subject_id)
+        if pin_route and not row.private_route and private_path and all(private_path):
+            # A new administrative proof without an active connector can be
+            # narrowed on its first trusted receipt. Old inconclusive paths
+            # carry an explicit marker and require native verification.
+            row = await self._session.scalar(stmt.with_for_update().execution_options(populate_existing=True))
+            if row is None or await self.canonical_subject(row.subject_id) != subject:
+                return None
+            if not row.private_route:
+                await self._session.execute(update(ActorAccount).where(ActorAccount.id == row.id).values(
+                    private_route={"subject": subject, "instance": private_path[0], "receiver": private_path[1]},
+                    updated_at=ActorAccount.updated_at,
+                ))
+                await self._session.refresh(row)
+        if row.private_route:
+            if subject != row.private_route.get("subject", subject):
+                return None
+            if private_path is not None and private_path != (
+                row.private_route.get("instance"), row.private_route.get("receiver"),
+            ):
+                return None
+        return subject
 
     def _proven_login_bindings(
         self, subject_id: str, connector_instances: set[str],
@@ -1149,7 +1216,11 @@ class IdentityService:
         namespace, sep, account = window.platform_reference.rpartition(":private:")
         if not sep or not namespace or not account:
             return False
-        return await self.resolve_account(namespace, account) == subject_id
+        return await self.resolve_account(
+            namespace, account, private_path=(
+                (instance[1], window.platform_account_ref or "") if window.channel == "onebot" else None
+            ),
+        ) == subject_id
 
     async def resolve_proven_login_binding(
         self,
@@ -1218,9 +1289,18 @@ class IdentityService:
         return row.proof if row is not None else None
 
     async def list_accounts(self, subject_id: str) -> list[ActorAccount]:
+        # Only aliases explicitly claimed by this login. A normal person merge
+        # must never grant access to every pending account in the merge tree.
+        aliases = select(Subject.id).where(
+            Subject.merged_into == subject_id, ~exists(select(User.id).where(User.subject_id == Subject.id)),
+        )
         rows = (
             await self._session.execute(
-                select(ActorAccount).where(ActorAccount.subject_id == subject_id)
+                select(ActorAccount).where(or_(
+                    ActorAccount.subject_id == subject_id,
+                    and_(ActorAccount.subject_id.in_(aliases),
+                         ActorAccount.private_route["subject"].as_string() == subject_id),
+                ))
             )
         ).scalars()
         return list(rows)

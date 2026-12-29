@@ -2190,6 +2190,7 @@ async def list_accounts(request: Request, auth: CurrentAuth, session: DbSession)
                 "external_account_id": row.external_account_id,
                 "proof": row.proof,
                 "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
+                "private_route": row.private_route,
             }
             for row in rows
         ]
@@ -2834,6 +2835,10 @@ async def prove_account(account_id: str, auth: OwnerWriteAction, session: DbSess
     match = next((a for a in accounts if a.id == account_id), None)
     if match is None:
         raise LingError(ErrorCode.not_found, "账号绑定不存在", status_code=404)
+    if match.private_route and match.private_route.get("instance"):
+        if match.revoked_at:
+            raise LingError(ErrorCode.conflict, "请从对应接入重新验证本人 QQ", status_code=409)
+        return {"account_id": match.id, "proof": match.proof}
     row = await service.bind_account(
         subject_id=auth.user.subject_id,
         connector_instance=match.connector_instance,

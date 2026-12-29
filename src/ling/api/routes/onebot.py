@@ -20,6 +20,7 @@ from sqlalchemy import select
 from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
 from ling.api.guards import OwnerAuth, OwnerWrite
+from ling.api.routes.onebot_claims import router as claims_router
 from ling.api.routes.onebot_intake import intake_status, participation_status, reverse_status
 from ling.api.routes.onebot_intake import router as intake_router
 from ling.api.routes.onebot_transport import router as transport_router
@@ -37,6 +38,7 @@ logger = logging.getLogger("ling.api.onebot")
 router = APIRouter(prefix="/v1/onebot", tags=["onebot"])
 router.include_router(intake_router)
 router.include_router(transport_router)
+router.include_router(claims_router)
 
 
 def _connector(request: Request, instance_id: str = "default"):  # noqa: ANN202

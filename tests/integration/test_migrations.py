@@ -1836,3 +1836,39 @@ def test_topic_scope_upgrade_preserves_old_choices_and_guards_a_lossy_downgrade(
         assert _current_version(url) == current
         assert asyncio.run(_fetch(url, scope)) == [(True,)]
         assert asyncio.run(_fetch(url, query)) == original
+
+
+def test_native_private_receivers_are_backfilled_only_with_unambiguous_evidence() -> None:
+    with _fresh_db_at("0187_topic_scope") as url:
+        asyncio.run(_execute(url, """
+            INSERT INTO subjects (id, display_name, proof_level, created_at, updated_at)
+            VALUES ('me', '小鹿', 'password', now(), now())
+        """))
+        asyncio.run(_execute(url, """
+            INSERT INTO actor_accounts
+                (id, connector_instance, external_account_id, subject_id, proof,
+                 consent_revision, created_at, updated_at)
+            SELECT val, 'qq', val, 'me', 'proven', 0, now(), now()
+            FROM unnest(ARRAY['10001','10002','10003']) AS t(val)
+        """))
+        asyncio.run(_execute(url, """
+            INSERT INTO connector_instances (scope, instance_id, display_name, created_at)
+            VALUES ('onebot', 'verified', '收件号', now())
+        """))
+        asyncio.run(_execute(url, """
+            INSERT INTO windows (id, actor_id, persona_id, subject_id, title, channel, visibility,
+                archived, message_count, created_at, updated_at, connector_window_ref, origin_scope,
+                origin_instance_id, origin_status, platform_account_ref)
+            SELECT id, 'actor', 'p', 'me', '窗口', 'onebot', 'subject_private', false, 1, now(), now(),
+                'qq:private:' || sender, 'onebot', 'verified', 'known', bot
+            FROM (VALUES ('a','10001','31001'), ('b','10002','31001'), ('c','10002','31002')) AS t(id,sender,bot)
+        """))
+        stamps = "SELECT id, updated_at FROM actor_accounts ORDER BY id"
+        before = asyncio.run(_fetch(url, stamps))
+        _run_alembic("upgrade", url, "0188_qq_claims")
+        assert asyncio.run(_fetch(url, stamps)) == before
+        assert asyncio.run(_fetch(url, """
+            SELECT id, private_route ->> 'receiver', private_route ->> 'unverified' FROM actor_accounts ORDER BY id
+        """)) == [("10001", "31001", None), ("10002", None, "true"), ("10003", None, "true")]
+        with pytest.raises(RuntimeError, match="旧版无法保留"):
+            _run_alembic("downgrade", url, "0187_topic_scope")

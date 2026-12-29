@@ -283,7 +283,18 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     from ling.kernel.onebot_intake import enabled_instances
     from ling.kernel.onebot_recovery import applies, bound_group_guard, group_event_kind, receive
 
-    if not _resume and trusted_instance_key is not None:
+    instruction = None
+    if getattr(connector, "connector_id", "") == "onebot":
+        from ling.kernel import qq_verification
+
+        # Suppress a misdirected command before any passive observations, group
+        # archiving or diagnostics. Only the ordinary live private route may use it.
+        instruction = qq_verification.instruction(payload)
+        if instruction is not None and (not instruction or _resume or not trusted_instance_key
+                                        or trusted_instance_key[0] != "onebot"):
+            return {"accepted": False, "reason": "验证指令仅用于本人私聊"}
+
+    if not instruction and not _resume and trusted_instance_key is not None:
         from ling.capabilities.qq_events import observe_event
         if getattr(connector, "connector_id", None) in {"onebot", "qqbot"}:
             from ling.infra.security import SecretBox
@@ -397,6 +408,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             pilot.open = False
             dispatch.reset(token)
     return await _ordinary_inbound(app, connector, payload, envelope, trusted_instance_key,
+                                   instruction=instruction, transport_verified=recovery_transport_verified,
                                    _asr_resume=_asr_resume, _ticket_resume=_ticket_resume)
 
 
@@ -492,6 +504,7 @@ class MixedAudioClaim:
 
 async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: Any,
                             trusted_instance_key: tuple[str, str] | None, *, preclaimed: bool = False,
+                            instruction: str | None = None, transport_verified: bool = False,
                             _asr_resume: tuple | None = None, _ticket_resume: tuple | None = None) -> dict:
     from ling.kernel.access import check_access
 
@@ -583,6 +596,15 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
     from ling.ops import diagnostics as diag
 
     event_scope = _connector_event_scope(connector_instance, trusted_instance_key)
+    claim_route = None
+    if instruction and trusted_instance_key:
+        from ling.kernel.qq_verification import verify_origin
+
+        claim_route = await verify_origin(
+            app, connector, trusted_instance_key[1], payload, instruction, transport_verified=transport_verified,
+        )
+        if not claim_route or group_id or preclaimed or _resume:
+            return {"accepted": False, "reason": "无法核实验证消息的接收来源"}
     entry_id = event_diagnostic_id(event_scope, envelope.external_event_id) if not _resume else None
     async with contextlib.AsyncExitStack() as stack:
         stack.enter_context(diag.scope(
@@ -617,6 +639,14 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                     keys=set(recall_keys(legacy, receiver, scene)) if trusted_instance_key else {legacy},
                 ):
                     return {"accepted": True, "reason": "retracted"}
+        if instruction and claim_route:
+            from ling.domains.identity.qq_claim import receive as receive_verification
+
+            ok = await receive_verification(
+                session, claim_route, sender=envelope.account_ref, command=instruction,
+                platform_id=str(payload["message_id"]), event_time=payload["time"],
+            )
+            return {"accepted": ok, "verification": "received" if ok else "unmatched"}
         if not has_audio or _resume:
             await session.commit()
 

@@ -30,7 +30,7 @@ async def current_onebot_target(
     namespace, sep, account = window.platform_reference.rpartition(":private:")
     if not namespace or not sep or _QQ_ACCOUNT.fullmatch(account) is None:
         return None
-    if await IdentityService(session).resolve_account(namespace, account) != subject_id:
+    if not await IdentityService(session).owns_private_window(window, subject_id):
         return None
     access = await current_access_snapshot(session, settings=settings)
     if not check_access(account, mode=access.mode, allow_list=access.allow_list).allowed:
