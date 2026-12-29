@@ -3323,6 +3323,7 @@ async def _deliver_focused_reaction(
         ),
         actor_id=window.actor_id, subject_id=result.speaker_subject_id,
         plan_id=f"focus_{result.target_message_id}", part_ordinal=1,
+        payload_extra={"attention_window_id": window.id, "attention_source_id": result.target_message_id},
     )
     if stale:
         return None, "group_input_changed"
@@ -3923,6 +3924,7 @@ async def _reply_in_group_window(  # noqa: ANN001
                        if is_group and speech is None else {}),
                     **({"reply_message_id": reply_message_id, "reply_attempt": reply_attempt} if reply_message_id else {}),
                     "attention_source_id": getattr(result, "target_message_id", None),
+                    "attention_window_id": window.id,
                 },
             )
         except Exception as exc:  # noqa: BLE001
@@ -4614,6 +4616,7 @@ async def _deliver_watched_reaction(
         ),
         actor_id=window.actor_id, subject_id=result.speaker_subject_id,
         plan_id=f"interest_{result.target_message_id}", part_ordinal=1,
+        payload_extra={"attention_window_id": window.id, "attention_source_id": result.target_message_id},
     )
     await session.commit()
     delivered = receipt.state is OperationState.succeeded

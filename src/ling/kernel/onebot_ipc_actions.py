@@ -106,7 +106,15 @@ async def _window(
     # may use the reverse-WS pilot's deliberately unbound window.
     receiver = Window.platform_account_ref == route["account"]
     if kind == "group" and group is True and group_source:
-        receiver = receiver | Window.platform_account_ref.is_(None)
+        # A poke in an older release could create another window with the same
+        # reference but no receiver. Resolve the actual input before testing
+        # uniqueness. A missing or mismatched input never falls back to a peer.
+        original = select(Message.window_id).where(
+            Message.id == group_source,
+            Message.role == "user",
+            Message.sender_subject_id == subject,
+        ).scalar_subquery()
+        receiver = (Window.id == original) & (receiver | Window.platform_account_ref.is_(None))
     windows = list(
         await db.scalars(
             select(Window)
@@ -540,6 +548,7 @@ async def _validate_send(
 
 
 async def _query(settings: Settings, route: dict, operation_id: str) -> ReceiptQuery:
+    from ling.capabilities.onebot_ipc_effects import identify
     from ling.infra.onebot_identity import account_digest as _account_digest
 
     async with independent_session_scope() as db:
@@ -558,10 +567,13 @@ async def _query(settings: Settings, route: dict, operation_id: str) -> ReceiptQ
             and p.get("onebot_account") == _account_digest(route["account"])
             and p.get("target_instance_id") == route["instance"]
         )
-        await _window(
+        # Older focus/interest reactions encode the input in reply_plan.
+        origin = identify(op.actor_id, op.subject_id, p) if p.get("is_group") else None
+        window = await _window(
             db, settings, route, p["window_ref"], p.get("is_group"), op.subject_id,
-            group_source=p.get("attention_source_id") if p.get("source") == "attention.tick" else None,
+            group_source=origin.key if origin and origin.kind in {"attention.tick", "focus", "interest"} else None,
         )
+        require(p.get("attention_window_id", window.id) == window.id)
         receipt = await db.scalar(
             select(DeliveryReceiptRow)
             .where(DeliveryReceiptRow.operation_id == op.id, DeliveryReceiptRow.channel == "onebot")

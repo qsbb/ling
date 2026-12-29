@@ -1787,6 +1787,7 @@ class OneBotV11Connector(ChannelConnector):
                 if observed_at else new_id("obe")
             ),
             account_ref=user,
+            receiver_account_ref=self_id,
             sender_name=sender_name,
             sender_nickname=sender_nickname,
             window_ref=window_ref_for(

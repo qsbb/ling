@@ -502,14 +502,17 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
     from ling.contracts.v1 import ContactStatusEvent, RecallEvent
 
     receiver = None
-    if isinstance(envelope, (RecallEvent, ContactStatusEvent)) and trusted_instance_key:
+    if trusted_instance_key:
         # Only a locally configured receiver can narrow a notification to an account.
         # A platform field alone is never sufficient to select another account.
         # An unconfigured trusted receiver ("") can only target unbound windows.
         receiver = getattr(connector, "configured_account_id", None) or ""
         if trusted_instance_key[0] == "onebot" and receiver:
             claimed_receiver = str(payload.get("self_id") or "").strip()
-            if (claimed_receiver and claimed_receiver != receiver) or getattr(connector, "login_account_mismatch", False):
+            recorded_receiver = getattr(envelope, "receiver_account_ref", None)
+            if ((claimed_receiver and claimed_receiver != receiver)
+                    or (recorded_receiver and recorded_receiver != receiver)
+                    or getattr(connector, "login_account_mismatch", False)):
                 return {"accepted": False, "reason": "通知与当前接收账号不一致"}
     if isinstance(envelope, RecallEvent):
         return await _process_recall(
