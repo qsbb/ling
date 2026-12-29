@@ -12,8 +12,9 @@ from ling.infra.models import (
 )
 from ling.kernel.context import ContextCompiler
 from ling.kernel.living_hooks import MENTION_POLICIES_FILENAME, read_mention_policies
+from ling.models.fake import FakeProvider
+from ling.ports.model import ModelChunk
 from tests.integration.test_awareness_isolation import _set_mode, _window
-from tests.integration.test_conversation_choices import model_outputs
 from tests.integration.test_independent_activity import _base
 from tests.integration.test_independent_onebot import _completed_prompt, _qq
 from tests.integration.test_w0_web import _new_session, _send
@@ -96,7 +97,20 @@ async def test_mentions(logged_in, monkeypatch, feedback):
         MemoryService, "recall", AsyncMock(side_effect=lambda **kw: RecallResult(hits[:]))
     )
     outputs = ["你上次去的航海展，最喜欢哪个展品？", "好，慢慢说。", "好啊。"]
-    model_outputs(monkeypatch, env, outputs)
+    # Keep the real router: only evidence sent to this provider can be credited.
+    original = FakeProvider.stream
+    requests = []
+
+    async def reply(self, request):
+        if not request.profile.startswith("dialogue"):
+            async for chunk in original(self, request):
+                yield chunk
+            return
+        requests.append("\n".join(msg.content for msg in request.messages if msg.role == "system"))
+        yield ModelChunk(delta=outputs.pop(0))
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    monkeypatch.setattr(FakeProvider, "stream", reply)
     trace = []
     for msg in ["周末可以安排些什么？", feedback, "周末可以怎么安排呢？"]:
         events = await _send(env.client, wid, msg)
@@ -117,6 +131,7 @@ async def test_mentions(logged_in, monkeypatch, feedback):
     policy = read_mention_policies(env.settings.data_dir / MENTION_POLICIES_FILENAME).get(
         env.subject_id, {}
     )
+    assert all(hit.text in requests[0] for hit in hits)
     assert not outputs and set(trace[0]["recalled"]) == {"exhibit", "photo"}
     assert "photo" not in policy and "photo" in trace[-1]["recalled"]
 
