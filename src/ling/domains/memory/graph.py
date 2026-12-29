@@ -717,12 +717,20 @@ async def project_correction(
             await session.flush()
     if (
         event.subject_id != subject_id or event.state != "active" or event.visibility != source.visibility
-        or event.source_visibility != source.source_visibility or event.source_window_id != source.source_window_id
+        or event.source_visibility != source.source_visibility
     ):
         return
 
     links = list(await session.scalars(select(edge).where(edge.event_id == event.id)))
     old = next((link for link in links if link.source_kind == "memory" and link.source_id == old_id), None)
+    if event.source_window_id != source.source_window_id:
+        # An explicit correction can supply the first original for a legacy singleton.
+        # A mixed event must be repartitioned by the next build, never moved wholesale.
+        if (not old or len(links) != 1 or event.source_window_id is not None
+                or not source.source_window_id or not source.source_message_id
+                or source.visibility != "subject_private" or source.source_visibility != "subject_private"):
+            return
+        event.source_window_id = source.source_window_id
     if old:
         old.source_id = new_id
     else:

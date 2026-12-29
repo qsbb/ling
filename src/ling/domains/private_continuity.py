@@ -72,8 +72,10 @@ class Bounds:
 
     @property
     def receipt(self) -> str:
-        return "private_scope:" + digest(self.window_id, self.actor, self.persona, self.grants,
-                                         sorted(self.batches), sorted(self.unassigned), self.reviews)
+        return "private_scope:" + digest(
+            self.window_id, self.actor, self.persona, self.endpoint_stamp, self.account, self.original_account,
+            self.grants, sorted(self.batches), sorted(self.unassigned), sorted(self.original_accounts), self.reviews,
+        )
 
     def _imported(self) -> ColumnElement[bool]:
         meta = MemoryRow.import_source

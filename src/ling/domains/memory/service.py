@@ -973,7 +973,27 @@ class MemoryService:
             return None
         new_id_value = new_id("mem")
         source_ids = _derivation_refs(old)
+        origin_window, origin_message, account = old.source_window_id, old.source_message_id, old.source_account
         if correction_message_id:
+            speaking = await self._session.scalar(select(Window).join(Message, Message.window_id == Window.id).where(
+                Message.id == correction_message_id, Message.role == "user", Window.subject_id == old.subject_id,
+                Message.recalled_at.is_(None), Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+                Window.visibility == "subject_private", Window.archived.is_(False),
+            ))
+            if not speaking or (origin_window and origin_window != speaking.id):
+                return None
+            if not origin_window:
+                # The full replacement was supplied here. Never assign an import,
+                # a previous conversation or another binding to the correcting endpoint.
+                if (old.import_key or account or old.turn_id or origin_message
+                        or old.visibility != "subject_private" or old.source_visibility != "subject_private"
+                        or any(ref.startswith(("message:", "turn:")) for ref in source_ids)):
+                    return None
+                origin_window, origin_message = speaking.id, correction_message_id
+                if speaking.channel == "onebot" and speaking.trusted_instance_key:
+                    prefix, _, peer = speaking.platform_reference.partition(":private:")
+                    if prefix and peer:
+                        account = f"{prefix}:{peer}"
             source_ids.append(f"message:{correction_message_id}")
         new_row = MemoryRow(
             id=new_id_value,
@@ -984,9 +1004,9 @@ class MemoryService:
             visibility=old.visibility,
             confidence=min(1.0, float(old.confidence) + 0.1),
             source_event_ids=source_ids,
-            source_window_id=old.source_window_id,
-            source_account=old.source_account,
-            source_message_id=old.source_message_id,
+            source_window_id=origin_window,
+            source_account=account,
+            source_message_id=origin_message,
             source_visibility=old.source_visibility,
             import_source=old.import_source,
             import_key=old.import_key,

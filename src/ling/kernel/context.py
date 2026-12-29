@@ -1512,7 +1512,7 @@ class ContextCompiler:
                 else await CoreMemoryService(self._session, policy=self._memory_policy).render(
                     subject_id=subject_id,
                     is_group=bool(getattr(snapshot, "is_group", False)),
-                    private_window=window_id if snapshot.private else None,
+                    access=snapshot.private, receipts=learned_dependencies,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - 核心记忆失败也要能对话

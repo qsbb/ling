@@ -144,7 +144,7 @@ def context_sources_available(
     if delivery_projections:
         available = or_(
             available,
-            kind.in_(("gist", "gist_recent", "gist_original", "gist_plan", "archive", "private_scope", "private_rule", "private_view", "awareness",
+            kind.in_(("gist", "gist_recent", "gist_original", "gist_plan", "archive", "private_scope", "private_core", "private_rule", "private_view", "awareness",
                       "handoff", "current_fact",
                       "relationship_setting", "group_advice", "group_word", "group_view", "group_rule", "video_review"))
             & refs.c.ref.in_(delivery_projections),

@@ -33,7 +33,7 @@ from ling.settings.service import published_memory_policy
 
 def uses_projection(sources: Collection[str]) -> bool:
     return uses_gist(sources) or any(
-        ref.startswith(("awareness:", "private_rule:", "private_view:", "group_rule:", "group_view:", "group_word:", "group_advice:", "shared:", "archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
+        ref.startswith(("awareness:", "private_core:", "private_rule:", "private_view:", "group_rule:", "group_view:", "group_word:", "group_advice:", "shared:", "archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
                         PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
         for ref in sources
     )
@@ -110,6 +110,20 @@ async def projections_current(
             subject_id=subject_id, window_id=window_id, window_visibility="subject_private",
         )
         if not facts_in_view.issubset({item.receipt for item in items if item.receipt}):
+            return False
+    core = {ref for ref in sources if ref.startswith("private_core:")}
+    if core:
+        from ling.domains.memory.core import CoreMemoryService
+        from ling.domains.private_continuity import limits
+
+        access = await limits(session, subject_id, window_id)
+        if group_sources is not None or not access or not access.endpoint_stamp:
+            return False
+        valid_pins: set[str] = set()
+        await CoreMemoryService(session, policy=await published_memory_policy(session)).render(
+            subject_id=subject_id, access=access, receipts=valid_pins,
+        )
+        if not core.issubset(valid_pins):
             return False
     local_rules = {ref for ref in sources if ref.startswith("private_rule:")}
     local_views = {ref for ref in sources if ref.startswith("private_view:")}
@@ -203,7 +217,7 @@ async def projections_current(
         return False
     if not uses_gist(sources):
         return bool(advice or required or authored or handoffs or archives or local or private_refs
-                    or local_rules or local_views or facts_in_view or facts or speech or actions or video)
+                    or core or local_rules or local_views or facts_in_view or facts or speech or actions or video)
     return await gists_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=group_sources,
     )

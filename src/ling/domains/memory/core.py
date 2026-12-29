@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import MemoryService, active_source
+from ling.domains.private_continuity import Bounds, digest
 from ling.infra.models import CoreMemoryRow, MemoryRow, Subject, utcnow
 from ling.infra.security import new_id
 from ling.ports.config import MemoryPolicy
@@ -189,7 +190,7 @@ class CoreMemoryService:
 
     async def _active(
         self, subject_id: str, *, limit: int | None = None, is_group: bool = False,
-        private_window: str | None = None,
+        access: Bounds | None = None,
     ) -> AsyncGenerator[CoreMemoryView]:
         if await has_open_purge(self._session, subject_id=subject_id):
             return
@@ -211,11 +212,11 @@ class CoreMemoryService:
         )
         if is_group:
             stmt = stmt.where(CoreMemoryRow.scope.in_(("group", "global")))
-        elif private_window:
+        elif access:
             stmt = stmt.where(or_(
                 (CoreMemoryRow.scope == "global") & CoreMemoryRow.source_memory_id.is_(None),
-                MemoryRow.source_window_id == private_window,
-            ))
+                CoreMemoryRow.source_memory_id.is_not(None) & access.predicate(),
+            )).execution_options(populate_existing=True)
         if limit is not None:
             stmt = stmt.limit(limit)
         # Stream candidates in priority order. A page of long entries must not
@@ -229,7 +230,7 @@ class CoreMemoryService:
 
     async def render(
         self, *, subject_id: str, is_group: bool = False, budget: int = DEFAULT_CHAR_BUDGET,
-        private_window: str | None = None,
+        access: Bounds | None = None, receipts: set[str] | None = None,
     ) -> str:
         """渲染成可注入的文本块。
 
@@ -237,13 +238,19 @@ class CoreMemoryService:
         "用户怕黑""用户在吃抗抑郁药"这类私聊才该说的内容。
         """
         lines: list[str] = []
-        async with aclosing(self._active(subject_id, is_group=is_group, private_window=private_window)) as items:
+        async with aclosing(self._active(subject_id, is_group=is_group, access=access)) as items:
             async for item in items:
                 if budget < len("- [] "):
                     break
                 line = f"- [{item.label}] {item.text}"
                 if len(line) <= budget:
                     lines.append(line)
+                    # Global owner-authored text is not a derived private
+                    # source and must not invalidate an unrelated local reply.
+                    if receipts is not None and access and item.source_memory_id:
+                        receipts.add("private_core:" + digest(
+                            access.receipt, item.core_id, item.source_memory_id, item.updated_at, item.scope, line,
+                        ))
                     budget -= len(line)
         if not lines:
             return ""

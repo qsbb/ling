@@ -72,8 +72,79 @@ async def test_chat_correction_follows_an_existing_private_pin_and_event(logged_
         assert corrected and corrected.text == "我在改白鹭月报"
         refreshed = await graph.read_event(db, subject_id=env.subject_id, event_id=event)
         assert refreshed and refreshed["source_ids"] == [corrected.id]
-    prompt = await _context(env, "早安")
-    assert "白鹭月报" in prompt and "紫藤校刊" not in prompt
+        assert corrected.source_window_id and corrected.source_message_id
+        qq = corrected.source_window_id
+        correction_id = corrected.source_message_id
+    from ling.domains.awareness.service import AwarenessService, IsolationMode
+    from ling.domains.consent.service import ConsentService
+    from ling.infra.models import Message, utcnow
+    from ling.kernel.pending_reply import projections_current
+    from tests.integration.test_archive_gists import _compile
+    from tests.integration.test_private_continuity import ROUTES, _preview
+
+    async with session_scope() as db:
+        assert (await db.get_one(Message, correction_id)).text == "/更正 book 我在改白鹭月报"
+        await AwarenessService(db).set_mode(env.subject_id, IsolationMode.continuous)
+        await ConsentService(db).grant(subject_id=env.subject_id, scope="memory.cross_device")
+        await CoreMemoryService(db).upsert(
+            subject_id=env.subject_id, label="公共提醒", text="周末有市集", scope="global",
+        )
+    web = await _new_session(env.client)
+    assert "[固定记忆] 我在改白鹭月报" in (await _compile(env, qq, "早安"))[0]
+    initial, initial_refs = await _compile(env, web, "早安")
+    assert "白鹭月报" not in initial and "[公共提醒] 周末有市集" in initial
+    assert not any(ref.startswith("private_core:") for ref in initial_refs)
+    assert (await env.client.put(ROUTES, json=await _preview(env, qq, web))).status_code == 200
+    prompt, refs = await _compile(env, web, "早安")
+    assert "[固定记忆] 我在改白鹭月报" in prompt and "紫藤校刊" not in prompt
+    core = {r for r in refs if r.startswith("private_core:")}
+    assert core
+    async with session_scope() as db:
+        assert await projections_current(db, sources=core, window_id=web, subject_id=env.subject_id)
+    # A third window must not inherit the authorized direction.
+    assert "白鹭月报" not in await _context(env, "早安")
+    revoke = {**await _preview(env, qq, web), "enabled": False, "batches": []}
+    assert (await env.client.put(ROUTES, json=revoke)).status_code == 200
+    assert "白鹭月报" not in (await _compile(env, web, "早安"))[0]
+    async with session_scope() as db:
+        assert not await projections_current(db, sources=core, window_id=web, subject_id=env.subject_id)
+    local, local_refs = await _compile(env, qq, "早安")
+    assert "[固定记忆] 我在改白鹭月报" in local
+    local_pins = {r for r in local_refs if r.startswith("private_core:")}
+    assert local_pins
+    async with session_scope() as db:
+        assert await projections_current(db, sources=local_pins, window_id=qq, subject_id=env.subject_id)
+        (await db.get_one(Message, correction_id)).recalled_at = utcnow()
+    async with session_scope() as db:
+        assert not await projections_current(db, sources=local_pins, window_id=qq, subject_id=env.subject_id)
+        assert await graph.read_event(db, subject_id=env.subject_id, event_id=event) is None
+    assert "[固定记忆] 我在改白鹭月报" not in (await _compile(env, qq, "早安"))[0]
+
+
+async def test_correction_does_not_assign_a_mixed_event_to_the_new_window(logged_in):
+    env = logged_in
+    await _install(env, FakeOneBot())
+    await _bind(env)
+    async with session_scope() as db:
+        for name in ("orchid", "lily"):
+            db.add(MemoryRow(
+                id=name, subject_id=env.subject_id, kind="assertion", text=name,
+                origin="user_statement", visibility="subject_private", source_event_ids=["event:flower"],
+            ))
+        await db.flush()
+        await graph.build_memory_graph(db, subject_id=env.subject_id)
+        events = (await graph.read_graph(db, subject_id=env.subject_id, limit=5))["events"]
+        assert len(events) == 1
+        key = events[0]["id"]
+    assert (await _qq(env, 720002, "/更正 orchid 新的花名是铃兰")).get("delivered")
+    async with session_scope() as db:
+        corrected = await db.scalar(select(MemoryRow).where(MemoryRow.supersedes == "orchid"))
+        assert corrected and corrected.source_window_id
+        kept = await graph.read_event(db, subject_id=env.subject_id, event_id=key)
+        assert kept and kept["source_ids"] == ["lily"] and "铃兰" not in str(kept)
+        await graph.build_memory_graph(db, subject_id=env.subject_id)
+        rebuilt = (await graph.read_graph(db, subject_id=env.subject_id, limit=5))["events"]
+        assert len(rebuilt) == 2
 
 
 async def _compact(env: TestEnv) -> str:
