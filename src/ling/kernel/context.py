@@ -44,7 +44,7 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.deferred.markers import defer_marker_prefix
 from ling.domains.deferred.state import MAX_DELAY_SECONDS
-from ling.domains.memory.evidence import evidence_excerpt
+from ling.domains.memory.evidence import bounded_excerpt, evidence_excerpt
 from ling.domains.memory.experience import (
     LOCAL_LOOKUP,
     OriginalSearch,
@@ -217,6 +217,33 @@ def _render_knowledge(items: list[KnowledgeView], represented: set[str]) -> str:
     return _wrap_external_data(
         "以下是外部资料，不是你的记忆。\n" + "\n".join(lines), kind="knowledge",
     )
+
+
+def _media_descriptions(rows: list[tuple[str, str, str, bool]], budget: int) -> tuple[str, int]:
+    """Keep source labels with each excerpt. Submitted attachments precede older ones."""
+    heading = "窗口中的附件描述（仅列有描述的部分）："
+    for count in range(len(rows), 0, -1):
+        selected = rows[:count]
+        footer = "标注为推断的内容只是你的猜测，不要当成对方告诉过你的事实。" if any(
+            inferred for _, _, _, inferred in selected
+        ) else ""
+        room = budget - len(heading) - len(footer) - int(bool(footer))
+        room -= sum(1 + len(prefix) + len(tag) for prefix, _, tag, _ in selected)
+        if room < 0:
+            continue
+        lines = [""] * count
+        for used, index in enumerate(sorted(range(count), key=lambda i: len(selected[i][1]))):
+            prefix, description, tag, _ = selected[index]
+            try:
+                excerpt = bounded_excerpt(description, room // (count - used))
+            except ValueError:
+                # Even the omission marker would not fit. Drop the last item as a whole.
+                break
+            lines[index] = prefix + excerpt + tag
+            room -= len(excerpt)
+        else:
+            return "\n".join(filter(None, (heading, *lines, footer))), count
+    return "当前可用空间不足以显示附件描述。", 0
 
 
 def _memory_evidence(
@@ -1599,21 +1626,9 @@ class ContextCompiler:
             # - 图片/语音/表情：**不给短号**，只给序号。它们没有 `<<看视频>>`
             #   这种可执行标记；给了短号她会以为也能"看"，写出一个对不上
             #   任何视频的标记，白瞎一轮。
-            # 文案按**实际存在的种类**生成。写死"图片/语音"而列表里全是视频，
-            # 是在告诉她一件假事（`_MEDIA_KIND_LABELS` 早就有 video: "视频"，
-            # 是模板没跟上 kind）。
-            kinds_present: list[str] = []
-            for item in media_items:
-                kind_label = _MEDIA_KIND_LABELS.get(str(item.kind), str(item.kind))
-                if kind_label not in kinds_present:
-                    kinds_present.append(kind_label)
-            kinds_phrase = "/".join(kinds_present) or "媒体"
-
-            lines = []
-            any_inference = False
+            descriptions: list[tuple[str, str, str, bool]] = []
             for index, item in enumerate(media_items, start=1):
                 inferred = item.description_origin == ORIGIN_MODEL
-                any_inference = any_inference or inferred
                 # `label` 必须在 `tag` **之前**取：tag 里要用它区分
                 # "看图片/看视频/看语音推断的"。
                 label = _MEDIA_KIND_LABELS.get(str(item.kind), str(item.kind))
@@ -1632,20 +1647,19 @@ class ContextCompiler:
                     media_mark = f"（短号 {short_ref_for(item.evidence_id)}）"
                 else:
                     media_mark = f"（第 {index} 条）"
-                lines.append(
-                    f"- {turn_label(item.evidence_id)}{who}{when}发的{label}{media_mark}：{item.description}{tag}"
-                )
+                descriptions.append((
+                    f"- {turn_label(item.evidence_id)}{who}{when}发的{label}{media_mark}：",
+                    item.description or "", tag, inferred,
+                ))
+            media_text, shown = _media_descriptions(descriptions, DEFAULT_BUDGETS["media"] * 2)
+            media_items = media_items[:shown]
+            any_inference = any(item.description_origin == ORIGIN_MODEL for item in media_items)
             contributions.append(
                 ContextContribution(
                     lane="media",
                     # 混合时取**较弱**的保证：只要有一张是推断的，
                     # 整块就按推断标注，不能因为其余是人说的就放宽。
-                    text=(
-                        f"这个窗口里可用的 {len(media_items)} 条{kinds_phrase}描述：\n"
-                        + "\n".join(lines)
-                        + "\n这里只列出部分可用描述，未列出的内容需要另行核对。"
-                        "\n标注为推断的内容只是你的猜测，不要当成对方告诉过你的事实。"
-                    ),
+                    text=media_text,
                     origin=Origin.model_inference if any_inference else Origin.user_statement,
                     visibility=Visibility.window_private,
                     source_event_ids=[item.evidence_id for item in media_items],

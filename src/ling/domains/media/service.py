@@ -428,7 +428,7 @@ class MediaEvidenceService:
         if only_if_missing and row.description is not None:
             return _view(row)
 
-        row.description = text[:4000]
+        row.description = text
         row.description_origin = description_origin
         row.consent_subject_id = consent_subject_id
         row.consent_revision = consent.revision

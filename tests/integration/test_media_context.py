@@ -77,7 +77,9 @@ async def _evidence(
     expires_in: int | None = None,
 ) -> str:
     async with session_scope() as session:
-        await ConsentService(session).grant(subject_id=subject, scope=INBOUND_SCOPE)
+        consent = ConsentService(session)
+        if not (await consent.get(subject, INBOUND_SCOPE)).granted:
+            await consent.grant(subject_id=subject, scope=INBOUND_SCOPE)
         svc = MediaEvidenceService(session, actor_id=ACTOR)
         view = await svc.record(
             subject_id=subject,
@@ -164,6 +166,7 @@ async def test_mixed_takes_weaker_guarantee(logged_in: TestEnv) -> None:
     media = _lane(compiled, "media")
     assert media is not None
     assert media.origin.value == "model_inference", "混合时取了较强保证"
+    assert STATED in media.text and INFERRED in media.text
 
 
 # ---------------------------------------------------------------- 边界
@@ -259,3 +262,36 @@ async def test_uploaded_draft_needs_a_visible_message_even_after_description(log
         assert row
         row.retracted_at = datetime.now(UTC)
     assert not _lane(await _compile(logged_in.subject_id, window), "media")
+
+
+async def test_full_description_survives_storage_even_when_the_prompt_needs_excerpts(logged_in: TestEnv):
+    from ling.kernel.context import DEFAULT_BUDGETS
+
+    window = await _window(logged_in)
+    texts = ["描述开端" + "沿着湖岸" * 1700 + "实际是模型的猜想", "短片中有一把伞"]
+    ids = []
+    for i, text in enumerate(reversed(texts)):
+        ids.append(await _evidence(subject=logged_in.subject_id, window_id=window, description=text, ref=f"obj/{i}.png"))
+    async with session_scope() as db:
+        stored = await MediaEvidenceService(db, actor_id=ACTOR).get(ids[-1], window_id=window)
+        assert stored and stored.description == texts[0]
+    media = _lane(await _compile(logged_in.subject_id, window), "media")
+    assert media and len(media.text) <= DEFAULT_BUDGETS["media"] * 2
+    assert "描述开端" in media.text and "实际是模型的猜想（你自己看图片推断的，不确定）" in media.text
+    assert "中间省略" in media.text and texts[1] in media.text
+    assert set(media.source_event_ids) == set(ids)
+
+
+async def test_a_new_media_grant_does_not_reintroduce_descriptions_from_the_old_grant(logged_in: TestEnv):
+    window = await _window(logged_in)
+    previous = await _evidence(subject=logged_in.subject_id, window_id=window, description="旧授权下的蓝色画板")
+    async with session_scope() as db:
+        consent = ConsentService(db)
+        await consent.revoke(subject_id=logged_in.subject_id, scope=INBOUND_SCOPE)
+        await consent.grant(subject_id=logged_in.subject_id, scope=INBOUND_SCOPE)
+    latest = await _evidence(
+        subject=logged_in.subject_id, window_id=window, description="新授权下的织布机", ref="obj/new.png",
+    )
+    media = _lane(await _compile(logged_in.subject_id, window), "media")
+    assert media and "新授权下的织布机" in media.text and "蓝色画板" not in media.text
+    assert latest in media.source_event_ids and previous not in media.source_event_ids
