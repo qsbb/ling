@@ -16,7 +16,9 @@ from tests.integration import test_onebot_loop as connector
 from tests.integration.test_awareness_isolation import _set_mode
 from tests.integration.test_exchange_reflection import SUBJECT, configure, exchange  # noqa: F401
 from tests.integration.test_independent_onebot import _consent
+from tests.integration.test_private_continuity import ROUTES, _preview
 from tests.integration.test_self_account import FIRST, SECOND, _prompt, _read
+from tests.regression.chat_fixture import new_window
 
 pytestmark = pytest.mark.w0_web
 SCOPE = "memory.cross_device"
@@ -49,7 +51,7 @@ async def test_same_device_can_update_a_statement_without_cross_device_permissio
     assert len(fake.sent) == 2 and not (await _read(env, web))["entries"]
 
 
-@pytest.mark.parametrize("change", ["none", "mode", "withdraw", "renew", "rebind"])
+@pytest.mark.parametrize("change", ["none", "mode", "withdraw", "renew", "rebind", "direction"])
 async def test_an_im_statement_needs_current_permission_on_web(exchange, change):  # noqa: F811
     env, web, model = exchange
     await configure(env, "follow")
@@ -70,6 +72,9 @@ async def test_an_im_statement_needs_current_permission_on_web(exchange, change)
     assert FIRST in (await _prompt(env, window))[0]
     assert not (await _read(env, web))["entries"] and FIRST not in (await _prompt(env, web))[0]
     await _consent(env, SCOPE)
+    assert not (await _read(env, web))["entries"] and FIRST not in (await _prompt(env, web))[0]
+    explicit = await _preview(env, window, web)
+    assert (await env.client.put(ROUTES, json=explicit)).status_code == 200
     before, refs = await _prompt(env, web)
     assert FIRST in before and any(r.startswith("speech_share:") for r in refs)
     assert [word["quote"] for word in (await _read(env, web))["entries"]] == [FIRST]
@@ -95,6 +100,12 @@ async def test_an_im_statement_needs_current_permission_on_web(exchange, change)
     )
     assert len(entries) == 2 and entries[0].reference_digest and not entries[0].statement
     assert entries[1].statement in FIRST
+    if change == "direction":
+        sibling = await new_window(env)
+        assert not (await _read(env, sibling))["entries"]
+        assert SECOND not in (await _prompt(env, sibling))[0]
+        choice = await _preview(env, window, web)
+        assert (await env.client.put(ROUTES, json={**choice, "enabled": False})).status_code == 200
     if change == "mode":
         await _set_mode(env, "per_window")
     if change in ("withdraw", "renew"):
@@ -112,5 +123,5 @@ async def test_an_im_statement_needs_current_permission_on_web(exchange, change)
             ) == (change == "none")
     assert (SECOND in (await history())[0]) == (change == "none")
     assert (SECOND in str((await _read(env, web))["entries"])) == (change == "none")
-    assert (FIRST in (await _prompt(env, web))[0]) == (change in {"none", "renew"})
+    assert (FIRST in (await _prompt(env, web))[0]) == (change == "none")
     assert FIRST in (await _prompt(env, window))[0]

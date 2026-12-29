@@ -235,7 +235,9 @@ async def visible_statements(
                 or target.archived or target.contact_unavailable or not audience.allows_long_term_memory()):
             return {}
         for _, source, _ in replies:
-            if source.id == target.id or source.channel == target.channel == "web" or source.id in shares:
+            if source.id == target.id or source.id in shares:
+                continue
+            if not audience.private and source.channel == target.channel == "web":
                 continue
             shares[source.id] = await shared_private_route(session, source, target, audience)
     by_key = {

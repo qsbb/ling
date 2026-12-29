@@ -92,11 +92,16 @@ async def _private_access(
 async def shared_private_route(
     db: AsyncSession, source: Window, target: Window, audience: AudienceSnapshot,
 ) -> str | None:
-    """Identify a current, explicitly shared route. Web sessions belong to one endpoint."""
+    """Pin the route and, where applicable, the exact directional permission."""
     if (not audience.cross_device_granted or not audience.allows_awareness()
             or audience.window_id != target.id or audience.window_visibility != "subject_private"):
         return None
     ends: list[object] = []
+    if audience.private:
+        grant = audience.private.grants.get(source.id)
+        if not grant:
+            return None
+        ends.extend((source.id, target.id, grant))
     for window in (source, target):
         if (window.archived or window.contact_unavailable or window.recovery_owner_subject_id
                 or window.visibility != "subject_private" or window.actor_id != target.actor_id

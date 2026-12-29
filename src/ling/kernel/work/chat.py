@@ -9,8 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ling.capabilities.tools import ToolRisk, ToolSpec
 from ling.domains.agenda.timeline import resolve_plan_timezone
-from ling.domains.awareness.service import AwarenessService, IsolationMode
-from ling.domains.consent.service import ConsentService
+from ling.domains.memory.recall import cross_window_grants
 from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work import grants, service
 from ling.domains.work.contracts import Command, Request
@@ -88,15 +87,17 @@ def receipt(facts):
     return encoded
 
 
-async def visible(db, actor, subject, source, *, cross_device=False, query=None):
+async def visible(db, actor, subject, source, *, shared=(), query=None):
     q = select(WorkRow).where(
         WorkRow.actor_id == actor,
         WorkRow.subject_id == subject,
         WorkRow.window_id.is_not(None),
         WorkRow.state != "forgotten",
     )
-    if not cross_device or query:
+    if not shared or query:
         q = q.where(WorkRow.window_id == source)
+    else:
+        q = q.where(WorkRow.window_id.in_([source, *shared]))
     if query:
         # SQL narrows the page. Only a verified, single source can match a
         # phrase crossing a storage boundary.
@@ -160,11 +161,8 @@ async def menu(db, actor, subject, source):
     window = await service.private(db, actor, subject, source)
     if not window:
         return None
-    privacy = await AwarenessService(db).policy(subject)
-    cross = privacy.mode == IsolationMode.continuous and await ConsentService(db).is_active(
-        subject, "memory.cross_device"
-    )
-    return await visible(db, actor, subject, source, cross_device=cross)
+    shared = await cross_window_grants(db, subject_id=subject, window_id=source)
+    return await visible(db, actor, subject, source, shared=shared)
 
 
 def describe(entries, *, can_authorize=False):
@@ -223,10 +221,7 @@ class WorkView:
                 can_authorize = await grants.principal(db, self.subject) is not None
                 if not self.candidates:
                     return ok, origins, can_authorize
-                privacy = await AwarenessService(db).policy(self.subject)
-                cross = privacy.mode == IsolationMode.continuous and await ConsentService(
-                    db
-                ).is_active(self.subject, "memory.cross_device")
+                shared = await cross_window_grants(db, subject_id=self.subject, window_id=self.window)
                 q = select(WorkRow).where(
                     WorkRow.actor_id == self.actor,
                     WorkRow.subject_id == self.subject,
@@ -236,7 +231,7 @@ class WorkView:
                 for w in await db.scalars(q):
                     same = w.window_id == self.window
                     before = self.candidates[w.id]
-                    if not (same or cross) or not await service.origin_current(db, w):
+                    if not (same or w.window_id in shared) or not await service.origin_current(db, w):
                         continue
                     if same:
                         origins.add(w.id)
@@ -510,13 +505,8 @@ def tool(view, turn):
                     ):
                         return "事项不可用"
                     if w.window_id != wid:
-                        if (
-                            action != "status"
-                            or (await AwarenessService(db).policy(subject)).mode
-                            != IsolationMode.continuous
-                            or not await ConsentService(db).is_active(
-                                subject, "memory.cross_device"
-                            )
+                        if action != "status" or w.window_id not in await cross_window_grants(
+                            db, subject_id=subject, window_id=wid,
                         ):
                             return "请回到原会话处理"
                         candidates[w.id] = await brief(db, w, same=False)

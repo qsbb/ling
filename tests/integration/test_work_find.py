@@ -225,3 +225,31 @@ async def test_search_and_parameter_evidence_span_one_verified_chat_message(logg
         assert not json.loads(await chat.find(db, w.actor_id, w.subject_id, win, query, {}))["matches"]
         with pytest.raises(Conflict):
             await remote_tools.propose(db, w, item, args)
+
+
+async def test_qq_task_status_follows_the_selected_direction_without_commands(logged_in, endpoint):
+    from ling.kernel.work.chat import WorkView, menu
+    from tests.integration.test_private_continuity import ROUTES, _preview, _scope
+
+    env = logged_in
+    await wiring._bind_model(env, enabled=True, kind="local")
+    _, _, here = await _scope(env)
+    there = await open_window(env)
+    key = (await post(env, dict(objective="灯塔下的空舟", window_id=there)))["id"]
+    args = env.settings.actor_id, env.subject_id, here
+
+    async def inspect():
+        async with session_scope() as db:
+            return await menu(db, *args)
+
+    assert await inspect() == []
+    assert (await env.client.put(ROUTES, json=await _preview(env, there, here))).is_success
+    entries = await inspect()
+    assert [row["id"] for row in entries] == [key]
+    assert set(entries[0]) == {"id", "version", "latest", "state", "delivery"}
+    current = WorkView(*args, entries)
+    assert (await current.permitted())[:2] == ({key}, set())
+    choice = await _preview(env, there, here)
+    assert (await env.client.put(ROUTES, json={**choice, "enabled": False})).is_success
+    assert (await current.permitted())[:2] == (set(), set())
+    assert await inspect() == []
