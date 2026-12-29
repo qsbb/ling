@@ -137,7 +137,7 @@ async def _decide(
         # An invitation is scoped to this persona's own verified owner.
         # Its private decision may use character traits, not expression-only examples.
         if persona and activity.context.get("topic_kind") in {"new_original_expression", "verified_public_result"}:
-            profile = persona.public_profile_voice()
+            profile = persona.public_profile_voice(decision=True)
         return await decide_window_contact(
             opportunity=opportunity, router=router, config=config, activity=activity, persona=profile,
             recheck_authorization=recheck,

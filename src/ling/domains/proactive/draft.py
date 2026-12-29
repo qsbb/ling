@@ -172,11 +172,13 @@ async def _window_json(
 
 async def choose_public_contact(
     *, source_key: str, material: str, recipients: dict[str, dict[str, object]], persona: str, router, config,
+    recheck_authorization: Callable[[], Awaitable[None]] | None = None,
 ) -> str | None:
     """One clean selection; no conversations, private character profile, or target credentials."""
     result = await _window_json(
         call_ref=source_key,
         router=router, config=config, purpose="public_result_recipient",
+        recheck_authorization=recheck_authorization,
         system=(
             "这是你自己的公开成果。只在本轮明确允许主动联系的候选里选一个合适的人。"
             "根据给出的本人公开设定判断，见过消息只是了解度的提示，不是排名；可以不联系。"

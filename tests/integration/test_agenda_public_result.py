@@ -378,3 +378,83 @@ async def test_due_original_short_window_finishes_before_public_recipient_select
     await worker.handle_scheduled_contact({})
     assert decisions == ["original-choice", "original-draft", "public-choice"]
     assert await _sent() == [("b", ORIGINAL_WORDING)]
+
+
+async def test_contact_persona_at_selection_decision_and_wording(logged_in, monkeypatch):
+    from tests.integration.test_persona_profiles import _activate, _draft, _publish, _save
+
+    due = await _public_broadcast(logged_in, monkeypatch, multiple=True)
+    client = logged_in.client
+    path, draft = await _draft(client, display_name="公开创作者")
+    condition = "我很高兴和老朋友谈谈这次的收获。" * 24 + "不过如果她正在赶工，我会等一等。"
+    example = "小纸船又靠岸了。"
+    private = "我愿意在熟人的私聊里提到这次灵感。"
+    draft = await _save(client, path, draft, [
+        {"id": "shared", "text": PUBLIC_OLDER, "section": "relationships"},
+        {"id": "example", "text": example, "section": "expression", "kind": "example"},
+        {"id": "long", "text": condition, "section": "relationships"},
+        {"id": "private", "text": private, "audience": "private"},
+        {"id": "owner", "text": PERSONA_SECRET, "audience": "owner"},
+    ])
+    await _activate(client, await _publish(client, path, draft))
+    model = _ResultRouter()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    _clock(monkeypatch, due)
+    await worker.handle_scheduled_contact({})
+    selection, decision, wording = model.calls
+    assert all(condition in call and PERSONA_SECRET not in call for call in model.calls)
+    assert example not in selection and example not in decision and example in wording
+    assert private not in selection and private in decision and private in wording
+    assert await _sent() == [("b", OUT)]
+
+
+@pytest.mark.parametrize("step", ["queued", "choosing"])
+async def test_persona_change_during_recipient_selection(logged_in, monkeypatch, step):
+    due = await _public_broadcast(logged_in, monkeypatch, multiple=True)
+    await _public_persona(logged_in)
+
+    class Switching(_ResultRouter):
+        async def stream(self, *args, **kwargs):
+            if not self.calls:
+                await _public_persona(logged_in, prefer_newer=True)
+                if step == "queued" and kwargs.get("recheck_authorization"):
+                    await kwargs["recheck_authorization"]()
+            async for item in super().stream(*args, **kwargs):
+                yield item
+
+    model = Switching()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    _clock(monkeypatch, due)
+    await worker.handle_scheduled_contact({})
+    assert not await _sent()
+    assert len(model.calls) == int(step == "choosing")
+    current = _ResultRouter(result="prefer_newer")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", current)
+    await asyncio.gather(worker.handle_scheduled_contact({}), worker.handle_scheduled_contact({}))
+    await worker.handle_scheduled_contact({})
+    assert len(current.choices) == 1
+    assert await _sent() == [("original-newest", OUT)]
+
+
+async def test_public_selection_never_sends_withdrawn_candidates_or_switches_to_a_default(logged_in, monkeypatch):
+    due = await _public_broadcast(logged_in, monkeypatch, multiple=True)
+    await _public_persona(logged_in)
+    withdrew = []
+
+    class Queued(_ResultRouter):
+        async def stream(self, *args, **kwargs):
+            async with session_scope() as db:
+                await ConsentService(db).revoke(subject_id="friend", scope="proactive_contact")
+            withdrew.append(True)
+            await kwargs["recheck_authorization"]()
+            async for item in super().stream(*args, **kwargs):
+                yield item
+
+    model = Queued()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    _clock(monkeypatch, due)
+    await worker.handle_scheduled_contact({})
+    await worker.handle_scheduled_contact({})
+    assert withdrew == [True] and not model.calls and not await _sent()
+    async with session_scope() as db:
+        assert not list(await db.scalars(select(ProactiveOpportunity)))

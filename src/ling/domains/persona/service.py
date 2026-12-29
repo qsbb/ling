@@ -100,10 +100,10 @@ class PersonaView:
     profile: PersonaProfile | None = None
     typing_chars_per_second: float = DEFAULT_TYPING_CHARS_PER_SECOND
 
-    def public_profile_voice(self, *, limit: int = 360) -> str:
-        """Profile wording permitted in a single-recipient drafting context."""
+    def public_profile_voice(self, *, decision: bool = False, limit: int | None = None) -> str:
+        """Scoped profile for one recipient. Examples belong only to wording."""
         return render_entries(visible_entries(
-            self.profile, purpose="proactive", audience="private", decision=False,
+            self.profile, purpose="proactive", audience="private", decision=decision,
         ), limit=limit)
 
     def traits_for(self, entries: tuple[ProfileEntry, ...] = ()) -> dict:

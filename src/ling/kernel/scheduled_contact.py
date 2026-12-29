@@ -75,6 +75,7 @@ from ling.infra.security import new_id
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.public_result_contact import public_result
 from ling.kernel.relationship_review import choice_notes
+from ling.models.router import RequestWithdrawn
 from ling.settings.service import (
     published_dialogue_policy,
     published_memory_policy,
@@ -367,10 +368,21 @@ async def register_independent_contact(
         return None
 
 
+async def _public_choice_persona(db: AsyncSession) -> tuple[str | None, str]:
+    # A selection across recipients may use only this role's shared
+    # decision material. Private fields and wording examples cannot select someone.
+    persona = await active_persona_view(db)
+    if not persona:
+        return None, ""
+    return persona.persona_id, render_entries(visible_entries(
+        persona.profile, purpose="proactive", audience="group", decision=True,
+    ))
+
+
 async def select_public_contact_for_sweep(
     *, settings: Settings, clock: Callable[[], datetime], router, config_reader,
 ) -> str | None:
-    """Once per public result, only when there are multiple eligible recipients."""
+    """One current selection per public result, only for multiple eligible recipients."""
     if not (settings.autonomous_life_enabled and settings.agenda_observation_enabled and router is not None):
         return None
     now = clock()
@@ -386,8 +398,8 @@ async def select_public_contact_for_sweep(
             return None
         ledger = await db.scalar(select(IdempotencyKey).where(
             IdempotencyKey.scope == PUBLIC_CHOICE_SCOPE, IdempotencyKey.key == key,
-        ))
-        if ledger is not None:
+        ).with_for_update())
+        if ledger is not None and ledger.result_ref != "choice_changed":
             return None
         options = await _public_contact_options(db, actor, need, now)
         if len(options) < 2:
@@ -396,25 +408,44 @@ async def select_public_contact_for_sweep(
             config = await config_reader(db).effective()
         except Exception:  # noqa: BLE001 - unavailable config is not a refusal
             return None
-        persona = await active_persona_view(db)
-        # Group/shared entries only. Legacy unscoped narration and private
-        # persona data are not an independently public basis for choosing.
-        public_persona = render_entries(visible_entries(
-            persona.profile if persona else None, purpose="proactive", audience="group", decision=True,
-        ), limit=360)
-        claim = new_id("idem")
-        acquired = await db.scalar(insert(IdempotencyKey).values(
-            id=claim, scope=PUBLIC_CHOICE_SCOPE, key=key, result_ref="choosing", created_at=now,
-        ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id))
-    if not acquired:
-        return None
+        persona = await _public_choice_persona(db)
+        if ledger is None:
+            claim = new_id("idem")
+            acquired = await db.scalar(insert(IdempotencyKey).values(
+                id=claim, scope=PUBLIC_CHOICE_SCOPE, key=key, result_ref="choosing", created_at=now,
+            ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id))
+            if not acquired:
+                return None
+        else:
+            claim = ledger.id
+            ledger.result_ref, ledger.created_at = "choosing", now
+
+    inputs_changed = False
+
+    async def recheck() -> None:
+        nonlocal inputs_changed
+        async with session_scope() as current:
+            moment = clock()
+            inputs_changed = (
+                persona != await _public_choice_persona(current)
+                or options != await _public_contact_options(current, actor, need, moment)
+            )
+            if (inputs_changed or not await _independent_contact_enabled(current, settings)
+                    or not await public_result(current, actor, moment, reference=result.reference)):
+                raise RequestWithdrawn
+
     selection = await choose_public_contact(
-        source_key=claim, material=result.text,
-        recipients={alias: card for alias, (_, card) in options.items()}, persona=public_persona, router=router, config=config,
+        source_key=claim, material=result.text, persona=persona[1], router=router, config=config,
+        recipients={alias: card for alias, (_, card) in options.items()}, recheck_authorization=recheck,
     )
     async with session_scope() as db:
         ledger = await db.get(IdempotencyKey, claim, populate_existing=True, with_for_update=True)
         if ledger is None or ledger.result_ref != "choosing":
+            return None
+        if inputs_changed or persona != await _public_choice_persona(db):
+            # No action exists yet. Keep the multi-recipient reservation:
+            # only the current role may choose, never an arbitrary fallback.
+            ledger.result_ref = "choice_changed"
             return None
         if selection not in options:
             ledger.result_ref = "pass" if selection == "pass" else "model_unavailable_or_invalid"
@@ -475,7 +506,7 @@ async def collect_independent_contact_opportunities(
     if ledger is not None:
         if ledger.result_ref == "choosing" and ledger.created_at + timedelta(minutes=2) <= now:
             ledger.result_ref = "interrupted"
-        return False  # a previous multi-candidate choice must never fall back to a default
+        return ledger.result_ref == "choice_changed"  # never fall back to a single default recipient
     if await db.scalar(select(ProactiveOpportunity.id).where(ProactiveOpportunity.dedupe_key == chosen_key)):
         return False
     options = await _public_contact_options(db, actor, need, now)
