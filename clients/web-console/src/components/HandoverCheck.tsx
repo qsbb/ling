@@ -98,7 +98,7 @@ function Actions({ data, busy, submit }: { data: Check; busy: boolean; submit: (
 }
 
 export function HandoverCheck({ data, choices, busy, setBusy, refresh }: {
-  data: Ledger; choices: Choices; busy: boolean; setBusy: (busy: boolean) => void; refresh: () => void;
+  data: Ledger; choices: Choices; busy: boolean; setBusy: (busy: boolean) => void; refresh: (saved: Transition) => void;
 }) {
   const candidates = choices.instances.filter(i => i.instance !== data.instance);
   const [target, setTarget] = useState(data.transition?.to.instance ??
@@ -115,13 +115,14 @@ export function HandoverCheck({ data, choices, busy, setBusy, refresh }: {
     try {
       if (action && check) {
         const saved = await handover.save(check, action);
-        if (saved.group !== data.group || saved.transition.from.receiver !== data.receiver ||
+        if (saved.group !== data.group || saved.number !== data.number ||
+          saved.transition.from.instance !== data.instance || saved.transition.from.receiver !== data.receiver ||
           saved.transition.to.receiver !== check.target.receiver || saved.transition.to.instance !== target) {
           setError('结果与所选账号不同，请重新打开核对。');
           return;
         }
         setResult(saved);
-        refresh();
+        refresh(saved.transition);
         return;
       }
       const response = await handover.inspect(data.instance, data.group, target);
@@ -132,6 +133,7 @@ export function HandoverCheck({ data, choices, busy, setBusy, refresh }: {
         return;
       }
       setCheck(response);
+      if (response.transition && response.transition.state !== data.transition?.state) refresh(response.transition);
     } catch (e) { setError(explainError(e).reason); }
     finally { setBusy(false); }
   };

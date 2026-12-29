@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { formatAsOf } from '../connectors/model';
 import { explainError } from '../errors';
-import { handover, type Choices, type Ledger } from '../onebotHandover';
+import { handover, type Choices, type Ledger, type Transition } from '../onebotHandover';
 import { BinaryChoice } from './EditorControls';
 import { ActivityDetails, HandoverCheck, steps } from './HandoverCheck';
 import { HandoverHistory } from './HandoverHistory';
@@ -21,7 +21,18 @@ function Sheet({ instance, receiver, close }: Props & { close: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [tick, setTick] = useState(0);
-  const refresh = () => setTick(n => n + 1);
+  const number = choices?.groups.find(row => row.id === group)?.number;
+  function syncStep(id: string, transition: Transition) {
+    setChoices(old => old && ({ ...old, groups: old.groups.map(row =>
+      row.id === id ? { ...row, state: transition.state } : row) }));
+  }
+  function refresh(saved?: Transition) {
+    if (saved) {
+      syncStep(group, saved);
+      setData(old => old && old.group === group ? { ...old, transition: saved } : old);
+    }
+    setTick(n => n + 1);
+  }
   useEffect(() => {
     const dialog = modal.current;
     dialog?.showModal();
@@ -35,22 +46,22 @@ function Sheet({ instance, receiver, close }: Props & { close: () => void }) {
     return () => { abort.abort(); dialog?.close(); };
   }, [instance]);
   useEffect(() => {
-    const selected = choices?.groups.find(g => g.id === group);
-    if (!selected) return;
+    if (!number) return;
     const abort = new AbortController();
     setError('');
     void handover.records(instance, group, abort.signal).then(result => {
       if (abort.signal.aborted) return;
-      if (result.group !== group || result.number !== selected.number ||
+      if (result.group !== group || result.number !== number ||
         result.instance !== instance || result.receiver !== receiver) {
         setData(null);
         setError('当前接收号或群已变化，请关闭后刷新。');
         return;
       }
       setData(result);
+      if (result.transition) syncStep(group, result.transition);
     }).catch(e => { if (!abort.signal.aborted) { setData(null); setError(explainError(e).reason); } });
     return () => abort.abort();
-  }, [choices, group, instance, receiver, tick]);
+  }, [number, group, instance, receiver, tick]);
   const transition = data?.transition;
   const actions = { busy, setBusy, refresh };
   return createPortal(<dialog className="qq-proof handover" ref={modal} aria-labelledby={title}

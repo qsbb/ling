@@ -562,15 +562,16 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
       login:true, worker:'ready', queue:0, stale_inputs:2};
     let checks = 0;
     let prepared = false;
+    let activated = false;
     let previewed = false;
     const writes:string[] = [];
-    const transition = () => prepared ? {from,to,state:'preparing',began:now} : null;
+    const transition = () => prepared ? {from,to,state:activated ? 'active' : 'preparing',began:now} : null;
     await page.route('**' + base + '**',async r => {
       const req = r.request();
       const path = new URL(req.url()).pathname;
       const answer = (json:unknown,status=200) => r.fulfill({json,status});
       if (path === base) return answer({instances:[{instance:'daily',name:'原',enabled:true},
-        {instance:'new',name:'新账号',enabled:true}],groups:[{id:'grp_1',number:'97888'}]});
+        {instance:'new',name:'新账号',enabled:true}],groups:[{id:'grp_1',number:'97888',state:transition()?.state ?? null}]});
       if (path === base + '/grp_1/records') return answer({...identity,...from,activity,records:[],transition:transition()});
       const body = req.postDataJSON();
       if (path === base + '/grp_1/inspect' && body.target === 'new') {
@@ -583,6 +584,7 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
         writes.push(body.action + '-' + body.token);
         if (checks === 1) return answer({error:{code:'conflict',message:'群来源已变化，请重新核对'}},409);
         prepared = true;
+        activated = body.action === 'activate';
         return answer({...identity, transition:transition(), at:now, boundaries:[{...common, ...from}]});
       }
       if (path.startsWith(base + '/grp_1/history/') && body.candidates === 18) {
@@ -624,11 +626,17 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
     await button('开始并行准备').click();
     await button('确认开始并行准备').click();
     await sheet.getByText(/连接完成并收到/).waitFor();
+    const selectedGroup = sheet.getByLabel('核对的群').locator('option:checked');
+    expect(await selectedGroup.textContent()).toContain('原号工作，新号只留档');
     await page.keyboard.press('Escape');
     await button('核对换接').click();
-    await sheet.getByText(/原号工作，新号只留档/).first().waitFor();
+    await sheet.locator('.handover__summary strong').filter({hasText:'原号工作，新号只留档'}).waitFor();
     await button('检查两端').click();
-    await button('交给新号').waitFor();
+    await button('交给新号').click();
+    await button('确认交给新号').click();
+    await sheet.getByRole('status').filter({hasText:'已由新号接管'}).waitFor();
+    expect(await selectedGroup.textContent()).toContain('已由新号接管');
+    expect(await sheet.getByText(/原号工作，新号只留档/).count()).toBe(0);
     await sheet.getByRole('radio',{name:'参与换接'}).press('ArrowRight');
     await sheet.getByLabel('开始时间').fill('2025-06-01T13:10');
     await sheet.getByLabel('结束时间').fill('2025-06-01T13:11:33');
@@ -642,7 +650,7 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
     await button('核对原件').click();
     await button('确认补档 2 条').press('Enter');
     await sheet.getByText('已补入 1 条，跳过 1 条').waitFor();
-    expect(writes).toEqual(['prepare-proof1','prepare-proof2','archive']);
+    expect(writes).toEqual(['prepare-proof1','prepare-proof2','activate-proof3','archive']);
     expect(errors).toEqual([]);
   },40000,
 );
