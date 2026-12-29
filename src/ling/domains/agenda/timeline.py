@@ -1781,6 +1781,20 @@ def free_gaps(
     return _subtract_interval(start, end, cuts)
 
 
+def free_local_minutes(
+    anchors: Sequence[Anchor], *, start: datetime, end: datetime, timezone: str,
+) -> list[list[str]]:
+    """Complete free minutes, subtracting occupancy on the instant timeline before local display."""
+    zone = resolve_zone(timezone)
+    result = []
+    for left, right in free_gaps(anchors, window_start=start, window_end=end, not_before=start):
+        lo = _ceil_minute(left.astimezone(UTC))
+        hi = right.astimezone(UTC).replace(second=0, microsecond=0)
+        if hi > lo:
+            result.append([point.astimezone(zone).isoformat(timespec="minutes") for point in (lo, hi)])
+    return result
+
+
 def plan_preparations(
     blocks: Sequence[PlannedBlock],
     *,
@@ -2822,7 +2836,7 @@ async def _observation_current(
     observed = (await reader(
         day, now, refining, scope_start=scope_start, scope_end=scope_end, target=target,
     )).observation
-    return isinstance(observed, Observation) and observed.stamp == context.observation.stamp
+    return isinstance(observed, Observation) and context.observation.still_valid(observed)
 
 
 def _fit_planning(
@@ -2965,6 +2979,7 @@ def build_outline_prompt(
         data["end_at"] = anchor.end_at.astimezone(local).isoformat()
         return data
 
+    free = free_local_minutes(anchors, start=max(window_start, not_before), end=window_end, timezone=timezone)
     # A night-time job often runs during sleep. The first editable minute
     # need not be the first minute in which an activity can actually start.
     opening = "本日没有可放入活动的完整分钟。"
@@ -2983,6 +2998,8 @@ def build_outline_prompt(
             "plan_day": plan_day.isoformat(),
             "timezone": timezone,
             "now_utc": now.astimezone(UTC).isoformat(),
+            "now_local": now.astimezone(local).isoformat(),
+            "free_windows": free,
             "routine": {
                 "wake_local": _minute_hhmm(routine.wake_minute),
                 "rest_local": _minute_hhmm(routine.rest_minute),
@@ -3001,7 +3018,9 @@ def build_outline_prompt(
 
         # Offer the same references the validator will actually see, including
         # when the material budget removed the last item from a source.
-        options = []
+        options = ["free_windows 是沿用现有作息时本日可排的完整分钟，固定占用不移动。"]
+        if presence is not None:
+            snapshot["sampled_at"] = now.astimezone(local).isoformat(timespec="minutes")
         if places:
             options.append("活动可填 place_id，取 valid_places 中的 id。")
         if intent_view.items:

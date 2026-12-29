@@ -1,6 +1,8 @@
 """Private bookings constrain planning without sending their text or exposing their sleep cuts."""
 
-from datetime import timedelta
+import json
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import select
@@ -119,8 +121,71 @@ async def test_review_day_keeps_times_and_ordinary_step_but_not_private_titles_o
         )
         assert result == "keep"
     prompt, = router.prompts
-    assert "读书" in prompt and life._at(DAY, 11).isoformat() in prompt
+    assert "读书" in prompt and life._at(DAY, 11).astimezone(ZoneInfo(TZ)).isoformat() in prompt
     assert PERSONAL not in prompt and CALENDAR not in prompt and NOTE not in prompt
+
+
+class _ReviewRouter(chat._StubRouter):
+    async def stream(self, *args, **kwargs):
+        async for part in super().stream(*args, **kwargs):
+            self.prompts[-1] = kwargs["messages"][-1].content
+            yield part
+
+
+async def test_tomorrow_review_offers_only_free_minutes_in_the_target_day(logged_in):
+    await chat._seed_routine()
+    ids = await chat._seed_day()
+    # A newly confirmed private booking may not yet exist in the timeline.
+    await _promise(await life._create_member(), 13)
+    for i in range(11):
+        await life._insert_segment(
+            ids["plan"], start_at=life._at(DAY, 9, 5 * i), end_at=life._at(DAY, 9, 5 * i + 5),
+            title=f"纸样{i}",
+        )
+    now = life._at(DAY - timedelta(days=1), 21)
+    router = _ReviewRouter(['{"decision":"keep","items":[]}'])
+
+    async def current(_):
+        return True
+
+    async with session_scope() as db:
+        result = await state_replan.review_day(
+            db, actor_id=ACTOR, day=DAY, now=now, timezone=TZ, revision=1, job_id="next-day",
+            page=PagePlanningScope(now, current), router=router, config_reader=chat._StubConfig(chat._config()),
+        )
+    assert result == "keep"
+    prompt, = router.prompts
+    header = json.loads(prompt.rsplit("\n", 1)[1])
+    assert header["scope"][0] == header["review"]["from"]
+    assert datetime.fromisoformat(header["scope"][0]) == life._at(DAY, 0)
+    assert datetime.fromisoformat(header["now"]) == now and header["plan_day"] == DAY.isoformat()
+    assert PERSONAL not in prompt
+    assert header["free_windows"] == [
+        [life._at(DAY, a, m).astimezone(ZoneInfo(TZ)).isoformat(timespec="minutes"),
+         life._at(DAY, b, n).astimezone(ZoneInfo(TZ)).isoformat(timespec="minutes")]
+        for a, m, b, n in [(8, 0, 9, 0), (9, 55, 13, 0), (13, 30, 18, 0), (22, 0, 23, 0)]
+    ]
+
+
+async def test_manual_review_honors_ongoing_rest_and_rounds_gaps_inward(logged_in):
+    await chat._seed_routine()
+    await chat._seed_day()
+    router = _ReviewRouter(['{"decision":"keep","items":[]}'])
+    actual = life._at(DAY, 8)
+    available = life._at(DAY, 8, 23) + timedelta(seconds=10)
+
+    async def current(_):
+        return True
+
+    async with session_scope() as db:
+        result = await state_replan.review_day(
+            db, actor_id=ACTOR, day=DAY, now=actual, timezone=TZ, revision=1, job_id="active-rest",
+            page=PagePlanningScope(available, current), router=router, config_reader=chat._StubConfig(chat._config()),
+        )
+    assert result == "keep"
+    header = json.loads(router.prompts[0].rsplit("\n", 1)[1])
+    assert datetime.fromisoformat(header["scope"][0]) == available
+    assert datetime.fromisoformat(header["free_windows"][0][0]) == life._at(DAY, 8, 24)
 
 
 async def test_refinement_keeps_the_booking_window_and_hides_its_text(logged_in):
@@ -271,4 +336,4 @@ async def test_observation_replan_keeps_the_current_facts_and_omits_booking_text
     assert await observe._state(router) == "kept"
     prompt, = router.prompts
     assert observe.LABEL in prompt and "看展览" in prompt
-    assert life._at(DAY, 20).isoformat() in prompt and PERSONAL not in prompt
+    assert life._at(DAY, 20).astimezone(ZoneInfo(TZ)).isoformat() in prompt and PERSONAL not in prompt

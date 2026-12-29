@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -12,6 +14,7 @@ from ling.domains.persona.living_state import LIVING_STATE_FILENAME, LivingState
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
+    AffectState,
     AgendaObservationItemRow,
     DayPlanRow,
     ProactiveOpportunity,
@@ -146,6 +149,66 @@ async def test_replan_reads_the_local_self_assessment_once_per_change(web_env):
     assert any(mood in fact.get("text", "") for fact in router.requests[0]["facts"])
     assert await _state(router) == "unchanged"
     assert router.calls == 1
+
+
+async def test_automatic_replan_uses_source_changes_not_decay_as_triggers(web_env, monkeypatch):
+    settings = replace(web_env.settings, autonomous_life_enabled=True)
+    monkeypatch.setattr("ling.config.get_settings", lambda: settings)
+    await _seed_routine()
+    await _seed_day()
+    t = _at(18 * 60)
+    async with session_scope() as db:
+        db.add(AffectState(id="gentle", actor_id=ACTOR, emotion="自在", updated_at=t, intensity=0.902,
+                           decay_per_hour=0.15))
+    router = _DecisionRouter()
+    assert await _state(router) == "kept"
+    assert await _state(router, minute=18 * 60 + 45) == "unchanged"
+    assert router.calls == 1
+    first = router.requests[0]
+    fact = next(f for f in first["facts"] if f["kind"] == "对自己的感受")
+    assert datetime.fromisoformat(fact["sampled_at"]) == t + timedelta(minutes=30)
+    assert datetime.fromisoformat(fact["observed_at"]) == t
+    assert datetime.fromisoformat(first["free_windows"][0][0]) == _at(22 * 60)
+    async with session_scope() as db:
+        state = await db.get(AffectState, "gentle")
+        state.intensity, state.updated_at = 0.4, t + timedelta(minutes=46)
+    assert await _state(router, minute=18 * 60 + 47) == "kept"
+    assert router.calls == 2 and router.requests[1]["facts"] != first["facts"]
+
+
+async def test_replan_rechecks_at_original_sample_but_still_blocks_withdrawal(web_env, monkeypatch):
+    from sqlalchemy import update
+
+    settings = replace(web_env.settings, autonomous_life_enabled=True)
+    monkeypatch.setattr("ling.config.get_settings", lambda: settings)
+    await _seed_routine()
+    ids = await _seed_day()
+    await _opp(ids["plan"])
+    async with session_scope() as db:
+        db.add(AffectState(id="steady", actor_id=ACTOR, emotion="自在", updated_at=_at(18 * 60),
+                           intensity=0.9, decay_per_hour=0.4))
+    clock = [0.0]
+
+    async def advance():
+        clock[0] += 110
+
+    monkeypatch.setattr("ling.domains.agenda.state_replan.monotonic", lambda: clock[0])
+    router = _DecisionRouter(advance=advance)
+    assert await _state(router) == "kept"
+    assert await _state(router, minute=18 * 60 + 33) == "unchanged"
+    await _publish()
+
+    async def revoke():
+        async with session_scope() as db:
+            await db.execute(update(AgendaObservationItemRow).where(
+                AgendaObservationItemRow.actor_id == ACTOR,
+            ).values(enabled=False, revision=2))
+
+    router.advance = revoke
+    assert await _state(router, minute=18 * 60 + 35) == "stale"
+    async with session_scope() as db:
+        assert (await db.get(ProactiveOpportunity, "action-stable-observation")).state == "candidate"
+        assert (await db.get(DayPlanRow, ids["plan"])).revision == 1
 
 
 async def test_failed_observation_does_not_poll_forever_or_consume_other_changes(web_env):

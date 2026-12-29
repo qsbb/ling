@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, select
 
@@ -52,15 +53,16 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             "water": ("水分余量", "启用饮水模拟时的模拟水分"),
             "load": ("社交负担", "角色当前的模拟社交负荷"),
         }
+        sample = q.now.astimezone(ZoneInfo(q.timezone))
         values = {**reading.meters, "load": reading.status.social_load}
         facts = [OfferedFact(
             key, q.actor_id, "模拟身体", str(reading.revision), label=label, value=values[key],
-            unit="/100", explanation=meaning, volatile=True,
+            unit="/100", explanation=meaning, volatile=True, sampled_at=sample,
         ) for key, (label, meaning) in descriptions.items() if key in values]
         sleep = await rest(db, q.actor_id, q.now)
         facts.append(OfferedFact(
             "rest", q.actor_id, "模拟身体", str(reading.revision),
-            label="当前作息状态", value=sleep.mode, volatile=True,
+            label="当前作息状态", value=sleep.mode, volatile=True, sampled_at=sample,
         ))
         return facts
 
@@ -73,13 +75,14 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             "global_affect" if legacy else row.id, row.actor_id, "对自己的感受", source_timestamp(row.updated_at),
             text=f"情绪：{row.emotion}，当前强度 {strength:.2f}/1。", observed_at=row.updated_at,
             sampled_at=None if legacy else sample,
+            change_revision=f"{source_timestamp(row.updated_at)}:{row.emotion}:{row.intensity}:{row.decay_per_hour}",
         )
 
     async def affect(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
         # Read the current permitted original. Reproduce the earlier numeric sample
         # only if that exact row/revision is still available; time alone is not erasure.
         legacy = keys == frozenset({"global_affect"}) and q.binding_time is None
-        at = q.binding_time or q.now
+        at = q.binding_time or q.now.astimezone(ZoneInfo(q.timezone))
         query = select(AffectState).where(
             AffectState.actor_id == q.actor_id,
             AffectState.scope == "global",
