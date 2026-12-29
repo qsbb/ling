@@ -17,6 +17,7 @@ from ling.api.deps import (
 )
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerWrite
+from ling.api.routes.group_context import router as context_router
 from ling.audit import audit_event
 from ling.contracts.v1 import ErrorCode, IdStr
 from ling.domains.conversation.group_directory import directory, timeline
@@ -26,6 +27,7 @@ from ling.infra.memory_privacy import verified_archive
 from ling.infra.models import MemoryRow
 
 router = APIRouter(prefix="/groups", tags=["groups"])
+router.include_router(context_router)
 
 
 class Change(BaseModel):

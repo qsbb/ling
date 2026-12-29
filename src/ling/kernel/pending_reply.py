@@ -33,7 +33,7 @@ from ling.settings.service import published_memory_policy
 
 def uses_projection(sources: Collection[str]) -> bool:
     return uses_gist(sources) or any(
-        ref.startswith(("shared:", "archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
+        ref.startswith(("group_advice:", "shared:", "archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
                         PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
         for ref in sources
     )
@@ -48,6 +48,14 @@ async def projections_current(
     session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
     group_sources: frozenset[str] | None = None,
 ) -> bool:
+    advice = {ref for ref in sources if ref.startswith("group_advice:")}
+    if advice:
+        from ling.domains.group_context import advice_ref
+
+        current_window = await session.get(Window, window_id, populate_existing=True)
+        if (not current_window or current_window.visibility != "group_scope"
+                or advice != {await advice_ref(session, current_window)}):
+            return False
     required = {ref.removeprefix("shared:") for ref in sources if ref.startswith("shared:")}
     if required and not required.issubset(group_sources or ()):
         return False
@@ -129,7 +137,7 @@ async def projections_current(
     ):
         return False
     if not uses_gist(sources):
-        return bool(required or authored or handoffs or archives or local or private_refs) or facts or speech or actions or video
+        return bool(advice or required or authored or handoffs or archives or local or private_refs) or facts or speech or actions or video
     return await gists_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=group_sources,
     )

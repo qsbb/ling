@@ -77,6 +77,7 @@ class GroupView:
     facts: str
     feedback: Feedback = Feedback()
     setting_source: str | None = None
+    advice_source: str | None = None
 
     def prompt(self) -> str:
         note = self.snapshot
@@ -203,7 +204,8 @@ async def open_group(
             setting_source = setting.source
     if changes := await _visible_changes(session, window, visible_ids, page_quotes):
         facts.append(changes)
-    if style := await group_style_note(session, window):
+    style, advice_source = await group_style_note(session, window)
+    if style:
         facts.append(style)
     snapshot = IntentionSnapshot()
     if allow_note:
@@ -222,7 +224,7 @@ async def open_group(
         )
         if feedback.text:
             facts.append(feedback.text)
-    return GroupView(snapshot, "\n".join(facts), feedback, setting_source)
+    return GroupView(snapshot, "\n".join(facts), feedback, setting_source, advice_source)
 
 
 async def apply_choice(
@@ -230,6 +232,12 @@ async def apply_choice(
     intention: object, sources: Iterable[str], decision_id: str | None = None,
 ) -> bool:
     """Only explicit choices alter focus. A wait is for new evidence, never a timed post."""
+    if view.advice_source:
+        from ling.domains.group_context import advice_ref
+
+        if await advice_ref(session, window) != view.advice_source:
+            return False
+        intention = None
     if view.setting_source:
         from ling.kernel.relationship_setting import background
 

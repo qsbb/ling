@@ -1903,6 +1903,8 @@ class TurnCoordinator:
                         compiled.context_sources.update(
                             f"message:{mid}" for mid in group_view.feedback.originals
                         )
+                        if group_view.advice_source:
+                            compiled.context_sources.add(group_view.advice_source)
                         guidance = GROUP_OPTIONS
                         if qq_browse.viewport.picture_attachments:
                             guidance += "读图后结合发送人、引用和前后话题决定是否接话。仍可旁听或静默，无需复述画面。"

@@ -132,9 +132,12 @@ async def background(
             if snapshot and (snapshot.window_id != w.id or snapshot.window_visibility != w.visibility
                              or snapshot.subject_id != subject_id):
                 return None
-            row = await current_setting(db, actor_id, window=w) if group else await current_setting(
-                db, actor_id, subject_id=subject_id,
-            )
+            if group:
+                from ling.domains.group_context import starting_fields
+
+                row = await starting_fields(db, w, await current_setting(db, actor_id, window=w))
+            else:
+                row = await current_setting(db, actor_id, subject_id=subject_id)
             if not row or not (row.relationship or row.impression):
                 return None
             if group:

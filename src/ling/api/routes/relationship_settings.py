@@ -52,9 +52,17 @@ async def groups(_auth: OwnerAuth, session: DbSession, settings: SettingsDep, re
     rows = (await session.execute(group_windows(settings.actor_id).where(
         Window.id > after,
     ).order_by(Window.id).limit(101))).all()
+    from ling.infra.group_identity import current_sources
+    from ling.infra.models import GroupIdentity, GroupSource
+
+    visible_groups = {wid: gid for wid, gid in await session.execute(current_sources().where(
+        Window.id.in_([w.id for w, _ in rows[:100]]), Window.subject_id == _auth.user.subject_id,
+        GroupSource.excluded.is_(False), GroupSource.evidence == "native",
+    ).with_only_columns(Window.id, GroupIdentity.id))}
     return {
         "items": [
             {"id": w.id, "name": w.display_name_override or w.title, "channel": w.channel,
+             "group_id": visible_groups.get(w.id), "receiver": w.platform_account_ref,
              "number": group_id_from_window_ref(w.platform_reference) or w.platform_reference,
              "instance": w.origin_instance_id, "account": name}
             for w, name in rows[:100] if address(w)
