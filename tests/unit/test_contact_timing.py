@@ -1,11 +1,17 @@
 """A model can preserve an interval instead of doing its own unit conversion."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
-from ling.domains.proactive.draft import choose_contact
+from ling.domains.proactive.draft import (
+    ActivityDraftInput,
+    WindowDecision,
+    choose_contact,
+    decide_window_contact,
+)
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 
@@ -115,3 +121,36 @@ async def test_clock_comes_from_the_message_record_and_cannot_be_set_by_quoted_w
     assert "想聊画面" not in system.content and "想聊画面" in data.content
     assert "店主" in data.content and "2032-01-01" in data.content
     assert await _decision("skip", conversation=remarks) == "skip"
+
+
+@pytest.mark.parametrize(("answer", "expected"), [
+    ({"decision": "draft", "ref": "c1", "topic": "s1"}, WindowDecision("draft")),
+    ({"decision": "pass"}, WindowDecision("pass")),
+    ({"decision": "later", "ref": "c1", "review_at": "2026-04-05T08:00:00+08:00"},
+     WindowDecision("later", AT + timedelta(minutes=90))),
+    ({"decision": "draft", "ref": "c1", "topic": "s1", "based_on": ["f1"], "reason": "此刻合适"},
+     WindowDecision("draft")),
+    ({"decision": "draft", "ref": "c1"}, None),
+    ({"decision": "draft", "topic": "s1"}, None),
+    ({"decision": "draft", "ref": "c2", "topic": "s1"}, None),
+    ({"decision": "draft", "ref": "c1", "topic": "s2"}, None),
+    ({"decision": "draft", "ref": "c1", "topic": "s1", "text": "发给别人"}, None),
+    ({"decision": "draft", "ref": "c1", "topic": "s1", "based_on": ["f2"]}, None),
+    ({"decision": "later", "ref": "c1"}, None),
+    ({"decision": "later", "ref": "c1", "review_at": NOW.isoformat()}, None),
+    ({"decision": "later", "ref": "c1", "review_at": END.isoformat()}, None),
+    ({"decision": "later", "ref": "c1", "review_at": "2026-04-05T00:00:00"}, None),
+])
+async def test_window_choice_needs_its_actual_references_but_no_written_justification(answer, expected):
+    async def stream(*args, **kwargs):
+        yield ModelChunk(delta=json.dumps(answer)), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+
+    activity = ActivityDraftInput({}, {"topic": "可以来问我"}, decision_context={
+        "target": "c1", "now": NOW.isoformat(), "facts": [{"id": "f1"}],
+        "releasable_topic": {"id": "s1", "text": "可以来问我"},
+    })
+    assert await decide_window_contact(
+        opportunity=SimpleNamespace(id="test", expires_at=END), activity=activity,
+        router=SimpleNamespace(stream=stream), config=None,
+    ) == expected
