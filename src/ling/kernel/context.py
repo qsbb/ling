@@ -1614,10 +1614,9 @@ class ContextCompiler:
                     # 混合时取**较弱**的保证：只要有一张是推断的，
                     # 整块就按推断标注，不能因为其余是人说的就放宽。
                     text=(
-                        f"这个窗口里最近的 {len(media_items)} 条{kinds_phrase}——"
-                        "这些是你**之前**收发过的、已经知道内容的，**不是**这一轮新发的：\n"
+                        f"这个窗口里最近的 {len(media_items)} 条{kinds_phrase}描述（可能包含本轮附件）：\n"
                         + "\n".join(lines)
-                        + f"\n更早的{kinds_phrase}没有描述，你看不到，别假装看过。"
+                        + "\n这里只列出部分可用描述，未列出的内容需要另行核对。"
                         "\n标注为推断的内容只是你的猜测，不要当成对方告诉过你的事实。"
                     ),
                     origin=Origin.model_inference if any_inference else Origin.user_statement,

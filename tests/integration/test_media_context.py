@@ -232,3 +232,30 @@ async def test_inference_in_context_is_still_not_fact(logged_in: TestEnv) -> Non
         assert await svc.fact_descriptions(window_id=window_id) == [], (
             "推断在进了上下文之后变成了事实"
         )
+
+
+async def test_uploaded_draft_needs_a_visible_message_even_after_description(logged_in: TestEnv) -> None:
+    from ling.domains.conversation.service import ConversationService
+    from ling.infra.models import Message
+    from tests.integration.test_web_media_upload import _grant, _tiny_png, _upload
+
+    await _grant(logged_in)
+    window = await _window(logged_in)
+    eid = (await _upload(logged_in, window, _tiny_png(), "image/png")).json()["evidence_id"]
+    async with session_scope() as db:
+        await MediaEvidenceService(db, actor_id=ACTOR).describe(
+            eid, window_id=window, description=INFERRED, description_origin=ORIGIN_MODEL,
+        )
+    assert not _lane(await _compile(logged_in.subject_id, window), "media")
+    async with session_scope() as db:
+        message = await ConversationService(db, actor_id=ACTOR).add_message(
+            window, role="user", text="这张图", sender_subject_id=logged_in.subject_id,
+            attachments_json=[{"kind": "image", "evidence_id": eid}],
+        )
+    media = _lane(await _compile(logged_in.subject_id, window), "media")
+    assert INFERRED in media.text and "不是**这一轮" not in media.text
+    async with session_scope() as db:
+        row = await db.get(Message, message.message_id)
+        assert row
+        row.retracted_at = datetime.now(UTC)
+    assert not _lane(await _compile(logged_in.subject_id, window), "media")

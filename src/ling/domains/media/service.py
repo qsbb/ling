@@ -24,10 +24,11 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.consent.service import ConsentService, ConsentView
@@ -122,6 +123,28 @@ def hidden_media_source() -> ColumnElement[bool]:
         or_(Message.memory_hidden_at.is_not(None), Message.retracted_at.is_not(None)),
     ).correlate(MediaEvidenceRow).exists()
     return hidden_message | open_purge_exists(MediaEvidenceRow.subject_id)
+
+
+def _chat_media_time():
+    """网页文件可先上传再移除。只有实际引用它的可见消息才提供发送时间。
+
+    同一文件会在窗口内去重，撤回最后一次发送时，之前仍可见的引用依然有效。
+    渠道证据沿用来源事件及授权检查，独立素材库与聊天历史分开。
+    """
+    row = MediaEvidenceRow
+    sent = select(Message.created_at).where(
+        Message.window_id == row.window_id,
+        Message.memory_hidden_at.is_(None), Message.retracted_at.is_(None),
+        Message.recalled_at.is_(None), Message.recovery_record_only.is_(False),
+        Message.attachments_json.is_not(None),
+        Message.attachments_json.cast(JSONB).contains(
+            func.jsonb_build_array(func.jsonb_build_object("evidence_id", row.id))
+        ),
+    ).order_by(Message.sequence.desc()).limit(1).correlate(row).scalar_subquery()
+    return case(
+        (row.dedupe_key.startswith(dedupe_key_for("pending:upload:")), sent),
+        else_=row.created_at,
+    )
 
 
 def material_library_scope(*, actor_id: str, subject_id: str, now: datetime) -> ColumnElement[bool]:
@@ -575,10 +598,11 @@ class MediaEvidenceService:
         ``description_origin`` 决定怎么标注——**模型推断不能当事实写进提示**，
         但可以作为"我看到的（不确定）"参与对话。
         """
+        sent_at = _chat_media_time().label("sent_at")
         rows = (
             (
                 await self._session.execute(
-                    select(MediaEvidenceRow)
+                    select(MediaEvidenceRow, sent_at)
                     .where(
                         MediaEvidenceRow.actor_id == self._actor_id,
                         MediaEvidenceRow.window_id == window_id,
@@ -586,15 +610,15 @@ class MediaEvidenceService:
                         MediaEvidenceRow.describe_failed_at.is_(None),
                         or_(MediaEvidenceRow.expires_at.is_(None), MediaEvidenceRow.expires_at > utcnow()),
                         readable_media_evidence(now=utcnow()),
+                        sent_at.is_not(None),
                     )
-                    .order_by(MediaEvidenceRow.created_at.desc())
+                    .order_by(sent_at.desc())
                     .limit(limit)
                 )
             )
-            .scalars()
             .all()
         )
-        return [_view(row) for row in rows if not _expired(row)]
+        return [replace(_view(row), created_at=at) for row, at in rows if not _expired(row)]
 
     async def undescribed_videos(self, *, window_id: str, limit: int = 5) -> list[EvidenceView]:
         """本窗口里**还没看过**的视频（``description IS NULL``），最早的在前。
@@ -603,10 +627,11 @@ class MediaEvidenceService:
         是她**唯一**知道"有个视频可以看"的途径。已标永久失败的也列出来
         （看不了 ≠ 不知道有这回事），但重复提示会被 ``describe_failed`` 的原因说明。
         """
+        sent_at = _chat_media_time().label("sent_at")
         rows = (
             (
                 await self._session.execute(
-                    select(MediaEvidenceRow)
+                    select(MediaEvidenceRow, sent_at)
                     .where(
                         MediaEvidenceRow.actor_id == self._actor_id,
                         MediaEvidenceRow.window_id == window_id,
@@ -614,15 +639,15 @@ class MediaEvidenceService:
                         MediaEvidenceRow.description.is_(None),
                         or_(MediaEvidenceRow.expires_at.is_(None), MediaEvidenceRow.expires_at > utcnow()),
                         readable_media_evidence(now=utcnow()),
+                        sent_at.is_not(None),
                     )
-                    .order_by(MediaEvidenceRow.created_at)
+                    .order_by(sent_at)
                     .limit(limit)
                 )
             )
-            .scalars()
             .all()
         )
-        return [_view(row) for row in rows if not _expired(row)]
+        return [replace(_view(row), created_at=at) for row, at in rows if not _expired(row)]
 
     async def windows_with_pending(
         self, *, limit: int = 20, exclude_kinds: Sequence[str] = ()
