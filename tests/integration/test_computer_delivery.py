@@ -10,8 +10,16 @@ from sqlalchemy import select
 from ling.capabilities.delivery import PART_SCOPE
 from ling.domains.consent.service import ConsentService
 from ling.domains.desktop import computer_use as cu
+from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
-from ling.infra.models import DeliveryReceiptRow, IdempotencyKey, Window, WorkAttempt, WorkRow
+from ling.infra.models import (
+    ActorAccount,
+    DeliveryReceiptRow,
+    IdempotencyKey,
+    Window,
+    WorkAttempt,
+    WorkRow,
+)
 from ling.kernel.work import delivery
 from tests.integration import test_tools_turn_wiring as wiring
 from tests.integration.test_computer_artifacts import SAVE
@@ -129,7 +137,7 @@ async def test_queued_text_requires_the_exact_reviewed_local_version(
 
 @pytest.mark.parametrize("export", ["project"], indirect=True)
 @pytest.mark.parametrize(
-    "change", ["target", "withdraw", "grant", "address", "unbound", "copy", "version", "prepare"]
+    "change", ["target", "withdraw", "grant", "address", "unbound", "pending", "copy", "version", "prepare"]
 )
 async def test_changed_terms_block_the_queued_text(export, endpoint, monkeypatch, change):
     wire = export[0]
@@ -155,8 +163,15 @@ async def test_changed_terms_block_the_queued_text(export, endpoint, monkeypatch
             window = await db.get_one(Window, win)
             assert QQ_USER in window.platform_reference
             window.connector_window_ref = window.platform_reference.replace(QQ_USER, "900099")
-    elif change == "unbound":
-        await wiring._bind(e, proof="pending")
+    elif change in {"unbound", "pending"}:
+        async with session_scope() as db:
+            account = (await db.scalars(select(ActorAccount).filter_by(
+                subject_id=e.subject_id, external_account_id=QQ_USER,
+            ))).one()
+            if change == "unbound":
+                await IdentityService(db).revoke_account(account.id)
+            else:
+                account.proof = "pending"
     elif change == "copy":
         async with session_scope() as db:
             a = await db.get_one(WorkAttempt, attempt)

@@ -22,6 +22,7 @@ from tests.integration.conftest import WEB_ORIGIN
 from tests.integration.test_audience_snapshot import _snapshot, _window
 from tests.integration.test_identity_binding import _other_subject
 from tests.integration.test_memory_policy import _publish
+from tests.integration.test_private_continuity import ROUTES, _preview
 from tests.integration.test_tools_turn_wiring import _bind_model, _web_reply
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 from tests.regression.chat_fixture import ScriptedProvider, install_provider, new_window
@@ -39,8 +40,8 @@ async def _reply(_):
     yield ModelChunk(done=True, finish_reason="stop")
 
 
-async def _ask(env, provider, question=QUESTION):
-    window = await new_window(env)
+async def _ask(env, provider, question=QUESTION, *, window=None):
+    window = window or await new_window(env)
     start = len(provider.requests)
     response = await env.client.post(
         f"/v1/sessions/{window}/turns", json={"client_turn_id": "request", "text": question},
@@ -92,8 +93,20 @@ async def test_qq_correction_in_authorized_web_lookups_without_a_quote_handle(lo
         assert facts[old.id].retracted and facts[old.id].superseded_by == facts[change.id].id
         assert facts[change.id].value == CURRENT and not facts[change.id].retracted
 
-    audience = await _snapshot(env, await new_window(env))
+    target = await new_window(env)
+    audience = await _snapshot(env, target)
     assert audience.mode.value == "per_window" and audience.cross_device_granted
+    assert all(CURRENT not in text for text in await _lookups(audience))
+
+    async def allow_target():
+        assert (await env.client.put("/v1/isolation", json={"mode": "continuous"})).is_success
+        before = await _snapshot(env, target)
+        assert all(CURRENT not in text for text in await _lookups(before))
+        choice = await _preview(env, change.window_id, target)
+        assert (await env.client.put(ROUTES, json=choice)).is_success
+        return await _snapshot(env, target)
+
+    audience = await allow_target()
     refs = set()
     tool = await recall_current_fact({"slot": "likes"}, audience=audience, context_sources=refs)
     assert CURRENT in tool and f"message:{change.id}" in refs and len(refs) == 2
@@ -113,9 +126,12 @@ async def test_qq_correction_in_authorized_web_lookups_without_a_quote_handle(lo
 
     for mode in ("sealed", "per_window"):
         assert (await env.client.put("/v1/isolation", json={"mode": mode})).is_success
-        audience = await _snapshot(env, await new_window(env))
-        lookups = await _lookups(audience)
-        assert all((CURRENT in text) == (mode == "per_window") for text in lookups)
+        audience = await _snapshot(env, target)
+        assert all(CURRENT not in text for text in await _lookups(audience))
+    audience = await allow_target()
+    assert all(CURRENT in text for text in await _lookups(audience))
+    sibling = await _snapshot(env, await new_window(env))
+    assert all(CURRENT not in text for text in await _lookups(sibling))
 
     notice = qq._event_body(post_type="notice", notice_type="friend_recall", message_id=732002)
     receipt = await env.client.post(
@@ -124,7 +140,7 @@ async def test_qq_correction_in_authorized_web_lookups_without_a_quote_handle(lo
     assert receipt.is_success and receipt.json()["accepted"]
     async with independent_session_scope() as session:
         assert (await session.get_one(Message, change.id)).retracted_at
-    _, withdrawn = await _ask(env, provider)
+    _, withdrawn = await _ask(env, provider, window=target)
     assert "枫灯巷" not in withdrawn
     assert all("枫灯巷" not in text for text in await _lookups(audience))
 
