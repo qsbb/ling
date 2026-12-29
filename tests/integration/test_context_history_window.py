@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from ling.contracts.v1 import Origin, TurnState
-from ling.domains.conversation.service import ConversationService
+from ling.domains.conversation.service import ConversationService, ReplyReference
 from ling.domains.media.service import MediaEvidenceService
 from ling.infra.db import session_scope
 from ling.infra.models import Message, MessageAttachment, Subject, WindowContext
@@ -208,6 +208,59 @@ async def test_budget_overflow_rolls_up_without_losing_the_joint(logged_in: Test
 
 
 # ------------------------------------------- ③ 摘要不跟着短记忆的 TTL 过期
+
+
+@pytest.mark.parametrize("legacy_gap", [False, True])
+async def test_earliest_pages_advance_from_the_verified_prefix(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, legacy_gap: bool,
+) -> None:
+    from ling.kernel import context
+
+    wid = await _window(logged_in)
+    # Each turn has two rows. A five-row read limit and a small token budget
+    # both fall inside a turn. The index may only advance over complete turns.
+    monkeypatch.setattr(context, "HISTORY_FETCH_CAP", 5)
+    monkeypatch.setattr(context, "HISTORY_TOKEN_BUDGET", 120)
+    async with session_scope() as db:
+        conv = ConversationService(db)
+        for i in range(9):
+            t = await conv.create_turn(wid, client_turn_id=f"round-{i}", config_revision=1)
+            await conv.add_message(wid, turn_id=t.id, role="user", text=f"早期线索{i}" + "纸" * 42)
+            await conv.add_message(wid, turn_id=t.id, role="actor", text=f"收到{i}", origin=Origin.model_inference)
+            t.state = "completed"
+        if legacy_gap:
+            await conv.save_summary(wid, summary="旧缺页", through_sequence=6, message_count=2)
+    for i in range(1, 6):
+        out = await _compile(logged_in, wid, text="最早聊的是什么", history_limit=3)
+        assert "早期线索0" in _blob(out) and "旧缺页" not in _blob(out)
+        assert bool(out.meta.get("summary_rebuilt")) == (legacy_gap and i == 1)
+        async with session_scope() as db:
+            ctx = await ConversationService(db).read_window_context(wid, expired_ok=True)
+            assert ctx and ctx.summary_through_sequence == ctx.summary_message_count == min(4 * i, 14)
+        history = _history_texts(out)
+        assert history[0].startswith("早期线索7")
+        assert history[1] == "收到7"
+
+
+async def test_historical_summary_does_not_restore_withdrawn_unseen_content(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import update
+
+    from ling.kernel import context
+
+    wid = await _window(logged_in)
+    monkeypatch.setattr(context, "HISTORY_TOKEN_BUDGET", 70)
+    await _seed(logged_in, wid, sender=None, texts=["未读撤回", "可见最早"] + ["乙" * 30] * 8)
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.window_id == wid, Message.sequence == 1).values(
+            retracted_at=datetime.now(UTC), retracted_after_seen=False,
+        ))
+        await ConversationService(db).save_summary(wid, summary="旧缺页", through_sequence=6, message_count=2)
+    for _ in range(2):
+        out = await _compile(logged_in, wid, text="最早聊的是什么", history_limit=2)
+        assert "可见最早" in _blob(out) and "未读撤回" not in _blob(out)
+    assert not out.meta.get("summary_rebuilt")
 
 
 async def test_summary_survives_short_memory_expiry(logged_in: TestEnv) -> None:
@@ -490,3 +543,17 @@ async def test_opened_qq_forward_context_expires_and_rechecks_source(
         assert opened_body not in str(ctx.read_observations)
         ctx.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     assert not await reads(here)
+
+
+@pytest.mark.parametrize("voice", [False, True])
+async def test_explicit_quote_keeps_the_correction_at_the_end(logged_in: TestEnv, voice: bool) -> None:
+    window = await _window(logged_in)
+    text = "关于上次提的行程。" * 110 + "最后改在周二下午。"
+    await _seed(logged_in, window, sender=logged_in.subject_id, texts=["语音" if voice else text])
+    async with session_scope() as db:
+        source, = await ConversationService(db).messages_for_prompt(window)
+    compiled = await _compile(
+        logged_in, window, text="就这条，定在哪天？",
+        reply_reference=ReplyReference(platform_id="qq-original", message=source, voice_text=text if voice else ""),
+    )
+    assert text in _blob(compiled)

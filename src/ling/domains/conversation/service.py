@@ -2495,6 +2495,7 @@ class ConversationService:
         limit: int = 200,
         after_sequence: int = 0,
         before_sequence: int | None = None,
+        oldest_first: bool = False,
         group_sources: Collection[str] = (),
         confirmed_replies: bool = False,
         setting_source: str | None = None,
@@ -2574,14 +2575,12 @@ class ConversationService:
             conditions.append(Message.sequence > after_sequence)
         if before_sequence is not None:
             conditions.append(Message.sequence < before_sequence)
-        stmt = (
-            select(Message)
-            .where(*conditions)
-            .order_by(Message.sequence.desc())
-            .limit(limit)
-        )
+        # 原文窗口从近往远读。摘要从上次进度往后读，二者使用相同的可见性条件。
+        order = Message.sequence.asc() if oldest_first else Message.sequence.desc()
+        stmt = select(Message).where(*conditions).order_by(order).limit(limit)
         rows = list((await self._session.execute(stmt)).scalars())
-        rows.reverse()
+        if not oldest_first:
+            rows.reverse()
         return [self._to_view(r) for r in rows]
 
     async def delete_turn_messages(self, turn_id: str, *, role: str | None = None) -> int:
@@ -2747,16 +2746,20 @@ class ConversationService:
         through_sequence: int,
         message_count: int,
         context_sources: Sequence[str] = (),
-    ) -> None:
-        """保存滚动摘要。调用方保证 ``through_sequence`` 之前的内容已被压缩。"""
+        expected_through: int | None = None,
+    ) -> WindowContext | None:
+        """只保存本次核实过的范围。并发编译不能用过期进度覆盖后来的摘要。"""
         row = await self._window_context_for_update(window_id, create=True)
         assert row is not None
+        if expected_through is not None and int(row.summary_through_sequence or 0) != expected_through:
+            return None
         row.summary = summary[:8000]
         row.summary_through_sequence = max(0, through_sequence)
         row.summary_message_count = max(0, message_count)
         row.context_sources = list(context_sources) or None
         row.updated_at = utcnow()
         await self._session.flush()
+        return row
 
     async def read_window_context(
         self, window_id: str, *, expired_ok: bool = False, group_sources: Collection[str] = (),

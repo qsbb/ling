@@ -89,7 +89,7 @@ from ling.domains.proactive.unsent_drafts import (
     UnsentDraftStore,
 )
 from ling.infra.json_store import as_utc
-from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
+from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment, WindowContext
 from ling.infra.platform_window import split_window_ref
 from ling.kernel.living_effects import (
     ORIGIN_PREFIX,
@@ -2354,6 +2354,8 @@ class ContextCompiler:
         # 普通轮次的取数边界只作用于本轮。明确回指时仍可追溯旧原文和摘要。
         window_ctx = getattr(self, "_window_ctx_cache", None)
         through = int(getattr(window_ctx, "summary_through_sequence", 0) or 0)
+        covered = int(getattr(window_ctx, "summary_message_count", 0) or 0)
+        check_previous = wants_earlier and 0 < covered < through
         recent_limit = NEARBY_HISTORY_MESSAGES if nearby else RECENT_HISTORY_MESSAGES
         page_size = max(1, min(int(history_limit or 1), HISTORY_FETCH_CAP))
         if not wants_earlier:
@@ -2397,7 +2399,7 @@ class ContextCompiler:
                 and snapshot.window_visibility == "subject_private"):
             origins = await verified_origins(
                 self._session, actor_id=self._actor_id, audience=snapshot,
-                refs=await speech_dependencies(self._session, window_id=window_id, after=through),
+                refs=await speech_dependencies(self._session, window_id=window_id, after=0 if check_previous else through),
                 persona_id=self._persona_id, setting=setting,
             )
         while not self._focus_only and history_scope != "opening":
@@ -2453,6 +2455,9 @@ class ContextCompiler:
                     cost = estimate_tokens(msg.text)
                     truncated += 1
                 if used_tokens + cost > HISTORY_TOKEN_BUDGET:
+                    # 预算正好落在问答之间时，不能让答复失去问题。
+                    while usable and msg.turn_id and msg.turn_id == usable[-1].turn_id:
+                        used_tokens -= estimate_tokens(usable.pop().text)
                     budget_full = True
                     break
                 usable.append(msg)
@@ -2508,25 +2513,42 @@ class ContextCompiler:
                 usable.append(replace(anchor, text=clipped))
                 usable.sort(key=lambda row: row.sequence)
                 used_tokens += cost
-        dropped: list[MessageView] = []
-        if wants_earlier and (budget_full or cap_hit):
-            kept_ids = {m.message_id for m in usable}
-            dropped = [
-                m for m in reversed(fetched)
-                if m.message_id not in kept_ids
-                and not (current_turn_id and m.turn_id == current_turn_id)
-            ]
-        if cap_hit:
-            # 窗口里积压了超过一轮读取上限的未摘要消息：这一轮读不完。
-            # 仍然按"保留窗口起点"推进 through（否则每轮都卡在同一段，
-            # 缺口只会越来越大），但要留痕，别让它变成静默丢内容。
-            logger.warning(
-                "未摘要消息超过一轮读取上限（%d 条），本轮只读了最近的这些；"
-                "更早的窗口 %s 会被摘要覆盖",
-                HISTORY_FETCH_CAP,
-                window_id,
-            )
-            compiled_meta["history_cap_hit"] = True
+        repair = False
+        batch: list[MessageView] = []
+        if wants_earlier and (budget_full or cap_hit or check_previous):
+            # 最近页填满后从已处理进度向前读取，不能拿最近页的起点推测已处理范围。
+            # 旧版的 through 有时跨过整页。只有当前确实能读到更多原件时才重建。
+            async def oldest(after: int, before: int, limit: int) -> list[MessageView]:
+                rows = await self._conversation.messages_for_prompt(
+                    window_id, limit=limit, oldest_first=True, after_sequence=after, before_sequence=before,
+                    group_sources=group_memory_sources, confirmed_replies=records_on_request or is_group,
+                    speaker_id=speaker_id, setting_source=setting.source if setting else None, speech_origins=origins,
+                )
+                return [m for m in rows if not (
+                    (current_turn_id and m.turn_id == current_turn_id)
+                    or (is_group and window_row.channel == "onebot" and (m.retracted_at or m.recalled_at))
+                )]
+
+            if check_previous:
+                previous_page = await oldest(0, through + 1, min(covered + 1, HISTORY_FETCH_CAP + 1))
+                repair = len(previous_page) > covered
+            if budget_full or cap_hit or repair:
+                boundary = usable[0].sequence if usable else max((m.sequence for m in fetched), default=through) + 1
+                batch = await oldest(0 if repair else through, boundary, HISTORY_FETCH_CAP + 1)
+                if batch and usable and usable[0].turn_id and batch[-1].turn_id == usable[0].turn_id:
+                    # 原文读取上限也可能落在同一轮中，归入摘要时恢复原文。
+                    split = usable[0].turn_id
+                    originals = {m.message_id: m for m in fetched}
+                    while usable and usable[0].turn_id == split:
+                        msg = usable.pop(0)
+                        used_tokens -= estimate_tokens(msg.text)
+                        batch.append(originals.get(msg.message_id, msg))
+                if len(batch) > HISTORY_FETCH_CAP:
+                    split = batch[HISTORY_FETCH_CAP].turn_id
+                    batch = batch[:HISTORY_FETCH_CAP]
+                    while batch and split and batch[-1].turn_id == split:
+                        batch.pop()
+                    compiled_meta["history_cap_hit"] = True
 
         allowed = visibility_set(snapshot)
         query = user_text
@@ -3038,6 +3060,15 @@ class ContextCompiler:
             for c in contributions
         )
 
+        if batch:
+            window_ctx = await self._rollup_summary(
+                window_id, batch, None if repair else window_ctx, expected_through=through,
+            )
+            if window_ctx is not None:
+                compiled_meta["rolled_up"] = len(batch)
+                if repair:
+                    compiled_meta["summary_rebuilt"] = True
+
         # 早期对话摘要放在最近原文之前。
         if not focused_fact and wants_earlier and window_ctx is not None and window_ctx.summary:
             annotated.append(
@@ -3303,22 +3334,6 @@ class ContextCompiler:
             annotated.extend(read_history)
             external_data_present = True
 
-        # 3) 溢出部分压缩进摘要（不调用模型：确定性抽取，避免每轮增加延迟与费用）
-        if dropped:
-            # `through` 用**保留窗口的起点**推，而不是"被丢弃里最大的那个 sequence"：
-            # 两者在正常路径上等价，但起点推法保证"摘要覆盖"与"原文窗口"
-            # 严丝合缝地接上——不会因为某条消息被过滤（本轮消息、未完成的状态）
-            # 就留下一个**谁也填不上**的缝。
-            new_through = (
-                min(m.sequence for m in usable) - 1
-                if usable
-                else max(m.sequence for m in dropped)
-            )
-            await self._rollup_summary(
-                window_id, dropped, window_ctx, through=new_through
-            )
-            compiled_meta["rolled_up"] = len(dropped)
-
         # 群聊里给**当前这一句**署名。两件事必须同时成立：
         #
         # 1. 用**本次称呼**（群名片优先）：改名当轮就生效，不必等落库；
@@ -3350,7 +3365,7 @@ class ContextCompiler:
             user_sender_name = None
         read_quote: ReplyReference | None = None
         if reply_reference is not None and reply_reference.voice_text:
-            transcript = _fit_message_text(reply_reference.voice_text, QUOTE_TOKEN_BUDGET)
+            transcript = reply_reference.voice_text
             audio = [a for a in reply_reference.attachments if a.kind == "audio"]
             if quoted is not None and len(audio) == 1:
                 read_quote = replace(reply_reference, attachments=(replace(
@@ -3365,7 +3380,7 @@ class ContextCompiler:
                 at=quoted.created_at if quoted else None,
             ))
         elif quoted is not None:
-            quote_text = _fit_message_text(quoted.text, QUOTE_TOKEN_BUDGET)
+            quote_text = quoted.text
             if other_quote:
                 quote_sender = "另一位角色"
                 quote_prefix = "当前消息引用了同一会话中另一位角色的发言："
@@ -3769,8 +3784,8 @@ class ContextCompiler:
         dropped: list,
         window_ctx: object | None,
         *,
-        through: int | None = None,
-    ) -> None:
+        expected_through: int,
+    ) -> WindowContext | None:
         """把溢出的早期消息压成摘要，写回 WindowContext。
 
         这里是**确定性压缩**（逐条截取要点），不调用模型：
@@ -3779,8 +3794,7 @@ class ContextCompiler:
         需要更高质量摘要时，由 worker 用 memory.extract 职责异步重写
         （见 设计文档 §8.1：该职责失败不阻塞主回复）。
 
-        ``through`` 由调用方给（保留窗口的起点减一）。不传时退回
-        "被丢弃里最大的 sequence"——仅用于历史调用方/测试，正常装配不走这条路。
+        只推进到本批实际读到的最后一条。
         """
         prev_summary = (
             getattr(window_ctx, "summary", None) if window_ctx is not None else None
@@ -3800,16 +3814,16 @@ class ContextCompiler:
                 + "\n…（中间内容已省略）…\n"
                 + merged[-tail_chars:]
             )
-        if through is None:
-            through = max((m.sequence for m in dropped), default=0)
+        through = dropped[-1].sequence
         prev_count = int(getattr(window_ctx, "summary_message_count", 0) or 0) if window_ctx else 0
         sources = set(getattr(window_ctx, "context_sources", None) or ())
         for message in dropped:
             sources.update(message.context_sources)
             if message.role == "user" and message.retracted_at is None:
                 sources.add(f"message:{message.message_id}")
-        await self._conversation.save_summary(
+        return await self._conversation.save_summary(
             window_id,
+            expected_through=expected_through,
             summary=merged,
             through_sequence=through,
             message_count=prev_count + len(dropped),
@@ -3888,7 +3902,9 @@ def render_rollup(dropped: list, *, prev_summary: str | None = None) -> str:
         # 下一轮她看到的就是这段回顾——旁白不能只加在原文那一侧，
         # 否则撤回的痕迹会随着消息被挤出窗口而消失。
         note = "（后来被撤回了）" if getattr(msg, "retracted_at", None) else ""
-        lines.append(f"{who}「{text[:120]}」{note}")
+        if len(text) > 120:
+            text = f"{text[:55]}…（中间省略）…{text[-55:]}"
+        lines.append(f"{who}「{text}」{note}")
     return "\n".join(lines)
 
 
