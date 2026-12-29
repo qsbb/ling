@@ -13,6 +13,7 @@ import pytest
 from deploy.update import git_schema
 from sqlalchemy.engine import make_url
 
+from ling.qq_switch_check import check
 from tests.integration.test_git_graph import FOLDER, PROFILE, _steps
 from tests.integration.test_migrations import _fresh_db_at, _run_alembic
 
@@ -124,6 +125,10 @@ async def rehearse(env, count):
             before = await _protected(old)
             assert before["memories"][0] == count and before["memory_gists"][0] == 329
             assert before["delivery_receipts"][0] >= 1
+            start = perf_counter()
+            baseline = await check(url)
+            assert baseline["status"] == "standalone"
+            print(f"QQ-SCALE old audit {perf_counter() - start:.3f}s", flush=True)
             await _upgrade(old, url, cancel=True)
             await _upgrade(old, url, cancel=False)
             after = await _protected(old)
@@ -134,6 +139,18 @@ async def rehearse(env, count):
                 AND import_proof IS NOT NULL AND import_proof <> 'unverified'
             """) == 184
             assert tuple(await old.fetchrow("SELECT count(*), count(DISTINCT group_id) FROM group_sources")) == (3, 2)
+
+            start = perf_counter()
+            result = await check(url, baseline)
+            print(f"QQ-SCALE new audit {perf_counter() - start:.3f}s", flush=True)
+            assert result["status"] == "matched", (result["status"], result["changed"])
+            assert result["inventory"]["memories"]["rows"] == count
+            assert result["inventory"]["memory_gists"]["rows"] == 329
+            assert sum(data["imports"]["after"] for data in result["logins"].values()) == count - 1
+            assert sum(data["imports"]["statements"] for data in result["logins"].values()) == 1
+            assert max(
+                target["verified_gists"] for data in result["logins"].values() for target in data["targets"].values()
+            ) == 329
 
             async def versions():
                 return [tuple(await old.fetchrow(f"""
