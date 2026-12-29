@@ -32,11 +32,12 @@ ling-stage --server http://127.0.0.1:8080 --instance bili-live \
 
 使用单独的 Python 环境运行采集程序，配置开放平台应用的 `BILIBILI_ACCESS_KEY_ID`、`BILIBILI_ACCESS_KEY_SECRET`、`BILIBILI_APP_ID` 和主播的 `BILIBILI_ANCHOR_CODE`。接入器应填写平台返回的规范房间 ID。
 
-安装以下版本的 blivedm。固定版本包含弹幕、礼物和房间开停播事件。采集命令从项目检出目录执行。
+安装以下版本的 blivedm。固定版本包含弹幕、礼物和房间开停播事件。以下命令在项目检出根目录执行，采集端直接读取仓库中的轮询和连接诊断代码，无需安装服务端的数据库依赖。
 
 ```bash
 uv pip install 'httpx>=0.27,<1' 'aiohttp>=3.9,<4' 'Brotli>=1.1,<2' 'pure-protobuf>=3.1.2,<4'
 uv pip install --no-deps 'https://github.com/xfgryujk/blivedm/archive/3bf17fe862b8c2fc6bc04c81c3f0c5db95de93d6.tar.gz'
+python -m connectors.bilibili --help
 python -m connectors.bilibili --server http://127.0.0.1:8080 --instance bili-live
 ```
 

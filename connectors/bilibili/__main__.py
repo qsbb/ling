@@ -7,13 +7,20 @@ import json
 import logging
 import os
 import re
+import sys
 from datetime import UTC, datetime
+from importlib.util import find_spec
+from pathlib import Path
 from time import monotonic
 from typing import Any
 
 import httpx
 
-from ling.domains.world.danmaku_digest import BiliPollBackoff
+# The documented checkout command runs in the collector's minimal environment.
+if find_spec("ling") is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
+from ling.ops.bili_poll import BiliPollBackoff
 from ling.ops.transport import transport_problem
 
 logger = logging.getLogger(__name__)

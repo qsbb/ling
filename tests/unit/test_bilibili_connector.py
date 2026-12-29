@@ -31,3 +31,31 @@ async def test_room_probe_requires_exact_room_and_keeps_credentials_local():
         assert observed["kind"] == "live_start"
         returned_room = 100200301
         assert await forwarder.room_status("100200300") is None
+
+
+def test_collector_can_run_from_checkout_with_only_http_client():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", """
+import httpx, runpy, sys
+from pathlib import Path
+root = Path.cwd()
+# Emulate a fresh environment after loading the collector's HTTP dependency.
+sys.path[:] = [str(root), *[
+    path for path in sys.path if 'site-packages' not in path and Path(path).name != 'src'
+]]
+sys.argv = ['connectors.bilibili', '--help']
+try:
+    runpy.run_module('connectors.bilibili', run_name='__main__')
+except SystemExit as exc:
+    assert exc.code == 0
+assert not {'ling.domains.world', 'ling.infra.db', 'sqlalchemy'} & set(sys.modules)
+"""],
+        capture_output=True, text=True, cwd=root, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--instance" in result.stdout
