@@ -21,6 +21,10 @@ from ling.domains.memory.recall_query import asks_how_to_address_speaker
     "我希望你怎么称呼我来着？",
     "你平时会喊我什么？",
     "台词是「欢迎回来」。你平常怎么叫我呢？",
+    "你还记得我的昵称吗？",
+    "我们私下怎么称呼彼此？",
+    "我们平时怎么叫就好。",
+    "戏里的名字会改掉我自己的称呼吗？我们平时怎么叫就好。",
 ])
 def test_asking_about_ones_own_form_of_address(text: str) -> None:
     assert asks_how_to_address_speaker(text)
@@ -30,6 +34,8 @@ def test_asking_about_ones_own_form_of_address(text: str) -> None:
     "台词是「你会怎么叫我？」", "能改一下“你会怎么称呼我”这句话吗？",
     "她说，你会怎么叫我？", "在剧本里，你会怎么称呼我？", "同事会怎么叫我？",
     "我该怎么称呼你？", "你该怎么叫我姐姐？", "你会怎么叫我起床？", "叫我来修灯吧。",
+    "我的昵称写错了。", "请把我的昵称翻译成英文。", "我们平时怎么叫车？",
+    "我们一般怎么叫她？", "在剧本里，我们私下怎么称呼彼此？", "台词是「我的昵称是什么？」",
 ])
 def test_someone_elses_name_or_a_line_in_a_script_is_not_an_address_request(text: str) -> None:
     assert not asks_how_to_address_speaker(text)

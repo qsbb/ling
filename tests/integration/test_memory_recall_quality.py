@@ -350,6 +350,9 @@ async def test_form_of_address_question_uses_ordinary_scoped_memory_without_rece
             ("帮我润色台词「你会怎么称呼我？」", 8, False),
             ("在剧本里，你会怎么称呼我？", 8, False), ("你会怎么叫我起床？", 8, False),
             (question, 8, True), ("平时你怎么喊我？", 1, True),
+            ("要是换到戏里，角色的名字会改掉我自己的称呼吗？我们平时怎么叫就好。", 1, True),
+            ("我们私下怎么称呼彼此？", 1, True), ("我的昵称是什么？", 1, True),
+            ("我的昵称写错了。", 8, False), ("我们平时怎么叫她？", 8, False),
         ]:
             compiler = ContextCompiler(session, memory_policy=MemoryPolicy(max_injected_memories=limit))
             compiled = await compiler.compile(subject_id=logged_in.subject_id, window_id=window, user_text=query)
