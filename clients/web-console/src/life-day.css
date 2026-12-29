@@ -485,7 +485,26 @@
   gap: 8px;
 }
 
+.life-controls .life-list__main {
+  flex: 1 1 220px;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.life-controls__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.life-controls__form .button,
+.life-controls__edit-form .button { min-height: var(--control-height); }
+.life-controls__edit-form { margin-top: 8px; }
+.life-controls__edit-form .life-controls__input { flex: 1 1 180px; }
+
 .life-controls__field {
+  min-width: 0;
   flex: 1 1 220px;
   display: flex;
   flex-direction: column;
@@ -509,6 +528,13 @@
   margin: 0;
   font-size: 12.5px;
   color: var(--danger);
+}
+
+@media (max-width: 540px) {
+  .life-controls .binary-choice,
+  .life-controls__form .button,
+  .life-controls__actions { width: 100%; }
+  .life-controls__actions .button { flex: 1; }
 }
 
 @media (max-width: 900px) {

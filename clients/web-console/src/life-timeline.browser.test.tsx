@@ -712,6 +712,84 @@ for (const width of [375, 1440]) {
   }, TIMEOUT);
 }
 
+for (const width of [320, 1440]) {
+  it('话题设置分清主动和回应，保存失败可原样修正，宽度 ' + width, async (ctx) => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 900 }, 'life-presence');
+    const prefs: Record<string, unknown>[] = [
+      { id: 'one', kind: 'boundary', scope: 'group1', state: 'active', text: '旧事', proactive_only: false },
+      { id: 'two', kind: 'expression', scope: 'private', state: 'pending', text: '晚上好' },
+    ];
+    const writes: unknown[] = [];
+    let collision = true;
+    await page.route('**/v1/relationship/preferences', route => route.fulfill(json({
+      share_pause: { paused: false, until: null }, preferences: prefs,
+    })));
+    await page.route('**/v1/relationship/preferences/boundary', route => {
+      const data = route.request().postDataJSON();
+      writes.push(data);
+      prefs.push({ id: 'three', kind: 'boundary', scope: 'private', state: 'active', ...data });
+      return route.fulfill(json(prefs[2]));
+    });
+    await page.route('**/v1/relationship/preferences/one', route => {
+      const data = route.request().postDataJSON();
+      writes.push(data);
+      if (collision) return route.fulfill(json({ error: { code: 'conflict', message: '这个话题已有设置' } }, 409));
+      prefs[0] = { ...prefs[0], ...data };
+      return route.fulfill(json(prefs[0]));
+    });
+    await page.reload();
+    await page.getByRole('button', { name: '管理话题边界与查看全部记录' }).click();
+    const controls = page.getByRole('region', { name: '联系与表达设置' });
+    const add = controls.locator('form.life-controls__form');
+    const item = controls.locator('li').filter({ hasText: '来源群聊' });
+    const expression = controls.locator('li').filter({ hasText: '表达习惯' });
+    const edit = item.getByRole('button', { name: '修改' });
+    const save = item.getByRole('button', { name: '保存' });
+    await edit.waitFor();
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      await edit.click();
+      const all = item.getByRole('radio', { name: '始终避开' });
+      expect(await all.isChecked()).toBe(true);
+      await all.press('ArrowRight');
+      expect(await item.getByRole('radio', { name: '不主动提起' }).isChecked()).toBe(true);
+      expect(await controls.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      await item.getByRole('button', { name: '取消' }).click();
+    }
+    await expression.getByRole('button', { name: '修改' }).click();
+    expect(await expression.getByRole('radio').count()).toBe(0);
+    await expression.getByRole('button', { name: '取消' }).click();
+    await page.getByLabel('不希望提起的话题').fill('考试');
+    const opening = add.getByRole('radio', { name: '不主动提起' });
+    expect(await opening.isChecked()).toBe(true);
+    await add.getByRole('radio', { name: '始终避开' }).click();
+    await opening.click();
+    expect(writes).toEqual([]);
+    await add.getByRole('button', { name: '添加边界' }).click();
+    await controls.getByText('考试', { exact: true }).waitFor();
+    expect(writes).toEqual([{ text: '考试', proactive_only: true }]);
+    await edit.click();
+    await item.getByRole('radio', { name: '不主动提起' }).click();
+    const input = item.getByLabel('修改内容');
+    await input.fill('同一话题');
+    await save.click();
+    await controls.getByRole('alert').waitFor();
+    expect(await input.inputValue()).toBe('同一话题');
+    expect(await item.getByRole('radio', { name: '不主动提起' }).isChecked()).toBe(true);
+    collision = false;
+    await input.fill('新学校');
+    await save.click();
+    await item.getByText('新学校', { exact: true }).waitFor();
+    await edit.waitFor();
+    expect(await item.innerText()).toContain('不主动提起');
+    expect(writes.at(-1)).toEqual({ state: 'active', text: '新学校', proactive_only: true });
+    await item.getByRole('button', { name: '停用' }).click();
+    await item.getByRole('button', { name: '启用' }).waitFor();
+    expect(writes.at(-1)).toEqual({ state: 'disabled' });
+  }, TIMEOUT);
+}
+
 it('回到世界页先收起失效的草稿，保留正在写的话题边界且分享开关只有一处', async (ctx) => {
   if (skip(ctx)) return;
   const page = await openRoute('/world', { width: 1440, height: 900 }, 'life-presence');

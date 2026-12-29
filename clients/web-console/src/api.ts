@@ -2094,12 +2094,15 @@ export const api = {
     return request('/v1/relationship/preferences/pause', jsonInit('PUT', { paused }));
   },
 
-  addTopicBoundary(text: string): Promise<RelationshipPreference> {
-    return request('/v1/relationship/preferences/boundary', jsonInit('POST', { text }));
+  addTopicBoundary(text: string, proactiveOnly: boolean): Promise<RelationshipPreference> {
+    return request('/v1/relationship/preferences/boundary', jsonInit('POST', { text, proactive_only: proactiveOnly }));
   },
 
-  editRelationshipPreference(id: string, state: 'active' | 'disabled', text?: string): Promise<RelationshipPreference> {
-    return request(`/v1/relationship/preferences/${encodeURIComponent(id)}`, jsonInit('PATCH', { state, text }));
+  editRelationshipPreference(
+    id: string, state: 'active' | 'disabled', text?: string, proactiveOnly?: boolean,
+  ): Promise<RelationshipPreference> {
+    return request(`/v1/relationship/preferences/${encodeURIComponent(id)}`,
+      jsonInit('PATCH', { state, text, proactive_only: proactiveOnly }));
   },
 
   forgetMemorySource(memoryId: string): Promise<{ memory_id: string; forgotten: boolean }> {
