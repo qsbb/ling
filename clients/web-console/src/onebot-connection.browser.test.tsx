@@ -477,3 +477,71 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
     expect(errors).toEqual([]);
   },40000,
 );
+
+
+it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
+  '原账号解绑后分开确认旧档的出处和使用窗口（宽 %i 深色 %s）', async (width, dark) => {
+    const identity = () => ({
+      endpoints:[],subject:'小鹿',subject_id:'owner',
+      accounts:[{account:'200300400',namespace:'first',receiver:'100200100',instance:'old',id:'former',
+        proof:'proven',revoked:true,window:'old',archive:true}],
+    });
+    const {page,button,errors} = await open({width,dark,identity});
+    const selection = {batch:'batch-first',proof:'live',target:'new'};
+    const result = {...selection,receiver:'100200300',exporter:'100200100',originals:184,statements:1,
+      segments:329,pending:0,protected:0};
+    let approved = false;
+    await page.route('**/v1/onebot/private-identity/former/archive**',async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname.endsWith('/preview')) {
+        expect(req.postDataJSON()).toEqual(selection);
+        return route.fulfill({json:{...result,preview:'ok-one'}});
+      }
+      if (url.pathname.endsWith('/confirm')) {
+        expect(req.postDataJSON()).toEqual({...selection,preview:'ok-one'});
+        approved = true;
+        return route.fulfill({json:result});
+      }
+      if (req.method() === 'DELETE') {
+        approved = false;
+        return route.fulfill({json:{revoked:true}});
+      }
+      return route.fulfill({json:{
+        account:'200300400',proofs:[{id:'live',receiver:'100200300',instance:'daily'}],
+        batches:[{id:'batch-first',originals:184,statements:1,first_at:'2026-01-01',last_at:'2026-03-09',
+          persona:'everyday',exporter:'100200100'}],
+        targets:[{id:'new',channel:'onebot',title:'今天',instance:'daily',receiver:'100200300',persona:'everyday'},
+          {id:'wrong',channel:'onebot',title:'其他',receiver:'400500600',instance:'third',persona:'another'}],
+        reviews:approved ? [{...result,id:'rev',valid:true,sharing:true}] : [],
+      }});
+    });
+    await page.goto(origin + '/settings/account');
+    await button('核对旧导入').press('Enter');
+    await page.getByLabel('导入批次').selectOption(selection.batch);
+    await page.getByLabel('新的本人证明').selectOption(selection.proof);
+    const use = page.getByLabel('这批资料的用途');
+    expect(await use.inputValue()).toBe('');
+    expect(await use.locator('option').count()).toBe(2);
+    await use.selectOption(selection.target);
+    await button('预览复核范围').click();
+    await page.getByText(/可重建 329 段经历/).waitFor();
+    expect(approved).toBe(false);
+    await use.selectOption('');
+    expect(await button('确认复核并接续').count()).toBe(0);
+    await use.selectOption(selection.target);
+    await button('预览复核范围').click();
+    const save = button('确认复核并接续');
+    await save.focus();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+    if (process.env.LING_WEB_SCREENSHOTS) await page.screenshot({
+      path:process.env.LING_WEB_SCREENSHOTS + '/archive-' + width + '-' + dark + '.png'});
+    await save.press('Enter');
+    await page.getByText(/已复核 184 条导入原件/).waitFor();
+    expect(approved).toBe(true);
+    await button('撤回复核').click();
+    await page.getByText(/已撤回复核/).waitFor();
+    expect(approved).toBe(false);
+    expect(errors).toEqual([]);
+  },40000,
+);

@@ -4,6 +4,7 @@ import { copyPlainText } from '../clipboard';
 import { explainError } from '../errors';
 import { identityApi, type Claim, type Identity, type Impact, type LoginAccount, type Receiver } from '../qqIdentity';
 import { navigate } from '../route';
+import { ArchiveReproof } from './ArchiveReproof';
 import '../qq-identity.css';
 
 function verified(row: LoginAccount) {
@@ -183,6 +184,7 @@ export function QQIdentity({ instance, receiver, disabled }: {
       <span>{a.account} · {a.namespace}{a.receiver ? ' · 接收 ' + a.receiver : ''} · {
         a.revoked ? '已解绑' : verified(a) ? a.receiver ? '本人已验证' : '请核对接收号' : '待验证'}</span>
       {!a.revoked && <RemoveAccount account={a} refresh={refresh} />}
+      <ArchiveReproof account={a} />
     </div>)}
     {!instance && <button type="button" className="ghost-button" onClick={() => navigate('/settings/privacy')}>
       管理私聊记忆接续</button>}

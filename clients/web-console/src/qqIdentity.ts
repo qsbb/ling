@@ -7,7 +7,7 @@ export type Claim = {
 };
 export type LoginAccount = {
   id: string; account: string; namespace: string; receiver: string | null; instance: string | null;
-  proof: string; revoked: boolean; window: string | null;
+  proof: string; revoked: boolean; window: string | null; archive?: boolean;
 };
 export type Receiver = {
   id: string; receiver: string; name: string; namespace: string; pending: Claim | null;
@@ -37,8 +37,33 @@ const base = '/v1/onebot/private-identity';
 const path = (instance: string) => '/v1/onebot/instances/' + encodeURIComponent(instance) + '/private-claims';
 const pending = (row: Claim) => path(row.instance_id) + '/' + encodeURIComponent(row.id);
 const privacy = '/v1/consents/private-continuity';
+const archive = (id: string) => base + '/' + encodeURIComponent(id) + '/archive';
+
+export type ArchiveChoice = { batch: string; proof: string; target: string | null };
+export type ArchivePreview = ArchiveChoice & {
+  receiver: string; exporter: string; originals: number; statements: number;
+  segments: number; pending: number; protected: number;
+};
+export type ReviewInventory = {
+  account: string;
+  proofs: {id: string; receiver: string; instance: string}[];
+  targets: (Destination & {persona: string})[];
+  batches: {id: string; persona: string; exporter: string; originals: number; statements: number;
+    first_at: string; last_at: string}[];
+  reviews: (ArchivePreview & {id: string; valid: boolean; sharing: boolean})[];
+};
+export type CheckedArchive = ArchivePreview & {preview: string};
+
 
 export const identityApi = {
+  archive: (account: string, signal: AbortSignal) =>
+    request<ReviewInventory>(archive(account), { signal, cache: 'no-store' }),
+  preview: (account: string, choice: ArchiveChoice) =>
+    request<CheckedArchive>(archive(account) + '/preview', jsonInit('POST', choice)),
+  approve: (account: string, choice: ArchiveChoice, preview: string) =>
+    request<ArchivePreview>(archive(account) + '/confirm', jsonInit('POST', {...choice, preview})),
+  withdraw: (account: string, id: string) =>
+    request<{revoked: boolean}>(archive(account) + '/' + encodeURIComponent(id), {method: 'DELETE'}),
   overview: (signal: AbortSignal) => request<Identity>(base, { cache: 'no-store', signal }),
   issue: (instance: string, account: string) => request<Claim>(path(instance), jsonInit('POST', { account })),
   check: (row: Claim) => request<Claim>(pending(row), { cache: 'no-store' }),
