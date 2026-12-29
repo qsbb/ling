@@ -278,3 +278,42 @@ async def test_online_recall_shares_one_budget_and_query_with_episodes(monkeypat
             record_log=False,
         )
         assert stub.batches == [[query]]
+
+
+@pytest.mark.parametrize("path", ["background", "online"])
+async def test_embedding_checks_shorter_row_limit_and_latest_policy_at_both_ends(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, path: str,
+):
+    from datetime import UTC, datetime, timedelta
+
+    from ling.domains.memory.service import MemoryService
+    from tests.integration.test_memory_policy import _publish
+
+    await _publish(logged_in, {"memory": {"max_retention_days": 60}})
+    stub = _install_stub(monkeypatch)
+    now = datetime.now(UTC)
+    async with session_scope() as db:
+        for label, age, lifetime in (
+            ("old", 90, 365), ("short", 20, 10), ("expires", 50, 365), ("new", 2, 365),
+        ):
+            db.add(MemoryRow(
+                id="mem_bf_" + label, subject_id=logged_in.subject_id,
+                kind="assertion", origin="user_statement", visibility="subject_private",
+                text=label, created_at=now - timedelta(days=age), retention_days=lifetime,
+            ))
+    original = stub.embed
+
+    async def tighten(texts):
+        await _publish(logged_in, {"memory": {"max_retention_days": 30}})
+        return await original(texts)
+
+    monkeypatch.setattr(stub, "embed", tighten)
+    if path == "background":
+        await handle_embedding_backfill({})
+    else:
+        async with session_scope() as db:
+            rows = list(await db.scalars(select(MemoryRow)))
+            await MemoryService(db, embedder=stub)._ensure_embeddings_for(rows)
+    assert len(stub.batches) == 1 and set(stub.batches[0]) == {"expires", "new"}
+    async with session_scope() as db:
+        assert list(await db.scalars(select(MemoryEmbeddingRow.memory_id))) == ["mem_bf_new"]

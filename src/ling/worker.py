@@ -2906,10 +2906,11 @@ async def handle_embedding_backfill(payload: dict) -> None:
     from sqlalchemy import func
 
     from ling.domains.memory.providers import build_embedding
-    from ling.domains.memory.service import active_source, store_embeddings
+    from ling.domains.memory.service import embedding_source, store_embeddings
     from ling.infra.memory_privacy import open_purge_exists
     from ling.infra.models import MemoryEmbeddingRow, MemoryEpisode, MemoryRow
     from ling.ports.embedding import EmbeddingError
+    from ling.settings.service import published_memory_policy
 
     # **必须和检索侧用同一个来源**：向量行按 `(memory_id, model_id)` 存，
     # 补算若用了环境变量那套、检索却用网页绑定的模型，补出来的向量会被
@@ -2930,14 +2931,14 @@ async def handle_embedding_backfill(payload: dict) -> None:
             MemoryEmbeddingRow.memory_id == model.id, MemoryEmbeddingRow.model_id == model_id,
         ).exists()
         query = select(model).where(
-            ~existing, model.archived_at.is_(None), ~open_purge_exists(model.subject_id),
-            func.btrim(content, " \t\r\n\f\v\u3000") != "", active_source(model),
+            ~existing, embedding_source(model, policy, selected_at), ~open_purge_exists(model.subject_id),
+            func.btrim(content, " \t\r\n\f\v\u3000") != "",
         )
-        if model is MemoryRow:
-            query = query.where(MemoryRow.retracted.is_(False))
         return query.order_by(model.created_at, model.id).limit(batch)
 
     async with session_scope() as session:
+        policy = await published_memory_policy(session)
+        selected_at = utcnow()
         assertions = list(await session.scalars(missing(MemoryRow, MemoryRow.text)))
         episodes = list(await session.scalars(missing(MemoryEpisode, MemoryEpisode.summary)))
 
@@ -5610,11 +5611,11 @@ async def handle_memory_archive(payload: dict) -> None:
     归档不是删除：superseded_by 链与 Episode.source_event_ids 都引用 id，
     物理删除会断链，且备份恢复可能让已删内容复活。
     """
-    from ling.domains.memory.service import MemoryService
+    from ling.domains.memory.service import EPISODE_ARCHIVE_DAYS, MemoryService
     from ling.settings.service import published_memory_policy
 
     settings = get_settings()
-    episode_days = int(payload.get("episode_days") or 180)
+    episode_days = int(payload.get("episode_days") or EPISODE_ARCHIVE_DAYS)
     async with session_scope() as session:
         # 归档判定要跟着已发布策略走：`max_retention_days` 是硬上限，
         # 行内 retention_days 只能更短（裁决见 docs/SETTINGS-TAXONOMY.md ④）。

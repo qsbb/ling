@@ -121,6 +121,58 @@ MAX_RETENTION_DAYS = 3650
 _RERANK_INACTIVE_WARNED = False
 
 
+EPISODE_ARCHIVE_DAYS = 180
+
+
+def retained_assertion(max_days: int, now: datetime) -> ColumnElement[bool]:
+    days = func.greatest(1, func.least(func.coalesce(MemoryRow.retention_days, max_days), max_days))
+    return func.extract("epoch", MemoryRow.created_at) > now.timestamp() - days * 86400
+
+
+def embedding_source(
+    model: type[MemoryRow] | type[MemoryEpisode], policy: MemoryPolicy, now: datetime,
+) -> ColumnElement[bool]:
+    live = and_(model.archived_at.is_(None), active_source(model))
+    retained = retained_assertion(max(1, int(policy.max_retention_days)), now)
+    if model is MemoryRow:
+        return and_(live, MemoryRow.retracted.is_(False), retained)
+    # Episodes age independently. Keep evidence for an assertion that still references it.
+    referenced = select(MemoryRow.id).where(
+        MemoryRow.turn_id == MemoryEpisode.turn_id, MemoryRow.subject_id == MemoryEpisode.subject_id,
+        MemoryRow.archived_at.is_(None), MemoryRow.retracted.is_(False), retained,
+    ).exists()
+    return and_(live, or_(MemoryEpisode.occurred_at >= now - timedelta(days=EPISODE_ARCHIVE_DAYS), referenced))
+
+
+async def current_embedding_ids(
+    session: AsyncSession, rows: list[MemoryRow | MemoryEpisode],
+) -> set[str]:
+    """Check the latest retention policy, original text and source, including after HTTP waits."""
+    from ling.domains.memory.purge import open_purge_subjects
+    from ling.settings.service import published_memory_policy
+
+    owners = sorted({row.subject_id for row in rows})
+    purging = await open_purge_subjects(session, subject_ids=owners)
+    policy = await published_memory_policy(session)
+    now = datetime.now(UTC)
+    eligible: set[str] = set()
+    for model, content in ((MemoryRow, MemoryRow.text), (MemoryEpisode, MemoryEpisode.summary)):
+        candidates = {
+            row.id: (row.subject_id, row.text if isinstance(row, MemoryRow) else row.summary)
+            for row in rows if isinstance(row, model) and row.subject_id not in purging
+        }
+        if not candidates:
+            continue
+        query = select(model.id, model.subject_id, content).where(
+            model.id.in_(candidates), embedding_source(model, policy, now),
+        )
+        eligible.update(
+            memory_id for memory_id, owner, current_text in (await session.execute(query)).all()
+            if candidates[memory_id] == (owner, current_text)
+        )
+    return eligible
+
+
 async def store_embeddings(
     session: AsyncSession, *, model_id: str,
     rows: list[MemoryRow | MemoryEpisode], vectors: list[list[float]],
@@ -128,7 +180,6 @@ async def store_embeddings(
     """Recheck the authoritative source after the asynchronous model call."""
     from sqlalchemy.dialects.postgresql import insert
 
-    from ling.domains.memory.purge import open_purge_subjects
     from ling.infra.models import MemoryEmbeddingRow
 
     if not rows or not vectors:
@@ -137,24 +188,7 @@ async def store_embeddings(
     await session.execute(
         select(Subject.id).where(Subject.id.in_(owners)).order_by(Subject.id).with_for_update()
     )
-    purging = await open_purge_subjects(session, subject_ids=owners)
-    eligible: set[str] = set()
-    for model, content in ((MemoryRow, MemoryRow.text), (MemoryEpisode, MemoryEpisode.summary)):
-        candidates = {
-            row.id: row.text if isinstance(row, MemoryRow) else row.summary
-            for row in rows if isinstance(row, model) and row.subject_id not in purging
-        }
-        if not candidates:
-            continue
-        query = select(model.id, content).where(
-            model.id.in_(candidates), model.archived_at.is_(None), active_source(model),
-        )
-        if model is MemoryRow:
-            query = query.where(model.retracted.is_(False))
-        eligible.update(
-            memory_id for memory_id, current_text in (await session.execute(query)).all()
-            if candidates[memory_id] == current_text
-        )
+    eligible = await current_embedding_ids(session, rows)
     accepted = {
         row.id: vec for row, vec in zip(rows, vectors, strict=False) if row.id in eligible
     }
@@ -1273,11 +1307,7 @@ class MemoryService:
         return created + timedelta(days=days) <= now
 
     def _retained_memory(self, now: datetime) -> ColumnElement[bool]:
-        max_days = self.write_retention_days()
-        days = func.greatest(
-            1, func.least(func.coalesce(MemoryRow.retention_days, max_days), max_days)
-        )
-        return func.extract("epoch", MemoryRow.created_at) > now.timestamp() - days * 86400
+        return retained_assertion(self.write_retention_days(), now)
 
     def _episode_retention_expired(self, episode: MemoryEpisode, now: datetime) -> bool:
         """情节的召回保留期（按 ``occurred_at`` 起算，上限取策略值）。"""
@@ -1334,7 +1364,7 @@ class MemoryService:
             return f"retention_days={days} 到期（行内 {int(row_days)}，策略上限 {days}）"
         return f"retention_days={days} 到期"
 
-    async def archive_episodes(self, *, older_than_days: int = 180, now: datetime | None = None) -> int:
+    async def archive_episodes(self, *, older_than_days: int = EPISODE_ARCHIVE_DAYS, now: datetime | None = None) -> int:
         """归档很久之前且**没有未撤回断言引用**的情节。
 
         情节本身也有价值（承接"上次那个事"），所以阈值比断言宽。
@@ -1442,6 +1472,10 @@ class MemoryService:
                 MAX_LAZY_EMBEDS,
             )
             missing = missing[:MAX_LAZY_EMBEDS]
+        eligible = await current_embedding_ids(self._session, missing)
+        missing = [row for row in missing if row.id in eligible]
+        if not missing:
+            return
         if self._release_for_inference:
             await self._release_for_inference()
         try:
