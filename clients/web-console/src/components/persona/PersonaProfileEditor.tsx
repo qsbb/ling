@@ -406,10 +406,11 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
               {preview.counts.omitted > 0 && <p>{preview.counts.omitted} 条超出篇幅，已整条略过</p>}
               {preview.omitted_entry_ids?.map((id) => {
                 const index = profile.entries.findIndex((entry) => entry.id === id);
-                return index < 0 ? null : (
+                const omitted = profile.entries[index];
+                return !omitted ? null : (
                   <button type="button" key={id} className="button button--small"
                     onClick={() => document.getElementById('role-entry-' + id)?.focus()}>
-                    查看略过的第 {index + 1} 条{profile.entries[index].replaces ? '替换内容' : ''}
+                    查看略过的第 {index + 1} 条{omitted.replaces ? '替换内容' : ''}
                   </button>
                 );
               })}

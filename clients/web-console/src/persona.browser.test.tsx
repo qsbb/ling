@@ -350,11 +350,16 @@ it('导入多个人物先选对象，改写需核对，场景预览区分判断�
       }
       return route.fulfill(json(draft));
     }
+    if (req.method() === 'PUT') {
+      draft = { ...draft, revision: draft.revision + 1, profile: req.postDataJSON().profile };
+      return route.fulfill(json(draft));
+    }
     if (path.endsWith('/preview')) {
       expect(req.postDataJSON().audience).toBe('group');
       return route.fulfill(json({
         profile_text: '表达材料', decision_text: { group_unaddressed: '普通判断材料', group_mentioned: '点名判断材料' },
         counts: { omitted: 1, filtered: 1, expression_only: 0, unmatched: 1 },
+        omitted_entry_ids: [draft.profile.entries[0]?.id, 'removed'],
         entries: [], topics: [], ranking: [], reply: '',
       }));
     }
@@ -371,6 +376,7 @@ it('导入多个人物先选对象，改写需核对，场景预览区分判断�
   await page.getByText('模型改写 · 小禾很爱接梗。').waitFor();
   await page.getByText('第 1 行「小禾不爱接梗。」').waitFor();
   expect(await page.getByLabel('设定内容').inputValue()).toBe('');
+  await page.getByLabel('设定内容').fill('小禾不爱接梗。');
   await page.getByText('场景预览', { exact: true }).click();
   await page.getByRole('combobox', { name: '受众' }).selectOption('group');
   await page.getByRole('button', { name: '查看可用设定' }).click();
@@ -379,6 +385,9 @@ it('导入多个人物先选对象，改写需核对，场景预览区分判断�
   expect(await page.getByText('点名判断材料').isVisible()).toBe(true);
   expect(await page.getByText('表达材料').isVisible()).toBe(true);
   expect(await page.getByText(/替换无法唯一匹配/).isVisible()).toBe(true);
+  const omitted = page.getByRole('button', { name: '查看略过的第 1 条' });
+  await omitted.click();
+  expect(await page.evaluate(() => document.activeElement?.id)).toMatch(/^role-entry-/);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
   await page.getByLabel('设定内容').fill('改过了');
   expect(await page.getByText('表达材料').count()).toBe(0);
