@@ -163,7 +163,7 @@ async def test_encoded_page_only_records_shown_rows_and_always_advances(postgres
     import json
     from types import SimpleNamespace
 
-    from ling.kernel.qq_browse import QQBrowse, _VIEW
+    from ling.kernel.qq_browse import _VIEW, QQBrowse
 
     monkeypatch.setattr("ling.kernel.qq_browse.session_scope", postgres_session_factory)
 
