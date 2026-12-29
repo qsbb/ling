@@ -54,6 +54,7 @@ from ling.ports.channel import (
     ChannelConnector,
     ChannelError,
     ChannelErrorKind,
+    GroupHistoryAssertion,
     MediaFetchError,
     OutboundMessage,
     RecallRequest,
@@ -1094,7 +1095,12 @@ class OneBotV11Connector(ChannelConnector):
             detail=detail,
         )
 
-    async def whole_group_history(self, window_ref: str) -> frozenset[str] | None:
+    async def verified_group_event(self, window_ref: str, message_id: str) -> str | None:
+        from connectors.group_history import group_event
+
+        return await group_event(self, window_ref, message_id)
+
+    async def whole_group_history(self, window_ref: str) -> frozenset[str] | GroupHistoryAssertion | None:
         from connectors.group_history import whole_group_history
 
         return await whole_group_history(self, window_ref)

@@ -28,6 +28,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from ling.contracts.v1 import Visibility
 from ling.domains.awareness.service import AwarenessService, IsolationMode
 from ling.domains.consent.service import ConsentService
+from ling.domains.group_origins import approved_origins
 from ling.domains.private_continuity import Bounds, limits
 from ling.domains.visibility import readable_visibilities
 from ling.infra.models import MemoryEpisode, MemoryRow
@@ -53,6 +54,11 @@ class AudienceSnapshot:
     frozen_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     whole_group_source_ids: frozenset[str] = frozenset()
     private: Bounds | None = None
+    group_origins: tuple[tuple[str, frozenset[str]], ...] = ()
+
+    @property
+    def group_windows(self) -> frozenset[str]:
+        return frozenset((self.window_id, *(w for w, _ in self.group_origins)))
 
     @property
     def is_group(self) -> bool:
@@ -104,6 +110,10 @@ class AudienceSnapshot:
         eligible = visibility.in_(self._allowed_visibilities()) & source.in_(self._allowed_sources())
         scoped = visibility.in_(_WINDOW_SCOPES) | source.in_(_WINDOW_SCOPES)
         same_window = window_id == self.window_id if self._has_window() else false()
+        if self.is_group and self.group_origins:
+            for origin, mids in self.group_origins:
+                qualified = (source == "group_scope") & message_id.in_(mids)
+                same_window = (same_window & ~message_id.in_(mids)) | (qualified & (window_id == origin))
         eligible = eligible & or_(~scoped, same_window)
         if not self.is_group:
             return eligible
@@ -120,7 +130,12 @@ class AudienceSnapshot:
         if source not in self._allowed_sources():
             return False
         scoped = visibility in _WINDOW_SCOPES or source in _WINDOW_SCOPES
-        if scoped and (not self._has_window() or window_id != self.window_id):
+        expected = self.window_id
+        if self.is_group and message_id:
+            expected = next((w for w, members in self.group_origins if message_id in members), expected)
+            if expected != self.window_id and source != "group_scope":
+                return False
+        if scoped and (not self._has_window() or window_id != expected):
             return False
         return source != "group_scope" or (
             message_id is not None and message_id in self.whole_group_source_ids
@@ -157,6 +172,22 @@ class AudienceSnapshot:
         policy = await AwarenessService(session).policy(subject_id)
         consent = ConsentService(session)
         cross_device = await consent.is_active(subject_id, "memory.cross_device")
+        mapped = {}
+        if window_visibility == "group_scope" and whole_group_source_ids:
+            # Current originals stay local in isolated mode. Strip out foreign
+            # IDs even when the endpoints were separated after model selection.
+            from sqlalchemy import select
+
+            from ling.infra.models import Message
+
+            if policy.mode is IsolationMode.continuous:
+                mapped = await approved_origins(session, window_id, whole_group_source_ids)
+            local_ids = await session.scalars(select(Message.id).where(
+                Message.id.in_(whole_group_source_ids), Message.window_id == window_id,
+                Message.retracted_at.is_(None), Message.recalled_at.is_(None),
+                Message.memory_hidden_at.is_(None), Message.recovery_record_only.is_(False),
+            ))
+            whole_group_source_ids = frozenset(local_ids).union(*mapped.values())
         return cls(
             subject_id=subject_id,
             window_id=window_id,
@@ -164,7 +195,7 @@ class AudienceSnapshot:
             mode=policy.mode,
             revision=policy.revision,
             cross_device_granted=cross_device,
-            whole_group_source_ids=whole_group_source_ids,
+            whole_group_source_ids=whole_group_source_ids, group_origins=tuple(mapped.items()),
             private=await limits(session, subject_id, window_id) if window_visibility == "subject_private" else None,
         )
 

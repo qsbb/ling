@@ -18,6 +18,7 @@ from ling.contracts.v1 import MemoryProposal, Origin, Visibility
 from ling.domains.audience import AudienceSnapshot, visibility_set
 from ling.domains.conversation.service import context_sources_available, delivered_reply
 from ling.domains.goals.service import readable_commitment
+from ling.domains.group_origins import approved_windows
 from ling.domains.memory.extract import ALLOWED_SLOTS, Candidate
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.recall import MemoryHit, RecallResult, platform_proof
@@ -434,13 +435,13 @@ async def local_lookups_current(
     messages = {ref.split(":")[1] for ref in sources}
     facts = {ref.split(":")[1] for ref in sources if ":fact:" in ref}
     if window.visibility == "group_scope":
-        if not messages.issubset(group_sources or ()) or (policy.records_on_request and policy.shared_events != "enabled"):
+        if not messages.issubset(audience.whole_group_source_ids) or policy.shared_events != "enabled":
             return False
     elif window.subject_id != subject_id or window.visibility not in PRIVATE_VISIBILITIES:
         return False
     cutoff = utcnow() - timedelta(days=policy.max_retention_days)
     visible = select(Message).where(
-        Message.id.in_(messages), Message.window_id == window_id, active_message(),
+        Message.id.in_(messages), Message.window_id.in_(audience.group_windows), active_message(),
         or_(user_in(window, subject_id), actor_delivered(window)),
     ).execution_options(populate_existing=True)
     checked: set[str] = set()
@@ -452,7 +453,7 @@ async def local_lookups_current(
             MemoryRow, MemoryRow.source_message_id == Message.id,
         ).where(
             MemoryRow.source_message_id.in_(facts), MemoryRow.subject_id == subject_id,
-            MemoryRow.source_window_id == window_id, MemoryRow.source_visibility == window.visibility,
+            MemoryRow.source_window_id == Message.window_id, MemoryRow.source_visibility == window.visibility,
             MemoryRow.visibility == window.visibility, MemoryRow.origin == Origin.user_statement.value,
             MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
             MemoryRow.created_at >= cutoff,
@@ -658,11 +659,12 @@ async def search_facts(
             and (window.visibility not in PRIVATE_VISIBILITIES or window.subject_id != subject_id))
     ):
         return OriginalSearch("not_visible", [])
+    eligible_windows = await approved_windows(session, window.id, group_source_ids)
     query = select(MemoryRow, Message).join(Message, Message.id == MemoryRow.source_message_id).where(
         MemoryRow.subject_id == subject_id, MemoryRow.slot == slot, MemoryRow.kind == "assertion",
         MemoryRow.origin == Origin.user_statement.value,
         MemoryRow.visibility == window.visibility, MemoryRow.source_visibility == window.visibility,
-        MemoryRow.source_window_id == window.id, Message.window_id == window.id, user_in(window, subject_id),
+        MemoryRow.source_window_id == Message.window_id, Message.window_id.in_(eligible_windows), user_in(window, subject_id),
         MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None), active_message(),
         MemoryRow.created_at >= now - timedelta(days=retention_days),
         MemoryRow.created_at >= now - func.make_interval(0, 0, 0, MemoryRow.retention_days),
@@ -686,7 +688,7 @@ async def search_facts(
         query.order_by(Message.created_at.desc(), Message.id).limit(limit)
     )).all()
     items = [{
-        "memory_id": row.id, "message_id": source.id, "window_id": window.id,
+        "memory_id": row.id, "message_id": source.id, "window_id": source.window_id,
         "role": "past_fact" if mode == "past" else "current_fact",
         "text": row.text, "value": row.value or "", "created_at": source.created_at.isoformat(),
     } for row, source in rows]
@@ -775,6 +777,15 @@ async def original_projection(
     if group_sources is not None:
         if window.visibility != "group_scope" or message_id not in group_sources:
             return None
+        actual = await session.scalar(select(Message.window_id).where(Message.id == message_id))
+        if actual != window_id:
+            reading = await AudienceSnapshot.freeze(
+                session, subject_id=subject_id, window_id=window_id,
+                window_visibility=window.visibility, whole_group_source_ids=group_sources,
+            )
+            if not actual or actual not in reading.group_windows or message_id not in reading.whole_group_source_ids:
+                return None
+            window = await session.get_one(Window, actual)
     elif window.subject_id != subject_id or window.visibility not in PRIVATE_VISIBILITIES:
         return None
     access = await session.get(SessionPolicyRow, subject_id, populate_existing=True)
@@ -868,8 +879,9 @@ async def search_originals(
             and (window.visibility not in PRIVATE_VISIBILITIES or window.subject_id != subject_id))
     ):
         return OriginalSearch("not_visible", [])
+    eligible_windows = await approved_windows(session, window.id, group_source_ids)
     base = select(Message).where(
-        Message.window_id == window.id, user_in(window, subject_id), active_message(),
+        Message.window_id.in_(eligible_windows), user_in(window, subject_id), active_message(),
         Message.created_at >= max(cutoff, since) if since else Message.created_at >= cutoff,
         Message.created_at < (before or now),
     )
@@ -905,12 +917,16 @@ async def search_originals(
             matched = complete if len(terms) <= 3 else or_(matched, complete)
         base = base.where(matched)
     indexed = base.join(MemoryEpisode, MemoryEpisode.source_message_id == Message.id).where(
-        MemoryEpisode.subject_id == subject_id, MemoryEpisode.window_id == window.id,
+        MemoryEpisode.subject_id == subject_id, MemoryEpisode.window_id == Message.window_id,
         MemoryEpisode.source_visibility == window.visibility,
         MemoryEpisode.archived_at.is_(None),
     )
     ordered = Message.sequence.asc() if earliest else Message.sequence.desc()
-    ordering = (ordered, rank.desc()) if earliest and not anchor_only else (rank.desc(), ordered)
+    ordering: tuple = (ordered, rank.desc()) if earliest and not anchor_only else (rank.desc(), ordered)
+    if len(eligible_windows) > 1:
+        at = func.coalesce(Message.platform_event_at, Message.created_at)
+        stable = (at.asc() if earliest else at.desc(), Message.window_id, ordered, Message.id)
+        ordering = (*stable, rank.desc()) if earliest and not anchor_only else (rank.desc(), *stable)
     if interrupted:
         matches_by_id = (await session.execute(
             indexed.add_columns(rank).order_by(*ordering).limit(2)
@@ -942,8 +958,9 @@ async def search_originals(
         anchor = await session.scalar(base.order_by(*ordering).limit(1))
         if anchor is None:
             return OriginalSearch("no_match", [])
+    origin = window if anchor.window_id == window.id else await session.get_one(Window, anchor.window_id)
     rows, commitments = await related_evidence(
-        session, subject_id=subject_id, window=window, anchor=anchor, cutoff=cutoff,
+        session, subject_id=subject_id, window=origin, anchor=anchor, cutoff=cutoff,
         group_source_ids=group_source_ids,
     )
     if not indexed_anchor and not commitments:

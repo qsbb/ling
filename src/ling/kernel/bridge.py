@@ -85,7 +85,11 @@ from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
 from ling.kernel.private_reply import TicketResume
 from ling.kernel.qq_browse import QQBrowse, mentioned_card_kinds
 from ling.kernel.turn import describe_turn_failure
-from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
+from ling.kernel.visibility import (
+    group_id_from_window_ref,
+    is_group_visibility,
+    is_group_window_ref,
+)
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import collect_calls, record_delivery
 from ling.ops.diagnostics import reason_text
@@ -113,7 +117,7 @@ async def _voice_delivery_still_allowed(session: AsyncSession, message: Message)
     window = await session.get(Window, message.window_id, populate_existing=True)
     if turn is None or turn.state != "completed" or window is None or window.archived:
         return False
-    if window.visibility == "group_scope" and not await group_routing.permitted(
+    if is_group_visibility(window.visibility) and not await group_routing.permitted(
         session, window.id, turn_id=turn.id,
     ):
         return False
@@ -798,9 +802,11 @@ class InboundBridge:
         attention_tickets: bool = False,
         audio_claim: MixedAudioClaim | None = None,
         managed_receivers: set[str] | None = None,
+        verified_group_event: str | None = None,
     ) -> None:
         self._group_arrival: GroupArrival | None = None
         self._managed_receivers = managed_receivers or set()
+        self._verified_group_event = verified_group_event
         self._audio_claim = audio_claim
         self._settings = settings
         self._attention_tickets = attention_tickets
@@ -880,7 +886,7 @@ class InboundBridge:
                 entry, _ = prepared_route
                 self._group_arrival = await group_routing.arrive(
                     self._session, entry, envelope, native_id=self._platform_message_id(envelope),
-                    known=self._managed_receivers,
+                    known=self._managed_receivers, verified_event=self._verified_group_event,
                 )
                 arrival = self._group_arrival
                 if arrival and not arrival.admitted:
@@ -3376,7 +3382,7 @@ class InboundBridge:
     async def _record_group_copy(
         self, window: Window, envelope: InteractionEnvelope, arrival: GroupArrival,
     ) -> BridgeResult:
-        if not arrival.message_id:
+        if not arrival.message_id and not arrival.recalled_at:
             text = envelope.display_text or "".join(
                 part.text or "" for part in envelope.parts if part.modality.value == "text"
             )

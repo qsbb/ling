@@ -1472,9 +1472,14 @@ class ContextCompiler:
             subject_id=subject_id,
             window_id=window_id,
             window_visibility=window_row.visibility,
+            whole_group_source_ids=(
+                self._group_history.source_ids if self._group_history and self._group_history.window_id == window_id
+                else frozenset()
+            ),
         )
         if snapshot.is_group and self._group_history and self._group_history.window_id == window_id:
-            snapshot = replace(snapshot, whole_group_source_ids=self._group_history.source_ids)
+            compiled_meta["group_originals_verified"] = len(snapshot.whole_group_source_ids)
+            compiled_meta["group_other_sources_verified"] = len(snapshot.group_origins)
             compiled_meta["group_history_status"] = self._group_history.status
         elif snapshot.is_group:
             compiled_meta["group_history_status"] = "not_checked"

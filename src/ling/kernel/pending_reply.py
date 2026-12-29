@@ -33,7 +33,7 @@ from ling.settings.service import published_memory_policy
 
 def uses_projection(sources: Collection[str]) -> bool:
     return uses_gist(sources) or any(
-        ref.startswith(("archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
+        ref.startswith(("shared:", "archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
                         PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
         for ref in sources
     )
@@ -48,6 +48,19 @@ async def projections_current(
     session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
     group_sources: frozenset[str] | None = None,
 ) -> bool:
+    required = {ref.removeprefix("shared:") for ref in sources if ref.startswith("shared:")}
+    if required and not required.issubset(group_sources or ()):
+        return False
+    if group_sources:
+        from ling.domains.audience import AudienceSnapshot
+
+        snapshot = await AudienceSnapshot.freeze(
+            session, subject_id=subject_id, window_id=window_id,
+            window_visibility="group_scope", whole_group_source_ids=group_sources,
+        )
+        group_sources = snapshot.whole_group_source_ids if snapshot.allows_long_term_memory() else frozenset()
+        if required and not required.issubset(group_sources):
+            return False
     private_refs = {ref for ref in sources if ref.startswith("private_scope:")}
     if private_refs:
         from ling.domains.private_continuity import limits
@@ -116,7 +129,7 @@ async def projections_current(
     ):
         return False
     if not uses_gist(sources):
-        return bool(authored or handoffs or archives or local) or facts or speech or actions or video
+        return bool(required or authored or handoffs or archives or local or private_refs) or facts or speech or actions or video
     return await gists_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=group_sources,
     )

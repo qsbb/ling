@@ -2260,6 +2260,10 @@ class ConversationService:
             .all()
         )
         if rows:
+            if trusted_instance_key and exact_origin and receiver:
+                from ling.infra.group_routing import withdraw_copies
+
+                rows.extend(await withdraw_copies(self._session, window_id, local_ids, moment))
             for row in rows:
                 row.retracted_at = moment
                 row.retracted_after_seen = saw_it_before_recall(row)

@@ -66,7 +66,8 @@ async def recall_current_fact(
         return "记录中有相互冲突的本人陈述，请询问哪一条现在有效。"
     if context_sources is not None:
         context_sources.update(
-            ref for hit in result.hits for ref in hit.source_event_ids
+            f"shared:{ref.removeprefix('message:')}" if audience.is_group and ref.startswith("message:") else ref
+            for hit in result.hits for ref in hit.source_event_ids
             if ref.startswith(("message:", "gist:", "gist_recent:", "archive:", "private_scope:", CURRENT_FACT_PREFIX))
         )
     return render_evidence(result.hits) or empty
@@ -94,6 +95,7 @@ async def recall_shared_arrangement(
             current = await AudienceSnapshot.freeze(
                 session, subject_id=audience.subject_id,
                 window_id=window.id, window_visibility=window.visibility,
+                whole_group_source_ids=audience.whole_group_source_ids,
             )
             policy = await published_memory_policy(session)
             if (
@@ -103,7 +105,7 @@ async def recall_shared_arrangement(
                 return empty
             hits = await recall_arrangements(
                 session, window_id=window.id, query=query,
-                whole_group_source_ids=audience.whole_group_source_ids,
+                whole_group_source_ids=current.whole_group_source_ids,
                 retention_days=policy.max_retention_days, limit=1,
             )
     except SQLAlchemyError:
@@ -238,7 +240,8 @@ async def recall_memory_lookup(
         )
     if context_sources is not None:
         context_sources.update(
-            ref for hit in result.hits for ref in hit.source_event_ids
+            f"shared:{ref.removeprefix('message:')}" if audience.is_group and ref.startswith("message:") else ref
+            for hit in result.hits for ref in hit.source_event_ids
             if ref.startswith(("message:", "gist:", "gist_recent:", "archive:", "private_scope:"))
         )
     return render_evidence(result.hits) or empty

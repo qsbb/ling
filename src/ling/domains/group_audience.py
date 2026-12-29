@@ -79,12 +79,12 @@ class GroupBinding(NamedTuple):
 
 
 async def group_binding(
-    session: AsyncSession, window: Window, persona_id: str | None,
+    session: AsyncSession, window: Window, persona_id: str | None, *, historical: bool = False,
 ) -> GroupBinding | None:
     """Recheck the persisted audience and effective persona, including per-window overrides."""
     key = window.trusted_instance_key
     if (not key or window.channel not in GROUP_CHANNELS or key[0] != window.channel
-            or window.archived or window.contact_unavailable
+            or window.archived or (window.contact_unavailable and not historical)
             or window.visibility != Visibility.group_scope.value):
         return None
     # The window's creation-time persona is not the effective persona. Read only IDs,
@@ -116,9 +116,10 @@ async def group_binding(
         & (OneBotRecoveryReceiver.instance_id == Window.origin_instance_id),
     ).where(
         Window.id == window.id, Window.visibility == Visibility.group_scope.value,
-        Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
+        Window.archived.is_(False),
         Window.origin_scope == key[0], Window.origin_instance_id == key[1],
-        Window.origin_status == "known", ConnectorInstance.enabled.is_(True),
+        Window.origin_status == "known",
+        *([] if historical else [ConnectorInstance.enabled.is_(True), Window.contact_unavailable_reason.is_(None)]),
         ConnectorInstance.deleted_at.is_(None), ~open_purge_exists(Window.subject_id),
     ))).one_or_none()
     if not row:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
 from collections.abc import Sequence
 
@@ -21,6 +23,7 @@ from ling.infra.memory_privacy import verified_archive
 from ling.infra.models import (
     ConnectorConfigHead,
     ConnectorInstance,
+    GroupArrival,
     GroupIdentity,
     GroupSource,
     MemoryRow,
@@ -46,12 +49,26 @@ def _authorized(subject: str):
     )
 
 
-def _messages(subject: str):
-    return (select(Message, GroupSource).select_from(GroupSource)
+def _messages(subject: str, *, collapse: bool = True):
+    base = (select(Message, GroupSource).select_from(GroupSource)
             .join(GroupIdentity, GroupIdentity.id == GroupSource.group_id)
             .join(Window, Window.id == GroupSource.window_id)
             .join(Message, groups.interval())
             .where(_authorized(subject), Message.memory_hidden_at.is_(None)))
+    if not collapse:
+        return base
+    # Rank only originals visible to this operator. The admitted original wins,
+    # but an inaccessible copy must neither hide nor disclose a visible one.
+    ranked = base.join(GroupArrival, and_(
+        GroupArrival.message_id == Message.id, GroupArrival.group_id == GroupSource.group_id,
+    )).where(GroupArrival.event_key.is_not(None)).with_only_columns(
+        Message.id.label("mid"),
+        func.row_number().over(
+            partition_by=(GroupArrival.group_id, GroupArrival.event_key),
+            order_by=(GroupArrival.admitted.desc(), GroupArrival.received_at, GroupArrival.id),
+        ).label("ordinal"),
+    ).subquery()
+    return base.where(Message.id.not_in(select(ranked.c.mid).where(ranked.c.ordinal > 1)))
 
 
 def _sort():
@@ -83,11 +100,13 @@ async def grouped(
     if not members:
         return records
     active_ids = {r.window.id for sources in members.values() for r in sources if r.usable}
+    from ling.infra.group_routing import eligible
+
     stmt = _messages(subject).where(GroupSource.group_id.in_(members.keys())).with_only_columns(
         Message.id.label("mid"), GroupSource.group_id.label("gid"),
         func.row_number().over(partition_by=GroupSource.group_id, order_by=[k.desc() for k in _sort()]).label("rank"),
         func.count().over(partition_by=GroupSource.group_id).label("total"),
-        func.count().filter(_platform_unread(), Window.id.in_(active_ids)).over(
+        func.count().filter(_platform_unread(), eligible(), Window.id.in_(active_ids)).over(
             partition_by=GroupSource.group_id,
         ).label("unread"),
     ).subquery()
@@ -142,13 +161,23 @@ async def timeline(
     limit: int, before: str | None, search: str, source: str | None,
 ) -> dict:
     db = conversation.session
-    base = _messages(subject).where(GroupSource.group_id == group_id, GroupIdentity.actor_id == actor)
+    group, routes = await directory(db, subject=subject, group_id=group_id, actor=actor)
+    scope = [subject, group.id, group.revision, operator, search, source,
+             sorted(r.source.id for r in routes if not r.source.excluded)]
+    prefix = hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:32] + "."
+    base = _messages(subject, collapse=not source).where(
+        GroupSource.group_id == group_id, GroupIdentity.actor_id == actor,
+    )
     if source:
         base = base.where(GroupSource.window_id == source)
     keys = _sort()
     stmt = base
     if before:
-        position = (await db.execute(base.with_only_columns(*keys).where(Message.id == before))).one_or_none()
+        if not before.startswith(prefix):
+            raise not_found("群来源或筛选条件已变化，请重新读取第一页")
+        position = (await db.execute(
+            base.with_only_columns(*keys).where(Message.id == before[len(prefix):]),
+        )).one_or_none()
         if not position:
             raise not_found("此页的群来源已变化，请刷新")
         stmt = stmt.where(tuple_(*keys) < tuple(position))
@@ -175,6 +204,9 @@ async def timeline(
         hydrated = await conversation._hydrate_message_views(window_id, messages, viewer_subject_id=subject)
         for view in hydrated:
             item = view.to_contract(operator=operator).model_dump()
+            if view.retracted_at or view.recalled_at:
+                item.update(text=RECALLED_PREVIEW_TEXT, audio_asset_id=None, attachments=[], reactions=[],
+                            reply_preview=None, reply_to_message_id=None)
             if item.get("reply_to_message_id") not in allowed:
                 item.update(reply_preview=None, reply_to_message_id=None)
             views[view.message_id] = item
@@ -182,7 +214,9 @@ async def timeline(
         "messages": [{
             **views[m.id], "window_id": m.window_id, "source_id": s.id, "receiver": s.receiver,
             "occurred_at": m.platform_event_at or m.created_at,
+            "delivery_confirmed_at": m.delivery_confirmed_at,
             "received_at": m.platform_received_at or m.created_at, "record_only": m.recovery_record_only,
         } for m, s in reversed(selected)],
-        "next_before": selected[-1][0].id if len(found) > limit else None,
+        "revision": group.revision,
+        "next_before": prefix + selected[-1][0].id if len(found) > limit else None,
     }

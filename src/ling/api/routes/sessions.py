@@ -440,6 +440,13 @@ async def _deliver_manual(conversation, connector, window, *, subject, text, out
     payload = {"manual_window_id": window.id}
     binding: str | None = None
     if is_group and window.channel in GROUP_CHANNELS:
+        from ling.infra.group_identity import current_group, routes
+
+        group = await current_group(conversation.session, window.id, include_excluded=True)
+        if group and not any(
+            r.window.id == window.id and r.usable for r in await routes(conversation.session, group.id)
+        ):
+            raise LingError(ErrorCode.conflict, "所选群来源已不可发言，请重新选择接入", status_code=409)
         binding = await speech_binding(conversation.session, window) or UNVERIFIED_GROUP_BINDING
         instance = getattr(connector, "_ling_instance_key", None)
         if window.channel == "onebot" and instance:
@@ -490,6 +497,8 @@ async def _deliver_manual(conversation, connector, window, *, subject, text, out
         _manual_group_binding=binding,
         reply_to_message_id=reply_id, attachments_json=metadata,
     )
+    manual = await conversation.session.get_one(Message, saved.message_id)
+    manual.delivery_confirmed_at = manual.created_at
     await conversation.session.execute(insert(IdempotencyKey).values(
         id=new_id("idem"), scope=PLATFORM_MESSAGE_ID_SCOPE, key=saved.message_id, result_ref=native_id,
     ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
@@ -614,7 +623,16 @@ async def _session_records(
 async def _session_record(
     request: Request, conversation: ConversationService, window: Window
 ) -> SessionRecord:
-    return (await _session_records(request, conversation, [window]))[0]
+    record = (await _session_records(request, conversation, [window]))[0]
+    if window.visibility == "group_scope" and not window.archived:
+        from ling.infra.group_identity import current_group
+
+        group = await current_group(conversation.session, window.id)
+        if group:
+            return record.model_copy(update={
+                "group_id": group.id, "group_revision": group.revision, "group_paused": group.paused,
+            })
+    return record
 
 
 @router.get("/sessions", response_model=SessionListOut)

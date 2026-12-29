@@ -347,7 +347,14 @@ async def projections_current(
             return False
         if group_sources is None and batch.subject_id != subject_id:
             return False
-        if batch.window_id != window_id:
+        if group_sources is not None and batch.window_id != window_id:
+            from ling.domains.group_origins import approved_origins
+
+            origins = await approved_origins(session, window_id, group_sources)
+            if (grant or batch.visibility != "group_scope" or not batch.message_ids
+                    or not set(batch.message_ids).issubset(origins.get(batch.window_id, frozenset()))):
+                return False
+        elif batch.window_id != window_id:
             if (kind != "gist" or not grant or group_sources is not None
                     or batch.visibility != "subject_private" or batch.kind == "confirmed"):
                 return False

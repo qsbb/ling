@@ -126,6 +126,10 @@ async def test_directory_and_pages_filter_sources_before_count_search_and_quote(
     change = {"revision": detail["revision"], "start": 1, "end": 1, "excluded": True}
     amend = url + "/sources/" + source["id"]
     assert (await env.client.put(amend, json=change)).status_code == 200
+    stale = await env.client.get(url + "/messages", params={"before": page["next_before"]})
+    assert stale.status_code == 404, stale.text
+    raw = (await env.client.get(f"/v1/sessions/{b}")).json()
+    assert raw["session_id"] == b and raw["group_id"] == gid
     after = (await env.client.get(url + "/messages")).json()
     assert [m["message_id"] for m in after["messages"]] == [m2, m3, m4]
     assert "雨里的纸船" not in str(after) and m1 not in str(after)

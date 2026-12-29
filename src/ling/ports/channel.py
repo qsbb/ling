@@ -277,6 +277,22 @@ class GroupJargonAudience:
 
 
 @dataclass(frozen=True)
+class GroupHistoryOrigin:
+    """One native original asserted to be readable by all current members."""
+
+    instance: str
+    account: str
+    group: str
+    message_id: str
+
+
+@dataclass(frozen=True)
+class GroupHistoryAssertion:
+    local: frozenset[str]
+    originals: frozenset[GroupHistoryOrigin]
+
+
+@dataclass(frozen=True)
 class GroupHistoryAccess:
     """Original message IDs visible to every recipient of this group reply."""
 
@@ -288,7 +304,7 @@ class GroupHistoryAccess:
 
 @runtime_checkable
 class GroupHistoryProvider(Protocol):
-    async def whole_group_history(self, window_ref: str) -> frozenset[str] | None:
+    async def whole_group_history(self, window_ref: str) -> frozenset[str] | GroupHistoryAssertion | None:
         """Return verified platform message IDs or unknown for this exact group audience."""
         ...
 

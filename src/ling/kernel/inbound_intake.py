@@ -605,6 +605,24 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
         )
         if not claim_route or group_id or preclaimed or _resume:
             return {"accepted": False, "reason": "无法核实验证消息的接收来源"}
+    verified_event = None
+    # The optional authority runs before taking a transaction or any group lock.
+    if (group_id and not _resume and trusted_instance_key and trusted_instance_key[0] == "onebot"
+            and trusted_instance_key == getattr(connector, "_ling_instance_key", None)
+            and receiver and envelope.receiver_account_ref == receiver):
+        reader = getattr(connector, "verified_group_event", None)
+        native = getattr(connector, "platform_message_id_for_event", None)
+        if callable(reader) and callable(native) and (mid := native(envelope.external_event_id)):
+            try:
+                value = await reader(scene, str(mid))
+                if isinstance(value, str) and value.strip() and len(value) <= 128:
+                    verified_event = value
+            except Exception as exc:  # noqa: BLE001 - use ordinary routing when the proof is unavailable
+                logger.info("群事件对应关系暂不可核验 error=%s", type(exc).__name__)
+            if (getattr(connector, "_ling_runtime_active", True) is False
+                    or trusted_instance_key != getattr(connector, "_ling_instance_key", None)
+                    or receiver != getattr(connector, "configured_account_id", None)):
+                return {"accepted": False, "reason": "instance_unavailable"}
     entry_id = event_diagnostic_id(event_scope, envelope.external_event_id) if not _resume else None
     async with contextlib.AsyncExitStack() as stack:
         stack.enter_context(diag.scope(
@@ -722,7 +740,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             reply_when_addressed=decision.reply_when_addressed,
             persona_id=persona_id,
             trusted_instance_key=trusted_instance_key,
-            managed_receivers=managed, actor_id=settings.actor_id,
+            managed_receivers=managed, actor_id=settings.actor_id, verified_group_event=verified_event,
             audio_claim=audio,
             # 有没有票据循环在跑：没有就绝不把私聊消息放进票据（收下了没人看）。
             attention_tickets=bool(getattr(state, "attention_tickets_active", False)),

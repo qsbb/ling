@@ -27,6 +27,8 @@ from ling.infra.gist_privacy import available_batch
 from ling.infra.models import (
     ConfigRevision,
     ConversationAttemptSnapshot,
+    GroupArrival,
+    GroupSource,
     KnowledgeItem,
     MediaEvidenceRow,
     MemoryGistBatch,
@@ -181,7 +183,14 @@ def visible_to_model(
     三处各写一遍必然漂——而漂的后果是某一条路径把撤回的消息又捞回去，
     而且**只在特定入口**出现，最难查。
     """
-    return Message.recovery_record_only.is_(False) & Message.memory_hidden_at.is_(None) & context_sources_available(
+    from ling.infra.group_identity import interval
+
+    excluded = select(GroupSource.id).where(interval(), GroupSource.excluded.is_(True)).correlate(Message).exists()
+    withdrawn = select(GroupArrival.id).where(
+        GroupArrival.message_id == Message.id, GroupArrival.event_key.is_not(None),
+        GroupArrival.recalled_at.is_not(None),
+    ).correlate(Message).exists()
+    return ~excluded & ~withdrawn & Message.recovery_record_only.is_(False) & Message.memory_hidden_at.is_(None) & context_sources_available(
         Message, group_sources=group_sources, setting_source=setting_source, speech_origins=speech_origins,
     ) & or_(
         Message.retracted_at.is_(None),

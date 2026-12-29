@@ -685,7 +685,7 @@ async def _gist_hits(
     scope = (
         *([private.gist_predicate()] if private else []),
         Batch.visibility == audience.window_visibility, Batch.visibility.in_(allowed),
-        same if group else and_(
+        Batch.window_id.in_(getattr(audience, "group_windows", (audience.window_id,))) if group else and_(
             Batch.subject_id == audience.subject_id,
             or_(same, and_(Batch.window_id.in_(grants.keys()), Batch.kind != "confirmed")),
         ),
@@ -695,7 +695,7 @@ async def _gist_hits(
 
     def reference(batch: Batch, prefix: str = "gist") -> str:
         projection = f"{prefix}:{batch.id}:{batch.version}"
-        if batch.window_id != audience.window_id:
+        if not group and batch.window_id != audience.window_id:
             projection += ":" + grants[batch.window_id]
         return projection
 

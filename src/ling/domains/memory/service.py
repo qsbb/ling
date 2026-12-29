@@ -813,7 +813,7 @@ class MemoryService:
         # go through the explicit, single-message verification path instead.
         if self.policy.records_on_request or self.policy.max_injected_memories <= 0:
             return []
-        if not hit.turn_id or hit.source_window_id != audience.window_id:
+        if not hit.turn_id or (not audience.is_group and hit.source_window_id != audience.window_id):
             return []
         window = await self._session.get(Window, audience.window_id)
         if window is None or window.visibility != audience.window_visibility:
@@ -825,6 +825,13 @@ class MemoryService:
             window_id=window.id, window_visibility=window.visibility,
             whole_group_source_ids=audience.whole_group_source_ids,
         )
+        if audience.is_group and hit.source_window_id != window.id:
+            if not hit.source_window_id or hit.source_window_id not in getattr(audience, "group_windows", ()):
+                return []
+            original = await self._session.get(Window, hit.source_window_id)
+            if original is None or original.archived or original.visibility != "group_scope":
+                return []
+            window = original
         if not audience.allows_long_term_memory() or await open_purge_subjects(
             self._session, subject_ids=[audience.subject_id]
         ):
@@ -881,7 +888,10 @@ class MemoryService:
             or_(*speakers),
         )
         if audience.is_group:
-            stmt = stmt.where(or_(Message.role == "actor", Message.sender_subject_id == audience.subject_id))
+            stmt = stmt.where(
+                Message.id.in_(audience.whole_group_source_ids),
+                or_(Message.role == "actor", Message.sender_subject_id == audience.subject_id),
+            )
         rows = (await self._session.scalars(stmt.order_by(Message.sequence).limit(2))).all()
         if context_sources is not None:
             source_kind = "shared" if audience.is_group else "message"

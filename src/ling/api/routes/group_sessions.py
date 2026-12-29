@@ -87,6 +87,7 @@ async def detail(
     return {
         "id": group.id, "external_id": group.external_id, "namespace": group.namespace,
         "revision": group.revision, "primary": selected.window.id if selected else None,
+        "preferred": group.primary_window if group.primary_window in {r.window.id for r in entries} else None,
         "paused": group.paused, "sources": sources, "ended_at": group.ended_at,
     }
 

@@ -144,8 +144,11 @@ async def recall_arrangements(
     cutoff = utcnow() - timedelta(days=retention_days)
     # Load bounded event timelines inside the source group. Do not rank or render
     # any event until every required source passes the whole-audience check.
+    from ling.domains.group_origins import approved_windows
+
+    windows = await approved_windows(session, window_id, whole_group_source_ids)
     roots = select(SharedArrangement.id).where(
-        SharedArrangement.window_id == window_id,
+        SharedArrangement.window_id.in_(windows),
         SharedArrangement.created_at > cutoff,
         SharedArrangement.id.in_(whole_group_source_ids),
     ).order_by(SharedArrangement.created_at.desc()).limit(50)
@@ -154,7 +157,9 @@ async def recall_arrangements(
             SharedArrangementEvidence.arrangement_id
         ).where(SharedArrangementEvidence.message_id == reply_message_id)))
     records = (await session.execute(
-        select(SharedArrangementEvidence, Message).outerjoin(
+        select(SharedArrangementEvidence, Message, SharedArrangement.window_id).join(
+            SharedArrangement, SharedArrangement.id == SharedArrangementEvidence.arrangement_id,
+        ).outerjoin(
             Message, Message.id == SharedArrangementEvidence.message_id,
         ).where(SharedArrangementEvidence.arrangement_id.in_(roots))
         .order_by(SharedArrangementEvidence.sequence, SharedArrangementEvidence.message_id)
@@ -166,13 +171,16 @@ async def recall_arrangements(
     timelines: dict[str, list[SharedArrangementEvidence]] = {}
     excluded: set[str] = set()
     identity = IdentityService(session)
-    subject_ids = {evidence.subject_id for evidence, _ in records}
+    subject_ids = {evidence.subject_id for evidence, _, _ in records}
     purging = set(await open_purge_subjects(session, subject_ids=list(subject_ids)))
     bindings: dict[tuple[str, str], str | None] = {}
-    for evidence, source in records:
+    locations = {}
+    for evidence, source, origin_id in records:
+        locations[evidence.arrangement_id] = origin_id
         if (
             source is None or evidence.message_id not in whole_group_source_ids
-            or source.window_id != window_id or source.sender_subject_id != evidence.subject_id
+            or source.window_id != origin_id or source.sender_subject_id != evidence.subject_id
+            or source.recalled_at is not None or source.recovery_record_only
             or source.retracted_at is not None or source.memory_hidden_at is not None
             or evidence.subject_id in purging
         ):
@@ -190,7 +198,7 @@ async def recall_arrangements(
     for arrangement_id, evidence in timelines.items():
         if arrangement_id in excluded:
             continue
-        hit = _project(arrangement_id, evidence, window_id, query)
+        hit = _project(arrangement_id, evidence, locations[arrangement_id], query)
         if hit is not None:
             hits.append(hit)
     hits.sort(key=lambda hit: (-hit.score, hit.memory_id))

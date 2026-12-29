@@ -149,22 +149,54 @@ async def arrive(
     if chosen and chosen != window.id:
         reason = "secondary"
     event = _key(group.namespace, group.external_id, verified_event) if verified_event else None
+    withdrawn = None
     if event:
         priors = list(await db.scalars(select(GroupArrival).where(
             GroupArrival.group_id == group.id, GroupArrival.event_key == event,
         )))
+        withdrawn = next((r.recalled_at for r in priors if r.recalled_at is not None), None)
         if any(r.admitted or r.recalled_at or r.assignment_id != active.id for r in priors):
             chosen, reason = None, "already_handled"
     item = GroupArrival(
         id=key, group_id=group.id, assignment_id=active.id, window_id=window.id,
         receiver=own.source.receiver, generation=own.generation, event_key=event,
         native_id=native_id if native_id and len(native_id) <= 128 else None,
-        admitted=chosen == window.id and own.usable, reason=reason,
+        admitted=chosen == window.id and own.usable, reason=reason, recalled_at=withdrawn,
         occurred_at=envelope.occurred_at, received_at=envelope.received_at or utcnow(),
     )
     db.add(item)
     await db.flush()
     return item
+
+
+async def withdraw_copies(
+    db: AsyncSession, window_id: str, originals: list[str], now: datetime,
+) -> list[Message]:
+    """Propagate a platform withdrawal only along a unique independently attested correspondence."""
+    if len(originals) != 1:
+        return []
+    origin = await db.scalar(select(GroupArrival).where(
+        GroupArrival.window_id == window_id, GroupArrival.message_id == originals[0],
+    ))
+    if not origin:
+        return []
+    await db.scalar(select(GroupIdentity.id).where(GroupIdentity.id == origin.group_id).with_for_update())
+    origin.recalled_at = now
+    if not origin.event_key:
+        return []
+    rows = await db.scalars(select(GroupArrival).where(
+        GroupArrival.group_id == origin.group_id, GroupArrival.event_key == origin.event_key,
+    ).order_by(GroupArrival.id).with_for_update())
+    related = set()
+    for row in rows:
+        row.recalled_at = row.recalled_at or now
+        if row.message_id and row.message_id != origin.message_id:
+            related.add(row.message_id)
+    if not related:
+        return []
+    return list(await db.scalars(select(Message).where(
+        Message.id.in_(related), Message.retracted_at.is_(None),
+    ).order_by(Message.id).with_for_update()))
 
 
 def eligible():
