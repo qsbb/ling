@@ -162,8 +162,7 @@ async def test_edge_lifespan_skips_external_bot_connectors(
     monkeypatch.setattr(app_module, "_bootstrap", fake_noop)
     monkeypatch.setattr(ConfigService, "effective", fake_effective)
     monkeypatch.setattr(ov_module, "current_access_snapshot", fake_access_snapshot)
-    monkeypatch.setattr(pref_module, "owner_subject_id", fake_noop)
-    monkeypatch.setattr(pref_module, "effective_user_timezone", fake_tz)
+    monkeypatch.setattr(pref_module, "owner_timezone", fake_tz)
     monkeypatch.setattr(refresh_module, "current_revision", fake_revision)
     monkeypatch.setattr(ConnectorRuntime, "apply", fake_apply)
 
