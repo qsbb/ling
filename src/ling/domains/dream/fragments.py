@@ -390,8 +390,7 @@ class ThreatPlan:
 
     def as_dict(self) -> dict[str, object]:
         return {
-            "present": self.present,
-            "outcome": self.outcome,
+            "allowed": self.present,
             "escape_allowed": self.escape_allowed,
         }
 

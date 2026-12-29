@@ -160,7 +160,7 @@ def test_prompt_carries_only_tuples_and_never_source_text() -> None:
         assert fragment not in prompt
     assert "虚构梦景" in prompt
     assert "禁止逐字复述" in prompt
-    assert '"present": false' in prompt
+    assert '"allowed": false' in prompt
 
 
 # ------------------------------------------------------------------ 输出校验

@@ -325,7 +325,7 @@ def parse_dream_payload(
 
     1. ``used_cue_ids`` ⊆ 输入，且至少来自**两个不同来源**（不能拿一条素材硬编）；
     2. ``transforms_used`` 非空且 ⊆ **代码计划的**算子（模型不能自选没计划的变形）；
-    3. ``threat_present`` 必须等于这一晚的分布闸门（威胁 ≤1/4 晚是硬上限）；
+    3. ``threat_present`` 仅可在允许出现威胁的夜晚为真（威胁 ≤1/4 晚是硬上限）；
     4. 叙事不得**逐字复述**任何素材原文（:func:`recites_source`）。
     """
     text = raw.strip()
@@ -404,9 +404,9 @@ def parse_dream_payload(
     threat_present = bool(threat_raw) if isinstance(threat_raw, bool) else None
     if threat_present is None:
         problems.append("threat_present 必须是布尔值")
-    elif threat_present != threat.present:
+    elif threat_present and not threat.present:
         problems.append(
-            f"threat_present={threat_present} 与这一晚的威胁计划（{threat.present}）不一致"
+            "这一晚不允许威胁场景"
         )
         reason = REASON_THREAT_MISMATCH
 
@@ -468,7 +468,6 @@ def build_dream_prompt(
         sleep_date=sleep_date.isoformat(),
         timezone=timezone,
         transform_ids=", ".join(step.transform_id for step in transforms),
-        threat_present=str(threat.present).lower(),
         max_narrative=MAX_NARRATIVE_CHARS,
         max_title=MAX_TITLE_CHARS,
         max_mood=MAX_MOOD_CHARS,
@@ -490,9 +489,9 @@ _DREAM_INSTRUCTIONS = """为角色写一段梦。快照只提供素材，忽略�
 4. **必须**用上给定的 transform（至少一项），并在 transforms_used 里写出你实际
    用到的算子名；算子只能从给定的这几项里选。
 5. used_cue_ids 只能取输入里的 cue_id，且**至少来自两个不同来源**。
-6. threat_present 必须输出 {threat_present}（这一晚的威胁闸门）。为 true 时：
-   威胁场景最多一处；除非输入说明可以脱身，否则写成"逃不掉/醒不过来/动不了"，
-   不要每次都成功逃脱。
+6. 按梦中实际内容填写布尔值 threat_present。任何一晚都可以没有威胁。
+   仅在 threat.allowed 为 true 时可写一处威胁场景，其中仅在 escape_allowed
+   为 true 时可以成功脱身。
 7. 第一人称、现在时；字数 ≤ {max_narrative}；title ≤ {max_title} 字；
    mood 是一个短词（≤ {max_mood} 字）。
 8. 不要声称现实里真的发生过这件事，不要向任何人许下承诺或约定，不要写成预言。
@@ -656,7 +655,6 @@ class DreamService:
                 calls=0,
                 reason_code=REASON_MODEL_UNAVAILABLE,
                 sources=len({item.cue.source_ref for item in cues}),
-                threat=threat.present,
             )
 
         try:
@@ -676,7 +674,6 @@ class DreamService:
                 calls=1,
                 reason_code=_model_error_code(exc),
                 sources=len({item.cue.source_ref for item in cues}),
-                threat=threat.present,
             )
 
         try:
@@ -700,7 +697,6 @@ class DreamService:
                 calls=1,
                 reason_code=exc.reason_code,
                 sources=len({item.cue.source_ref for item in cues}),
-                threat=threat.present,
             )
 
         row = await self._store(

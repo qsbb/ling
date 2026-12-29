@@ -505,6 +505,29 @@ async def test_bedtime_offers_only_its_own_choices(logged_in, monkeypatch, choic
     assert not any(key in prompt for key in ("method", "meal", "practice", "voice", "prepare"))
 
 
+async def test_repeated_wait_follows_the_sleep_window(logged_in, monkeypatch):
+    from ling.kernel.simulated_life import bedtime as choose
+
+    env = logged_in
+    await start(env, monkeypatch)
+    payload = await bedtime(env)
+    sim = Model(*[dict(action="wait", minutes=5)] * 5, dict(action="wait", minutes=100))
+    now = utcnow()
+    for attempt in range(6):
+        await choose(env.settings, sim, **payload, clock=lambda now=now: now)
+        async with session_scope() as db:
+            upcoming = (await db.scalars(select(OutboxEvent).where(
+                OutboxEvent.topic == "life.bedtime",
+                OutboxEvent.payload["attempt"].as_integer() == attempt + 1,
+            ))).one_or_none()
+        if attempt == 5:
+            assert upcoming is None
+        else:
+            assert upcoming is not None and upcoming.available_at == now + timedelta(minutes=5)
+            payload, now = upcoming.payload, upcoming.available_at
+    assert len(sim.inputs) == 6 and (await state(env))["mode"] == "awake"
+
+
 async def test_wait_interrupt_and_decide_again(logged_in, monkeypatch):
     env = logged_in
     await start(env, monkeypatch)

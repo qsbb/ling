@@ -53,7 +53,7 @@ async def _sleep_limit(db, actor, segment, now):
 
 
 async def offer_bedtime(db, actor, segment, now, *, attempt=0, after=0, busy=0):
-    if attempt > 3 or (await rest(db, actor, now)).occupied:
+    if (await rest(db, actor, now)).occupied:
         return
     identity, end = await sleep_span(db, actor, segment)
     if now >= end and now >= await _sleep_limit(db, actor, segment, segment.start_at):
@@ -281,11 +281,14 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, cloc
                         id=new_id("idem"), scope="life.initiative", key=work.digest([actor, source])
                     )
                 )
+                reconsider = now + timedelta(minutes=minutes)
+                if reconsider >= limit:
+                    return
                 await offer_bedtime(
                     db,
                     actor,
                     sleep,
-                    now + timedelta(minutes=minutes),
+                    reconsider,
                     attempt=attempt + 1,
                     after=after,
                 )

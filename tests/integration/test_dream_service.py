@@ -133,7 +133,7 @@ class _StubRouter:
                 "mood": "uneasy",
                 "used_cue_ids": used,
                 "transforms_used": [snapshot["transform"][0]["transform_id"]],
-                "threat_present": snapshot["threat"]["present"],
+                "threat_present": snapshot["threat"]["allowed"],
             },
             ensure_ascii=False,
         )
@@ -508,6 +508,26 @@ async def test_no_sleep_window_writes_nothing(web_env: TestEnv) -> None:  # noqa
     assert await _count(DreamReportRow) == 0, "没有一晚可记录时不写产品记录"
     assert (await _settle()).state == "no_sleep_window"
     assert await _count(SleepSettlementRow) == 0
+
+
+async def test_calm_dream_on_a_night_that_allows_threats(web_env: TestEnv) -> None:  # noqa: ARG001
+    night = next(
+        day for i in range(8) if threat_plan(ACTOR, day := SLEEP_DATE + timedelta(days=i)).present
+    )
+    await _seed_routine()
+    await _seed_experiences(2, night=night)
+
+    def calm(raw: str) -> str:
+        payload = json.loads(raw)
+        assert payload["threat_present"] is True
+        return json.dumps({**payload, "threat_present": False}, ensure_ascii=False)
+
+    outcome, stub = await _generate(router=_StubRouter(transform=calm), night=night)
+    assert outcome.status == "ready" and not outcome.threat
+    assert "任何一晚都可以没有威胁" in stub.prompts[0]
+    assert "必须输出 true" not in stub.prompts[0]
+    row = await _dream_row(night)
+    assert row is not None and row.narrative
 
 
 async def test_threat_flag_cannot_be_invented_by_the_model(web_env: TestEnv) -> None:  # noqa: ARG001
