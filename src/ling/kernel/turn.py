@@ -182,6 +182,7 @@ from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import (
+    INCOMPLETE_REASONS,
     OUTPUT_LIMIT_REASONS,
     TEXT_FINISH_REASONS,
     ChatMessageIn,
@@ -216,7 +217,6 @@ if TYPE_CHECKING:
 # 排队最长等待：8 秒（32 × 0.25）。超过就放弃对外流式，
 # 内容仍落库，前端最终能拿到完整消息。
 logger = logging.getLogger("ling.kernel.turn")
-_INCOMPLETE_REASONS = OUTPUT_LIMIT_REASONS | {"content_filter", "incomplete"}
 _GIST_COUNTS = (
     "gist_candidates", "gist_shortlist", "gist_selected",
     "recent_candidates", "recent_shortlist", "recent_selected",
@@ -3096,6 +3096,9 @@ class TurnCoordinator:
                         ).limit(1)))
                     except Exception as exc:  # deliveries are reconciled by the common ledger
                         logger.warning("同一私聊事项未能完成处理 type=%s", type(exc).__name__)
+                # Pressure review is a separate call. Only the last generation of the
+                # visible reply determines whether that reply ended mid-sentence.
+                finish = stream_state.outcomes[-1].finish_reason if stream_state.outcomes else None
                 pressure = None
                 if check_pressure and delivered and not (stopped or error or token.stopped or lease_lost):
                     target = stream_state.outcomes[-1].target if stream_state.outcomes else None
@@ -3125,6 +3128,7 @@ class TurnCoordinator:
                 await self._finalize(
                     config=config,
                     pressure=pressure,
+                    generation_finish=finish,
                     derive_input_facts=not quoted_external_content and not focus_only and not private_reference
                     and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
                     private_choice=stream_state.followup,
@@ -3525,7 +3529,7 @@ class TurnCoordinator:
         message = await conversation.append_confirmed_focus_part(
             window_id=window_id, turn_id=turn_id, attempt=draft.attempt, message_id=draft.message_id,
             part=part, origin=draft.origin, model_label=draft.model_label,
-            context_sources=draft.context_sources,
+            context_sources=draft.context_sources, incomplete=draft.incomplete,
         )
         if message is not None:
             await self._bind_snapshot_message(
@@ -3841,7 +3845,7 @@ class TurnCoordinator:
                     observe(outcome)
                 if getattr(token, "stopped", False):
                     break
-                if group and chunk.finish_reason in _INCOMPLETE_REASONS:
+                if group and chunk.finish_reason in INCOMPLETE_REASONS:
                     return ""
                 if not chunk.delta:
                     continue
@@ -3977,6 +3981,7 @@ class TurnCoordinator:
         recall_result: dict[str, str | None] | None = None,
         expression_selection: Selection | None = None,
         pressure: PressureReview | None = None,
+        generation_finish: str | None = None,
         group_seen: frozenset[str] = frozenset(),
         speech_text: str | None = None,
         source_generation: int | None = None,
@@ -4296,6 +4301,14 @@ class TurnCoordinator:
                 model_label=target_label,
                 attempt=attempt,
             )
+        incomplete = None
+        if delivered and state is TurnState.completed and generation_finish in INCOMPLETE_REASONS:
+            if generation_finish in OUTPUT_LIMIT_REASONS:
+                incomplete = "达到模型输出上限，回复未说完"
+            elif generation_finish == "content_filter":
+                incomplete = "模型服务过滤了后续内容，回复未说完"
+            else:
+                incomplete = "模型生成中断，回复未说完"
         stage_delivery = self._stage_reply_for_delivery or (self._stage_group_text and not chose_voice)
         if delivered and not stage_delivery:
             # 仍然**存一条**消息（含换行）。
@@ -4312,6 +4325,8 @@ class TurnCoordinator:
                 turn_id=turn_id,
                 state=state,
                 origin=Origin.model_inference,
+                handled_as="incomplete" if incomplete else None,
+                handled_reason=incomplete,
                 error_code=code,
                 model_label=target_label,
                 attempt=attempt,
@@ -4783,7 +4798,7 @@ class TurnCoordinator:
             staged_reply = StagedReply(
                 text=delivered, attempt=attempt, model_label=target_label,
                 origin=Origin.model_inference,
-                context_sources=tuple(context_sources), chose_voice=chose_voice,
+                context_sources=tuple(context_sources), chose_voice=chose_voice, incomplete=incomplete,
             )
         if recalled_keys and (forget_generation is None or source_generation in (None, forget_generation)):
             # Count the union once for the whole turn, even with a fallback or multiple tool rounds.
@@ -4800,6 +4815,7 @@ class TurnCoordinator:
                 "turn_id": turn_id,
                 "window_id": window_id,
                 "chars": len(delivered),
+                **({"generation_finish": generation_finish} if incomplete else {}),
                 "suppressed": suppressed,
                 "staged": staged_reply is not None,
                 "message_id": actor_message.message_id if actor_message else None,
@@ -5357,7 +5373,7 @@ class TurnCoordinator:
                     **stream_scope,
                 ):
                     state.observe(outcome)
-                    if state.candidate and chunk.finish_reason in _INCOMPLETE_REASONS:
+                    if state.candidate and chunk.finish_reason in INCOMPLETE_REASONS:
                         state.candidate.truncated = True
                     if outcome.target is not None and target_label is None:
                         target_label = outcome.target.label
@@ -5586,7 +5602,7 @@ class TurnCoordinator:
                                 "eligible": len(step_tools), "presented": len(request_tools),
                                 "callable": len(advertised), "lookup": any(t.name == DISCOVER for t in advertised),
                             })
-                    if state.candidate and chunk.finish_reason in _INCOMPLETE_REASONS:
+                    if state.candidate and chunk.finish_reason in INCOMPLETE_REASONS:
                         state.candidate.truncated = True
                     if pending_results:
                         ledger.record_forwarded(step=rounds.batches + 1, messages=pending_results)

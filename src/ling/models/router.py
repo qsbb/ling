@@ -25,6 +25,7 @@ from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected, Tool
 from ling.ops.diagnostics import current_operation, current_trace, new_ref, record, scope
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
 from ling.ports.model import (
+    INCOMPLETE_REASONS,
     OUTPUT_LIMIT_REASONS,
     ChatMessageIn,
     ModelChunk,
@@ -526,6 +527,11 @@ class ModelRouter:
                         outcome.evidence_received = has_evidence
                     if chunk.done:
                         outcome.finish_reason = chunk.finish_reason
+                        # Do not copy arbitrary provider strings into the diagnostics.
+                        if chunk.finish_reason in INCOMPLETE_REASONS | {
+                            "stop", "end_turn", "stop_sequence", "tool_calls", "tool_use", "function_call",
+                        }:
+                            step["finish_reason"] = chunk.finish_reason
                         evidence["result"] = step["result"] = outcome.no_output_reason or "returned"
                     try:
                         yield chunk, outcome

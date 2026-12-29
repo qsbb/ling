@@ -669,6 +669,7 @@ class ToolCall:
 
 TEXT_FINISH_REASONS = frozenset({"stop", "end_turn"})
 OUTPUT_LIMIT_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+INCOMPLETE_REASONS = OUTPUT_LIMIT_REASONS | {"content_filter", "incomplete"}
 
 
 class ModelChunkKind(StrEnum):

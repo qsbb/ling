@@ -36,6 +36,7 @@ class StagedReply:
     origin: Origin
     context_sources: tuple[str, ...]
     chose_voice: bool
+    incomplete: str | None = None
     # Every delivery part can name its eventual local message before it
     # exists. Only a successful receipt promotes the confirmed part.
     message_id: str = field(default_factory=lambda: new_id("msg"), init=False)

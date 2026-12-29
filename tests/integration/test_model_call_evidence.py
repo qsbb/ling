@@ -128,3 +128,43 @@ async def test_only_received_memory_counts_once_per_turn(logged_in, endpoint, ca
         snapshot = await logged_in.client.get(f"/v1/messages/{actor.id}/prompt")
         assert snapshot.is_success and text in snapshot.text
         assert ("窗口限制移除了记忆线索" in (snapshot.json()["note"] or "")) == (case == "trimmed")
+
+
+@pytest.mark.parametrize("reason", ["stop", "length", "content_filter"])
+async def test_visible_fragment_keeps_its_finish_reason_in_following_context(logged_in, endpoint, reason):
+    from ling.domains.conversation.service import ConversationService
+    from ling.kernel.context import render_rollup
+    from tests.integration.conftest import read_sse
+    from tests.integration.test_context_history_window import _window
+
+    await _bind_model(logged_in, enabled=False)
+    window = await _window(logged_in)
+    fragment = "先定在周六的"
+    endpoint.script = [
+        ({"content": fragment}, reason),
+        ({"content": '{"action":"continue"}'}, "stop"),
+        ({"content": "我看看。"}, "stop"),
+    ]
+
+    async def ask(key, text, **fields):
+        resp = await logged_in.client.post(
+            f"/v1/sessions/{window}/turns", json={"client_turn_id": key, "text": text, **fields},
+        )
+        events = await read_sse(resp)
+        assert events[-1][0] == "turn.completed"
+        return events[-1][1]["message"]
+
+    msg = await ask("first", "说说周六的安排吧。")
+    assert msg["text"] == fragment
+    async with session_scope() as session:
+        messages = await ConversationService(session).messages_for_prompt(window)
+        assert ("回复未说完" in render_rollup(messages)) == (reason != "stop")
+    assert (msg.get("handled_as") == "incomplete") == (reason != "stop")
+    audit = (await logged_in.client.get(URL, params={"message_id": msg["message_id"]})).json()
+    assert audit["items"][0]["attempts"][0]["finish_reason"] == reason
+    await ask("second", "还有要提前准备的物品吗？")
+    history = next(m["content"] for m in endpoint.requests[-1]["messages"] if m["role"] == "assistant")
+    assert fragment in history and ("回复未说完" in history) == (reason != "stop")
+    await ask("third", "刚才说的这句呢？", reply_to_message_id=msg["message_id"])
+    quote = next(m["content"] for m in endpoint.requests[-1]["messages"] if fragment in m["content"])
+    assert ("回复未说完" in quote) == (reason != "stop")

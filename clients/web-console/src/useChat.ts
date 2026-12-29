@@ -211,6 +211,7 @@ export interface UiMessage {
   retryNeedsCheck?: boolean;
   /** 她选择不回时的理由。非空才显示。 */
   silenceReason: string | null;
+  generationNote?: string | null;
   /** 发言人显示名（群名片优先、其次昵称）。她自己的消息与网页自己发的话都是 null。 */
   senderName: string | null;
   /** 发言人的平台号码（QQ 号）。界面上和名字分两行，不挤成 `@号码 名字`。 */
@@ -298,6 +299,7 @@ function buildServerMessage(message: ChatMessage): UiMessage {
     createdAt: message.created_at,
     modelLabel: message.model_label,
     errorCode: message.error_code,
+    generationNote: message.handled_as === 'incomplete' ? message.handled_reason : null,
     errorMessage: explained?.reason ?? (message.handled_as === 'failed' ? message.handled_reason ?? null : null),
     errorDetail: explained?.hint ?? null,
     errorTraceId: null,
@@ -1435,6 +1437,7 @@ export function useChat(
             createdAt: serverMessage.created_at,
             modelLabel: serverMessage.model_label,
             errorCode: serverMessage.error_code,
+            generationNote: serverMessage.handled_as === 'incomplete' ? serverMessage.handled_reason : null,
             errorMessage: null,
             errorDetail: null,
             errorTraceId: null,

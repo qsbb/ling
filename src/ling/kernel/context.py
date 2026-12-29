@@ -3267,6 +3267,8 @@ class ContextCompiler:
             #
             # 注记写成**括号里的旁白**而不是给她下指令：她该不该提这件事
             # 由她自己决定（人设自由度），代码只负责把事实摆出来。
+            if role == "assistant":
+                content += msg.generation_note
             if getattr(msg, "retracted_at", None) is not None:
                 content = f"{content}{RETRACTED_NOTE}"
             elif not is_group and role == "user" and msg.handled_as == "ignored":
@@ -3372,6 +3374,8 @@ class ContextCompiler:
                     total_chars=len(reply_reference.voice_text),
                 ),))
             wrapped = _wrap_external_data(transcript, kind="voice_transcript")
+            if quoted:
+                wrapped += quoted.generation_note
             external_data_present = True
             annotated.append(CompiledMessage(
                 role="user", content=f"当前引用语音的识别结果：\n{wrapped}",
@@ -3379,7 +3383,7 @@ class ContextCompiler:
                 at=quoted.created_at if quoted else None,
             ))
         elif quoted is not None:
-            quote_text = quoted.text
+            quote_text = quoted.text + quoted.generation_note
             if other_quote:
                 quote_sender = "另一位角色"
                 quote_prefix = "当前消息引用了同一会话中另一位角色的发言："
@@ -3903,7 +3907,7 @@ def render_rollup(dropped: list, *, prev_summary: str | None = None) -> str:
         note = "（后来被撤回了）" if getattr(msg, "retracted_at", None) else ""
         if len(text) > 120:
             text = f"{text[:55]}…（中间省略）…{text[-55:]}"
-        lines.append(f"{who}「{text}」{note}")
+        lines.append(f"{who}「{text}」{note}{getattr(msg, 'generation_note', '')}")
     return "\n".join(lines)
 
 

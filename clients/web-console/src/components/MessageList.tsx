@@ -1839,6 +1839,9 @@ export function MessageList({
                   <div
                     className={`message__meta${row.own ? ' message__meta--own' : ''}`}
                   >
+                    {isActor && !message.recalledAt && message.generationNote ? (
+                      <span role="status">{message.generationNote}</span>
+                    ) : null}
                     {rowStatus ? (
                       <span className={`state state--${message.state}`}>
                         {message.state === 'completed' ? <CheckIcon size={12} /> : null}

@@ -366,6 +366,12 @@ class MessageView:
     reactions: tuple[MessageReactionSummary, ...] = ()
 
     @property
+    def generation_note(self) -> str:
+        if self.role == "actor" and self.handled_as == "incomplete":
+            return f"（会话记录：{self.handled_reason or '回复未说完'}）"
+        return ""
+
+    @property
     def attention_text(self) -> str:
         if self.attachment_display and self.text and not self.text.replace("[file]", "").strip():
             return file_share_observation(self.attachment_display)
@@ -2455,6 +2461,7 @@ class ConversationService:
         origin: Origin,
         model_label: str | None,
         context_sources: Sequence[str],
+        incomplete: str | None = None,
     ) -> MessageView | None:
         """Only a confirmed platform part may create/extend a focused actor message."""
         turn = await self._session.scalar(
@@ -2477,6 +2484,7 @@ class ConversationService:
                 window_id, role="actor", text=part, turn_id=turn_id,
                 state=TurnState.completed, origin=origin, model_label=model_label,
                 attempt=attempt, context_sources=context_sources, _reserved_id=message_id,
+                handled_as="incomplete" if incomplete else None, handled_reason=incomplete,
             )
             row = await self._session.get(Message, view.message_id)
             assert row is not None

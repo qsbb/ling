@@ -978,7 +978,7 @@ class ChatMessage(StrictModel):
     model_label: str | None = None
     # 同一轮的第几次尝试。重试不删除已交付文本，前端按 (turn_id, attempt) 编组展示
     attempt: int = Field(default=1, ge=1)
-    # 她**怎么处置**这条消息：replied / ignored / missed。
+    # 用户消息记录她的处置。角色消息的 incomplete 表示已经显示的正文未生成完。
     # 与"看没看见"（attention_state）是两件事。
     #
     # 为什么必须暴露给前端：她选择不回时，用户看到的是一条没有回应的消息。

@@ -120,7 +120,8 @@ function chatMessage(
 
 const MESSAGES = [
   chatMessage('msg-user', 'user', '在吗', 1),
-  chatMessage('msg-actor', 'actor', '在。', 2),
+  { ...chatMessage('msg-actor', 'actor', '我刚在', 2), handled_as: 'incomplete',
+    handled_reason: '达到模型输出上限，回复未说完' },
   chatMessage('msg-archived', 'actor', '这条已经归档了', 3, null),
   ...Array.from({ length: 18 }, (_, index) =>
     chatMessage(`fill-${index}`, 'user', `填充第 ${index + 1} 条，让对话列表能滚动`, 4 + index),
@@ -338,6 +339,7 @@ describe('真实浏览器：入口、请求、抽屉', () => {
       if (skip(ctx)) return;
       const { page, promptRequests } = await openChat('owner', { width: 1440, height: 900 });
       expect(promptRequests).toEqual([]);
+      expect(await page.getByText('达到模型输出上限，回复未说完', { exact: true }).count()).toBe(1);
 
       // 详情只在她的（actor）消息下有：msg-actor + msg-archived 两条。
       // 展开后才出现「她这次看到了什么」入口。
@@ -369,6 +371,7 @@ describe('真实浏览器：入口、请求、抽屉', () => {
       await toggle.click();
       expect(await page.getByText('历史第 14 条').count()).toBe(0);
 
+      expect(await dialog.innerText()).toContain('生成前的上下文编译稿');
       expect(await page.getByTestId('prompt-token-total').innerText()).toContain('12,345');
       expect(await page.getByTestId('prompt-truncated').innerText()).toContain(
         '只保留了开头和最后几条',
