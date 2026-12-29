@@ -201,14 +201,39 @@ class ProfileService:
         return await self.view(subject_id)
 
 
-_SELF_REFERENCE = re.compile(r"我的|我本人|我资料|我有(?:一个|个)|怎么(?:称呼|叫)我|该叫我|\bmy\b|\bcall me\b", re.I)
-
-
 _RELEVANCE: dict[FactField, re.Pattern[str]] = {
-    "birthday": re.compile(r"生日|出生[年月日]|birthday|birth date", re.I),
-    "gender": re.compile(r"性别|代词|gender|pronouns?", re.I),
-    "aliases": re.compile(r"别名|外号|昵称|怎么称呼|怎么叫|叫我什么|nicknames?|aliases", re.I),
+    "birthday": re.compile(r"生日|出生(?:年月日|日期|年月|[年月日])|birthday\b|birth date\b", re.I),
+    "gender": re.compile(r"性别|代词|gender\b|pronouns?\b", re.I),
+    "aliases": re.compile(r"别名|外号|昵称|nicknames?\b|aliases\b", re.I),
 }
+_OWNER = re.compile(r"我(?:本人)?的?(?:(?:个人)?(?:资料|名片|档案)(?:里|上|中)?(?:写|记|填)?的?|有(?:一个|个))?\s*|\bmy\s+", re.I)
+_LIST = re.compile(r"\s*(?:以及|还有|和|跟|与|及|、|[,，]|\band\b)\s*", re.I)
+
+
+def _self_fields(message: str) -> set[FactField]:
+    """Match a field to its owner, including lists such as 我的生日和昵称."""
+    from ling.domains.memory.recall_query import personal_fact_question
+
+    fields: set[FactField] = set()
+    question = personal_fact_question(message)
+    if question and question.slot == "birthday" and not question.past:
+        fields.add("birthday")
+    if re.search(r"怎么(?:称呼|叫)我|该叫我|叫我什么|\bcall me\b", message, re.I):
+        fields.add("aliases")
+    for owner in _OWNER.finditer(message):
+        cursor = owner.end()
+        while True:
+            for key, pattern in _RELEVANCE.items():
+                if match := pattern.match(message, cursor):
+                    fields.add(key)
+                    break
+            else:
+                break
+            conjunction = _LIST.match(message, match.end())
+            if not conjunction:
+                break
+            cursor = conjunction.end()
+    return fields
 
 
 async def private_profile_facts(
@@ -221,9 +246,7 @@ async def private_profile_facts(
         or actor_id != window.actor_id or window.archived or not snapshot.allows_long_term_memory()
     ):
         return {}
-    if not _SELF_REFERENCE.search(message):
-        return {}
-    fields = [key for key, pattern in _RELEVANCE.items() if pattern.search(message)]
+    fields = _self_fields(message)
     if not fields:
         return {}
     # Do not open a savepoint on unrelated turns; isolate the optional reads
@@ -240,4 +263,4 @@ async def private_profile_facts(
     if not raw:
         return {}
     facts = PersonFacts.model_validate(raw)
-    return {field: raw[field] for field in fields if field in facts.use_in_private_chat}
+    return {field: raw[field] for field in facts.use_in_private_chat if field in fields}

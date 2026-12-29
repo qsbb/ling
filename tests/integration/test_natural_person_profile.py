@@ -134,6 +134,13 @@ async def test_authorized_profile_only_reaches_same_private_chat_when_relevant(l
     assert NOTE not in triggered and "合成性别_771" not in triggered
     assert LABEL not in await web("今天这一顿饭还不错")
     assert LABEL not in await web("你知道小鹤的生日和昵称吗？")
+    for text in ("我生日几号？", "对了，我是哪天出生的呀？"):
+        assert "02-29" in await web(text)
+    for text in ("我的同事生日是哪天？", "我的朋友的生日和昵称是什么？", "我有一个同事，知道她的生日吗？"):
+        other = await web(text)
+        assert "02-29" not in other and LABEL not in other
+    mixed = await web("我的昵称和同事的生日是什么？")
+    assert LABEL in mixed and "02-29" not in mixed
 
     fake = FakeOneBot()
     _install(env, fake)
