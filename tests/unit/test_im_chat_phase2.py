@@ -898,7 +898,7 @@ async def test_sessions_phase2_routes_wiring_unit() -> None:
             calls.append(("get_window", {"window_id": window_id, "subject_id": subject_id, "recovery_owner": recovery_owner}))
             if window_id != "win_a" or subject_id != "subj_owner":
                 raise not_found("会话不存在")
-            return SimpleNamespace(id=window_id)
+            return SimpleNamespace(id=window_id, channel="web", subject_id=subject_id)
 
         async def mark_window_read(
             self, window_id: str, *, subject_id: str, sequence: int, recovery_owner: bool = False

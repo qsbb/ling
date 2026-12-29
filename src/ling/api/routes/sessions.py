@@ -26,6 +26,7 @@ from ling.api.guards import OwnerGuard
 from ling.capabilities.channels import connector_for_instance, connector_for_namespace
 from ling.contracts.v1 import (
     AttachmentKind,
+    ChatMessage,
     ContactAvailability,
     DeliveryState,
     ErrorCode,
@@ -81,8 +82,13 @@ class RecallMark(BaseModel):
     recalled_at: datetime | None
 
 
+class HistoryMessage(ChatMessage):
+    # Only this projection reconciles an outstanding submission before the first SSE event.
+    client_turn_id: IdStr | None = None
+
+
 class MessagesOut(BaseModel):
-    messages: list[dict]
+    messages: list[HistoryMessage]
     active_turn: dict | None = None
     recalls: list[RecallMark] = Field(default_factory=list)
 
@@ -780,24 +786,28 @@ async def list_messages(
             if voice_message is not None:
                 partial = ""
         active_view = (await conversation.turn_view(active, partial_text=partial)).to_dict()
-    messages = [v.to_contract(operator=operator).model_dump(mode="json") for v in views]
     # Only the sender's own Web input can acknowledge a local pending message.
     # Never project connector deduplication keys or internal device references.
+    keys: dict[str, str] = {}
     if window.channel == "web" and window.subject_id == auth.user.subject_id:
-        inputs = [
-            item for view, item in zip(views, messages, strict=True)
-            if view.turn_id and view.role == "user" and view.sender_subject_id == auth.user.subject_id
-        ]
+        inputs = {
+            v.turn_id for v in views
+            if v.turn_id and v.role == "user" and v.sender_subject_id == auth.user.subject_id
+        }
         if inputs:
             keys = dict((await conversation.session.execute(
                 select(Turn.id, Turn.client_turn_id).where(
-                    Turn.window_id == session_id, Turn.id.in_({item["turn_id"] for item in inputs}),
+                    Turn.window_id == session_id, Turn.id.in_(inputs),
                 )
             )).tuples().all())
-            for item in inputs:
-                key = keys.get(item["turn_id"])
-                if key and not key.startswith(("call:", "asr:", "device:")):
-                    item["client_turn_id"] = key
+    messages = []
+    for view in views:
+        fields = view.to_contract(operator=operator).model_dump()
+        if view.role == "user" and view.sender_subject_id == auth.user.subject_id and view.turn_id:
+            key = keys.get(view.turn_id)
+            if key and not key.startswith(("call:", "asr:", "device:")):
+                fields["client_turn_id"] = key
+        messages.append(HistoryMessage(**fields))
     result = MessagesOut(messages=messages, active_turn=active_view)
     if recall_from_sequence is not None:
         result.recalls = [

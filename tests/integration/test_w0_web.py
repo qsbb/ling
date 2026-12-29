@@ -134,7 +134,7 @@ async def test_idempotent_client_turn_id(logged_in: TestEnv) -> None:
     user_messages = [m for m in listing.json()["messages"] if m["role"] == "user"]
     assert len(user_messages) == 1, "重复提交不得产生第二条用户消息"
     assert user_messages[0]["client_turn_id"] == turn_id
-    assert all(not row.get("client_turn_id") for row in listing.json()["messages"] if row["role"] != "user")
+    assert all("client_turn_id" not in row for row in listing.json()["messages"] if row["role"] != "user")
 
 
 async def test_input_receipt_is_limited_to_the_senders_web_history(logged_in: TestEnv) -> None:
@@ -152,7 +152,7 @@ async def test_input_receipt_is_limited_to_the_senders_web_history(logged_in: Te
     async with session_scope() as db:
         await db.execute(update(Message).where(Message.id == rows[0]["message_id"]).values(sender_subject_id=None))
     rows = (await logged_in.client.get(path)).json()["messages"]
-    assert not rows[0].get("client_turn_id")
+    assert "client_turn_id" not in rows[0]
     assert rows[2]["client_turn_id"] == keys[1]
     platform = await _private_window(logged_in)
     async with session_scope() as db:
@@ -162,7 +162,7 @@ async def test_input_receipt_is_limited_to_the_senders_web_history(logged_in: Te
             platform, role="user", text="平台消息", turn_id=turn.id, sender_subject_id=logged_in.subject_id,
         )
     rows = (await logged_in.client.get(f"/v1/sessions/{platform}/messages")).json()["messages"]
-    assert rows and all(not row.get("client_turn_id") for row in rows)
+    assert rows and all("client_turn_id" not in row for row in rows)
 
 
 async def test_multiple_sessions_are_switchable(logged_in: TestEnv) -> None:
