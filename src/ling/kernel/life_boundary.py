@@ -17,14 +17,12 @@ from ling.domains.agenda.timeline import (
     plan_day_window,
     resolve_plan_timezone,
 )
-from ling.domains.presence.body import rest
+from ling.domains.presence.availability import idle_attention
 from ling.infra.models import (
-    ActivityRow,
     AgendaPlanRow,
     DayPlanRow,
     OutboxEvent,
     ScheduleSegmentRow,
-    SpeakLeaseRow,
 )
 from ling.kernel.reflection import active_lease
 
@@ -53,20 +51,7 @@ async def _window(
     epoch = await autonomous_life_epoch(db, actor, lock=lock)
     if epoch is None:
         return None
-    if (await rest(db, actor, now)).occupied:
-        return None
-    # In-flight dialogue and actual work are not free-time gaps.
-    from ling.kernel.work.boundaries import attention
-
-    if await attention(db, actor, now) is None:
-        return None
-    if await db.scalar(select(SpeakLeaseRow.actor_id).where(
-        SpeakLeaseRow.actor_id == actor, SpeakLeaseRow.expires_at > now,
-    )):
-        return None
-    if await db.scalar(select(ActivityRow.id).where(
-        ActivityRow.actor_id == actor, ActivityRow.state == "running",
-    ).limit(1)):
+    if await idle_attention(db, actor, now) is None:
         return None
     timezone, _ = await resolve_plan_timezone(db)
     day = plan_day_for(now, timezone)

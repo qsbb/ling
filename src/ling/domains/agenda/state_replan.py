@@ -49,7 +49,7 @@ from ling.domains.agenda.timeline import (
     resolve_zone,
     scope_movable,
 )
-from ling.domains.presence.body import rest
+from ling.domains.presence.service import rest
 from ling.infra.agenda_source_refs import (
     authored_inputs,
     current_authored_references,

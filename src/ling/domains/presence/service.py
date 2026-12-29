@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # presence 只读它，不复制"什么算事实"的第二套判据。
 from ling.domains.evidence_kinds import FACT_KINDS, EvidenceKind
 from ling.domains.fallback import DependencyState, DependencyValue, ResolvedInput
+from ling.domains.presence.availability import rest as rest
 from ling.domains.presence.clock import (
     REST_RECOVER_THRESHOLD,
     SATIETY_DECAY_PER_HOUR_ASLEEP,
@@ -232,8 +233,6 @@ class SceneView:
 
 
 async def resting_now(session: AsyncSession, actor: str, now: datetime) -> bool:
-    from ling.domains.presence.body import rest
-
     return (await rest(session, actor, now)).occupied
 
 

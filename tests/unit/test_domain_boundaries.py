@@ -153,6 +153,9 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("proactive/service.py", "ling.domains.presence.service"): (
         "普通主动联系经 resting_now 复核实际休息，不读取任何私人体感或日程原文。"
     ),
+    ("agenda/state_replan.py", "ling.domains.presence.service"): (
+        "复看只通过休息状态的公开读接口计算剩余时间与核对占用。"
+    ),
     ("agenda/timeline.py", "ling.domains.presence.service"): (
         "日程只通过 PresenceService.planning 获取当时适用的模拟状态。"
     ),

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.activity.service import ActivityService
+from ling.domains.presence.availability import Rest as Rest
+from ling.domains.presence.availability import rest as rest
 from ling.domains.presence.clock import adjust, interval, project
 from ling.domains.presence.outcomes import BodyProfile, Proposal, Result
 from ling.domains.presence.service import MEAL_SATIETY_GAIN, PresenceService
@@ -20,27 +21,6 @@ from ling.infra.models import (
     ScheduleSegmentRow,
 )
 from ling.ports.config import LifePolicy
-
-
-@dataclass(frozen=True)
-class Rest:
-    mode: str
-    until: datetime | None
-    generation: int
-
-    @property
-    def occupied(self) -> bool:
-        return self.mode in {"sleep", "rest"}
-
-
-async def rest(db: AsyncSession, actor: str, now: datetime) -> Rest:
-    body = await db.scalar(select(PresenceState.body).where(PresenceState.actor_id == actor)) or {}
-    mode = interval(body, now)
-    return Rest(
-        mode,
-        datetime.fromisoformat(body["until"]) if mode != "awake" else None,
-        body.get("generation", 0),
-    )
 
 
 async def sleep_span(db: AsyncSession, actor: str, segment) -> tuple[str, datetime]:
