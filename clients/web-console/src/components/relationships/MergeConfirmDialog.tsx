@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { api } from '../../api';
 import { explainError, type ExplainedError } from '../../errors';
 import { accountTail, platformLabel, summarizePlatforms } from '../../relationshipSummary';
-import type { AccountRow, SubjectRow } from '../../types';
+import type { AccountRow, SubjectChangeImpact, SubjectRow } from '../../types';
 import { AlertIcon } from '../Icons';
 
 export const MERGE_CANDIDATE_LIMIT = 20;
@@ -56,6 +56,12 @@ function PartyAccounts({ party }: { party: MergeParty }) {
   );
 }
 
+function sameParty(party: MergeParty, name: string, versions: SubjectChangeImpact['source_accounts']) {
+  return party.displayName === name.trim() && party.accounts.length === versions.length
+    && party.accounts.every(a => versions.some(([id, proof, revoked]) =>
+      id === a.account_id && a.proof === proof && a.revoked === revoked));
+}
+
 interface MergeConfirmDialogProps {
   source: MergeParty;
   target: MergeParty | null;
@@ -63,7 +69,9 @@ interface MergeConfirmDialogProps {
   error: ExplainedError | null;
   children: ReactNode;
   onCancel: () => void;
-  onConfirm: () => void;
+  onConfirm: (revision: string) => void;
+  splitParent: string | null;
+  onRefresh: () => void;
 }
 
 export function MergeConfirmDialog({
@@ -74,11 +82,47 @@ export function MergeConfirmDialog({
   children,
   onCancel,
   onConfirm,
+  splitParent,
+  onRefresh,
 }: MergeConfirmDialogProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [impact, setImpact] = useState<SubjectChangeImpact | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const destination = target?.subjectId ?? splitParent;
+  const split = !!splitParent;
+  const sourceId = source.subjectId;
+  const plan = impact?.source_id === sourceId && impact.target_id === destination
+    && impact.action === (split ? 'split' : 'merge') ? impact : null;
+  useEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
+  useEffect(() => {
+    setImpact(null);
+    setProblem(null);
+    if (!destination) return;
+    const controller = new AbortController();
+    void api.subjectImpact(sourceId, split ? null : destination, controller.signal).then(info => {
+      if (controller.signal.aborted) return;
+      if (info.source_id !== sourceId || info.target_id !== destination || !info.revision
+        || info.action !== (split ? 'split' : 'merge')
+        || !sameParty(source, info.source_name, info.source_accounts)
+        || (target && !sameParty(target, info.target_name, info.target_accounts))) {
+        setProblem('联系人或账号已经变化，请刷新名册后重新选择。');
+        return;
+      }
+      setImpact(info);
+    }).catch(reason => {
+      if (!controller.signal.aborted) setProblem(explainError(reason).reason);
+    });
+    return () => controller.abort();
+  }, [sourceId, destination, split, attempt, source, target]);
   return (
     <dialog
       className="merge-dialog"
-      open
+      ref={dialog}
       data-testid="merge-confirm"
       aria-labelledby="merge-confirm-title"
       onCancel={(event) => {
@@ -87,33 +131,45 @@ export function MergeConfirmDialog({
       }}
     >
       <h3 className="merge-dialog__title" id="merge-confirm-title">
-        {target
-          ? `把「${source.displayName || '未命名'}」认成「${target.displayName || '未命名'}」？`
+        {split ? `拆开「${source.displayName || '未命名'}」的合并？`
+          : target ? `把「${source.displayName || '未命名'}」认成「${target.displayName || '未命名'}」？`
           : '确认这两个账号属于同一个人'}
       </h3>
 
       <div className="merge-dialog__parties">
         <section className="merge-dialog__party" data-testid="merge-confirm-source">
           <header>
-            <span className="merge-dialog__role">并入的一方</span>
+            <span className="merge-dialog__role">{split ? '拆出的一方' : '并入的一方'}</span>
             <strong>{source.displayName || '未命名'}</strong>
           </header>
           <PartyAccounts party={source} />
         </section>
         <section className="merge-dialog__party merge-dialog__party--target" data-testid="merge-confirm-target">
           <header>
-            <span className="merge-dialog__role">保留的一方</span>
-            <strong>{target ? target.displayName || '未命名' : '还没选'}</strong>
+            <span className="merge-dialog__role">{split ? '原归属' : '保留的一方'}</span>
+            <strong>{split ? (plan?.target_name || '正在核对') : target ? target.displayName || '未命名' : '还没选'}</strong>
           </header>
-          {target ? <PartyAccounts party={target} /> : <p className="merge-dialog__empty">在下面选一个目标</p>}
+          {!split && (target ? <PartyAccounts party={target} /> : <p className="merge-dialog__empty">在下面选一个目标</p>)}
         </section>
       </div>
 
       {children}
 
-      <p className="merge-dialog__note">
-        合并后，并入一方的账号与记忆仍留在原处，只是解析身份时跟随到保留的一方。随时可以拆开。
-      </p>
+      {destination && <div className="merge-dialog__impact" aria-live="polite">
+        {plan && !error ? <div data-testid="subject-change-impact">
+          <strong>涉及 {plan.people} 份档案，{plan.accounts} 个有效绑定，其中 {plan.pending} 个待验证</strong>
+          <p>关联 {plan.windows} 个私聊窗口和 {plan.directions} 个已选接续方向。{plan.logins > 0 &&
+            `涉及的 ${plan.logins} 个登录身份和权限保持原样。`}</p>
+          {split
+            ? <p>将按来源归还 <strong>{plan.restored_memories} 条记忆</strong>，解除 {plan.revoked_paths} 条接收路径的证明。已撤回的内容继续隐藏，群原件保留。</p>
+            : <p>账号和记忆保留在原档案，之后按同一个人识别。合并不会完成本人验证，也不会新增跨端授权。</p>}
+          <p>已发到平台的消息无法通过{split ? '拆分' : '合并'}收回。</p>
+        </div> : problem || error ? <>
+          {problem && <p role="alert">{problem}</p>}
+          <button type="button" className="btn" disabled={busy}
+            onClick={() => { setImpact(null); onRefresh(); setAttempt(value => value + 1); }}>重新核对</button>
+        </> : '正在核对涉及的账号和记忆…'}
+      </div>}
 
       {error ? (
         <div className="banner banner--error" role="alert" data-testid="merge-confirm-error">
@@ -132,11 +188,11 @@ export function MergeConfirmDialog({
         <button
           type="button"
           className="button button--small"
-          onClick={onConfirm}
-          disabled={busy || !target}
+          onClick={() => { if (plan) onConfirm(plan.revision); }}
+          disabled={busy || !plan || !!error}
           data-testid="merge-confirm-ok"
         >
-          {busy ? '合并中…' : '确认合并'}
+          {split ? (busy ? '拆分中…' : '确认拆开') : (busy ? '合并中…' : '确认合并')}
         </button>
       </div>
     </dialog>

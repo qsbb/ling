@@ -129,9 +129,14 @@ function RemoveAccount({ account, refresh }: { account: LoginAccount; refresh: (
     setBusy(true); setError(''); setReview(true);
     try {
       if (confirm) {
-        if ((await identityApi.remove(account.id)).revoked) refresh();
-      } else setImpact(await identityApi.impact(account.id));
-    } catch (e) { setError(explainError(e).reason); }
+        if (impact?.revision && (await identityApi.remove(account.id, impact.revision)).revoked) refresh();
+      } else {
+        setImpact(undefined);
+        const details = await identityApi.impact(account.id);
+        if (details.revision) setImpact(details);
+        else setError('未能取得当前绑定的版本，请刷新后重试。');
+      }
+    } catch (e) { setImpact(undefined); setError(explainError(e).reason); }
     finally { setBusy(false); }
   }
   if (!review) return <button type="button" className="ghost-button" onClick={() => void run(false)}>查看解绑影响</button>;
@@ -141,8 +146,11 @@ function RemoveAccount({ account, refresh }: { account: LoginAccount; refresh: (
     <p>解除 {account.account} 在 {account.namespace} 的绑定会停止依赖这份证明的使用。只想停止收发时，可在渠道与设备里停用接入。</p>
     {error && <span role="alert">{error}</span>}
     <div className="qq-identity__line">
-      <button type="button" className="button" onClick={() => void run(true)} disabled={busy}>确认解绑</button>
-      <button type="button" className="ghost-button" onClick={() => setReview(false)} disabled={busy}>保留绑定</button>
+      {impact ? <button type="button" className="button" onClick={() => void run(true)} disabled={busy}>确认解绑</button>
+        : <button type="button" className="button" onClick={() => void run(false)} disabled={busy}>
+          {busy ? '正在核对…' : '重新核对解绑影响'}</button>}
+      <button type="button" className="ghost-button" onClick={() => { setReview(false); setImpact(undefined); }}
+        disabled={busy}>保留绑定</button>
     </div>
   </div>;
 }

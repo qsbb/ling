@@ -116,9 +116,18 @@ async def test_verify_private_after_group_does_not_move_history_or_replay(logged
     assert mine["window"] == win.id and mine["receiver"] == CFG.self_id
     impact = (await env.client.get(f"/v1/onebot/private-identity/{mine['id']}/impact")).json()
     assert impact["windows"] == 1 and impact["personal"] == impact["groups"] == 0
+    response = await env.client.get(f"/v1/accounts/subjects/{env.subject_id}/details?section=accounts")
+    detail = next(i for i in response.json()["items"] if i["account_id"] == result["account_id"])
+    assert detail["instance"] == "default" and detail["receiver"] == CFG.self_id
+    assert detail["subject_id"] == (env.subject_id if method == "fresh" else owner)
+    assert "source_name" in detail and "private_route" not in detail
     bindings = (await env.client.get("/v1/accounts")).json()["accounts"]
     assert {row["connector_instance"] for row in bindings} == {"onebot-old", CFG.instance_id}
-    assert (await env.client.delete(f"/v1/accounts/{result['account_id']}")).status_code == 200
+    url = f"/v1/accounts/{result['account_id']}"
+    assert (await env.client.delete(url, headers={"If-Match": '"outdated"'})).status_code == 409
+    async with session_scope() as db:
+        assert (await db.get_one(ActorAccount, result["account_id"])).revoked_at is None
+    assert (await env.client.delete(url, headers={"If-Match": f'"{impact["revision"]}"'})).status_code == 200
     assert not (await transmit(env, "解绑之后", 705))["accepted"]
 
 
@@ -237,10 +246,17 @@ async def test_recheck_same_path_does_not_change_proof_split_uses_only_claim_per
                 )
     await mark("during")
     account = "/v1/accounts/" + receipt["account_id"]
+    preview = f"/v1/accounts/subjects/{alias}/impact"
+    active = (await env.client.get(preview)).json()
+    assert active["revoked_paths"] == active["restored_memories"] == 1
     assert (await env.client.delete(account)).status_code == 200
     assert (await env.client.post(account + "/prove")).status_code == 409
     await mark("after")
-    split = await env.client.post(f"/v1/accounts/subjects/{alias}/unmerge")
+    url = f"/v1/accounts/subjects/{alias}/unmerge"
+    assert (await env.client.post(url, headers={"If-Match": f'"{active["revision"]}"'})).status_code == 409
+    checked = (await env.client.get(preview)).json()
+    assert checked["revoked_paths"] == 0 and checked["restored_memories"] == 1
+    split = await env.client.post(url, headers={"If-Match": f'"{checked["revision"]}"'})
     assert split.status_code == 200 and split.json()["restored_memories"] == 1
     async with session_scope() as db:
         assert dict((await db.execute(select(MemoryRow.id, MemoryRow.subject_id))).all()) == {

@@ -214,6 +214,12 @@ export function SubjectDetail({
                 <code>{account.external_account_id}</code>
                 <span className={badge.className}>{badge.label}</span>
                 {account.revoked ? <span className="badge badge--muted">已解绑</span> : null}
+                {account.source_name !== undefined && <small className="identity-detail__origin">
+                  原档案「{account.source_name || '未命名'}」 · {account.connector_instance}
+                  {account.receiver && account.instance
+                    ? <> · {account.instance} · {account.revoked ? '原接收号' : '接收号'} {account.receiver}</>
+                    : account.connector_instance.startsWith('onebot') && !account.revoked ? ' · 尚未核对接收路径' : null}
+                </small>}
               </p>
             );
           })}

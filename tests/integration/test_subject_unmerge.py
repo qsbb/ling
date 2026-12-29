@@ -220,3 +220,37 @@ async def test_split_with_no_active_accounts_keeps_every_record(logged_in: TestE
         "source_id": "branch", "was_merged_into": "parent", "restored_memories": 0,
     }
     assert await _read() == (before[0] | {"branch": None}, *before[1:])
+
+
+async def test_preview_bounds_and_stale_account_reject_change_before_any_write(logged_in):
+    env = logged_in
+    await _seed(env)
+    before = await _read()
+    response = await env.client.get(f"{PATH}/branch/impact")
+    assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+    plan = response.json()
+    assert plan["action"] == "split" and plan["target_id"] == "parent"
+    assert plan["accounts"] == 2 and plan["pending"] == 1 and plan["restored_memories"] == len(MOVED)
+    assert not any(key in response.text for key in MOVED)
+    assert await _read() == before
+    async with session_scope() as db:
+        await IdentityService(db).bind_account(
+            subject_id="branch", connector_instance="third", external_account_id="123456789", proof="admin",
+        )
+    newer = await _read()
+    split = await env.client.post(SPLIT, headers={"If-Match": f'"{plan["revision"]}"'})
+    assert split.status_code == 409 and await _read() == newer
+    updated = (await env.client.get(f"{PATH}/branch/impact")).json()
+    assert updated["accounts"] == 3
+    split = await env.client.post(SPLIT, headers={"If-Match": f'"{updated["revision"]}"'})
+    assert split.status_code == 200 and split.json()["restored_memories"] == updated["restored_memories"]
+    params = {"target_id": "other"}
+    merge = (await env.client.get(f"{PATH}/branch/impact", params=params)).json()
+    assert merge["action"] == "merge" and merge["restored_memories"] == merge["revoked_paths"] == 0
+    wrong = await env.client.post(f"{PATH}/merge", json={"source_id": "branch", "target_id": "parent"},
+                                  headers={"If-Match": f'"{merge["revision"]}"'})
+    assert wrong.status_code == 409
+    merged = await env.client.post(f"{PATH}/merge", json={"source_id": "branch", **params},
+                                   headers={"If-Match": f'"{merge["revision"]}"'})
+    assert merged.status_code == 200 and merged.json()["moved"] == 0
+    assert (await _read())[1] == newer[1]

@@ -67,6 +67,7 @@ import type {
   SubjectsResponse,
   SubjectsQuery,
   MergeResult,
+  SubjectChangeImpact,
   UnmergeResult,
   UserInfo,
   DashboardScope,
@@ -1758,8 +1759,16 @@ export const api = {
       { signal, cache: 'no-store' },
     );
   },
-  mergeSubjects(body: { source_id: string; target_id: string }): Promise<MergeResult> {
-    return request<MergeResult>('/v1/accounts/subjects/merge', jsonInit('POST', body));
+  subjectImpact(source: string, target: string | null, signal: AbortSignal): Promise<SubjectChangeImpact> {
+    const query = target ? '?target_id=' + encodeURIComponent(target) : '';
+    return request('/v1/accounts/subjects/' + encodeURIComponent(source) + '/impact' + query, {
+      signal, cache: 'no-store',
+    });
+  },
+  mergeSubjects(body: { source_id: string; target_id: string }, revision: string): Promise<MergeResult> {
+    const init = jsonInit('POST', body);
+    init.headers = { ...init.headers, 'If-Match': '"' + revision + '"' };
+    return request<MergeResult>('/v1/accounts/subjects/merge', init);
   },
   async relationshipGroups(signal: AbortSignal): Promise<RelationshipGroup[]> {
     const groups: RelationshipGroup[] = [];
@@ -1794,11 +1803,10 @@ export const api = {
       jsonInit('PATCH', { display_name: displayName }),
     );
   },
-  unmergeSubject(sourceId: string): Promise<UnmergeResult> {
-    return request<UnmergeResult>(
-      `/v1/accounts/subjects/${encodeURIComponent(sourceId)}/unmerge`,
-      jsonInit('POST', {}),
-    );
+  unmergeSubject(sourceId: string, revision: string): Promise<UnmergeResult> {
+    const init = jsonInit('POST', {});
+    init.headers = { ...init.headers, 'If-Match': '"' + revision + '"' };
+    return request<UnmergeResult>(`/v1/accounts/subjects/${encodeURIComponent(sourceId)}/unmerge`, init);
   },
 
   /* ------------------------------------------------------------ 关于与版本 */

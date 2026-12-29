@@ -889,20 +889,35 @@ class IdentityService:
             .where(ActorAccount.subject_id == source_id)
             .order_by(ActorAccount.id).with_for_update().execution_options(populate_existing=True)
         )
-        labels = []
-        claimed: list[tuple[str, datetime, datetime]] = []
+        bindings = list(accounts)
+        for binding in bindings:
+            if (binding.private_route or {}).get("subject") == previous:
+                await self.revoke_account(binding.id)
+        source.merged_into = None
+        await self._session.flush()
+        return await self.split_sources(previous, bindings)
+
+    async def split_sources(self, previous: str, accounts: list[ActorAccount]) -> DetachedSubject:
+        """Share the original attribution rules between the read-only preview and the split."""
+        labels: list[str] = []
+        routed: dict[str, str] = {}
         for binding in accounts:
             label = f"{binding.connector_instance}:{binding.external_account_id}"
             if (binding.private_route or {}).get("subject") == previous:
-                await self.revoke_account(binding.id)
-                periods = (await self._session.execute(select(
-                    QQAccountClaim.confirmed_at, QQAccountClaim.ended_at,
-                ).where(QQAccountClaim.account_id == binding.id, QQAccountClaim.subject_id == previous))).all()
-                claimed.extend((label, begin, end) for begin, end in periods if begin and end)
+                routed[binding.id] = label
             elif binding.revoked_at is None:
                 labels.append(label)
-        source.merged_into = None
-        await self._session.flush()
+        claimed: list[tuple[str, datetime, datetime]] = []
+        if routed:
+            # A live period has no end until revoke_account runs in the split transaction.
+            now = utcnow()
+            claim = QQAccountClaim
+            periods = await self._session.execute(select(
+                claim.account_id, claim.confirmed_at, claim.ended_at, claim.status,
+            ).where(claim.account_id.in_(routed), claim.subject_id == previous))
+            for account_id, begin, end, status in periods:
+                if begin and (end or status == "confirmed"):
+                    claimed.append((routed[account_id], begin, end or now))
         return DetachedSubject(previous, tuple(labels), tuple(claimed))
 
     async def resolve_or_provision(

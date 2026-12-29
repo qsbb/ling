@@ -90,6 +90,7 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState<ExplainedError | null>(null);
   const [mergeSource, setMergeSource] = useState<MergeParty | null>(null);
+  const [splitSource, setSplitSource] = useState<SubjectRow | null>(null);
   const [mergeTarget, setMergeTarget] = useState<MergeParty | null>(null);
   const [mergeError, setMergeError] = useState<ExplainedError | null>(null);
   const [returnTo, setReturnTo] = useState<string | null>(null);
@@ -103,6 +104,7 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
     setLoading(true);
     setLoadingMore(false);
     setError(null);
+    setSplitSource(null);
     setMergeSource(null);
     setMergeTarget(null);
     setMergeError(null);
@@ -220,6 +222,7 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
 
   const openMerge = (person: SubjectRow) => {
     setRename(null);
+    setSplitSource(person.merged_into ? person : null);
     setMergeError(null);
     setMergeTarget(null);
     setMergeSource({
@@ -230,7 +233,7 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
     });
   };
 
-  const merge = async () => {
+  const merge = async (revision: string) => {
     if (!mergeSource || !mergeTarget) return;
     setBusy(true);
     setMergeError(null);
@@ -238,7 +241,7 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
       const result = await api.mergeSubjects({
         source_id: mergeSource.subjectId,
         target_id: mergeTarget.subjectId,
-      });
+      }, revision);
       const targetLabel = mergeTarget.displayName || '未命名';
       setNotice({
         tone: 'ok',
@@ -259,11 +262,11 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
     }
   };
 
-  const unmerge = async (source: SubjectRow) => {
+  const unmerge = async (source: SubjectRow, revision: string) => {
     setBusy(true);
     setNotice(null);
     try {
-      const result = await api.unmergeSubject(source.subject_id);
+      const result = await api.unmergeSubject(source.subject_id, revision);
       const sourceName = (source.display_name ?? '').trim();
       setNotice({
         tone: 'ok',
@@ -275,7 +278,7 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
       await load(appliedSearch, { preferredSubjectId: source.subject_id });
       setReturnTo(source.subject_id);
     } catch (err) {
-      setNotice({ tone: 'error', text: explainError(err).reason });
+      setMergeError(explainError(err));
     } finally {
       setBusy(false);
     }
@@ -557,7 +560,7 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
               busy={busy || renameBusy}
               onRename={openRename}
               onMerge={openMerge}
-              onUnmerge={(subject) => void unmerge(subject)}
+              onUnmerge={openMerge}
               onOpenMemory={openSubjectMemory}
             />
           ) : (
@@ -589,7 +592,9 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
       {mergeSource ? (
         <MergeConfirmDialog
           source={mergeSource}
+          splitParent={splitSource?.merged_into ?? null}
           target={mergeTarget}
+          onRefresh={() => setMergeError(null)}
           busy={busy}
           error={mergeError}
           onCancel={() => {
@@ -598,15 +603,15 @@ function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
             setMergeTarget(null);
             setMergeError(null);
           }}
-          onConfirm={() => void merge()}
+          onConfirm={revision => void (splitSource ? unmerge(splitSource, revision) : merge(revision))}
         >
-          <CandidateSearch
+          {!splitSource && <CandidateSearch
             sourceId={mergeSource.subjectId}
             selected={mergeTarget}
-            onSelect={setMergeTarget}
+            onSelect={party => { setMergeTarget(party); setMergeError(null); }}
             initialCandidates={allStandalone}
             disabled={busy}
-          />
+          />}
         </MergeConfirmDialog>
       ) : null}
     </>

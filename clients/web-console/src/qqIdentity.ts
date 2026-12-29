@@ -16,6 +16,7 @@ export type Identity = {
   subject_id: string; subject: string; accounts: LoginAccount[]; endpoints: Receiver[];
 };
 export type Impact = {
+  revision: string;
   personal: number; groups: number; statements: number; segments: number; windows: number; directions: number;
 };
 
@@ -70,7 +71,9 @@ export const identityApi = {
   confirm: (row: Claim) => request<Claim>(pending(row) + '/confirm', { method: 'POST' }),
   cancel: (row: Claim) => request<Claim>(pending(row), { method: 'DELETE' }),
   impact: (id: string) => request<Impact>(base + '/' + encodeURIComponent(id) + '/impact', { cache: 'no-store' }),
-  remove: (id: string) => request<{ revoked: boolean }>('/v1/accounts/' + encodeURIComponent(id), { method: 'DELETE' }),
+  remove: (id: string, revision: string) => request<{ revoked: boolean }>('/v1/accounts/' + encodeURIComponent(id), {
+    method: 'DELETE', headers: { 'If-Match': '"' + revision + '"' },
+  }),
   review: (signal: AbortSignal, target?: string) => request<Sharing>(
     privacy + (target ? '?target=' + encodeURIComponent(target) : ''), { signal, cache: 'no-store' }),
   save: (target: string, source: SharedSource, enabled: boolean, batches: string[], until: string | null) =>

@@ -297,6 +297,21 @@ def _explicit_preference_target(value: str | None, text: str) -> bool:
     ) is not None
 
 
+def account_memory_filter(
+    subject_id: str, source_accounts: list[str], previous: str | None,
+    claimed: tuple[tuple[str, datetime, datetime], ...],
+):
+    """The preview and the write must agree even after revocation or a second claim."""
+    return and_(
+        MemoryRow.subject_id != subject_id,
+        or_(MemoryRow.source_account.in_(source_accounts), *(
+            and_(MemoryRow.subject_id == previous, MemoryRow.source_account == account,
+                 MemoryRow.created_at.between(begin, end), MemoryRow.import_key.is_(None))
+            for account, begin, end in claimed
+        )),
+    )
+
+
 async def restore_account_memories(
     session: AsyncSession, *, subject_id: str, source_accounts: list[str],
     previous: str | None = None, claimed: tuple[tuple[str, datetime, datetime], ...] = (),
@@ -308,12 +323,7 @@ async def restore_account_memories(
 
     moved_ids = list(await session.scalars(
         update(MemoryRow).where(
-            MemoryRow.subject_id != subject_id,
-            or_(MemoryRow.source_account.in_(source_accounts), *(
-                and_(MemoryRow.subject_id == previous, MemoryRow.source_account == account,
-                     MemoryRow.created_at.between(begin, end), MemoryRow.import_key.is_(None))
-                for account, begin, end in claimed
-            )),
+            account_memory_filter(subject_id, source_accounts, previous, claimed),
         ).values(subject_id=subject_id).returning(MemoryRow.id)
     ))
     await EntityService(session).rehome_memory_objects(subject_id=subject_id, memory_ids=moved_ids)

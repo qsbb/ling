@@ -43,7 +43,7 @@ from ling.api.routes import (
     work,
 )
 from ling.api.routes.memory_graph import disable_memory_read_jit
-from ling.application import subject_split
+from ling.application import subject_impact, subject_split
 from ling.audit import audit_event
 from ling.config import Settings
 from ling.contracts.v1 import (
@@ -2727,6 +2727,16 @@ async def subject_details(
 
     if section == "accounts":
         items = [{**_account_row(row), "subject_id": row.subject_id} for row in page]
+        if page and auth.user.role == "owner":
+            names = {sid: name for sid, name in await session.execute(
+                select(Subject.id, Subject.display_name).where(Subject.id.in_({a.subject_id for a in page})),
+            )}
+            for account, item in zip(page, items, strict=True):
+                item["source_name"] = names.get(account.subject_id)
+                route = account.private_route or {}
+                if route.get("instance") and route.get("receiver"):
+                    item["instance"] = route["instance"]
+                    item["receiver"] = route["receiver"]
     elif section == "interactions":
         items = [
             {
@@ -2794,8 +2804,31 @@ async def rename_subject(
     return {"subject_id": subject.id, "display_name": subject.display_name}
 
 
+@router.get("/accounts/subjects/{source_id}/impact")
+async def subject_change_impact(
+    source_id: str, auth: OwnerAuth, session: DbSession, response: Response, target_id: str | None = None,
+) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await subject_impact.impact(session, source_id, target_id)
+    except ValueError as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+
+
+async def _check_subject_change(session: DbSession, source: str, target: str | None, expected: str) -> dict:
+    try:
+        current = await subject_impact.impact(session, source, target, lock=True)
+    except ValueError as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    if expected != f'"{current["revision"]}"':
+        raise LingError(ErrorCode.conflict, "账号、归属或涉及的资料已变化，请重新核对", status_code=409)
+    return current
+
+
 @router.post("/accounts/subjects/merge")
-async def merge_subjects(body: MergeSubjectBody, auth: OwnerWrite, session: DbSession) -> dict:
+async def merge_subjects(
+    body: MergeSubjectBody, auth: OwnerWrite, session: DbSession, if_match: str | None = Header(None),
+) -> dict:
     """把两个 subject 认成同一个人。**只写一个指针，不搬数据。**
 
     数据不搬动是为了能拆：拆开时只需要清掉指针，账号和记忆立刻回到原主。
@@ -2805,6 +2838,8 @@ async def merge_subjects(body: MergeSubjectBody, auth: OwnerWrite, session: DbSe
     from ling.contracts.v1 import ErrorCode
     from ling.domains.identity.service import IdentityService
 
+    if if_match is not None:
+        await _check_subject_change(session, body.source_id, body.target_id, if_match)
     try:
         result = await IdentityService(session).merge_subjects(body.source_id, body.target_id)
     except ValueError as exc:
@@ -2813,14 +2848,20 @@ async def merge_subjects(body: MergeSubjectBody, auth: OwnerWrite, session: DbSe
 
 
 @router.post("/accounts/subjects/{source_id}/unmerge")
-async def unmerge_subject(source_id: str, auth: OwnerWriteAction, session: DbSession) -> dict:
+async def unmerge_subject(
+    source_id: str, auth: OwnerWriteAction, session: DbSession, if_match: str | None = Header(None),
+) -> dict:
     """把某个 subject 从合并里拆出来。
 
     除了清指针，还会按 `source_account` 把**合并期间写在别人名下**的记忆
     送回原主——否则拆开之后 A 还会想起 B 说过的话。
     """
+    current = await _check_subject_change(session, source_id, None, if_match) if if_match is not None else None
     try:
-        return await subject_split.unmerge_subject(session, source_id)
+        result = await subject_split.unmerge_subject(session, source_id)
+        if current and result["restored_memories"] != current["restored_memories"]:
+            raise LingError(ErrorCode.conflict, "待归还的记忆数量已变化，请重新核对", status_code=409)
+        return result
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
 
@@ -2885,16 +2926,27 @@ async def prove_account(account_id: str, auth: OwnerWriteAction, session: DbSess
 
 
 @router.delete("/accounts/{account_id}")
-async def unbind_account(account_id: str, auth: OwnerWriteAction, session: DbSession) -> dict:
+async def unbind_account(
+    account_id: str, auth: OwnerWriteAction, session: DbSession, if_match: str | None = Header(None),
+) -> dict:
     """解绑。保留 revoked_at 供审计，解绑后不再解析成该自然人。"""
     from ling.api.errors import LingError
     from ling.contracts.v1 import ErrorCode
     from ling.domains.identity.service import IdentityService
+    from ling.infra.models import ActorAccount
 
     service = IdentityService(session)
-    accounts = await service.list_accounts(auth.user.subject_id)
-    if not any(a.id == account_id for a in accounts):
-        raise LingError(ErrorCode.not_found, "账号绑定不存在", status_code=404)
+    await session.get(ActorAccount, account_id, with_for_update=True, populate_existing=True)
+    if if_match is None:
+        accounts = await service.list_accounts(auth.user.subject_id)
+        if not any(a.id == account_id for a in accounts):
+            raise LingError(ErrorCode.not_found, "账号绑定不存在", status_code=404)
+    else:
+        from ling.api.routes.onebot_identity import removal_impact
+
+        impact = await removal_impact(session, auth.user.subject_id, account_id)
+        if if_match != f'"{impact["revision"]}"':
+            raise LingError(ErrorCode.conflict, "绑定或涉及的资料已变化，请重新核对解绑影响", status_code=409)
     await service.revoke_account(account_id)
     return {"account_id": account_id, "revoked": True}
 

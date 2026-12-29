@@ -204,12 +204,13 @@ interface Harness {
  */
 async function openRelations(
   viewport: { width: number; height: number },
-  options: { expectEmpty?: boolean; failDetail?: boolean; emptyInteractions?: boolean } = {},
+  options: { expectEmpty?: boolean; failDetail?: boolean; emptyInteractions?: boolean; dark?: boolean } = {},
 ): Promise<Harness> {
   if (!browser || launchError) throw new Error(launchError ?? '浏览器未启动');
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
   contexts.push(context);
   const page = await context.newPage();
+  if (options.dark) await page.addInitScript(() => localStorage.setItem('ling.theme', 'dark'));
   const calls: ApiCall[] = [];
   let failDetail = options.failDetail ?? false;
   const settings = new Map<string, unknown>();
@@ -293,12 +294,28 @@ async function openRelations(
         subject_name: store.find((row) => row.subject_id === subjectId)?.display_name,
         items, next_cursor: isSelf && !cursor ? 'next' : null }));
     }
+    if (pathname.startsWith('/v1/accounts/subjects/') && pathname.endsWith('/impact') && method === 'GET') {
+      const sourceId = decodeURIComponent(pathname.split('/')[4] ?? '');
+      const source = store.find(row => row.subject_id === sourceId)!;
+      const split = !url.searchParams.has('target_id');
+      const target = store.find(row => row.subject_id === (url.searchParams.get('target_id') ?? source.merged_into))!;
+      calls.push({ path: pathname, query: Object.fromEntries(url.searchParams) });
+      return route.fulfill(json({
+        source_accounts: source.accounts.map(a => [a.account_id, a.proof, a.revoked]),
+        target_accounts: target.accounts.map(a => [a.account_id, a.proof, a.revoked]),
+        source_id: sourceId, target_id: target.subject_id, source_name: source.display_name,
+        target_name: target.display_name, action: split ? 'split' : 'merge',
+        people: 1, accounts: source.accounts.length, pending: 1, directions: 2, windows: 3, logins: 1,
+        revoked_paths: split ? 1 : 0, restored_memories: split ? 7 : 0, revision: sourceId + '-' + target.subject_id,
+      }));
+    }
     if (pathname === '/v1/accounts/subjects/merge' && method === 'POST') {
       const body = JSON.parse(route.request().postData() ?? '{}') as {
         source_id: string;
         target_id: string;
       };
       const source = store.find((row) => row.subject_id === body.source_id);
+      expect(route.request().headers()['if-match']).toBe('"' + body.source_id + '-' + body.target_id + '"');
       if (source) source.merged_into = body.target_id;
       return route.fulfill(json({ source_id: body.source_id, target_id: body.target_id, moved: 0 }));
     }
@@ -316,9 +333,10 @@ async function openRelations(
       const sourceId = decodeURIComponent(pathname.split('/')[4] ?? '');
       const source = store.find((row) => row.subject_id === sourceId);
       const was = source?.merged_into ?? null;
+      expect(route.request().headers()['if-match']).toBe('"' + sourceId + '-' + was + '"');
       if (source) source.merged_into = null;
       return route.fulfill(
-        json({ source_id: sourceId, was_merged_into: was, restored_memories: 0 }),
+        json({ source_id: sourceId, was_merged_into: was, restored_memories: 7 }),
       );
     }
     if (pathname.startsWith('/v1/')) {
@@ -686,6 +704,10 @@ describe('关系页：不再卡死（真浏览器）', () => {
     // 拆开还原：源从「已并入」那一段消失，重新成为独立的人
     await mergedRow.getByTestId('detail-open').click();
     await page.getByTestId('subject-dossier').getByTestId('unmerge-button').click();
+    const splitImpact = dialog.getByTestId('subject-change-impact');
+    expect(await splitImpact.innerText()).toContain('7 条记忆');
+    expect(await splitImpact.innerText()).toContain('解除 1 条接收路径的证明');
+    await dialog.getByRole('button', { name: '确认拆开' }).click();
     await page.getByTestId('identity-message').waitFor();
     expect(await page.getByTestId('identity-message').innerText()).toContain('已拆开');
     await expect.poll(async () => page.getByTestId('merged-badge').count()).toBe(0);
@@ -764,7 +786,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
     const targetPartyText = async () => dialog.getByTestId('merge-confirm-target').innerText();
     await expect.poll(targetPartyText).toContain('诊断用户0199');
     expect(await targetPartyText()).toContain('30001990');
-    expect(await dialog.getByTestId('merge-confirm-ok').isEnabled()).toBe(true);
+    await expect.poll(() => dialog.getByTestId('merge-confirm-ok').isEnabled()).toBe(true);
   }, TEST_TIMEOUT);
 
   it('同名的人用平台与账号区分，不靠名字', async (ctx) => {
@@ -1735,3 +1757,46 @@ describe('已核实群的共享设定', () => {
     }, 30000);
   }
 });
+
+
+it.each([[375, true], [375, false], [1366, true], [1366, false]] as const)(
+  '合并预览只允许确认当前目标，变化后重新核对（宽 %i 深色 %s）', async (width, dark) => {
+    resetStore(SUBJECTS.slice(0, 5));
+    const { page, calls } = await openRelations({ width, height: 820 }, { dark });
+    const outgoing: string[] = [];
+    await page.route('**/v1/accounts/subjects/merge', route => {
+      outgoing.push(route.request().headers()['if-match'] ?? '');
+      return route.fulfill(json({ error: { code: 'conflict', message: '账号已变化，请重新核对' } }, 409));
+    });
+    await page.getByTestId('detail-open').first().click();
+    await page.getByTestId('merge-open').first().press('Enter');
+    const dialog = page.getByTestId('merge-confirm');
+    const candidate = dialog.getByTestId('merge-candidate');
+    const confirm = dialog.getByTestId('merge-confirm-ok');
+    const impact = dialog.getByTestId('subject-change-impact');
+    await candidate.nth(0).press('Enter');
+    await impact.waitFor();
+    const first = calls.filter(call => call.path.endsWith('/impact')).at(-1)!.query.target_id;
+    await candidate.nth(1).press('Enter');
+    await expect.poll(() => calls.filter(call => call.path.endsWith('/impact')).length).toBe(2);
+    const second = calls.filter(call => call.path.endsWith('/impact')).at(-1)!.query.target_id;
+    expect(first).not.toBe(second);
+    expect(await impact.innerText()).toContain('3 个私聊窗口和 2 个已选接续方向');
+    await confirm.scrollIntoViewIfNeeded();
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    if (process.env.LING_WEB_SCREENSHOTS) await dialog.screenshot({
+      path: process.env.LING_WEB_SCREENSHOTS + '/person-' + width + '-' + dark + '.png',
+    });
+    await confirm.press('Enter');
+    await dialog.getByTestId('merge-confirm-error').waitFor();
+    expect(outgoing).toHaveLength(1);
+    expect(outgoing[0]).toContain(second);
+    expect(await confirm.isDisabled()).toBe(true);
+    await dialog.getByRole('button', { name: '重新核对' }).press('Enter');
+    await impact.waitFor();
+    expect(await confirm.isEnabled()).toBe(true);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    expect(outgoing).toHaveLength(1);
+  }, TEST_TIMEOUT,
+);

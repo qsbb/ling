@@ -11,6 +11,7 @@ from ling.api.guards import OwnerAuth
 from ling.capabilities.channels import connector_for_instance
 from ling.domains.identity import qq_claim
 from ling.domains.identity.service import IdentityService
+from ling.domains.private_continuity import digest
 from ling.infra.models import (
     ConnectorInstance,
     MemoryGist,
@@ -89,7 +90,10 @@ async def current_identity(
 @router.get("/private-identity/{account_id}/impact")
 async def impact(account_id: str, auth: OwnerAuth, response: Response, session: DbSession) -> dict:
     response.headers["Cache-Control"] = "private, no-store"
-    subject = auth.user.subject_id
+    return await removal_impact(session, auth.user.subject_id, account_id)
+
+
+async def removal_impact(session: DbSession, subject: str, account_id: str) -> dict:
     account = next((a for a in await IdentityService(session).list_accounts(subject) if a.id == account_id), None)
     if not account:
         raise not_found("未找到此绑定")
@@ -119,5 +123,10 @@ async def impact(account_id: str, auth: OwnerAuth, response: Response, session: 
     links = sum(
         1 for edge in ledger.choices.values() if edge["enabled"] and {edge["target"], edge["source"]} & windows
     ) if ledger else 0
-    return {"personal": personal, "groups": groups, "statements": facts, "segments": segments,
-            "windows": len(windows), "directions": links}
+    result = {"personal": personal, "groups": groups, "statements": facts, "segments": segments,
+              "windows": len(windows), "directions": links}
+    return {**result, "revision": digest(
+        subject, account.id, account.subject_id, account.connector_instance, account.external_account_id,
+        account.proof, account.private_route, account.revoked_at, account.updated_at,
+        sorted(windows), ledger.revision if ledger else None, result,
+    )}

@@ -1,6 +1,9 @@
 export interface DetailAccount {
   account_id: string;
   subject_id: string;
+  source_name?: string;
+  instance?: string;
+  receiver?: string;
   connector_instance: string;
   external_account_id: string;
   proof: string;

@@ -1262,3 +1262,29 @@
     width: 100%;
   }
 }
+
+
+.identity-detail__origin {
+  flex: 1 0 100%;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.merge-dialog__impact {
+  margin-block: 14px;
+  padding: 10px 12px;
+  background: var(--paper);
+  color: var(--ink);
+  line-height: 1.65;
+  font-size: 13px;
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+}
+.merge-dialog__impact p { margin: 4px 0 0; }
+
+
+:root[data-theme='dark'] :is(.merge-dialog__account, .identity-detail__row) .badge--muted {
+  color: var(--ink-soft);
+  background: var(--paper-raised);
+  border: 1px solid var(--line-strong);
+}

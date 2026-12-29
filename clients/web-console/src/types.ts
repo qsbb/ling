@@ -2489,6 +2489,25 @@ export interface SubjectsQuery {
   q?: string;
 }
 
+export interface SubjectChangeImpact {
+  source_accounts: [string, string, boolean][];
+  target_accounts: [string, string, boolean][];
+  action: 'merge' | 'split';
+  source_id: string;
+  target_id: string;
+  source_name: string;
+  target_name: string;
+  people: number;
+  accounts: number;
+  pending: number;
+  directions: number;
+  windows: number;
+  logins: number;
+  revoked_paths: number;
+  restored_memories: number;
+  revision: string;
+}
+
 export interface MergeResult {
   source_id: string;
   target_id: string;

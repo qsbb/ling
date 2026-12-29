@@ -646,3 +646,43 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
     expect(errors).toEqual([]);
   },40000,
 );
+
+
+it('解绑影响不可用或绑定变化时先重新核对，确认只提交最新版本',async () => {
+  let revoked = false;
+  const identity = () => ({endpoints:[],subject:'小鹿',subject_id:'owner',
+    accounts:[{account:'200300400',namespace:'first',receiver:'100200100',instance:'old',id:'first',
+      proof:'proven',revoked,window:'old',archive:false}]});
+  const {page,button,errors} = await open({width:375,dark:true,identity});
+  const writes: string[] = [];
+  let read = 0;
+  await page.route('**/v1/onebot/private-identity/first/impact',route => {
+    if (++read === 1) return route.fulfill({status:503,json:{error:{code:'internal',message:'暂时无法核对'}}});
+    return route.fulfill({json:{personal:184,groups:87,statements:1,segments:329,windows:1,
+      directions:read,revision:'preview-' + read}});
+  });
+  await page.route('**/v1/accounts/first',route => {
+    expect(route.request().method()).toBe('DELETE');
+    writes.push(route.request().headers()['if-match'] ?? '');
+    if (writes.length === 1) return route.fulfill({status:409,json:{
+      error:{code:'conflict',message:'绑定已变化，请重新核对解绑影响'}}});
+    revoked = true;
+    return route.fulfill({json:{revoked:true}});
+  });
+  await page.goto(origin + '/settings/account');
+  await button('查看解绑影响').press('Enter');
+  await button('重新核对解绑影响').waitFor();
+  expect(await button('确认解绑').count()).toBe(0);
+  await button('重新核对解绑影响').click();
+  await page.getByText(/2 条接续设置/).waitFor();
+  await button('确认解绑').click();
+  await button('重新核对解绑影响').waitFor();
+  expect(await button('确认解绑').count()).toBe(0);
+  expect(writes).toEqual(['"preview-2"']);
+  await button('重新核对解绑影响').click();
+  await page.getByText(/3 条接续设置/).waitFor();
+  await button('确认解绑').click();
+  await page.getByText(/200300400.*已解绑/).waitFor();
+  expect(writes).toEqual(['"preview-2"','"preview-3"']);
+  expect(errors).toEqual([]);
+},30000);
