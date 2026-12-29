@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.api.errors import not_found
+from ling.contracts.errors import not_found
 from ling.contracts.v1 import SessionRecord
 from ling.domains.conversation.service import (
     RECALLED_PREVIEW_TEXT,

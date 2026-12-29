@@ -10,7 +10,7 @@ from datetime import timedelta
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.api.errors import LingError, not_found
+from ling.contracts.errors import LingError, not_found
 from ling.contracts.v1 import ErrorCode
 from ling.domains.memory import archive_gists as archive
 from ling.domains.memory.archive_formats import LM_SOURCE

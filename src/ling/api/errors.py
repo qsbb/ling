@@ -9,6 +9,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from ling.contracts.errors import LingError as LingError
+from ling.contracts.errors import not_found as not_found
 from ling.contracts.v1 import ErrorBody, ErrorCode, ErrorResponse
 
 
@@ -67,10 +68,6 @@ def unauthorized(message: str = "需要登录") -> LingError:
 
 def forbidden(message: str = "无权访问该资源") -> LingError:
     return LingError(ErrorCode.forbidden, message, status_code=403)
-
-
-def not_found(message: str = "资源不存在") -> LingError:
-    return LingError(ErrorCode.not_found, message, status_code=404)
 
 
 def invalid(message: str, detail: str | None = None) -> LingError:

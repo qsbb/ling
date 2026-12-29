@@ -22,12 +22,14 @@ from ling.infra.models import (
     ActorAccount,
     ArchiveReview,
     ArchiveReviewItem,
+    MediaEvidenceRow,
     MemoryImportForgetMarker,
     MemoryPurgeTombstone,
     MemoryRow,
     Message,
     QQAccountClaim,
     Subject,
+    Turn,
     User,
 )
 
@@ -39,6 +41,17 @@ def open_purge_exists(subject_id: str | SQLColumnExpression[str | None]) -> Colu
         MemoryPurgeTombstone.subject_id == subject_id,
         MemoryPurgeTombstone.state.in_(OPEN_PURGE_STATES),
     ).correlate_except(MemoryPurgeTombstone).exists()
+
+
+def hidden_media_source() -> ColumnElement[bool]:
+    source = MediaEvidenceRow.source_event_id
+    hidden_message = select(Message.id).outerjoin(Turn, Turn.id == Message.turn_id).where(
+        Message.window_id == MediaEvidenceRow.window_id, Message.role == "user",
+        Message.sender_subject_id == MediaEvidenceRow.subject_id,
+        or_(func.concat("message:", Message.id) == source, Turn.client_turn_id == source),
+        or_(Message.memory_hidden_at.is_not(None), Message.retracted_at.is_not(None)),
+    ).correlate(MediaEvidenceRow).exists()
+    return hidden_message | open_purge_exists(MediaEvidenceRow.subject_id)
 
 
 async def has_open_purge(session: AsyncSession, *, subject_id: str) -> bool:

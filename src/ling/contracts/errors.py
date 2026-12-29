@@ -21,3 +21,7 @@ class LingError(Exception):
         self.retriable = retriable
         self.detail = detail
         self.field = field
+
+
+def not_found(message: str = "资源不存在") -> LingError:
+    return LingError(ErrorCode.not_found, message, status_code=404)

@@ -11,8 +11,8 @@ from typing import Any
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.api.errors import LingError, not_found
 from ling.capabilities.channels import connector_for_instance
+from ling.contracts.errors import LingError, not_found
 from ling.contracts.v1 import ErrorCode
 from ling.domains.conversation.group_directory import directory
 from ling.domains.conversation.service import _platform_unread

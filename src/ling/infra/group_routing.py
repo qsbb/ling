@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
+from typing import Protocol
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from ling.contracts.v1 import InteractionEnvelope
 from ling.infra.group_identity import Route, current_group, forget_before, interval, primary, routes
 from ling.infra.models import (
     GroupArrival,
@@ -24,6 +24,19 @@ from ling.infra.models import (
 )
 from ling.infra.platform_messages import FOCUSED_ACCOUNT_KEY, PLATFORM_MESSAGE_ID_SCOPE
 from ling.infra.security import new_id
+
+
+class RoutingInput(Protocol):
+    """Only the native addressing and time fields are used to select a route."""
+
+    external_event_id: str
+    account_ref: str | None
+    received_at: datetime | None
+    occurred_at: datetime | None
+    reply_to: str | None
+    mentions_actor: bool
+    platform_mentions_complete: bool
+    platform_mention_refs: list[str] | None
 
 
 def _key(*items: object) -> str:
@@ -97,7 +110,7 @@ async def _quoted_account(
 
 
 async def choose(
-    db: AsyncSession, window: Window, envelope: InteractionEnvelope, *, active: GroupAssignment,
+    db: AsyncSession, window: Window, envelope: RoutingInput, *, active: GroupAssignment,
     entries: list[Route], known: set[str],
 ) -> tuple[str | None, str]:
     related = known | {entry.source.receiver for entry in entries if entry.source.evidence == "native"}
@@ -132,7 +145,7 @@ async def choose(
 
 
 async def arrive(
-    db: AsyncSession, window: Window, envelope: InteractionEnvelope, *, native_id: str | None,
+    db: AsyncSession, window: Window, envelope: RoutingInput, *, native_id: str | None,
     known: set[str], verified_event: str | None = None,
 ) -> GroupArrival | None:
     """Only pass a cross-receiver key supplied by a trusted provider, never a raw OneBot message_id."""

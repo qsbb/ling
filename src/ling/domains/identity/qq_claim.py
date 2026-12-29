@@ -10,7 +10,7 @@ from datetime import timedelta
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.api.errors import LingError, not_found
+from ling.contracts.errors import LingError, not_found
 from ling.contracts.v1 import ErrorCode
 from ling.domains.identity.service import IdentityService, UserView, lock_account
 from ling.infra.models import (

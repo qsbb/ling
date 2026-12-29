@@ -32,7 +32,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.consent.service import ConsentService, ConsentView
-from ling.infra.memory_privacy import open_purge_exists
+from ling.infra.memory_privacy import hidden_media_source
 from ling.infra.models import (
     ConsentRule,
     MediaEvidenceRow,
@@ -113,17 +113,6 @@ def readable_media_evidence(*, now: datetime) -> ColumnElement[bool]:
         ConsentRule.revision == MediaEvidenceRow.consent_revision,
     ).correlate(MediaEvidenceRow).exists()
     return grant & ~hidden_media_source()
-
-
-def hidden_media_source() -> ColumnElement[bool]:
-    source = MediaEvidenceRow.source_event_id
-    hidden_message = select(Message.id).outerjoin(Turn, Turn.id == Message.turn_id).where(
-        Message.window_id == MediaEvidenceRow.window_id, Message.role == "user",
-        Message.sender_subject_id == MediaEvidenceRow.subject_id,
-        or_(func.concat("message:", Message.id) == source, Turn.client_turn_id == source),
-        or_(Message.memory_hidden_at.is_not(None), Message.retracted_at.is_not(None)),
-    ).correlate(MediaEvidenceRow).exists()
-    return hidden_message | open_purge_exists(MediaEvidenceRow.subject_id)
 
 
 def _visible_chat_message() -> ColumnElement[bool]:

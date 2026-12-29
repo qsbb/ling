@@ -13,8 +13,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from ling.api.errors import not_found
 from ling.capabilities.channels import connector_for_instance
+from ling.contracts.errors import not_found
 from ling.contracts.v1 import InteractionEnvelope, Origin
 from ling.domains.conversation.group_directory import directory
 from ling.domains.conversation.service import ConversationService
