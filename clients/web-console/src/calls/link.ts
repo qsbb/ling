@@ -29,6 +29,7 @@ interface Options {
   invite: (signal: AbortSignal) => Promise<Invite>;
   update: (value: CallView) => void;
   refresh?: () => void;
+  textReceipt?: (id: string, accepted: boolean) => void;
 }
 
 class Output {
@@ -169,6 +170,7 @@ export class CallLink {
     }
     if (type === 'error') {
       const note = reason(str(m.code));
+      if (m.code === 'private_chat_required' && m.event_id) this.options.textReceipt?.(str(m.event_id), false);
       if (m.scope === 'input' && capture && m.code !== 'invalid_cursor') {
         this.wantMic = false;
         this.mic = null;
@@ -246,6 +248,7 @@ export class CallLink {
       return;
     }
     if (type === 'input.accepted') {
+      if (m.source === 'text' && m.event_id) this.options.textReceipt?.(str(m.event_id), true);
       if (this.view.note === reason('private_chat_required')) this.show({ note: '' });
       this.options.refresh?.();
       return;
@@ -366,11 +369,12 @@ export class CallLink {
     this.send('interrupt', { event_id: eventId(), output_id: out.id, played_until: played, reason: why });
   }
 
-  sendText(raw: string): boolean {
-    if (this.closed || this.options.preview || this.view.stage !== 'connected' || !raw.trim()) return false;
+  sendText(raw: string): string | null {
+    if (this.closed || this.options.preview || this.view.stage !== 'connected' || !raw.trim()) return null;
     this.interrupt('new_input');
     this.show({ transcript: this.options.captions ? raw.trim() : '', note: '' });
-    return this.send('input.text', { event_id: eventId(), text: raw.trim() });
+    const id = eventId();
+    return this.send('input.text', { event_id: id, text: raw.trim() }) ? id : null;
   }
 
   mute(note = ''): void {

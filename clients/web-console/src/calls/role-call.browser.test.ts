@@ -148,7 +148,8 @@ async function open(width: number, preview = false, stall = false) {
     return element.scrollWidth <= element.clientWidth + 1 && element.getBoundingClientRect().right <= innerWidth;
   });
   if (!preview) await button('语音通话').click();
-  return {page,tracks,received,packets,writes,errors,button,send,speak,captureScreen,fits};
+  return {page,tracks,received,packets,writes,errors,button,send,speak,captureScreen,fits,
+    disconnect: () => socket.close({code:1011})};
 }
 
 it('移动端只听和打字，音频线程按输出时钟回报，打断清除未播字幕', async () => {
@@ -278,5 +279,49 @@ it('收到超出播放窗口的音频立即停止，关麦后不再消费积压'
   await page.getByText(/通话数据不连续/).waitFor();
   await expect.poll(tracks).toEqual(['ended']);
   expect(received.some(m => m.state === 'done')).toBe(false);
+  expect(errors).toEqual([]);
+}, 30000);
+
+it.each([
+  [375, 'dark', 'draft'], [1440, 'light', 'accepted'], [375, 'light', 'pending'], [1440, 'dark', 'rejected'],
+] as const)('断线重拨保留本次草稿且不重发 %i %s %s', async (width, theme, mode) => {
+  const { page, button, disconnect, received, send, fits, errors } = await open(width);
+  await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+  await button('只听和打字').click();
+  const field = page.getByLabel('通话中输入文字');
+  const inputs = () => received.filter(frame => frame.type === 'input.text');
+  if (mode !== 'draft') {
+    await field.fill('已经提交的那一条');
+    await field.press('Enter');
+    await expect.poll(() => inputs().length).toBe(1);
+    const event_id = inputs()[0]?.event_id;
+    if (mode === 'accepted') send('input.accepted', { event_id, input_id: 'first', source: 'text' });
+    if (mode === 'pending') send('input.accepted', { event_id: 'different', source: 'text' });
+    if (mode === 'rejected') send('error', { event_id, scope:'output', code:'private_chat_required' });
+    await expect.poll(() => field.inputValue()).toBe('');
+  }
+  await field.fill('另一条还没说完');
+  await disconnect();
+  await button('只听和打字').click();
+  await field.waitFor();
+  expect(await field.inputValue()).toBe('另一条还没说完');
+  expect(inputs()).toHaveLength(mode === 'draft' ? 0 : 1);
+  if (mode === 'pending' || mode === 'rejected') {
+    await page.getByText(mode === 'pending' ? '接收状态待核对' : '这条未受理', { exact:true }).waitFor();
+    expect(await page.getByText('已经提交的那一条', { exact:true }).isVisible()).toBe(true);
+    expect(await button('放回输入框').count()).toBe(0);
+    await field.fill('');
+    await button('放回输入框').click();
+    expect(await field.inputValue()).toBe('已经提交的那一条');
+    expect(inputs()).toHaveLength(1);
+  } else {
+    expect(await page.getByText('已经提交的那一条', { exact:true }).count()).toBe(0);
+  }
+  expect(await fits()).toBe(true);
+  await field.fill('🌱'.repeat(4000) + '尾');
+  expect((await field.inputValue()).endsWith('尾')).toBe(true);
+  expect(await button('发送').isDisabled()).toBe(true);
+  await field.fill('🌱'.repeat(4000));
+  expect(await button('发送').isEnabled()).toBe(true);
   expect(errors).toEqual([]);
 }, 30000);

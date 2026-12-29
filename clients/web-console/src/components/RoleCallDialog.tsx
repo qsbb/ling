@@ -65,6 +65,11 @@ function RoleCall({ initial, session, local, onClose, onRefresh, startLocal }: P
   const [captions, setCaptions] = useState(false);
   const [canMute, setCanMute] = useState(false);
   const [text, setText] = useState('');
+  const [submitted, setSubmitted] = useState<{
+    id: string; text: string; state: 'waiting' | 'unknown' | 'rejected';
+  }[]>([]);
+  const tooLong = Array.from(text.trim()).length > 4000;
+  const ready = !!text.trim() && !tooLong;
   const [view, setView] = useState<CallView>();
   const [seconds, setSeconds] = useState(0);
   const panel = useRef<HTMLDivElement>(null);
@@ -110,11 +115,16 @@ function RoleCall({ initial, session, local, onClose, onRefresh, startLocal }: P
         setView(state);
         if (state.stage === 'ended') {
           active.current = null;
-          setText('');
+          setSubmitted(items => items.map(item => item.state === 'waiting' ? { ...item, state: 'unknown' } : item));
           void callApi.profile(session).then(p => {
             if (!active.current) { setProfile(p); setCaptions(false); }
           }).catch(() => undefined);
         }
+      },
+      textReceipt: (id, accepted) => {
+        if (active.current !== link) return;
+        setSubmitted(items => accepted ? items.filter(item => item.id !== id)
+          : items.map(item => item.id === id ? { ...item, state: 'rejected' } : item));
       },
       refresh: () => reload.current(),
     });
@@ -140,6 +150,21 @@ function RoleCall({ initial, session, local, onClose, onRefresh, startLocal }: P
           </p>
         </div>
         {view?.note && <p className="vcall-note" role="status">{view.note}</p>}
+        {choosing && text && <p className="vcall-note">未发送的草稿会在重拨后保留。</p>}
+        {submitted.filter(item => item.state !== 'waiting').map(item =>
+          <section key={item.id} className="vcall-terms vcall-pending">
+            <strong>{item.state === 'unknown' ? '接收状态待核对' : '这条未受理'}</strong>
+            <p>{item.text}</p>
+            {item.state === 'unknown' && <p>请先核对聊天记录，重拨不会自动重发。</p>}
+            {!text && connected && <button type="button" className="btn" onClick={() => {
+              setText(item.text);
+              setSubmitted(items => items.filter(entry => entry.id !== item.id));
+            }}>放回输入框</button>}
+            <button type="button" className="btn" onClick={() =>
+              setSubmitted(items => items.filter(entry => entry.id !== item.id))
+            }>移除提示</button>
+          </section>
+        )}
         {choosing ? <>
           {profile.available ? <>
             <div className="vcall-terms">
@@ -171,12 +196,18 @@ function RoleCall({ initial, session, local, onClose, onRefresh, startLocal }: P
           </div>}
           {connected && <form className="vcall-quick" onSubmit={event => {
             event.preventDefault();
-            if (active.current?.sendText(text)) setText('');
+            if (!ready) return;
+            const id = active.current?.sendText(text);
+            if (id) {
+              setSubmitted(items => [...items, { id, text, state: 'waiting' }]);
+              setText('');
+            }
           }}>
-            <input aria-label="通话中输入文字" value={text} maxLength={4000}
+            <input aria-label="通话中输入文字" value={text} aria-invalid={tooLong}
               placeholder="输入文字…" onChange={e => setText(e.target.value)} />
-            <button className="btn" type="submit" disabled={!text.trim()}>发送</button>
+            <button className="btn" type="submit" disabled={!ready}>发送</button>
           </form>}
+          {connected && tooLong && <p role="alert" className="vcall-note">每条通话文字最多 4000 字，请分开发送。</p>}
           <footer className="vcall-controls">
             {connected && canMute && <button className="btn" disabled={view.switching}
               onClick={() => view.mic ? active.current?.mute() : void active.current?.unmute()}>

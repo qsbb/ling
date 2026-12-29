@@ -422,6 +422,7 @@ class LiveCall(Media):
                         output_id=out.id,
                         code=exc.detail,
                         retryable=False,
+                        **({"event_id": item.event_id} if item.event_id else {}),
                     )
                     return
                 await self.send(

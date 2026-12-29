@@ -889,6 +889,7 @@ async def test_private_commands_fail_only_their_own_output(logged_in, speech, as
                 "output_id": rejected,
                 "code": "private_chat_required",
                 "retryable": False,
+                **({"event_id": "cmd"} if source == "text" else {}),
             }
             assert (await receive(ws, "settled"))["state"] == "failed"
         assert await history(wid) == [] and not speech

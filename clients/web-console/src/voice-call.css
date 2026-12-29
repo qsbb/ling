@@ -164,6 +164,8 @@
   padding: 12px 14px; border-radius: 12px; margin: 0;
 }
 .vcall-terms p, .vcall-caption p { margin: 0; }
+.vcall-pending p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20dvh; overflow-y: auto; }
+.vcall-pending .btn { margin: 8px 8px 0 0; }
 .vcall-terms p + *, .vcall-caption p + p { margin-top: 7px; }
 .vcall-terms p:first-child { color: var(--ink); }
 .vcall-check, .vcall-track { display: flex; align-items: center; gap: 8px; font-size: 13px; }
