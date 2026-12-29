@@ -8,7 +8,6 @@ import json
 import httpx
 import pytest
 
-from ling.api.routes import settings as settings_routes
 from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
@@ -45,6 +44,8 @@ async def test_model_probe_distinguishes_evidence_without_echoing_provider_data(
                 {"provider_id": "fake", "kind": "fake", "enabled": True},
                 {
                     "provider_id": "fixture",
+                    "first_response_seconds": 1,
+                    "timeout_seconds": 2,
                     "kind": "openai_compatible",
                     "enabled": True,
                     "base_url": "http://stub.invalid/v1",
@@ -151,13 +152,13 @@ async def test_model_probe_distinguishes_evidence_without_echoing_provider_data(
     )
     assert limited.json()["status"] == "available"
     assert calls[-1][1] == 32
-    monkeypatch.setattr(settings_routes, "_CHAT_MODEL_PROBE_TIMEOUT_SECONDS", 0.05)
     deadline = await logged_in.client.post(
         "/v1/settings/providers/fixture/model-probe", json={"model_id": "probe-deadline"}
     )
     assert deadline.status_code == 200
     assert deadline.json()["ok"] is False and deadline.json()["status"] == "inconclusive"
     assert "模型探测超时" in deadline.json()["detail"] and cancelled.is_set()
+    assert 950 <= deadline.json()["latency_ms"] < 2000
     assert [name for name, _ in calls] == [
         *cases,
         "visible",

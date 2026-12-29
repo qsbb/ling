@@ -43,6 +43,7 @@ from ling.models.tool_wire import (
     wire_state,
 )
 from ling.ports.model import (
+    DEFAULT_MODEL_TIMEOUT_SECONDS,
     ChatMessageIn,
     ModelChunk,
     ModelChunkKind,
@@ -69,7 +70,7 @@ class ChatResponsesProvider(ModelUsageTracker):
         provider_id: str,
         base_url: str,
         api_key: str | None,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float = DEFAULT_MODEL_TIMEOUT_SECONDS,
         secret_hint: Callable[[str], str] | None = None,
         native_tools: bool = False,
     ) -> None:
@@ -219,6 +220,12 @@ class ChatResponsesProvider(ModelUsageTracker):
                         delta = parsed.get("delta")
                         if delta:
                             yield ModelChunk(delta=str(delta))
+                    elif event in {
+                        "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+                    }:
+                        delta = parsed.get("delta")
+                        if isinstance(delta, str) and delta.strip():
+                            yield ModelChunk(progress="reasoning")
                     elif use_tools and event in {
                         "response.output_item.added",
                         "response.output_item.done",
@@ -229,6 +236,8 @@ class ChatResponsesProvider(ModelUsageTracker):
                             if event == "response.output_item.done":
                                 finished_items[index] = event_item
                             if event_item.get("type") == "function_call":
+                                if index not in started_calls and event_item.get("call_id") and event_item.get("name"):
+                                    yield ModelChunk(progress="tool")
                                 started_calls.add(index)
                     elif event == "response.completed":
                         completed = parsed.get("response") or {}

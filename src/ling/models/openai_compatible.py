@@ -48,6 +48,7 @@ from ling.models.tool_wire import (
     wire_state,
 )
 from ling.ports.model import (
+    DEFAULT_MODEL_TIMEOUT_SECONDS,
     ModelChunk,
     ModelChunkKind,
     ModelError,
@@ -173,7 +174,7 @@ class OpenAICompatibleProvider(ModelUsageTracker):
         base_url: str,
         api_key: str | None,
         kind: ProviderKind = ProviderKind.openai_compatible,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float = DEFAULT_MODEL_TIMEOUT_SECONDS,
         secret_hint: Callable[[str], str] | None = None,
         # Legacy constructor argument for embedders; adapter codec support is independent of upstream acceptance.
         native_tools: bool = False,
@@ -355,6 +356,9 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                                     raise _InvalidToolFragment
                             for event in events:
                                 yield event
+                            if any(isinstance(delta.get(k), str) and delta[k].strip()
+                                   for k in ("reasoning_content", "reasoning")):
+                                yield ModelChunk(progress="reasoning")
                             if content:
                                 yield ModelChunk(delta=content)
                             if finish:

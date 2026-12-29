@@ -36,6 +36,10 @@ HISTORY_LIMIT = 8
 STATUSES = frozenset(get_args(InboundStatus))
 # Only static enumerations are persisted, never vendor errors or a model's explanation.
 GENERATION_FAILURES = {
+    "model_first_response_timeout": "等待模型首次有效响应超时",
+    "model_total_timeout": "模型请求超过整体时限",
+    "global_quota_exhausted": "全局今日模型额度已用完",
+    "quota_unavailable": "暂时无法核实今日用量",
     "group_route_changed": "群接收入口已变更，旧任务停止",
     "group_secondary": "其他接入负责本次参与，仅保存这份收件",
     "group_associated_sender": "关联账号在群里发言，仅保存这份收件",

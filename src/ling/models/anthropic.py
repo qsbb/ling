@@ -46,6 +46,7 @@ from ling.models.tool_wire import (
     wire_state,
 )
 from ling.ports.model import (
+    DEFAULT_MODEL_TIMEOUT_SECONDS,
     ChatMessageIn,
     ModelChunk,
     ModelChunkKind,
@@ -74,7 +75,7 @@ class AnthropicProvider(ModelUsageTracker):
         provider_id: str,
         base_url: str,
         api_key: str | None,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float = DEFAULT_MODEL_TIMEOUT_SECONDS,
         secret_hint: Callable[[str], str] | None = None,
         native_tools: bool = False,
     ) -> None:
@@ -222,10 +223,20 @@ class AnthropicProvider(ModelUsageTracker):
                         block = parsed.get("content_block") or {}
                         if block.get("type") == "text" and block.get("text"):
                             yield ModelChunk(delta=block["text"])
+                        elif block.get("type") == "thinking":
+                            thinking = block.get("thinking")
+                            if isinstance(thinking, str) and thinking.strip():
+                                yield ModelChunk(progress="reasoning")
+                        elif blocks is not None and block.get("type") == "tool_use" and block.get("id") and block.get("name"):
+                            yield ModelChunk(progress="tool")
                     elif event == "content_block_delta":
                         delta = parsed.get("delta") or {}
                         if delta.get("type") == "text_delta" and delta.get("text"):
                             yield ModelChunk(delta=str(delta["text"]))
+                        elif delta.get("type") == "thinking_delta":
+                            thinking = delta.get("thinking")
+                            if isinstance(thinking, str) and thinking.strip():
+                                yield ModelChunk(progress="reasoning")
                     elif event in {"message_start", "message_delta"}:
                         envelope = (
                             parsed.get("message") or {} if event == "message_start" else parsed

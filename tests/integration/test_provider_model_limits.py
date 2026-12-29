@@ -30,7 +30,12 @@ async def test_model_overrides_survive_older_client_reorder_clear_and_rollback(l
     base = await read(client)
     preview = (await client.post("/v1/settings/resolve", json=patch)).json()
     assert (await read(client))["revisions"] == base["revisions"]
-    assert set(provider(preview)) == {"provider_id", "max_output_tokens", "models"}
+    assert set(provider(preview)) == {
+        "provider_id", "models", "request_mode", "timeout_seconds", "first_response_seconds",
+        "max_output_tokens", "effective_max_output_tokens", "daily_token_limit",
+    }
+    assert provider(preview)["request_mode"] == "custom"
+    assert provider(preview)["effective_max_output_tokens"] == 4096
     assert provider(preview)["max_output_tokens"] == 4096
     assert models(preview)["same"]["max_output_tokens"] == 8192
     assert models(preview)["same"]["context_window_tokens"] == 16384

@@ -3545,7 +3545,8 @@ async def _reply_in_group_window(  # noqa: ANN001
                     code = error.get("code") if isinstance(error, dict) else None
                     diagnostic = error.get("diagnostic_code") if isinstance(error, dict) else None
                     if isinstance(diagnostic, str) and diagnostic in GENERATION_FAILURES:
-                        evidence.status, evidence.reason = "generation_failed", diagnostic
+                        evidence.status = "provider_failed" if diagnostic in _PROVIDER_FAILURE_CODES else "generation_failed"
+                        evidence.reason = diagnostic
                     elif isinstance(code, str) and code in _PROVIDER_FAILURE_CODES:
                         evidence.status, evidence.reason = "provider_failed", code
                 # 与入站桥同一段说明（`describe_turn_failure`）：``ModelError``

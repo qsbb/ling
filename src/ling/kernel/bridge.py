@@ -363,6 +363,7 @@ class ReplyDelivery:
 _PROVIDER_FAILURE_CODES = frozenset({
     "provider_unavailable", "provider_timeout", "provider_error", "rate_limited",
     "quota_exhausted", "unauthorized", "secret_missing",
+    "model_first_response_timeout", "model_total_timeout", "global_quota_exhausted", "quota_unavailable",
 })
 _SAFE_GENERATION_CODES = _PROVIDER_FAILURE_CODES | {
     "unsupported_capability", "config_invalid", "cancelled", "internal",

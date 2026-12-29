@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -69,6 +69,34 @@ def _model_probe_error(exc: ModelError) -> tuple[str, bool]:
     if exc.retriable:
         return "供应商暂时未能完成请求，可稍后手动重试", True
     return "供应商返回错误，请检查端点和模型 ID", False
+
+
+def _expired(*, first: bool) -> ModelError:
+    return ModelError(
+        ModelErrorKind.timeout,
+        "等待模型首次有效响应超时" if first else "模型请求超过整体时限",
+        diagnostic_code="model_first_response_timeout" if first else "model_total_timeout",
+    )
+
+
+@contextlib.asynccontextmanager
+async def _within(total_by: float, first_by: float | None = None) -> AsyncIterator[None]:
+    """只包一次等待，不把超时取消传给消费片段的代码。同步解码也要复核截止时刻。"""
+    deadline = min(first_by, total_by) if first_by is not None else total_by
+    now = time.monotonic()
+    if now >= deadline:
+        raise _expired(first=now < total_by)
+    timer = asyncio.timeout(deadline - now)
+    try:
+        async with timer:
+            yield
+    except TimeoutError as exc:
+        if not timer.expired():
+            raise
+        raise _expired(first=deadline < total_by) from exc
+    now = time.monotonic()
+    if timer.expired() or now >= deadline:
+        raise _expired(first=now < total_by)
 
 
 @dataclass
@@ -378,8 +406,13 @@ class ModelRouter:
             else:
                 evidence["policy"] = "unavailable" if binding.fallback_provider_id else "not_configured"
 
+        # 一次调用只有一份总时间。切换备用和协议兼容重试都不能重置它。
+        initial = config.providers.get(candidates[0].provider_id) or config.request_policy
+        overall_by = time.monotonic() + initial.timeout_seconds
         last_error: ModelError | None = None
         for index, candidate in enumerate(candidates):
+            if time.monotonic() >= overall_by:
+                raise _expired(first=False)
             target = ModelTarget(
                 provider_id=candidate.provider_id,
                 model_id=candidate.model_id,
@@ -414,7 +447,8 @@ class ModelRouter:
                 last_error=exc
                 continue
             pcfg = config.providers.get(candidate.provider_id)
-            quota_block = await self._quota_block(pcfg)
+            async with _within(overall_by):
+                quota_block = await self._quota_block(pcfg)
             if quota_block is not None:
                 # 这一家今天的额度用完了：不调用，直接当作这一候选不可用。
                 # 有回退就换下一家，没有就把原因交给上层——静默失败会让
@@ -443,10 +477,11 @@ class ModelRouter:
             if refresh or recheck:
                 evidence["result"] = step["result"] = "recheck"
                 try:
-                    if refresh:
-                        await refresh()
-                    if recheck:
-                        await recheck()
+                    async with _within(overall_by):
+                        if refresh:
+                            await refresh()
+                        if recheck:
+                            await recheck()
                 except Exception:
                     record("model", "candidate", "denied", stage="recheck", code="recheck",
                            called=False, **fields)
@@ -459,7 +494,8 @@ class ModelRouter:
                 profile=profile,
                 config_revision=config.revision,
                 trace_id=trace_id,
-                timeout_seconds=pcfg.timeout_seconds if pcfg is not None else 60.0,
+                timeout_seconds=(pcfg or config.request_policy).timeout_seconds,
+                first_response_seconds=(pcfg or config.request_policy).first_response_seconds,
                 tools=tuple(tools),
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
@@ -487,6 +523,16 @@ class ModelRouter:
             outcome = StreamOutcome(target=target, fallback_used=index > 0)
             tool_tokens = 0
             started = time.monotonic()
+            if started >= overall_by:
+                raise _expired(first=False)
+            total_by = min(overall_by, started + request.timeout_seconds)
+            first_by: float | None = started + request.first_response_seconds
+            step.update(
+                remaining_ms=round((total_by - started) * 1000),
+                first_response_limit_ms=round(request.first_response_seconds * 1000),
+                total_limit_ms=round(request.timeout_seconds * 1000),
+            )
+            stream = self._compatible_stream(provider, request, recheck_authorization)
             try:
                 step["called"] = True
                 evidence["result"] = step["result"] = "interrupted"
@@ -495,14 +541,39 @@ class ModelRouter:
                 waiting_since = started
                 # A consumer can run tools between chunks. Keep the model scope inside
                 # each provider read so it never leaks into the caller or a peer task.
-                stream = self._compatible_stream(provider, request, recheck_authorization)
+                prefix: list[str] = []
+                ended = False
                 while True:
-                    with scope(**fields):
-                        chunk = await anext(stream, None)
+                    try:
+                        with scope(**fields):
+                            async with _within(total_by, first_by):
+                                chunk = await anext(stream, None)
+                    except ModelError as error:
+                        if ended and error.diagnostic_code == "model_total_timeout":
+                            # 已完成后只在剩余时间内收取 usage，不让尾帧或消费方耗时推翻有效结束。
+                            break
+                        raise
                     if chunk is None:
                         break
                     received = time.monotonic()
                     outcome.provider_wait_ms = (outcome.provider_wait_ms or 0.0) + (received - waiting_since) * 1000
+                    waiting_since = received
+                    if first_by is not None and (chunk.progress or chunk.delta.strip() or _has_tool_payload(chunk)):
+                        first_by = None
+                        step["first_response_ms"] = round(outcome.provider_wait_ms)
+                    if chunk.progress == "tool":
+                        outcome.tool_call_proposed = True
+                    if chunk.progress and not (chunk.delta or chunk.done or _has_tool_payload(chunk)):
+                        continue
+                    if not outcome.delivered_any and not outcome.tool_call_proposed and not _has_tool_payload(chunk):
+                        if not chunk.delta.strip() and not chunk.done:
+                            # 空帧和前导空白不构成有效响应，切换供应商时也不串入下一份回答。
+                            if chunk.delta:
+                                prefix.append(chunk.delta)
+                            continue
+                        if prefix:
+                            chunk = replace(chunk, delta="".join(prefix) + chunk.delta)
+                            prefix.clear()
                     if chunk.delta:
                         if not outcome.delivered_any:
                             outcome.ttft_ms = outcome.provider_wait_ms
@@ -518,6 +589,7 @@ class ModelRouter:
                         step["response_received"] = True
                         outcome.evidence_received = has_evidence
                     if chunk.done:
+                        ended, first_by = True, None
                         outcome.finish_reason = chunk.finish_reason
                         # Do not copy arbitrary provider strings into the diagnostics.
                         if chunk.finish_reason in INCOMPLETE_REASONS | {
@@ -599,9 +671,14 @@ class ModelRouter:
                     exc.http_status,
                 )
                 outcome.error = exc
+                if exc.diagnostic_code in {"model_total_timeout", "model_first_response_timeout"}:
+                    step["timeout_phase"] = "total" if exc.diagnostic_code == "model_total_timeout" else "first_response"
                 evidence["result"] = step["result"] = "tool_stream_invalid" if isinstance(exc, ToolStreamError) else exc.kind.value
                 last_error = exc
-                if isinstance(exc, ToolStreamError) or outcome.delivered_any or outcome.tool_call_proposed:
+                if (
+                    isinstance(exc, ToolStreamError) or outcome.delivered_any or outcome.tool_call_proposed
+                    or time.monotonic() >= overall_by
+                ):
                     # 已经交付过文本、或已经提出过工具调用：不换模型重放。
                     #
                     # 第二种是新加的（原来只看 `delivered_any`）。"提出了调用"
@@ -638,13 +715,18 @@ class ModelRouter:
                     raise wrapped from exc
                 continue
             finally:
+                with contextlib.suppress(Exception):
+                    await stream.aclose()
                 # 部分协议在终止帧之后才送 usage。消费结束后更新同一个结果对象。
                 if outcome.error and (outcome.delivered_any or outcome.tool_call_proposed):
                     evidence["policy"] = "tool_proposed" if outcome.tool_call_proposed else "partial_output"
                 outcome.latency_ms = (time.monotonic() - started) * 1000
-                self._record_candidate(fields, step, outcome, fallback=index > 0)
                 with contextlib.suppress(Exception):
                     outcome.usage = getattr(provider, "last_usage", None)
+                if "tokens" not in step and (outcome.text or tool_tokens or outcome.usage is not None):
+                    # 只要确实拿到回执或部分输出，失败也要计入额度。拒绝请求不凭空估算。
+                    await self._record_usage(target, provider, request.messages, outcome, tool_tokens, step)
+                self._record_candidate(fields, step, outcome, fallback=index > 0)
 
         raise last_error or ModelError(
             ModelErrorKind.unavailable, "没有可用的模型候选", retriable=True
@@ -668,6 +750,8 @@ class ModelRouter:
             elif error.http_status is not None:
                 metrics["http_status"] = error.http_status
                 stage = "http"
+            elif "timeout_phase" in step:
+                stage, code = step["timeout_phase"], error.diagnostic_code
             elif error.kind == ModelErrorKind.timeout and error.__cause__ is not None:
                 code = transport_code(error.__cause__)
             if outcome.delivered_any or outcome.tool_call_proposed:
@@ -683,13 +767,14 @@ class ModelRouter:
     async def _compatible_stream(
         self, provider: ModelProvider, request: ModelRequest,
         recheck_authorization: Callable[[], Awaitable[None]] | None = None,
-    ) -> AsyncIterator[ModelChunk]:
+    ) -> AsyncGenerator[ModelChunk]:
         """One narrowly attributed optional-field retry, same endpoint/authorized tool contract."""
         exposed = False
         try:
-            async for chunk in self._timed_stream(provider,request):
-                exposed |= bool(chunk.delta or _has_tool_payload(chunk) or chunk.done)
-                yield chunk
+            async with contextlib.aclosing(self._timed_stream(provider, request)) as stream:
+                async for chunk in stream:
+                    exposed |= bool(chunk.delta.strip() or _has_tool_payload(chunk) or chunk.done or chunk.progress == "tool")
+                    yield chunk
         except ToolOptionRejected as exc:
             if exposed or any(m.tool_calls or m.is_tool_result() for m in request.messages):
                 raise
@@ -707,13 +792,14 @@ class ModelRouter:
                     raise RequestWithdrawn from error
             record("model", "request", "retrying", stage="compatibility", code="option_rejected",
                    http_status=exc.http_status)
-            async for chunk in self._timed_stream(provider,retry):
-                yield chunk
+            async with contextlib.aclosing(self._timed_stream(provider, retry)) as stream:
+                async for chunk in stream:
+                    yield chunk
 
     @staticmethod
     async def _timed_stream(
         provider: ModelProvider, request: ModelRequest
-    ) -> AsyncIterator[ModelChunk]:
+    ) -> AsyncGenerator[ModelChunk]:
         """把 provider 的异常归一化成 ModelError，并保留取消语义。"""
         agen = provider.stream(request)
         try:
@@ -775,20 +861,32 @@ class ModelRouter:
         except UnknownProviderError as exc:
             return ProbeResult(ok=False, detail=str(exc))
 
+        if blocked := await self._quota_block(cfg):
+            return ProbeResult(ok=False, detail=blocked.message, inconclusive=True)
         request = ModelRequest(
             model_id=model_id,
             messages=[ChatMessageIn(role="user", content="Reply with OK.")],
             max_tokens=self.MODEL_PROBE_MAX_TOKENS,
             profile="dialogue.fast",
             config_revision=config.revision,
-            timeout_seconds=min(cfg.timeout_seconds, 30.0),
+            timeout_seconds=cfg.timeout_seconds, first_response_seconds=cfg.first_response_seconds,
         )
         request = limit_request(request, cfg)
         stream = provider.stream(request)
         started = time.monotonic()
+        first_by: float | None = started + request.first_response_seconds
+        total_by = started + request.timeout_seconds
+        result = StreamOutcome()
         try:
-            async for chunk in stream:
+            while True:
+                async with _within(total_by, first_by):
+                    chunk = await anext(stream, None)
+                if chunk is None:
+                    break
+                if chunk.progress or _has_tool_payload(chunk):
+                    first_by = None
                 if chunk.delta.strip():
+                    result.text = chunk.delta
                     return ProbeResult(
                         ok=True,
                         detail="模型已返回文本",
@@ -832,6 +930,11 @@ class ModelRouter:
             aclose = getattr(stream, "aclose", None)
             if aclose is not None:
                 await aclose()
+            if result.text or getattr(provider, "last_usage", None):
+                await self._record_usage(
+                    ModelTarget(provider_id, model_id, "model.probe", config.revision),
+                    provider, request.messages, result, 0, {},
+                )
 
     def health_snapshot(self) -> dict[str, dict[str, object]]:
         return {

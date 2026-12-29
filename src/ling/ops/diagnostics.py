@@ -254,6 +254,8 @@ _REASONS = {
     "operation_not_requested": "本轮未要求另行发送，按普通对话继续",
     "model_deferred": "已选择稍后回复",
     "provider_timeout": "模型请求超时",
+    "model_first_response_timeout": "等待模型首次有效响应超时",
+    "model_total_timeout": "模型请求超过整体时限",
     "context_window_exceeded": "上下文窗口不足",
     "group_generation_timeout": "回复生成超时",
     "generation_timeout_pending_delivery": "生成超时，等待续发核对",
@@ -264,6 +266,8 @@ _REASONS = {
     "output_suppressed": "生成结果已拦下",
     "unauthorized": "鉴权未通过",
     "quota_exhausted": "额度已用完",
+    "global_quota_exhausted": "全局今日模型额度已用完",
+    "quota_unavailable": "暂时无法核实今日用量",
     "qq_auth_invalid_json": "QQ 鉴权响应不是有效 JSON",
     "qq_auth_invalid_object": "QQ 鉴权响应不是 JSON 对象",
     "qq_auth_invalid_token": "QQ 鉴权响应缺少有效的 access_token",
@@ -408,7 +412,10 @@ def reason_text(code: object, *, platform: bool = False) -> str:
 
 def turn_failure_text(code: object, diagnostic_code: object = None) -> str:
     """Only accept registered reasons for chat. A model 401 is unrelated to the user's login."""
-    if diagnostic_code in ("tool_stream_invalid", "context_window_exceeded"):
+    if diagnostic_code in (
+        "tool_stream_invalid", "context_window_exceeded", "model_total_timeout", "model_first_response_timeout",
+        "global_quota_exhausted", "quota_unavailable",
+    ):
         return reason_text(diagnostic_code)
     if code == "unauthorized":
         return "模型服务拒绝认证，请核对供应商凭据"

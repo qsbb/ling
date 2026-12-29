@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 DEFAULT_FIRST_RESPONSE_SECONDS = 60.0
 DEFAULT_MODEL_TIMEOUT_SECONDS = 120.0
@@ -720,6 +720,8 @@ class ModelChunk:
     provider_call_id: str | None = None
     tool_call_complete: bool = False
     kind: ModelChunkKind = ModelChunkKind.content
+    # 路由在完整工具组装或可见正文到达前只接收进度信号，不携带推理原文或未完成的动作。
+    progress: Literal["reasoning", "tool"] | None = None
 
     def is_tool_event(self) -> bool:
         """这一帧是不是工具事件（不是内容帧）。
