@@ -566,6 +566,9 @@ async def deliver_text(
     saved_budget = None
     if is_group and use_plan and not legacy_group_plan:
         legacy_group_plan, saved_budget = await service.original_group_plan(plan_id)
+    private_budget = None if is_group else await service.private_reply_budget(
+        connector, window_ref, plan_id if use_plan else None,
+    )
     budget = saved_budget or group_reply_budget(
         connector, window_ref, group_max_parts,
     )
@@ -573,7 +576,7 @@ async def deliver_text(
         text,
         is_group=is_group,
         max_part_chars=limit,
-        max_group_parts=budget,
+        max_group_parts=budget, max_private_parts=private_budget,
         legacy_group_plan=legacy_group_plan,
     )
     if not parts and actions:
@@ -600,6 +603,7 @@ async def deliver_text(
             "parts_total": len(parts),
             "group_paragraphs": is_group and not legacy_group_plan,
             "group_max_parts": budget if is_group and not legacy_group_plan else None,
+            **({"private_max_parts": private_budget} if private_budget is not None else {}),
             ("group_part_max_chars" if is_group else "private_part_max_chars"): limit,
             **({"reply_message_id": receipt.message_id, "reply_attempt": receipt.attempt,
                 **default_onebot_origin(connector, instance_key, window_ref)}

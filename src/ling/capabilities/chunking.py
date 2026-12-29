@@ -252,7 +252,7 @@ def _cut_oversize(unit: str, limit: int) -> list[str]:
     return pieces
 
 
-def _compact_group_parts(text: str, limit: int, max_parts: int) -> list[str]:
+def _compact_parts(text: str, limit: int, max_parts: int) -> list[str]:
     """Fill messages to capacity while keeping links, quotes and code blocks together."""
     protected: deque[tuple[int, int]] = deque()
     offset = 0
@@ -360,6 +360,32 @@ def plan_parts(
     max_part_chars: int | None = None,
     max_group_parts: int = MAX_PARTS_GROUP,
     legacy_group_plan: bool = False,
+    max_private_parts: int | None = None,
+) -> list[str]:
+    """保留自然分段。平台被动回复次数不足时，优先合并相邻的原文段落。"""
+    parts = _natural_parts(
+        text, is_group=is_group, max_part_chars=max_part_chars,
+        max_group_parts=max_group_parts, legacy_group_plan=legacy_group_plan,
+    )
+    if is_group or max_private_parts is None or len(parts) <= max_private_parts:
+        return parts
+    limit = DEFAULT_PART_LIMIT_CHARS if max_part_chars is None else max(1, int(max_part_chars))
+    count = max(1, max_private_parts)
+    units = [unit for unit in _paragraph_units(text, is_group=False) if unit.strip()]
+    if len(units) >= count:
+        packed = [*units[:count - 1], "".join(units[count - 1:])]
+        if all(len(unit.rstrip("\r\n")) <= limit for unit in packed):
+            return [unit.rstrip("\r\n") for unit in packed]
+    return _compact_parts(text, limit, count)
+
+
+def _natural_parts(
+    text: str,
+    *,
+    is_group: bool,
+    max_part_chars: int | None = None,
+    max_group_parts: int = MAX_PARTS_GROUP,
+    legacy_group_plan: bool = False,
 ) -> list[str]:
     """把一条完整回复规划成若干待发段。
 
@@ -441,7 +467,7 @@ def plan_parts(
             pieces, limit=limit, max_parts=max_parts, preserve_boundaries=is_group,
         )
     if is_group and len(parts) > max_parts:
-        parts = _compact_group_parts(text, limit, max_parts)
+        parts = _compact_parts(text, limit, max_parts)
 
     # 可机械验证的约束：**内容不能丢**。
     #
@@ -456,7 +482,7 @@ def plan_parts(
 
     if _squash("".join(parts)) != _squash(text):
         return (
-            _compact_group_parts(text, limit, max_group_parts)
+            _compact_parts(text, limit, max_group_parts)
             if is_group else _cut_oversize(text, limit)
         )
     if is_group and len(units) > 1:

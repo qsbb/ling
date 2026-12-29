@@ -174,6 +174,22 @@ async def _deliver_via_bridge(env: TestEnv, connector: object, *, text: str, win
         chunking.PART_DELAY_SECONDS = original_delay
 
 
+@pytest.mark.parametrize("used", [0, 1, 3])
+async def test_qqbot_private_paragraphs_share_remaining_replies(web_env: TestEnv, used: int) -> None:
+    from ling.ports.channel import OutboundMessage
+
+    handler = _RecordingHandler()
+    connector = _qqbot_connector(handler)
+    ref = f"qqbot-a7:private:{QQBOT_PRIVATE_OPENID}"
+    for n in range(used):
+        await connector.send(OutboundMessage(operation_id=f"prior{n}", window_ref=ref, text="之前的回复"))
+    handler.texts.clear()
+    text = "下周一起去看展吧\n地点在东馆\n周末有讲解\n我周六周日都行\n周一除外"
+    delivered, sent, total = await _deliver_via_bridge(web_env, connector, text=text, window_ref=ref)
+    assert delivered and sent == total == len(handler.texts) == QQBOT_CFG.passive_max_replies_private - used
+    assert "\n".join(handler.texts) == text
+
+
 async def test_qqbot_long_reply_every_part_fits_and_all_are_sent(web_env: TestEnv) -> None:
     """qqbot（1500）：**每一段都 <= 1500，且没有任何一段被丢弃。**
 

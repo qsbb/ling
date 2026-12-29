@@ -25,12 +25,15 @@ async def confirmed_parts(
     """Only contiguous, platform-confirmed operations on the original part keys count."""
     meta, body = binding.snapshot or {}, row.draft_text
     limit = last.payload.get("private_part_max_chars")
+    budget = last.payload.get("private_max_parts")
+    if budget is not None and (type(budget) is not int or budget < 1):
+        return None
     if limit is not None and (type(limit) is not int or limit <= 0):
         return None
     if not body or not meta.get("turn_id") or not binding.target_window_id:
         return None
     plan = "plan_" + meta["turn_id"]
-    parts = plan_parts(body, is_group=False, max_part_chars=limit)
+    parts = plan_parts(body, is_group=False, max_part_chars=limit, max_private_parts=budget)
     if not parts or len(parts) != meta.get("parts_total"):
         return None
     keys = [f"{plan}:{index}" for index in range(1, len(parts) + 1)]

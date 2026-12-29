@@ -573,13 +573,17 @@ async def reconcile_deliveries(
         plan_id = f"plan_{turn_id}"
         legacy_group_plan = False
         saved_budget = None
-        if is_group:
-            async with session_scope() as session:
-                legacy_group_plan, saved_budget = await DeliveryService(session).original_group_plan(plan_id)
+        private_budget = None
+        async with session_scope() as session:
+            plan = DeliveryService(session)
+            if is_group:
+                legacy_group_plan, saved_budget = await plan.original_group_plan(plan_id)
+            else:
+                private_budget = await plan.private_reply_budget(connector, window_ref, plan_id)
         budget = saved_budget or group_reply_budget(connector, window_ref, group_max_parts)
         parts = plan_parts(
             text, is_group=is_group, max_part_chars=part_limit, max_group_parts=budget,
-            legacy_group_plan=legacy_group_plan,
+            legacy_group_plan=legacy_group_plan, max_private_parts=private_budget,
         )
         async with session_scope() as session:
             marker = await session.get(Operation, operation_id, with_for_update=True)
@@ -632,6 +636,7 @@ async def reconcile_deliveries(
                             "parts_total": len(parts),
                             "group_paragraphs": is_group and not legacy_group_plan,
                             "group_max_parts": budget if is_group and not legacy_group_plan else None,
+                            **({"private_max_parts": private_budget} if private_budget is not None else {}),
                             ("group_part_max_chars" if is_group else "private_part_max_chars"): part_limit,
                             "source": "delivery.reconcile",
                             "reply_message_id": reply.message_id,

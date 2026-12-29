@@ -123,17 +123,30 @@ class DeliveryService:
         self._session = session
         self._before_send = before_send
 
-    async def original_group_plan(self, plan_id: str) -> tuple[bool, int | None]:
-        """Already claimed group replies keep the text previously assigned to each ordinal."""
+    async def _first_part(self, plan_id: str) -> dict | None:
         first = (await self._session.execute(
             select(Operation.payload)
             .select_from(IdempotencyKey)
             .outerjoin(Operation, Operation.id == IdempotencyKey.result_ref)
             .where(IdempotencyKey.scope == PART_SCOPE, IdempotencyKey.key == f"{plan_id}:1")
         )).one_or_none()
-        if first is None:
+        return None if first is None else (first[0] or {})
+
+    async def private_reply_budget(
+        self, connector: ChannelConnector, window_ref: str, plan_id: str | None,
+    ) -> int | None:
+        remaining = getattr(connector, "remaining_private_replies", None)
+        if not callable(remaining):
+            return None
+        if plan_id and (payload := await self._first_part(plan_id)) is not None:
+            return payload.get("private_max_parts")
+        return remaining(window_ref)
+
+    async def original_group_plan(self, plan_id: str) -> tuple[bool, int | None]:
+        """Already claimed group replies keep the text previously assigned to each ordinal."""
+        payload = await self._first_part(plan_id)
+        if payload is None:
             return False, None
-        payload = first[0] or {}
         if not payload.get("group_paragraphs"):
             return True, None
         return False, payload.get("group_max_parts")

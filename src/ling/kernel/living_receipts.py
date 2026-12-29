@@ -104,12 +104,15 @@ async def confirmed_segments(
     size_key = "group_part_max_chars" if group else "private_part_max_chars"
     size = first.get(size_key)
     budget = first.get("group_max_parts") if group else MAX_PARTS_GROUP
+    private_budget = first.get("private_max_parts")
+    if private_budget is not None and (type(private_budget) is not int or private_budget < 1):
+        return []
     total = first.get("parts_total")
     if (type(total) is not int or total < 1 or type(budget) is not int or budget < 1
             or (size is not None and (type(size) is not int or size < 1))):
         return []
     parts = [row.text] if deferred else plan_parts(
-        row.text, is_group=group, max_part_chars=size, max_group_parts=budget,
+        row.text, is_group=group, max_part_chars=size, max_group_parts=budget, max_private_parts=private_budget,
     )
     if len(parts) > total:
         return []
@@ -119,6 +122,7 @@ async def confirmed_segments(
         if (not data or not _matches(data, window, plan, index)
                 or type(data.get("reply_attempt")) is not int or data["reply_attempt"] != row.attempt
                 or type(data.get("parts_total")) is not int or data["parts_total"] != total
+                or data.get("private_max_parts") != private_budget
                 or data.get(size_key) != size or data.get("media_count") != 0
                 or data.get("text_digest") != delivery_text_digest(part)):
             break

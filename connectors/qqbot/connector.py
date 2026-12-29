@@ -425,6 +425,13 @@ class QQBotConnector(ChannelConnector):
         ttl, maximum = self._config.passive_quota(is_group=False)
         return 0 <= self._now() - window.opened_at <= ttl and window.used < maximum
 
+    def remaining_private_replies(self, window_ref: str) -> int | None:
+        """可用被动回复次数只影响排版，发送时仍核对原消息和实际额度。"""
+        if not self.can_reply_private(window_ref):
+            return None
+        _, maximum = self._config.passive_quota(is_group=False)
+        return maximum - self._passive[window_ref].used
+
     def remaining_group_replies(self, window_ref: str) -> int | None:
         """Number of replies remaining in the current group window, if known."""
         window = self._passive.get(window_ref)

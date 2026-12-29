@@ -42,6 +42,9 @@ async def _restore(
 
     attempt = op.payload.get("reply_attempt")
     size = op.payload.get("private_part_max_chars")
+    budget = op.payload.get("private_max_parts")
+    if budget is not None and (type(budget) is not int or budget < 1):
+        return
     if type(attempt) is not int or (size is not None and (type(size) is not int or size < 1)):
         return
     turn = await db.get(Turn, plan.removeprefix("plan_"), with_for_update=True, populate_existing=True)
@@ -69,7 +72,7 @@ async def _restore(
     body = original_text(row, box)
     if not body:
         return
-    parts = plan_parts(body, is_group=False, max_part_chars=size)
+    parts = plan_parts(body, is_group=False, max_part_chars=size, max_private_parts=budget)
     if not parts:
         return
     # Only use successful operations still attached to the original part keys.
@@ -97,6 +100,7 @@ async def _restore(
                 or data.get("reply_plan") != plan or data.get("part_ordinal") != ordinal
                 or data.get("parts_total") != len(parts) or data.get("is_group") is not False
                 or data.get("channel") != channel or data.get("window_ref") != window.platform_reference
+                or data.get("private_max_parts") != budget
                 or "private_part_max_chars" not in data or data["private_part_max_chars"] != size
                 or data.get("media_count") != 0 or data.get("text_digest") != delivery_text_digest(part)):
             return
