@@ -87,22 +87,26 @@ def interval_choice(
     answer: str, *, said_at: datetime | None, now: datetime, expires_at: datetime,
 ) -> Literal["draft"] | datetime | None:
     """Only parse the model's choice, never a substring of a user's message."""
-    if wait := re.fullmatch(r"wait +([0-9]+)(?: *分钟)?", answer):
-        return wait_until(int(wait[1]), now=now, expires_at=expires_at)
-    # Deciding to wait needs only the current clock. An invitation also
-    # needs an unambiguous message to measure its interval from.
-    if said_at is None:
-        return None
-    if span := re.fullmatch(r"draft +([0-9]+) *小时 *([0-9]+) *(分钟|刻钟)", answer):
+    action, _, value = answer.partition(" ")
+    value = value.lstrip(" ")
+    # A bare number after wait means minutes. An explicit unit has the
+    # same meaning in both choices, but only draft refers to the invitation.
+    if action == "wait" and re.fullmatch(r"[0-9]+", value):
+        return wait_until(int(value), now=now, expires_at=expires_at)
+    if span := re.fullmatch(r"([0-9]+) *小时 *([0-9]+) *(分钟|刻钟)", value):
         extra = int(span[2]) * _UNITS[span[3]]
         if extra >= 60:
             return None
         duration = Fraction(int(span[1]) * 60 + extra)
-    elif draft := re.fullmatch(r"draft +([0-9]+(?:\.[0-9]+)?) *(分钟|刻钟|小时|天|周)", answer):
-        duration = Fraction(draft[1]) * _UNITS[draft[2]]
+    elif interval := re.fullmatch(r"([0-9]+(?:\.[0-9]+)?) *(分钟|刻钟|小时|天|周)", value):
+        duration = Fraction(interval[1]) * _UNITS[interval[2]]
     else:
         return None
     if duration <= 0 or duration.denominator != 1:
+        return None
+    if action == "wait":
+        return wait_until(int(duration), now=now, expires_at=expires_at)
+    if action != "draft" or said_at is None:
         return None
     # A distant appointment can outlive this opportunity. Let it expire
     # without an early draft, a retry, or a manufactured decision to decline.

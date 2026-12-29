@@ -60,6 +60,11 @@ async def _decision(answer, *, conversation=CONVERSATION, reader=None, request=N
     ("draft 1小时1刻钟", AT + timedelta(minutes=75)),
     ("draft 4小时", END), ("draft 48小时", END), ("draft 3天", END), ("draft 1周", END),
     ("wait 35", NOW + timedelta(minutes=35)),
+    ("wait 1小时", NOW + timedelta(hours=1)),
+    ("wait 1.5小时", NOW + timedelta(minutes=90)),
+    ("wait 1小时15分钟", NOW + timedelta(minutes=75)),
+    ("wait 1小时1刻钟", NOW + timedelta(minutes=75)),
+    ("wait 2天", END),
     ("wait 35分钟", NOW + timedelta(minutes=35)), ("wait 35 分钟", NOW + timedelta(minutes=35)),
     ("wait 180", END), ("wait 240", END), ("wait 999999999999999999999999999999999", END),
     ("draft", "draft"), ("skip", "skip"), ("wait", "wait"),
@@ -100,7 +105,8 @@ async def test_quarters_are_measured_from_the_recorded_remark():
     "draft 1小时60分钟", "draft 1小时30", "draft 1小时30分钟 2秒", "draft 1.5小时30分钟",
     "draft 1天30分钟", "draft 1小时-30分钟", "draft 1小时30分钟 发给朋友",
     "draft 1小时4刻钟", "draft 2刻钟23分钟", "draft -1刻钟", "draft 0刻钟",
-    "wait 0", "wait 30 to another", "wait 1.5", "wait 1小时",
+    "wait 0", "wait 30 to another", "wait 1.5", "wait 1小时后发消息",
+    "wait 1小时60分钟", "wait 1.5刻钟", "wait 1小时 draft",
     "wait 25分钟后起草", "wait 25分钟\nskip", "draft 1小时30分钟发给同事",
     '{"decision":"wait","after_minutes":true}', '{"decision":"wait","after_minutes":1.5}',
     '{"decision":"wait","after_minutes":0}', '{"decision":"wait","after_minutes":"45"}',
@@ -128,6 +134,8 @@ async def test_choosing_time_to_think_does_not_require_an_invitation(monkeypatch
     prompt = "\n".join(m.content for m in request)
     assert "wait N" in prompt or "after_minutes" in prompt
     assert await _decision('{"decision":"wait","after_minutes":41}', **ctx) == NOW + timedelta(minutes=41)
+    assert await _decision("wait 1小时", **ctx) == NOW + timedelta(hours=1)
+    assert await _decision("wait 2天", **ctx) == END
     assert await _decision("wait 275", **ctx) == END
     assert await _decision("draft 27分钟", **ctx) is None
     assert await _decision("wait 27 draft", **ctx) is None

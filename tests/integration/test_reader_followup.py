@@ -215,7 +215,7 @@ async def test_each_quote_is_distinct_from_the_readers_own_words(logged_in, rout
         assert op.state == "candidate" and op.not_before > route.now and not op.draft_text
 
 
-@pytest.mark.parametrize(("choice", "minutes"), [("wait", 10), ("wait 27", 27)])
+@pytest.mark.parametrize(("choice", "minutes"), [("wait", 10), ("wait 27", 27), ("wait 1小时", 60)])
 async def test_when_she_waits_a_new_reply_can_change_her_mind(
     logged_in, route, edition, monkeypatch, choice, minutes,
 ):
