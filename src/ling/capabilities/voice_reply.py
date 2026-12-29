@@ -125,7 +125,7 @@ def voice_help(willingness: VoiceWillingness, *, unified: bool = False, advice: 
     )
     return (
         preference + "选择时考虑对方的明确请求和收听条件。" + protocol
-        + "选语音时保持简短，可在正文之后加 <speech>口语朗读稿</speech>，其内容只供朗读。"
+        + "选语音时可在正文之后加 <speech>口语朗读稿</speech>，其内容只供朗读。"
     )
 
 

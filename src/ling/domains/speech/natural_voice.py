@@ -42,9 +42,9 @@ _RAW_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>\n]*>")
-_STAGE_PARENS_RE = re.compile(r"(?:\([^()\n]{1,40}\)|（[^（）\n]{1,40}）)")
+_STAGE_PARENS_RE = re.compile(r"(?:\(([^()\n]*)\)|（([^（）\n]*)）)")
 _MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
-_MD_QUOTE_RE = re.compile(r"(?m)^\s*>\s*")
+_MD_QUOTE_RE = re.compile(r"(?m)^[ \t]*>[ \t]+(?=[^\s\d=<>+\-_.])")
 _MD_LIST_MARKER_RE = re.compile(r"(?m)^\s*[-*+]\s+")
 _MD_BOLD_ITALIC_RE = re.compile(
     r"(\*\*\*|___|\*\*|__|~~|\*)(?=\S)(.+?)(?<=\S)\1"
@@ -281,11 +281,16 @@ def normalize_speech_text(text: str) -> str:
     cleaned = _RAW_URL_RE.sub(" ", cleaned)
     cleaned = _HTML_TAG_RE.sub(" ", cleaned)
 
-    # 剥离舞台括号动作，如 (笑)、（轻声叹气），保留方括号 [...] 给情绪标签处理
-    prev = None
-    while prev != cleaned:
-        prev = cleaned
-        cleaned = _STAGE_PARENS_RE.sub("", cleaned)
+    # Parentheses may carry conditions, names or a whole utterance. Only
+    # known standalone performance cues are nonverbal.
+    def stage_direction(match: re.Match[str]) -> str:
+        cue = (match[1] or match[2] or "").strip().casefold()
+        if cue in CJK_TO_FISHAUDIO_CUE or cue in SAFE_FISHAUDIO_CUES or cue in UNSAFE_CUE_ALIASES:
+            return ""
+        return match.group()
+
+    cleaned = _STAGE_PARENS_RE.sub(stage_direction, cleaned)
+    cleaned = re.sub(r"(?m)^[ \t]*>\s*(?=[+-]?\d)", "大于", cleaned)
 
     cleaned = _MD_HEADING_RE.sub("", cleaned)
     cleaned = _MD_QUOTE_RE.sub("", cleaned)
@@ -372,7 +377,8 @@ def normalize_fishaudio_emotion_cues(
             if len(unsafe_token) >= 2 and unsafe_token in key:
                 return f"[{mapped}]" if allow_intense else ""
 
-        return ""
+        # Preserve an ordinary annotation without sending unknown control syntax.
+        return raw_inner
 
     processed = _BRACKET_CUE_RE.sub(_resolve_bracket, processed)
 

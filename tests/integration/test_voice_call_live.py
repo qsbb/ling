@@ -442,6 +442,31 @@ async def test_manual_stop_before_audio_cancels_only_current_generation(logged_i
     ]
 
 
+@pytest.mark.parametrize("optional", [
+    {"after_seconds": 4000}, {"tone": "[轻声]"}, {"effect": "unknown"}, {"text": "<invalid>"},
+])
+async def test_answer_without_unusable_optional_detail(logged_in, speech, optional):
+    wid, ticket, _ = await setup(logged_in, answer={"act": "accept", **optional})
+    async with serving(logged_in.app) as host, media_socket(logged_in, host, ticket) as ws:
+        await handshake(ws, ticket)
+        await hangup(ws)
+    assert not speech and await history(wid) == []
+
+
+async def test_multiline_greeting_does_not_cancel_a_call(logged_in, speech):
+    wid, ticket, _ = await setup(logged_in, answer={"act": "accept", "text": "好呀。\n我在听。"})
+    async with serving(logged_in.app) as host, media_socket(logged_in, host, ticket) as ws:
+        await handshake(ws, ticket)
+        out = (await receive(ws, "output.open"))["output_id"]
+        await part(ws, out, text="好呀。 ")
+        await part(ws, out, 480, "我在听。")
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=out, played_until=960)
+        assert (await receive(ws, "settled"))["state"] == "completed"
+        await hangup(ws)
+    assert await history(wid) == [("actor", "好呀。 我在听。")]
+
+
 async def test_decline_no_mic_no_fake_turn(logged_in, speech, asr):
     env = logged_in
     wid, ticket, _ = await setup(env, mic=True, answer={"act": "decline", "text": "这句不该念出来"})

@@ -613,6 +613,25 @@ async def _assert_audio_playback(env: TestEnv, message_id: str, expected: bytes)
         assert audio.getframerate() == 16000
 
 
+@pytest.mark.parametrize("text,spoken", [
+    ("每天开门（周一除外）。", "每天开门（周一除外）。"),
+    ("（改到周五了）", "（改到周五了）"),
+    ("明天见（笑）", "明天见"),
+    ("请走东门(南门在维修)。", "请走东门(南门在维修)。"),
+])
+async def test_synthesis_preserves_content_inside_parentheses(logged_in, monkeypatch, text, spoken):
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{text}")
+    tts = _VoiceTtsEndpoint()
+    _install_voice_runtime(logged_in, monkeypatch, model, tts)
+    await _publish_voice_settings(logged_in, preference="我喜欢听完整故事，请勿概括。")
+    window, events = await _start_web_turn(logged_in)
+    system = json.dumps(model.requests[-1]["messages"], ensure_ascii=False)
+    assert "完整故事" in system and "保持简短" not in system
+    assert [call["text"] for call in tts.calls] == [spoken]
+    assert (await _actor_messages(window))[0].text == text
+    assert _completed_message(events)["speech_state"] == "ready"
+
+
 async def test_web_final_speak_is_one_hidden_voice_message_with_playback(
     logged_in: TestEnv,
     monkeypatch: pytest.MonkeyPatch,

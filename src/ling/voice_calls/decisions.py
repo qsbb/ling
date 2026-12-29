@@ -4,9 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -58,6 +67,20 @@ class Choice(BaseModel):
     effect: Literal["", "giggles", "sighing"] = ""
     gesture: str = Field(default="", max_length=12)
     after_seconds: float | None = Field(default=None, gt=0, le=3600)
+
+    @field_validator("text", "tone", "effect", "gesture", "after_seconds", mode="wrap")
+    @classmethod
+    def optional_detail(
+        cls, value: Any, validate: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> Any:
+        # Only act decides whether to answer. An unusable optional cue or timer
+        # is absent, without changing the decision or authorizing a new effect.
+        if info.field_name == "text" and isinstance(value, str):
+            value = " ".join(line.strip() for line in value.splitlines() if line.strip())
+        try:
+            return validate(value)
+        except ValidationError:
+            return None if info.field_name == "after_seconds" else ""
 
 
 @dataclass(frozen=True)

@@ -50,6 +50,11 @@ def test_tts_cues_and_markup():
     assert normalize_fishaudio_emotion_cues(normalize_speech_text(raw)) == "[sigh] 先等 二 秒"
 
 
+def test_voice_qualifications_are_spoken_without_becoming_provider_cues():
+    assert normalize_fishaudio_emotion_cues(normalize_speech_text("每天开门[周一除外]。")) == "每天开门周一除外。"
+    assert normalize_speech_text("> 5 天") == "大于五 天"
+
+
 def test_voice_context_respects_hard_denial():
     settings = dict(
         channel_supports_voice=True, user_sent_voice=True, local_hour=13,
