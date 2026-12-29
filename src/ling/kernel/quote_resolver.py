@@ -203,7 +203,8 @@ async def _resolve_files(
     else:
         return replace(reference, attachments=tuple(items))
     deadline = asyncio.get_running_loop().time() + DEADLINE_SECONDS
-    remaining_chars = MAX_CHARS
+    # Only a deliberately opened attachment is paged. Quoted previews share the existing budget.
+    remaining_chars = MAX_BYTES if selected_id else MAX_CHARS
     for number, candidate in candidates.items():
         if number not in selected or remaining_chars <= 0:
             continue
@@ -251,7 +252,7 @@ async def _resolve_files(
                         group_id=group,
                         max_bytes=MAX_BYTES,
                     )
-            parsed = read_text(raw)
+            parsed = read_text(raw, limit=remaining_chars)
             if not await _visible(session, mid, window):
                 return replace(reference, message=None, attachments=())
             if not await _authorized(session, message.sender_subject_id, window.subject_id):

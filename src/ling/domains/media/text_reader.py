@@ -27,7 +27,7 @@ def preflight(name: str | None, declared: int | None) -> None:
         raise AttachmentReadError("too_large")
 
 
-def read_text(body: bytes) -> TextRead:
+def read_text(body: bytes, *, limit: int = MAX_CHARS) -> TextRead:
     if len(body) > MAX_BYTES:
         raise AttachmentReadError("too_large")
     if b"\x00" in body:
@@ -37,4 +37,4 @@ def read_text(body: bytes) -> TextRead:
     except UnicodeDecodeError:
         raise AttachmentReadError("not_text") from None
     text = "".join(c for c in text if c in "\n\t" or not unicodedata.category(c).startswith("C"))
-    return TextRead(text[:MAX_CHARS], len(text), hashlib.sha256(body).hexdigest())
+    return TextRead(text[:limit], len(text), hashlib.sha256(body).hexdigest())

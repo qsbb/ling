@@ -347,12 +347,13 @@ async def test_open_forward_reads_all_95_nodes_but_ingress_is_still_a_preview() 
     assert "next_offset" not in json.loads(encoded)
 
 
-def test_large_forward_pages_are_valid_json_and_tied_to_the_same_record() -> None:
+@pytest.mark.parametrize("kind", ["forward", "file", "link"])
+def test_large_pages_are_valid_json_and_tied_to_the_same_record(kind: str) -> None:
     from ling.kernel.qq_browse import _OPEN_RESULT_CHARS, _open_page
     from ling.kernel.qq_open_content import OpenedContent
 
     text = '\\"转发这一段\n' * 3000
-    opened = OpenedContent("forward", "readable", "123", "attachment", body=text)
+    opened = OpenedContent(kind, "readable", "123", "attachment", body=text)
     offset, version, consumed = 0, None, []
     while True:
         encoded, excerpt = _open_page(opened, offset, version)
@@ -362,6 +363,7 @@ def test_large_forward_pages_are_valid_json_and_tied_to_the_same_record() -> Non
         consumed.append(excerpt)
         if "next_offset" not in result:
             break
+        assert result["truncated"] is True
         offset, version = result["next_offset"], result["content_version"]
         assert json.loads(_open_page(replace(opened, body=text + "变了"), offset, version)[0])["state"] == "content_changed"
     assert "".join(consumed) == text

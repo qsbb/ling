@@ -551,9 +551,9 @@ def _open_page(
 ) -> tuple[str, str]:
     """Keep the wire result within the tool cap, always as valid JSON."""
     body = result.body
-    is_forward = result.kind == "forward" and result.state == "readable"
-    version = hashlib.sha256(body.encode()).hexdigest() if is_forward else None
-    if type(offset) is not int or offset < 0 or (offset and (offset >= len(body) or not is_forward)):
+    pageable = result.kind in {"forward", "file", "link"} and result.state == "readable"
+    version = hashlib.sha256(body.encode()).hexdigest() if pageable else None
+    if type(offset) is not int or offset < 0 or (offset and (offset >= len(body) or not pageable)):
         return json.dumps({"state": "unavailable", "kind": result.kind, "body": ""}), ""
     if offset and content_version != version:
         return json.dumps({"state": "content_changed", "kind": result.kind, "body": ""}), ""
@@ -562,9 +562,11 @@ def _open_page(
         data: dict[str, str | int | None] = {"state": result.state, "kind": result.kind, "body": body[offset:end]}
         if result.kind in {"image", "emoji"} and result.state == "readable" and item_number is not None:
             data.update(message_id=result.platform_message_id, item_number=item_number)
-        if result.kind == "forward" and result.state == "readable":
+        if pageable:
             data["offset"] = offset
-            data["total_chars"] = len(body)
+            data["total_chars"] = result.total_chars or len(body)
+            if end < (result.total_chars or len(body)):
+                data["truncated"] = True
             if end < len(body):
                 data["next_offset"] = end
                 data["content_version"] = version

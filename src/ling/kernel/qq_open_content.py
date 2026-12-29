@@ -107,7 +107,7 @@ async def open_content(
         # Keep title-only cards out of the aftercare evidence lane, and ask the existing
         # visibility/consent checks again after the anonymous bounded request, as for files.
         result = replace(ref, attachments=(replace(item, read_state="readable",
-                         excerpt=page.text[:2400], total_chars=len(page.text)),))
+                         excerpt=page.text, total_chars=len(page.text)),))
     elif row.kind == "file":
         result = await open_selected_file(
             session, ref, window=window, origin=origin, connector=connector, selected_id=row.id,
