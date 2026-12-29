@@ -139,3 +139,27 @@ async def test_ambiguous_people_must_not_be_treated_as_empty_extraction():
 
     with pytest.raises(InheritanceError, match="invalid_model_response"):
         await extract("novel", "小楠在门口等。", focus="小楠", jsonl=False, model=model)
+
+
+@pytest.mark.parametrize("kind", ["mixed", "novel", "game", "qq", "wechat"])
+async def test_model_only_sees_categories_supported_by_this_import(kind):
+    async def model(system, content):
+        schema = json.loads(system.rsplit("\n", 1)[1])
+        props = schema["$defs"]["RawClaim"]["properties"]
+        kinds = props["kind"]["enum"]
+        assert {"experience", "world", "style", "relationship"} <= set(kinds)
+        for extra in ("contact", "worldbook", "plot"):
+            assert (extra in kinds) == (kind == "mixed")
+        assert props["keys"]["maxItems"] == (6 if kind == "mixed" else 0)
+        span = json.loads(content)["spans"][0]
+        proof = [{"span_id": span["span_id"], "quote": "河岸镇"}]
+        return json.dumps({
+            "people": [{"id": "yun", "label": "小云", "role": "focus", "evidence": proof}],
+            "claims": [{
+                "kind": "contact" if "contact" in kinds else "world", "text": "小云在镇上送信。",
+                "people": ["yun"], "awareness": "witnessed", "strength": "explicit", "evidence": proof,
+            }],
+        })
+
+    draft = await extract(kind, "小云是河岸镇的邮差。", focus="小云", jsonl=False, model=model)
+    assert len(draft.claims) == 1 and draft.claims[0].people == ["p1_yun"]

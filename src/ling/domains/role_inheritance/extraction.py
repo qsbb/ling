@@ -15,6 +15,7 @@ from ling.contracts.model_output import parse_model_json
 
 SourceKind = Literal["wechat", "qq", "game", "novel", "mixed"]
 ClaimKind = Literal["style", "value", "boundary", "relationship", "experience", "world", "contact", "worldbook", "plot"]
+MIXED_ONLY = frozenset({"contact", "worldbook", "plot"})
 Awareness = Literal["witnessed", "told", "narrator_only", "unknown"]
 EvidenceStrength = Literal["explicit", "inferred", "conflict"]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=96)]
@@ -233,10 +234,14 @@ async def extract(
     people: list[Person] = []
     claims: list[Claim] = []
     seen_claims: set[str] = set()
-    system = EXTRACT_SYSTEM + json.dumps(RawExtraction.model_json_schema(), ensure_ascii=False)
     mixed = kind == "mixed"
-    if mixed:
-        system = MIXED_GUIDE + "\n" + system
+    schema = RawExtraction.model_json_schema()
+    if not mixed:
+        claim = schema["$defs"]["RawClaim"]["properties"]
+        claim["kind"]["enum"] = [item for item in claim["kind"]["enum"] if item not in MIXED_ONLY]
+        claim["keys"]["maxItems"] = 0
+    guide = MIXED_GUIDE + "\n" if mixed else ""
+    system = guide + EXTRACT_SYSTEM + json.dumps(schema, ensure_ascii=False)
     chunks = _chunks(parse_source(kind, text, jsonl=jsonl, documents=documents), mixed=mixed)
     parts: list[Part] = []
 
@@ -282,7 +287,7 @@ async def extract(
                 raise InheritanceError("invalid_model_mapping")
             if (candidate.kind == "worldbook") != bool(candidate.keys):
                 raise InheritanceError("invalid_model_mapping")
-            if candidate.kind in {"contact", "worldbook", "plot"} and not mixed:
+            if candidate.kind in MIXED_ONLY and not mixed:
                 raise InheritanceError("invalid_model_mapping")
             evidence = _verify(candidate.evidence, supplied)
             refs = [by_id[ref] for ref in candidate.people]
