@@ -178,14 +178,14 @@ class AudienceSnapshot:
             # IDs even when the endpoints were separated after model selection.
             from sqlalchemy import select
 
+            from ling.infra.group_identity import retained_original
             from ling.infra.models import Message
 
             if policy.mode is IsolationMode.continuous:
                 mapped = await approved_origins(session, window_id, whole_group_source_ids)
             local_ids = await session.scalars(select(Message.id).where(
                 Message.id.in_(whole_group_source_ids), Message.window_id == window_id,
-                Message.retracted_at.is_(None), Message.recalled_at.is_(None),
-                Message.memory_hidden_at.is_(None), Message.recovery_record_only.is_(False),
+                retained_original(),
             ))
             whole_group_source_ids = frozenset(local_ids).union(*mapped.values())
         return cls(

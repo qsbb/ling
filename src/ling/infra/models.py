@@ -2536,11 +2536,16 @@ class RelationshipEvent(Base):
     __tablename__ = "relationship_events"
     __table_args__ = (
         UniqueConstraint("turn_id", "kind", name="uq_relationship_events_turn_kind"),
+        Index("ix_relationship_group_review", "target_group_id", "kind", "occurred_at",
+              postgresql_where=sa.text("target_group_id IS NOT NULL")),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     actor_id: Mapped[str] = mapped_column(String(64), index=True)
     subject_id: Mapped[str] = mapped_column(String(64), index=True)
+    # For group reviews subject_id preserves the original window for legacy lookups.
+    # A group ID is never a person's identity or permission to read another route.
+    target_group_id: Mapped[str | None] = mapped_column(ForeignKey("group_identities.id", ondelete="SET NULL"))
     # 产生这条事件的轮次（幂等键）
     turn_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     kind: Mapped[str] = mapped_column(String(48))  # warmth|conflict|repair|boundary|shared

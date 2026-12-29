@@ -33,7 +33,7 @@ from ling.settings.service import published_memory_policy
 
 def uses_projection(sources: Collection[str]) -> bool:
     return uses_gist(sources) or any(
-        ref.startswith(("group_advice:", "shared:", "archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
+        ref.startswith(("group_view:", "group_word:", "group_advice:", "shared:", "archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
                         PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
         for ref in sources
     )
@@ -68,6 +68,25 @@ async def projections_current(
         )
         group_sources = snapshot.whole_group_source_ids if snapshot.allows_long_term_memory() else frozenset()
         if required and not required.issubset(group_sources):
+            return False
+    perspectives = {ref for ref in sources if ref.startswith("group_view:")}
+    if perspectives:
+        from ling.kernel.relationship_review import prior_group_views, prior_view_ref
+
+        target = await session.get(Window, window_id, populate_existing=True)
+        if not group_sources or not target:
+            return False
+        views = await prior_group_views(
+            session, window=target, subject_id=subject_id, policy=await published_memory_policy(session),
+            origins=snapshot.group_origins,
+        )
+        if not perspectives.issubset({prior_view_ref(view) for view in views}):
+            return False
+    words = {ref for ref in sources if ref.startswith("group_word:")}
+    if words:
+        from ling.domains.memory.group_jargon import learned_current
+
+        if not group_sources or not await learned_current(session, window_id, words, group_sources):
             return False
     private_refs = {ref for ref in sources if ref.startswith("private_scope:")}
     if private_refs:

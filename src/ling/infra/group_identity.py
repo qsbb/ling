@@ -13,8 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.infra.models import (
     ConnectorConfigHead,
     ConnectorInstance,
+    GroupArrival,
     GroupIdentity,
     GroupSource,
+    MemorySourceForgetMarker,
     Message,
     Window,
     utcnow,
@@ -39,6 +41,25 @@ def interval():
     return and_(
         GroupSource.window_id == Message.window_id, Message.sequence >= GroupSource.from_sequence,
         or_(GroupSource.through_sequence.is_(None), Message.sequence <= GroupSource.through_sequence),
+    )
+
+
+def retained_original():
+    """A handover retires permission to act, not the group's authorized originals."""
+    excluded = select(GroupSource.id).join(GroupIdentity, GroupIdentity.id == GroupSource.group_id).where(
+        interval(), or_(GroupSource.excluded.is_(True), GroupIdentity.ended_at.is_not(None)),
+    ).correlate(Message).exists()
+    withdrawn = select(GroupArrival.id).where(
+        GroupArrival.message_id == Message.id,
+        or_(GroupArrival.admitted.is_(False), GroupArrival.recalled_at.is_not(None)),
+    ).correlate(Message).exists()
+    forgotten = select(MemorySourceForgetMarker.message_id).where(
+        MemorySourceForgetMarker.message_id == Message.id,
+    ).correlate(Message).exists()
+    return and_(
+        Message.recovery_record_only.is_(False), Message.state == "completed",
+        Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None), Message.recalled_at.is_(None),
+        ~excluded, ~withdrawn, ~forgotten,
     )
 
 

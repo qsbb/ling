@@ -3,6 +3,7 @@
 from datetime import datetime
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ling.infra.db import Base
@@ -28,6 +29,7 @@ class GroupJargon(Base):
     tone: Mapped[str] = mapped_column(sa.String(48), server_default="")
     weight: Mapped[float] = mapped_column(sa.Float, server_default="1.0")
     source: Mapped[str] = mapped_column(sa.String(16), server_default="manual")
+    evidence: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     visibility: Mapped[str] = mapped_column(sa.String(16), server_default="group_only")
     enabled: Mapped[bool] = mapped_column(sa.Boolean, server_default=sa.true())
     created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), server_default=sa.func.now())

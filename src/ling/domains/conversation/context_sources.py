@@ -145,7 +145,7 @@ def context_sources_available(
         available = or_(
             available,
             kind.in_(("gist", "gist_recent", "gist_original", "gist_plan", "archive", "private_scope", "handoff", "current_fact",
-                      "relationship_setting", "group_advice", "video_review"))
+                      "relationship_setting", "group_advice", "group_word", "group_view", "video_review"))
             & refs.c.ref.in_(delivery_projections),
         )
     invalid = select(refs.c.ref).where(~available).correlate(owner).exists()

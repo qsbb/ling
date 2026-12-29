@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.group_audience import group_binding
-from ling.infra.group_identity import current_group, interval, same_route
+from ling.infra.group_identity import current_group, interval, retained_original, same_route
 from ling.infra.models import GroupIdentity, GroupSource, Message, Window
 
 
@@ -35,9 +35,7 @@ async def approved_origins(
         .join(Window, Window.id == GroupSource.window_id).join(Message, interval()).where(
             GroupSource.group_id == group.id, GroupSource.excluded.is_(False), GroupSource.evidence == "native",
             same_route(), Window.subject_id == target.subject_id, Window.id != window_id,
-            Message.id.in_(source_ids), Message.state == "completed", Message.role.in_(("user", "actor")),
-            Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
-            Message.recovery_record_only.is_(False),
+            Message.id.in_(source_ids), Message.role.in_(("user", "actor")), retained_original(),
         ).execution_options(populate_existing=True)
     )
     by_route: dict[str, set[str]] = defaultdict(set)

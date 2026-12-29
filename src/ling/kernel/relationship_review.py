@@ -683,3 +683,49 @@ async def revise(
         db, window=window, subject_id=subject_id, group=previous.group,
         note=note, task_id=turn_id, refs=refs,
     )
+
+
+def prior_view_ref(view: Reflection) -> str:
+    digest = hashlib.sha256(json.dumps([view.note, view.refs]).encode()).hexdigest()
+    return f"group_view:{view.event_id}:{digest}"
+
+
+async def prior_group_views(
+    session: AsyncSession, *, window: Window, subject_id: str, policy: MemoryPolicy,
+    origins: tuple[tuple[str, frozenset[str]], ...], persona_id: str | None = None,
+) -> list[Reflection]:
+    """A verified earlier perspective is context, never the new account's write head."""
+    if not origins or window.visibility != "group_scope" or policy.shared_events != "enabled":
+        return []
+    from ling.domains.group_audience import group_binding
+    from ling.infra.group_identity import current_group
+
+    group = await current_group(session, window.id)
+    binding = await group_binding(session, window, persona_id)
+    if not group or not binding:
+        return []
+    # A newer local view, withdrawal or clear wins. Never uncover its predecessor.
+    if await session.scalar(events(window, subject_id, group=True).limit(1)):
+        return []
+    targets = {row.id: row for row in await session.scalars(select(Window).where(
+        Window.id.in_([wid for wid, _ in origins]), Window.actor_id == window.actor_id,
+        Window.subject_id == window.subject_id, Window.visibility == "group_scope",
+    ))}
+    result = []
+    for wid, ids in sorted(origins):
+        old = targets.get(wid)
+        if not old or not ids:
+            continue
+        view = await current(
+            session, window=old, subject_id=subject_id, policy=policy, group=True,
+            group_sources=ids, persona_id=binding.persona_id,
+        )
+        if not view or not view.note or not view.event_id:
+            continue
+        messages = {r.removeprefix("message:") for r in view.refs if r.startswith("message:")}
+        if not messages or not messages.issubset(ids):
+            continue
+        event = await session.get(RelationshipEvent, view.event_id, populate_existing=True)
+        if event and event.target_group_id == group.id and event.note == view.note:
+            result.append(view)
+    return result

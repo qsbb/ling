@@ -1413,8 +1413,10 @@ async def plan_group_interest(
     from ling.domains.attention.service import recent_actor_turns
     from ling.domains.memory.group_jargon import matches_term, recall_group_jargon
     from ling.domains.proactive.service import _in_quiet_hours
+    from ling.infra.group_identity import related_windows
     from ling.infra.group_jargon import GroupCultureSettings
-    from ling.infra.models import EntityRow, MemoryEntityRow, MemoryRow, Message, Persona, utcnow
+    from ling.infra.group_routing import eligible
+    from ling.infra.models import Message, Persona, utcnow
     from ling.kernel.cadence import evaluate_group_interest
     from ling.settings.user_preferences import effective_user_timezone
 
@@ -1424,7 +1426,7 @@ async def plan_group_interest(
     now = utcnow()
     turns = await recent_actor_turns(session, window.id, minutes=period(budget))
     last_reply = await session.scalar(select(func.max(Message.delivery_confirmed_at)).where(
-        Message.window_id == window.id, Message.role == "actor",
+        Message.window_id.in_(await related_windows(session, window.id)), Message.role == "actor",
         Message.delivery_confirmed_at >= now - timedelta(minutes=5),
     ))
     is_quiet = False
@@ -1447,35 +1449,15 @@ async def plan_group_interest(
         bridge_hit = (await recall_group_jargon(
             session, group_id=None, text=audience.text, mutual_groups=audience.mutual_groups,
         )).matched
-    cutoff = now - timedelta(days=30)
-    memories = select(MemoryRow.id).where(
-        MemoryRow.source_window_id == window.id, MemoryRow.visibility == GROUP_VISIBILITY,
-        MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
-        MemoryRow.superseded_by.is_(None), MemoryRow.updated_at >= cutoff,
-    )
-    values = await session.scalars(
-        select(MemoryRow.value).where(
-            MemoryRow.id.in_(memories), MemoryRow.slot.in_(("likes", "interest")),
-            MemoryRow.value.is_not(None),
-        ).order_by(MemoryRow.updated_at.desc()).limit(24)
-    )
-    entities = (await session.execute(
-        select(EntityRow.name, EntityRow.aliases)
-        .join(MemoryEntityRow, MemoryEntityRow.entity_id == EntityRow.id)
-        .where(MemoryEntityRow.record_type == "memory", MemoryEntityRow.memory_id.in_(memories))
-        .order_by(EntityRow.updated_at.desc()).limit(24)
-    )).all()
+    # No group history has been verified at intake. Do not use a raw memory
+    # or an entity from the archive as an interest signal before that check.
     traits = await session.scalar(select(Persona.traits).where(Persona.id == window.persona_id))
     interests = (traits or {}).get("interests", [])
-    terms = list(values)
-    if isinstance(interests, list):
-        terms.extend(interests[:24])
-    for name, aliases in entities:
-        terms.extend((name, *aliases[:8]))
+    terms = interests[:24] if isinstance(interests, list) else []
     topic_hit = any(isinstance(term, str) and len(term) >= 2 and matches_term(term, text) for term in terms)
 
     traffic_query = select(Message.role, Message.text, Message.sender_subject_id).where(
-        Message.window_id == window.id, Message.role.in_(("user", "actor")),
+        Message.window_id == window.id, Message.role.in_(("user", "actor")), eligible(),
         Message.created_at >= now - timedelta(minutes=1),
         Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None), Message.recalled_at.is_(None),
     )

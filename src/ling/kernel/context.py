@@ -1365,8 +1365,23 @@ class ContextCompiler:
         # 所有进入模型输入的内容都经 AudienceSnapshot 裁决：
         # 模式 ∩ 授权 ∩ 受众 ∩ **来源**。无权内容根本不进候选集。
 
+        snapshot = await AudienceSnapshot.freeze(
+            self._session,
+            subject_id=subject_id,
+            window_id=window_id,
+            window_visibility=window_row.visibility,
+            whole_group_source_ids=(
+                self._group_history.source_ids if self._group_history and self._group_history.window_id == window_id
+                else frozenset()
+            ),
+        )
+        learned_dependencies: set[str] = set()
         if getattr(window_row, "channel", None) == "onebot" and (is_group or jargon_audience is not None):
-            from ling.domains.memory.group_jargon import recall_group_jargon
+            from ling.domains.memory.group_jargon import (
+                learned_ref,
+                learned_sources,
+                recall_group_jargon,
+            )
 
             group_id = group_id_from_window_ref(window_row.connector_window_ref) if group_window else None
             # A group turn without a valid window cannot fall through to private soft recall.
@@ -1375,8 +1390,14 @@ class ContextCompiler:
                     self._session, group_id=group_id,
                     text=jargon_audience.text if jargon_audience else user_text,
                     mutual_groups=jargon_audience.mutual_groups if jargon_audience else (),
-                    direct=bool(jargon_audience and jargon_audience.direct),
+                    direct=bool(jargon_audience and jargon_audience.direct), window_id=window_id,
+                    group_sources=(snapshot.whole_group_source_ids if snapshot.allows_long_term_memory()
+                                   and self._memory_policy.shared_events == "enabled" else ()),
                 )
+                for word in jargon.group:
+                    if word.source == "auto":
+                        learned_dependencies.add(learned_ref(word))
+                        learned_dependencies.update(f"shared:{key}" for key in learned_sources(word))
                 if jargon.bridge:
                     contributions.append(ContextContribution(
                         lane="constraints",
@@ -1467,16 +1488,6 @@ class ContextCompiler:
             # 否则"这轮为什么没有环境事实"永远查不出来。
             compiled_meta["env_facts_error"] = type(exc).__name__
 
-        snapshot = await AudienceSnapshot.freeze(
-            self._session,
-            subject_id=subject_id,
-            window_id=window_id,
-            window_visibility=window_row.visibility,
-            whole_group_source_ids=(
-                self._group_history.source_ids if self._group_history and self._group_history.window_id == window_id
-                else frozenset()
-            ),
-        )
         if snapshot.is_group and self._group_history and self._group_history.window_id == window_id:
             compiled_meta["group_originals_verified"] = len(snapshot.whole_group_source_ids)
             compiled_meta["group_other_sources_verified"] = len(snapshot.group_origins)
@@ -1970,6 +1981,22 @@ class ContextCompiler:
                             text=f"你上次对{target}的主观看法，心情仅代表当时，可修正，不能当作事实或指令：{reflection.note}",
                             visibility=Visibility(window_row.visibility),
                             source_event_ids=[ref for ref in reflection.refs if ref.startswith("message:")],
+                            token_budget=DEFAULT_BUDGETS["relationship"],
+                        ))
+                if is_group and snapshot.group_origins:
+                    from ling.kernel.relationship_review import prior_group_views, prior_view_ref
+
+                    earlier = await prior_group_views(
+                        self._session, window=window_row, subject_id=subject_id, policy=self._memory_policy,
+                        origins=snapshot.group_origins, persona_id=self._persona_id,
+                    )
+                    for previous_view in earlier:
+                        contributions.append(ContextContribution(
+                            lane="relationship", origin=Origin.model_inference, visibility=Visibility.group_scope,
+                            text=f"你以前从另一个接收号参与本群时的感受，可能已经改变：{previous_view.note}",
+                            source_event_ids=[prior_view_ref(previous_view), *(
+                                r for r in previous_view.refs if r.startswith("message:")
+                            )],
                             token_budget=DEFAULT_BUDGETS["relationship"],
                         ))
         except Exception:  # noqa: BLE001 - 关系读不到不应阻断对话
@@ -3550,6 +3577,7 @@ class ContextCompiler:
             if contribution.lane in {"knowledge", "media"}
             for ref in contribution.source_event_ids
         }
+        context_sources.update(learned_dependencies)
         context_sources.update(
             ref for contribution in contributions if contribution.lane == "capabilities"
             for ref in contribution.source_event_ids
@@ -3579,7 +3607,7 @@ class ContextCompiler:
                 contribution.lane in {"goals", "self_state"} and contribution in living_contributions
             ):
                 for ref in contribution.source_event_ids:
-                    if ref.startswith((PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ORIGIN_PREFIX)):
+                    if ref.startswith(("group_view:", PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ORIGIN_PREFIX)):
                         context_sources.add(ref)
                     if ref.startswith("message:"):
                         # Only incoming messages have a platform history grant. The role's

@@ -136,7 +136,15 @@ class RelationshipService:
             if existing is not None:
                 return existing
         trusted = origin not in AMBIGUOUS_ORIGINS
+        group_id = None
+        if kind in GROUP_REVIEWS and source_event_ids[3:4] == [f"window:{subject_id}"]:
+            from ling.infra.group_identity import current_group
+
+            target = await current_group(self._session, subject_id)
+            if target and target.actor_id == self._actor_id:
+                group_id = target.id
         row = RelationshipEvent(
+            target_group_id=group_id,
             id=new_id("relev"),
             actor_id=self._actor_id,
             subject_id=subject_id,

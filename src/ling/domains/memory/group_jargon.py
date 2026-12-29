@@ -17,10 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import parse_model_json
 from ling.infra.db import session_scope
+from ling.infra.group_identity import current_group, retained_original
 from ling.infra.group_jargon import GroupCultureSettings, GroupJargon
+from ling.infra.group_routing import eligible
+from ling.infra.memory_privacy import open_purge_exists
 from ling.infra.models import (
     IdempotencyKey,
-    MemorySourceForgetMarker,
     Message,
     OutboxEvent,
     Window,
@@ -80,7 +82,7 @@ def _export_terms() -> Select[tuple[GroupJargon]]:
         select(GroupJargon)
         .outerjoin(GroupCultureSettings, GroupCultureSettings.group_id == GroupJargon.group_id)
         .where(
-            GroupJargon.enabled.is_(True),
+            GroupJargon.enabled.is_(True), GroupJargon.source == "manual",
             GroupJargon.visibility == "cross_group_ok",
             GroupCultureSettings.allow_cross_group_export.is_not(False),
         )
@@ -98,9 +100,37 @@ async def export_group_ids(
     return frozenset(await session.scalars(query.with_only_columns(GroupJargon.group_id).distinct()))
 
 
+def learned_sources(row: GroupJargon) -> frozenset[str]:
+    if row.source != "auto" or not row.evidence:
+        return frozenset()
+    return frozenset(row.evidence.get("messages", ()))
+
+
+def learned_ref(row: GroupJargon) -> str:
+    stamp = [row.group_id, row.term, row.meaning, row.usage_example, row.tone, row.evidence, str(row.updated_at)]
+    return "group_word:" + row.id + ":" + hashlib.sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()
+
+
+async def learned_current(
+    session: AsyncSession, window_id: str, refs: set[str], originals: Collection[str],
+) -> bool:
+    if not refs:
+        return True
+    group = await current_group(session, window_id)
+    if not group or group.namespace != "qq":
+        return False
+    rows = await session.scalars(select(GroupJargon).where(
+        GroupJargon.id.in_({key.split(":")[1] for key in refs}), GroupJargon.enabled.is_(True),
+        GroupJargon.source == "auto", GroupJargon.group_id == group.external_id,
+    ).execution_options(populate_existing=True))
+    return refs == {learned_ref(row) for row in rows if row.evidence and row.evidence.get("group") == group.id
+                    and learned_sources(row) and learned_sources(row).issubset(originals)}
+
+
 async def recall_group_jargon(
     session: AsyncSession, *, group_id: str | None, text: str,
     mutual_groups: Collection[str] = (), direct: bool = False,
+    window_id: str | None = None, group_sources: Collection[str] = (),
 ) -> JargonContext:
     now = utcnow()
 
@@ -109,10 +139,20 @@ async def recall_group_jargon(
 
     local: tuple[GroupJargon, ...] = ()
     if group_id is not None:
-        local_rows = await session.scalars(select(GroupJargon).where(
+        local_rows = list(await session.scalars(select(GroupJargon).where(
             GroupJargon.group_id == group_id, GroupJargon.enabled.is_(True),
-        ))
-        local = tuple(sorted(local_rows, key=rank)[:5])
+        )))
+        # A historical auto label (even "cross_group_ok") is no proof of the
+        # present audience. An explicit owner edit creates an independent entry.
+        group = await current_group(session, window_id) if (
+            window_id and group_sources and any(row.source == "auto" for row in local_rows)
+        ) else None
+        visible = [row for row in local_rows if row.source == "manual" or (
+            group and group.namespace == "qq" and group.external_id == group_id
+            and row.evidence and row.evidence.get("group") == group.id
+            and learned_sources(row) and learned_sources(row).issubset(group_sources)
+        )]
+        local = tuple(sorted(visible, key=rank)[:5])
 
     bridge: tuple[GroupJargon, ...] = ()
     sources = set(mutual_groups) - {group_id}
@@ -161,7 +201,8 @@ async def save_manual_jargon(
         id=new_id("jrg"), group_id=group_id, term=normalize_term(term), source="manual", **fields,
     )
     statement = statement.on_conflict_do_update(
-        constraint="uq_group_jargon_group_term", set_={**fields, "source": "manual", "updated_at": utcnow()},
+        constraint="uq_group_jargon_group_term",
+        set_={**fields, "source": "manual", "evidence": None, "updated_at": utcnow()},
     )
     return (await session.scalars(
         statement.returning(GroupJargon).execution_options(populate_existing=True)
@@ -246,7 +287,7 @@ def parse_jargon(raw: str, messages: Collection[str]) -> dict[str, dict[str, str
 
 async def merge_extracted_jargon(
     session: AsyncSession, *, group_id: str, slice_id: str, terms: dict[str, dict[str, str]],
-    now: datetime,
+    now: datetime, evidence: dict,
 ) -> None:
     inserted = await session.scalar(insert(IdempotencyKey).values(
         id=new_id("idem"), scope=GROUP_JARGON_TOPIC, key=slice_id,
@@ -257,7 +298,8 @@ async def merge_extracted_jargon(
         return
     for term, fields in sorted(terms.items()):
         statement = insert(GroupJargon).values(
-            id=new_id("jrg"), group_id=group_id, term=term, source="auto", created_at=now, updated_at=now, **fields,
+            id=new_id("jrg"), group_id=group_id, term=term, source="auto", evidence=evidence,
+            created_at=now, updated_at=now, **fields,
         )
         # A privacy downgrade is sticky for automatic entries. Owner-managed entries
         # retain their meaning, visibility, enabled flag and weight.
@@ -270,7 +312,7 @@ async def merge_extracted_jargon(
                     GroupJargon.visibility if fields["visibility"] == "cross_group_ok" else "group_only"
                 ),
                 "weight": GroupJargon.weight * func.power(0.5, age / (_HALF_LIFE_DAYS * 86400)) + 1,
-                "updated_at": now,
+                "updated_at": now, "evidence": evidence,
             },
             where=GroupJargon.source == "auto",
         ))
@@ -292,23 +334,28 @@ async def extract_group_jargon(
             IdempotencyKey.scope == GROUP_JARGON_TOPIC, IdempotencyKey.key == slice_id,
         )):
             return
-        revision = settings.updated_at
+        group = await current_group(session, window_id)
+        if not group or group.namespace != "qq" or group.external_id != group_id:
+            return
+        group_key, revision = group.id, settings.updated_at
         batch_query = select(Message.id, Message.text).where(
-            Message.window_id == window_id, Message.role == "user", Message.retracted_at.is_(None),
+            Message.window_id == window_id, Message.role == "user", retained_original(), eligible(),
             Message.created_at >= max(revision, end - timedelta(seconds=_BATCH_SECONDS)),
-            Message.created_at < end, Message.memory_hidden_at.is_(None), Message.text != "",
-            ~select(MemorySourceForgetMarker.message_id).where(
-                MemorySourceForgetMarker.message_id == Message.id,
-            ).exists(),
+            Message.created_at < end, Message.text != "", ~open_purge_exists(window.subject_id),
+            ~open_purge_exists(Message.sender_subject_id),
         )
         batch = (await session.execute(batch_query.order_by(Message.sequence.desc()).limit(36))).all()
 
-    messages = [line[:350] for _, line in reversed(batch) if not unsuitable_jargon_source(line)]
+    batch = [row for row in batch if not unsuitable_jargon_source(row.text)]
+    messages = [line[:350] for _, line in reversed(batch)]
     if not messages:
         return
     terms = parse_jargon(await generate(_EXTRACT_PROMPT, json.dumps(messages, ensure_ascii=False)), messages)
 
     async with session_scope() as session:
+        group = await current_group(session, window_id, lock=True)
+        if not group or group.id != group_key:
+            return
         settings = await session.get(GroupCultureSettings, group_id, with_for_update=True)
         if settings is None or not settings.jargon_learning_enabled or settings.updated_at != revision:
             return
@@ -318,4 +365,7 @@ async def extract_group_jargon(
         )).all()
         if {key: text for key, text in current} != {key: text for key, text in batch}:
             return
-        await merge_extracted_jargon(session, group_id=group_id, slice_id=slice_id, terms=terms, now=utcnow())
+        await merge_extracted_jargon(
+            session, group_id=group_id, slice_id=slice_id, terms=terms, now=utcnow(),
+            evidence={"group": group_key, "window": window_id, "messages": sorted(source_ids)},
+        )
