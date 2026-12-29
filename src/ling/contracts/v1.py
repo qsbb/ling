@@ -932,6 +932,14 @@ class SessionRecord(StrictModel):
     last_read_sequence: int | None = None
     unread_count: int = Field(default=0, ge=0)
 
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.group_id is None:
+            for key in ("group_id", "group_source_count", "group_revision", "group_paused"):
+                data.pop(key, None)
+        return data
+
 
 class ReplyPreview(StrictModel):
     """被引用消息的紧凑预览（原消息已撤回时不泄露正文）。"""
