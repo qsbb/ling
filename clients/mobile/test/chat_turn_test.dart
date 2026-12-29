@@ -51,6 +51,10 @@ http.StreamedResponse conflict() => json({
 
 class ChatServer extends http.BaseClient {
   final calls = <String>[];
+  List<Map<String, dynamic>> sessions = [
+    {'session_id': 's', 'title': '当前会话'},
+    {'session_id': 'other', 'title': '另一个会话'},
+  ];
   final inputs = <Map<String, dynamic>>[];
   late http.StreamedResponse Function() sendTurn;
   http.StreamedResponse Function() resume = conflict;
@@ -67,12 +71,11 @@ class ChatServer extends http.BaseClient {
     final body = await request.finalize().bytesToString();
     switch (uri.path) {
       case '/v1/sessions':
-        return json({
-          'sessions': [
-            {'session_id': 's', 'title': '当前会话'},
-            {'session_id': 'other', 'title': '另一个会话'},
-          ]
-        });
+        if (request.method == 'POST') {
+          return json(
+              {'session_id': 's', 'channel': 'web', 'title': '新的对话'}, 201);
+        }
+        return json({'sessions': sessions});
       case '/v1/sessions/s/messages':
         return json({'messages': messages, 'active_turn': active});
       case '/v1/sessions/other/messages':
@@ -119,6 +122,63 @@ Future<void> send(WidgetTester tester) async {
 }
 
 void main() {
+  const platform = {
+    'session_id': 'other',
+    'channel': 'onebot',
+    'display_name': '读书群'
+  };
+
+  testWidgets('优先可聊会话，切到平台只能读，切回仍有原草稿', (tester) async {
+    final server = ChatServer()
+      ..sessions = [
+        platform,
+        {'session_id': 's', 'title': '当前会话', 'channel': 'web'},
+      ];
+    await openChat(tester, server);
+    expect(server.calls.last, contains('/sessions/s/messages'));
+    await tester.enterText(find.byType(TextField), '还没发出去');
+    Future<void> choose(String name) async {
+      tester.state<ScaffoldState>(find.byType(Scaffold)).openDrawer();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
+    }
+
+    await choose('读书群');
+    expect(find.text('另一条'), findsOneWidget);
+    expect(find.byTooltip('发送'), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    await choose('当前会话');
+    expect(find.text('还没发出去'), findsOneWidget);
+    expect(server.inputs, isEmpty);
+  });
+
+  testWidgets('全是平台会话时可以查看历史并主动新建对话', (tester) async {
+    final server = ChatServer()..sessions = [platform];
+    await openChat(tester, server);
+    expect(find.text('另一条'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(server.calls.where((c) => c.startsWith('POST')), isEmpty);
+    await tester.tap(find.text('新建对话'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsOneWidget);
+    expect(server.calls.last, contains('/sessions/s/messages'));
+    expect(
+        server.calls.where((c) => c.startsWith('POST')), ['POST /v1/sessions']);
+  });
+
+  testWidgets('只收信的会话不续传和停止平台轮次', (tester) async {
+    final server = ChatServer()
+      ..sessions = [
+        {'session_id': 's', 'receive_only': true}
+      ]
+      ..active = {'turn_id': 't', 'attempt': 6, 'state': 'streaming'};
+    await openChat(tester, server);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byTooltip('停止生成'), findsNothing);
+    expect(server.calls.where((c) => c.contains('/turns')), isEmpty);
+  });
+
   for (final event in ['turn.checking', 'turn.resumed']) {
     testWidgets('$event 按原轮核对，不重发、不拼接旧尝试', (tester) async {
       final pending = StreamController<List<int>>();

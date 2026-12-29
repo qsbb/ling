@@ -32,7 +32,8 @@ class _ChatScreenState extends State<ChatScreen> {
   final _scroll = ScrollController();
 
   List<ChatSession> _sessions = const [];
-  String? _currentSessionId;
+  ChatSession? _currentSession;
+  final _drafts = <String, TextEditingValue>{};
   ChatTurns? _chat;
   bool _loading = true;
   String? _error;
@@ -60,7 +61,8 @@ class _ChatScreenState extends State<ChatScreen> {
         if (!mounted) return;
       }
       _sessions = sessions;
-      await _switchSession(sessions.first.sessionId);
+      await _switchSession(sessions.firstWhere((item) => item.canChat,
+          orElse: () => sessions.first));
     } catch (_) {
       if (mounted) {
         setState(() {
@@ -89,15 +91,22 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  Future<void> _switchSession(String sessionId) async {
-    if (_currentSessionId == sessionId) return;
+  Future<void> _switchSession(ChatSession session) async {
+    final previous = _currentSession;
+    if (previous?.sessionId == session.sessionId) return;
+    if (previous != null && previous.canChat && _input.text.isNotEmpty) {
+      _drafts[previous.sessionId] =
+          _input.value.copyWith(composing: TextRange.empty);
+    }
     _chat?.dispose();
-    _input.clear();
-    final chat = ChatTurns(widget.api, sessionId)..addListener(_refresh);
+    _input.value = _drafts.remove(session.sessionId) ?? TextEditingValue.empty;
+    final chat =
+        ChatTurns(widget.api, session.sessionId, readOnly: !session.canChat)
+          ..addListener(_refresh);
     setState(() {
       _loading = true;
       _error = null;
-      _currentSessionId = sessionId;
+      _currentSession = session;
       _chat = chat;
     });
     await chat.load();
@@ -110,7 +119,7 @@ class _ChatScreenState extends State<ChatScreen> {
       final created = await widget.api.createSession();
       if (!mounted || current != _chat) return;
       _sessions = [created, ..._sessions];
-      await _switchSession(created.sessionId);
+      await _switchSession(created);
     } catch (_) {
       if (mounted && current == _chat) setState(() => _error = '未能新建对话。');
     }
@@ -119,7 +128,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void _send() {
     final chat = _chat;
     final text = _input.text.trim();
-    if (chat == null || chat.busy || text.isEmpty) return;
+    if (chat == null || chat.readOnly || chat.busy || text.isEmpty) return;
     chat.send(text);
     _input.clear();
   }
@@ -153,13 +162,15 @@ class _ChatScreenState extends State<ChatScreen> {
               const ListTile(title: Text('我的会话'), dense: true),
               ..._sessions.map(
                 (session) => ListTile(
-                  selected: session.sessionId == _currentSessionId,
+                  selected: session.sessionId == _currentSession?.sessionId,
                   title: Text(session.title,
                       maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text('${session.messageCount} 条'),
+                  subtitle: Text(session.canChat
+                      ? '${session.messageCount} 条'
+                      : session.readOnlyReason),
                   onTap: () {
                     Navigator.of(context).pop();
-                    unawaited(_switchSession(session.sessionId));
+                    unawaited(_switchSession(session));
                   },
                 ),
               ),
@@ -225,6 +236,21 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _composer() {
     final chat = _chat;
+    if (chat != null && chat.readOnly) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 4, 12, 8),
+        child: Row(
+          children: [
+            Expanded(child: Text(_currentSession!.readOnlyReason)),
+            TextButton.icon(
+              onPressed: _createSession,
+              icon: const Icon(Icons.add_comment_outlined),
+              label: const Text('新建对话'),
+            ),
+          ],
+        ),
+      );
+    }
     final busy = chat?.busy == true;
     return Padding(
       padding: EdgeInsets.fromLTRB(

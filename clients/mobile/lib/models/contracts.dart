@@ -44,6 +44,9 @@ class ChatSession {
     required this.messageCount,
     required this.updatedAt,
     required this.archived,
+    this.channel = 'web',
+    this.receiveOnly = false,
+    this.sendUnavailableReason,
   });
 
   final String sessionId;
@@ -51,10 +54,31 @@ class ChatSession {
   final int messageCount;
   final DateTime updatedAt;
   final bool archived;
+  final String channel;
+  final bool receiveOnly;
+  final String? sendUnavailableReason;
+
+  bool get canChat =>
+      channel == 'web' &&
+      !archived &&
+      !receiveOnly &&
+      sendUnavailableReason == null;
+
+  String get readOnlyReason {
+    if (archived) return '已归档，仅可查看记录';
+    if (receiveOnly) return '这个会话仅接收消息';
+    if (channel != 'web') return '手机端仅可查看平台会话';
+    return sendUnavailableReason ?? '仅可查看记录';
+  }
 
   factory ChatSession.fromJson(Map<String, dynamic> json) => ChatSession(
         sessionId: json['session_id'] as String,
-        title: json['title'] as String? ?? '新的对话',
+        title: json['display_name'] as String? ??
+            json['title'] as String? ??
+            '新的对话',
+        channel: json['channel'] as String? ?? 'web',
+        receiveOnly: json['receive_only'] == true,
+        sendUnavailableReason: json['send_unavailable_reason'] as String?,
         messageCount: json['message_count'] as int? ?? 0,
         updatedAt: DateTime.tryParse(json['updated_at'] as String? ?? '') ??
             DateTime.now(),

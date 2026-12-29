@@ -35,10 +35,11 @@ class _Turn {
 
 /// 每个打开的窗口只使用一个实例。切换窗口时终止本地订阅，不向服务端发停止。
 class ChatTurns extends ChangeNotifier {
-  ChatTurns(this.api, this.sessionId);
+  ChatTurns(this.api, this.sessionId, {this.readOnly = false});
 
   final LingApi api;
   final String sessionId;
+  final bool readOnly;
   final List<ChatMessage> messages = [];
   final Set<String> _recalled = {};
   // 消息页可能晚于终帧更新，避免把同一次尝试重新接回。
@@ -138,7 +139,8 @@ class ChatTurns extends ChangeNotifier {
         }
       }
       final active = page.activeTurn;
-      if (active != null &&
+      if (!readOnly &&
+          active != null &&
           !isTerminalState(active.state) &&
           (!_settled.containsKey(active.turnId) ||
               (active.attempt ?? 0) > (_settled[active.turnId] ?? 0)) &&
@@ -161,7 +163,7 @@ class ChatTurns extends ChangeNotifier {
   }
 
   void send(String text) {
-    if (busy || text.isEmpty) return;
+    if (readOnly || busy || text.isEmpty) return;
     final now = DateTime.now();
     final key = now.microsecondsSinceEpoch.toString();
     final turn = _Turn(inputId: 'local-user-$key');
