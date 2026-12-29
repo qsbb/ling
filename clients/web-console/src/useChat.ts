@@ -619,6 +619,7 @@ export function useChat(
   onTestMode: (value: boolean) => void,
   mode?: 'platform' | 'agent',
   groupId?: string | null,
+  groupSpeaker?: string | null,
 ): ChatState {
   const routeName = mode === 'agent' ? 'agentChat' : 'chat';
   const sending = useRef(false);
@@ -1114,6 +1115,12 @@ export function useChat(
           sessionsRef.current = [...sessionsRef.current.filter((item) => item.session_id !== detail.session_id), detail];
           setSessions(sessionsRef.current);
         }
+        // A dossier link must never become an unfiltered conversation after
+        // a correction or a change of account. Ordinary window URLs still work.
+        if (groupId && groupSpeaker != null && selected?.group_id !== groupId) {
+          setBootstrapping(false);
+          return;
+        }
         if (selected && mode) {
           const selectedMode = sessionMode(selected);
           if (mode !== selectedMode) {
@@ -1169,7 +1176,7 @@ export function useChat(
     return () => {
       cancelled = true;
     };
-  }, [routeSessionId, mode, routeName, groupId, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive]);
+  }, [routeSessionId, mode, routeName, groupId, groupSpeaker, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive]);
 
   useEffect(() => {
     if (!currentId && (mode !== 'platform' || bootstrapping)) return;

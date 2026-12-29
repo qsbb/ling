@@ -85,7 +85,8 @@ OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对�
 
 | 操作 | 请求与关键字段 |
 | --- | --- |
-| 群汇总 | `GET /v1/groups/{group_id}` 查来源和状态，`GET /v1/groups/{group_id}/messages` 支持 `before`、`limit`、`search`、`source`、`view`。按来源窗口和原消息 ID 打开原件 |
+| 群汇总 | `GET /v1/groups/{group_id}` 查来源和状态，`GET /v1/groups/{group_id}/messages` 支持 `before`、`limit`、`search`、`source`、`speaker`、`view`。按来源窗口和原消息 ID 打开原件 |
+| 人物的群发言 | `GET /v1/accounts/subjects/{subject_id}/details?section=accounts` 的账号行在有可见记录时带 `group_records`（群 ID、群号、来源窗口 ID）。用该行的 `account_id` 作为群消息的 `speaker`，按原接入和原始发送账号筛选，切换筛选后从第一页开始 |
 | 纠正与参与 | `PUT /v1/groups/{group_id}/sources/{source_id}` 提交 `{revision, excluded, start?, end?}`，序号属于原窗口。`PUT /v1/groups/{group_id}/participation` 提交 `{revision, primary, paused}`，普通入口 `primary` 为窗口 ID 或 `null` |
 | 群遗忘 | `GET /v1/groups/{group_id}/forget` 先查范围，确认后在同一路径 `POST` 提交 `{revision, token, confirm_group}`。不得自动重试确认 |
 | 附件预览 | 按附件提供的 `preview_url` 读取 `GET /v1/sessions/{session_id}/messages/{message_id}/attachments/{attachment_id}/preview`。用附件 ID 和 `preview_version` 区分来源变化。原件无权读取时不披露失败细节 |

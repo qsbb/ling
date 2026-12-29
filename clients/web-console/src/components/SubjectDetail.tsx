@@ -16,6 +16,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import { groupPath } from '../groupSessions';
 import { accountProofLabel } from '../relationshipDetail';
 import type { SubjectDetailItems, SubjectDetailPage, SubjectDetailSection } from '../relationshipDetail';
 import { platformLabel } from '../relationshipSummary';
@@ -220,6 +221,12 @@ export function SubjectDetail({
                     ? <> · {account.instance} · {account.revoked ? '原接收号' : '接收号'} {account.receiver}</>
                     : account.connector_instance.startsWith('onebot') && !account.revoked ? ' · 尚未核对接收路径' : null}
                 </small>}
+                {account.group_records?.map(row => (
+                  <a className="link-button" key={row.group_id}
+                    href={groupPath(row.window_id, row.group_id, account.account_id)}>
+                    查看在群 {row.number} 的发言
+                  </a>
+                ))}
               </p>
             );
           })}

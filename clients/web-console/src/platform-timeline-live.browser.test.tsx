@@ -491,6 +491,9 @@ it.each([[375, true], [375, false], [1280, true], [1280, false]] as const)(
           const term = url.searchParams.get('search');
           const source = url.searchParams.get('source');
           const before = url.searchParams.get('before');
+          if (url.searchParams.get('speaker') === 'acc_0000_0') {
+            return respond({ revision: group.revision, next_before: null, messages: events.slice(0, 1) });
+          }
           const rows = events.filter(row => (!term || row.text.includes(term)) && (!source || row.window_id === source));
           return respond({ revision: group.revision, next_before: before || source || term ? null : 'page2',
             messages: before ? rows.slice(0, 1) : source || term ? rows : rows.slice(1) });
@@ -524,8 +527,23 @@ it.each([[375, true], [375, false], [1280, true], [1280, false]] as const)(
         if (key.startsWith('/v1/')) return respond({ unread_count: 0, voices: [], proposals: [] });
         return route.continue();
       });
-      await page.goto(origin + '/');
+      if (width === 375 && dark) {
+        const requests: string[] = [];
+        page.on('request', req => requests.push(new URL(req.url()).pathname));
+        await page.goto(origin + '/s/here?group=old-group&speaker=acc_0000_0');
+        await page.getByText('这条群发言链接已失效').waitFor();
+        expect(requests).not.toContain('/v1/sessions/here/messages');
+        expect(requests).not.toContain(paths + '/messages');
+      }
+      await page.goto(origin + '/s/here?group=orchard&speaker=acc_0000_0');
       const line = page.getByLabel('群汇总记录');
+      await line.getByText('明早去花市吗？').waitFor();
+      expect(await line.locator('li[data-role]').count()).toBe(1);
+      await page.reload();
+      await line.getByText('明早去花市吗？').waitFor();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      await page.getByRole('button', { name: '查看全群发言' }).click();
+      expect(new URL(page.url()).searchParams.has('speaker')).toBe(false);
       await line.getByText('桥边碰头！').waitFor();
       const screenshot = async (name: string) => {
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);

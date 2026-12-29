@@ -92,7 +92,8 @@ export function ChatPage({
   const locationHref = useLocationHref();
   const params = new URLSearchParams(locationHref.split('?')[1] ?? '');
   const groupId = platform && !params.has('message') ? params.get('group') : null;
-  const chat = useChat(sessionId, onTestMode, mode, groupId);
+  const speaker = groupId ? params.get('speaker') : null;
+  const chat = useChat(sessionId, onTestMode, mode, groupId, speaker);
   const [clientMounted, setClientMounted] = useState(false);
   const [personaName, setPersonaName] = useState('她');
   useEffect(() => {
@@ -793,8 +794,14 @@ export function ChatPage({
             </div>
           ) : null}
 
-          {summary && groupId ? (
-            <GroupTimeline key={groupId} id={groupId} session={summary} operator={operator} owner={user.role === 'owner'}
+          {speaker !== null && !summary && !chat.bootstrapping && !chat.loadError ? (
+            <div className="messages__empty" role="status">
+              <p className="messages__empty-title">这条群发言链接已失效</p>
+              <p className="messages__empty-text">群来源已变更，请从<a href="/relationships">人物名册</a>重新选择。</p>
+            </div>
+          ) : summary && groupId ? (
+            <GroupTimeline key={JSON.stringify([groupId, speaker])} id={groupId} speaker={speaker}
+              session={summary} operator={operator} owner={user.role === 'owner'}
               density={density} onRefresh={chat.reloadSessions} openSettings={onOpenSettings}
               preview={(src, alt, signal?: AbortSignal) => setLightboxImage({ src, alt, signal })} />
           ) : <>

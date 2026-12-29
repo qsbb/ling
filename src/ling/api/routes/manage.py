@@ -2726,7 +2726,15 @@ async def subject_details(
         next_cursor = _subject_detail_cursor(section, last.id, at)
 
     if section == "accounts":
+        from ling.domains.conversation.group_directory import speaker_groups
+
+        by_account = await speaker_groups(
+            session, subject=auth.user.subject_id, actor=_actor_id(settings), accounts=[a.id for a in page],
+        )
         items = [{**_account_row(row), "subject_id": row.subject_id} for row in page]
+        for account, item in zip(page, items, strict=True):
+            if account.id in by_account:
+                item["group_records"] = by_account[account.id]
         if page and auth.user.role == "owner":
             names = {sid: name for sid, name in await session.execute(
                 select(Subject.id, Subject.display_name).where(Subject.id.in_({a.subject_id for a in page})),

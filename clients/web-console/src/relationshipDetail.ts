@@ -1,5 +1,6 @@
 export interface DetailAccount {
   account_id: string;
+  group_records?: { group_id: string; number: string; window_id: string }[];
   subject_id: string;
   source_name?: string;
   instance?: string;

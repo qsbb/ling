@@ -101,12 +101,14 @@ async def detail(
 async def history(
     group_id: str, conversation: ConversationDep, auth: CurrentAuth, settings: SettingsDep, response: Response,
     before: IdStr | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    search: Annotated[str, Query(max_length=128)] = "", source: IdStr | None = None, view: str = "participant",
+    search: Annotated[str, Query(max_length=128)] = "", source: IdStr | None = None,
+    speaker: IdStr | None = None, view: str = "participant",
 ) -> dict:
     response.headers["Cache-Control"] = "private, no-store"
     return await timeline(
         conversation, group_id=group_id, subject=auth.user.subject_id, actor=settings.actor_id,
         operator=authorize_message_view(auth, view), limit=limit, before=before, search=search.strip(), source=source,
+        speaker=speaker,
     )
 
 

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { explainError } from '../../errors';
 import { formatDateTime } from '../../format';
-import { groupSessions, type Group, type Received, type Timeline } from '../../groupSessions';
+import { navigate } from '../../route';
+import { groupPath, groupSessions, type Group, type Received, type Timeline } from '../../groupSessions';
 import type { SessionRecord } from '../../types';
 import { buildServerMessage, SESSION_LIST_POLL_MS } from '../../useChat';
 import { MessageList } from '../MessageList';
@@ -9,12 +10,12 @@ import { GroupSources, label, openOriginal, routes } from './GroupSources';
 import './group-timeline.css';
 
 type Props = {
-  id: string; session: SessionRecord; owner: boolean; operator: boolean;
+  id: string; speaker: string | null; session: SessionRecord; owner: boolean; operator: boolean;
   onRefresh: () => void; density: 'comfortable' | 'compact'; openSettings: () => void;
   preview: (src: string, alt?: string, signal?: AbortSignal) => void;
 };
 
-export function GroupTimeline({ id, session, owner, operator, onRefresh, density, preview, openSettings }: Props) {
+export function GroupTimeline({ id, speaker, session, owner, operator, onRefresh, density, preview, openSettings }: Props) {
   const [group, setGroup] = useState<Group>();
   const [page, setPage] = useState<Timeline>();
   const [source, setSource] = useState('');
@@ -44,7 +45,7 @@ export function GroupTimeline({ id, session, owner, operator, onRefresh, density
     try {
       const [detail, first] = await Promise.all([
         groupSessions.get(id, signal),
-        groupSessions.list(id, search, source, signal, mode === 'older' ? prior?.next_before ?? undefined : undefined),
+        groupSessions.list(id, search, source, signal, mode === 'older' ? prior?.next_before ?? undefined : undefined, speaker),
       ]);
       if (signal.aborted) return;
       if (first.revision !== detail.revision || mode === 'older' && first.revision !== prior?.revision) {
@@ -67,7 +68,7 @@ export function GroupTimeline({ id, session, owner, operator, onRefresh, density
     } finally {
       if (!signal.aborted) { setBusy(false); controller.current = null; }
     }
-  }, [id, search, source]);
+  }, [id, search, source, speaker]);
   useEffect(() => {
     void read('fresh');
     return () => controller.current?.abort();
@@ -128,14 +129,20 @@ export function GroupTimeline({ id, session, owner, operator, onRefresh, density
     <div className="group-line__info">
       <span>{!group ? '群记录' : group.paused ? '已暂停自动参与' :
         primary ? '普通入口 ' + primary.receiver : '暂无普通入口'}</span>
-      <span>{search ? '正在查找“' + search + '”' : source ? '按原窗口查看' : '未核实为同一事件的收件分别显示'}</span>
+      {speaker !== null ? <>
+        <span role="status">仅显示所选账号的群发言{search ? ' · “' + search + '”' : ''}</span>
+        <button type="button" className="ghost-button" onClick={() => navigate(groupPath(session.session_id, id))}>
+          查看全群发言
+        </button>
+      </> : <span>{search ? '正在查找“' + search + '”' : source ? '按原窗口查看' : '未核实为同一事件的收件分别显示'}</span>}
       <button type="button" className="ghost-button" disabled={busy} onClick={() => setReload(n => n + 1)}>刷新</button>
     </div>
     <div className="messages group-line__messages" ref={scroller} aria-label="群汇总记录">
       {forgotten && <p className="card__hint" role="status">已处理本群遗忘。原回执与手填设定保留。</p>}
       {error ? <p role="alert" className="field__error">{error}</p> : page && !items.length ?
-        <div className="messages__empty"><p>{search ? '未找到匹配消息' : '暂无可查看的聊天原件'}</p>
-          <p className="card__hint">导入的摘要可在群来源中核对数量。</p></div> :
+        <div className="messages__empty"><p>{search ? '未找到匹配消息' :
+            speaker !== null ? '此账号在当前范围内没有可查看的发言' : '暂无可查看的聊天原件'}</p>
+          {speaker === null && <p className="card__hint">导入的摘要可在群来源中核对数量。</p>}</div> :
         <MessageList variant="group" messages={items} loading={busy && !page} live={null} activeTurn={null}
           actorAvatarUrl={session.actor_avatar_url} density={density} receiveOnly
           hasMoreHistory={Boolean(page?.next_before)} loadingOlder={busy && Boolean(page?.next_before)}

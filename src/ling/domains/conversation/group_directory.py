@@ -21,15 +21,18 @@ from ling.domains.conversation.service import (
 from ling.infra import group_identity as groups
 from ling.infra.memory_privacy import verified_archive
 from ling.infra.models import (
+    ActorAccount,
     ConnectorConfigHead,
     ConnectorInstance,
     GroupArrival,
     GroupIdentity,
     GroupSource,
+    IdempotencyKey,
     MemoryRow,
     Message,
     Window,
 )
+from ling.infra.platform_messages import FOCUSED_ACCOUNT_KEY
 
 
 def _current_imports(subject: str):
@@ -49,12 +52,24 @@ def _authorized(subject: str):
     )
 
 
-def _messages(subject: str, *, collapse: bool = True):
+def _messages(subject: str, *, collapse: bool = True, speakers: Sequence[str] | None = None):
     base = (select(Message, GroupSource).select_from(GroupSource)
             .join(GroupIdentity, GroupIdentity.id == GroupSource.group_id)
             .join(Window, Window.id == GroupSource.window_id)
             .join(Message, groups.interval())
             .where(_authorized(subject), Message.memory_hidden_at.is_(None)))
+    if speakers is not None:
+        # The dossier refers to the platform account that spoke, including
+        # after a merge or split. Neither a window holder nor a name identifies it.
+        base = base.join(IdempotencyKey, and_(
+            IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY, IdempotencyKey.key == Message.id,
+        )).join(ActorAccount, and_(
+            ActorAccount.connector_instance == func.split_part(GroupSource.reference, ":", 1),
+            ActorAccount.external_account_id == IdempotencyKey.result_ref,
+        )).where(
+            ActorAccount.id.in_(speakers), Message.role == "user",
+            Message.recalled_at.is_(None), Message.retracted_at.is_(None),
+        )
     if not collapse:
         return base
     # Rank only originals visible to this operator. The admitted original wins,
@@ -69,6 +84,33 @@ def _messages(subject: str, *, collapse: bool = True):
         ).label("ordinal"),
     ).subquery()
     return base.where(Message.id.not_in(select(ranked.c.mid).where(ranked.c.ordinal > 1)))
+
+
+async def speaker_groups(
+    db: AsyncSession, *, subject: str, actor: str, accounts: Sequence[str],
+) -> dict[str, list[dict[str, str]]]:
+    """Load all the current dossier page's shortcuts in one query, without message text."""
+    links: dict[str, list[dict[str, str]]] = defaultdict(list)
+    if not accounts:
+        return links
+    matches = _messages(subject, collapse=False, speakers=accounts).where(
+        GroupIdentity.actor_id == actor, GroupIdentity.ended_at.is_(None),
+    ).with_only_columns(
+        ActorAccount.id.label("speaker"), GroupIdentity.id.label("gid"), Window.id.label("original"),
+    ).distinct().subquery()
+    # A correction can detach the tail of a source while keeping its earlier
+    # speech. Open the group via a current visible window, not a detached one.
+    anchor = func.coalesce(func.min(Window.id).filter(Window.id == matches.c.original), func.min(Window.id))
+    stmt = groups.current_sources().join(matches, matches.c.gid == GroupIdentity.id).where(
+        _authorized(subject),
+    ).with_only_columns(
+        matches.c.speaker, GroupIdentity.id, GroupIdentity.external_id, anchor,
+    ).group_by(matches.c.speaker, GroupIdentity.id, GroupIdentity.external_id).order_by(
+        GroupIdentity.external_id, GroupIdentity.id,
+    )
+    for account, gid, number, window in await db.execute(stmt):
+        links[account].append({"group_id": gid, "number": number, "window_id": window})
+    return links
 
 
 def _sort():
@@ -161,14 +203,16 @@ async def directory(
 
 async def timeline(
     conversation: ConversationService, *, group_id: str, subject: str, actor: str, operator: bool,
-    limit: int, before: str | None, search: str, source: str | None,
+    limit: int, before: str | None, search: str, source: str | None, speaker: str | None = None,
 ) -> dict:
     db = conversation.session
     group, routes = await directory(db, subject=subject, group_id=group_id, actor=actor)
     scope = [subject, group.id, group.revision, operator, search, source,
              sorted(r.source.id for r in routes if not r.source.excluded)]
+    if speaker is not None:
+        scope.append(speaker)
     prefix = hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:32] + "."
-    base = _messages(subject, collapse=not source).where(
+    base = _messages(subject, collapse=not source, speakers=[speaker] if speaker is not None else None).where(
         GroupSource.group_id == group_id, GroupIdentity.actor_id == actor,
     )
     if source:

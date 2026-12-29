@@ -106,6 +106,7 @@ interface FakeSubject {
     external_account_id: string;
     proof: string;
     revoked: boolean;
+    group_records?: { group_id: string; number: string; window_id: string }[];
   }[];
 }
 
@@ -407,6 +408,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
   it('按需展开详情、独立翻页并切换不同人的内容', async (ctx) => {
     if (skip(ctx)) return;
     resetStore();
+    store[0]!.accounts[0]!.group_records = [{ group_id: 'orchard', number: '95556', window_id: 'here' }];
     const { page, calls } = await openRelations({ width: 1440, height: 900 });
     const detailSections = () => [...new Set(calls
       .filter((call) => call.path.endsWith('/details'))
@@ -415,6 +417,8 @@ describe('关系页：不再卡死（真浏览器）', () => {
     const detail = page.getByTestId('subject-detail');
     await expect.poll(() => detail.getByLabel('关联账号').locator('.identity-detail__row').count()).toBe(2);
     expect(detailSections()).toEqual(['accounts']);
+    const shortcut = detail.getByRole('link', { name: '查看在群 95556 的发言' });
+    expect(await shortcut.getAttribute('href')).toBe('/s/here?group=orchard&speaker=acc_0000_0');
 
     await page.getByTestId('dossier-tab-events').click();
     await expect.poll(() => detail.innerText()).toContain('温暖的互动');

@@ -48,7 +48,11 @@ export interface Received extends ChatMessage {
 export type Timeline = { revision: number; messages: Received[]; next_before: string | null };
 
 const path = (id: string) => '/v1/groups/' + encodeURIComponent(id);
-export const groupPath = (sessionId: string, id: string) => routePath({ name: 'chat', sessionId }) + '?group=' + encodeURIComponent(id);
+export function groupPath(sessionId: string, id: string, speaker?: string) {
+  const params = new URLSearchParams({ group: id });
+  if (speaker !== undefined) params.set('speaker', speaker);
+  return routePath({ name: 'chat', sessionId }) + '?' + params;
+}
 
 export type GroupField = 'relationship' | 'impression' | 'advice';
 export type GroupFields = Record<GroupField, string | null>;
@@ -86,11 +90,12 @@ export const groupSessions = {
   get(id: string, signal?: AbortSignal) {
     return request<Group>(path(id), { signal });
   },
-  list(id: string, search: string, source: string, signal: AbortSignal, before?: string) {
+  list(id: string, search: string, source: string, signal: AbortSignal, before?: string, speaker?: string | null) {
     const params = new URLSearchParams({ limit: '50' });
     if (search) params.set('search', search);
     if (source) params.set('source', source);
     if (before) params.set('before', before);
+    if (speaker != null) params.set('speaker', speaker);
     return request<Timeline>(path(id) + '/messages?' + params, { signal });
   },
   change(group: Group, primary: string | null, paused: boolean) {
