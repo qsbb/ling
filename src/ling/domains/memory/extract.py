@@ -372,34 +372,32 @@ def _one_time_choice(text: str) -> bool:
 
 
 _LITERAL_TERM = re.compile(r"[\w· -]+")
+_ADDRESS_SCOPE = r"(?:以后|平时|私下|当众|请|只|就|别|不要|可以|再)*"
+_ADDRESS_INTRO = re.compile(rf"({_ADDRESS_SCOPE})(?:(?:叫|喊|称呼)我|称呼为)(?=.)")
 _TERM_INTRO = {
     "name": re.compile(r"我叫|我的名字[叫是]"),
     "likes": re.compile(r"我(?:很|更)?喜欢"),
     "dislikes": re.compile(r"我(?:不喜欢|讨厌)"),
-    "boundary": re.compile(r"(?:以后|平时|私下|当众|请|只|就|别|不要|可以|再)*(?:叫|喊|称呼)我"),
+    "boundary": re.compile(rf"{_ADDRESS_SCOPE}(?:叫|喊|称呼)我"),
 }
 
 
-def _literal_evidence(cand: Candidate, text: str, masked: str) -> str:
+def _literal_evidence(cand: Candidate, text: str, masked: str, *, address: str = "") -> str:
     """A quoted name can be the object of a statement. Never read it as a statement itself."""
     intro = _TERM_INTRO.get(cand.slot)
-    if masked == text or intro is None:
+    expected = address if cand.slot == "boundary" else cand.value
+    if not expected or masked == text or intro is None:
         return masked
     pieces: list[str] = []
     offset = 0
     for quote in QUOTED_TEXT.finditer(text):
         term = quote[0][1:-1]
-        if not cand.value.endswith(term) or not _LITERAL_TERM.fullmatch(term):
+        if term != expected or not _LITERAL_TERM.fullmatch(term):
             continue
         # The predicate must be outside all supplied lines, including nested quotes.
         preceding = masked[offset:quote.start()]
         prefix = _CLAUSE_SPLIT.split(preceding)[-1].strip()
         if not intro.fullmatch(prefix) or not re.match(r"(?:吧|就好)?\s*(?:[，,。.!！;；]|$)", text[quote.end():]):
-            continue
-        if cand.slot == "boundary":
-            if not prefix.endswith(cand.value.removesuffix(term)) or cand.value == term:
-                continue
-        elif cand.value != term:
             continue
         # Restore all exact matches. An earlier mention may be reported speech
         # while a later one is an independent statement by the speaker.
@@ -425,45 +423,52 @@ def _boundary_clauses(cand: Candidate, statement: str) -> list[str] | None:
     return qualified or [cand.value]
 
 
-def _quoted_address_parts(value: str, text: str) -> list[str]:
-    """An extraction can quote the name in each clause, just as the speaker did."""
-    if not QUOTED_TEXT.search(value):
+def _address_evidence(cand: Candidate, text: str, masked: str) -> list[tuple[str, str]] | None:
+    """Match address requests to the speaker's actual clauses, with or without quotes."""
+    parts = [c.strip() for c in _CLAUSE_SPLIT.split(cand.value) if c.strip()]
+    if not any(_ADDRESS_INTRO.match(part) for part in parts):
         return []
-    parts: list[str] = []
-    for clause in _CLAUSE_SPLIT.split(value):
-        clause = clause.strip()
-        if not clause:
+    evidence: list[tuple[str, str]] = []
+    for part in parts:
+        intro = _ADDRESS_INTRO.match(part)
+        if not intro:
+            # A second request can come before or after the name. It needs
+            # independent support and cannot vouch for the address itself.
+            if part not in masked:
+                return None
+            evidence.append((part, masked))
             continue
-        literal = QUOTED_TEXT.search(clause)
-        if not literal or literal.end() != len(clause):
-            return []
-        intro, term = clause[:literal.start()], literal[0][1:-1]
+        literal = part[intro.end():]
+        term = literal[1:-1] if QUOTED_TEXT.fullmatch(literal) else literal
         if not _LITERAL_TERM.fullmatch(term):
-            return []
-        if intro.endswith("称呼为"):
-            # A summary may use “称呼为” for “就叫我”. Look up the original
-            # verb, retaining the exact qualifier. The speaker and quote
-            # checks below still have to verify the complete statement.
-            scope = re.escape(intro.removesuffix("称呼为"))
-            original = re.search(scope + r'就?(?:叫|喊|称呼)我(?=[「『“‘"]?' + re.escape(term) + r')', text)
-            if original:
-                intro = original[0]
-        if not _TERM_INTRO["boundary"].fullmatch(intro):
-            return []
-        parts.append(intro + term)
-    return parts
+            return None
+        statement = _literal_evidence(cand, text, masked, address=term)
+        # Match the entire name. A paraphrase can change the verb or drop
+        # “就”, but “当众叫我” cannot be supported by “当众别叫我”.
+        scope = intro[1]
+        action = re.compile(r"(?:叫|喊|称呼)我" + re.escape(term) + r"(?=(?:吧|啊|呀|就好)?$)")
+        found = False
+        for clause, source in _fact_clauses(statement):
+            match = action.search(clause)
+            if not match or not _fact_source_gate(cand, source)[0]:
+                continue
+            prefix = clause[:match.start()]
+            if "□" in prefix or not prefix.endswith((scope, scope + "就")):
+                continue
+            evidence.append((clause[:match.end()], statement))
+            found = True
+        if not found:
+            return None
+    return list(dict.fromkeys(evidence))
 
 
 def _checked_candidate(cand: Candidate, text: str, masked: str, is_group: bool) -> Candidate | str:
-    parts = _quoted_address_parts(cand.value, text) if cand.slot == "boundary" else []
+    addresses = _address_evidence(cand, text, masked) if cand.slot == "boundary" else []
+    if addresses is None:
+        return "称呼或适用条件缺少原话依据"
     values: list[str] = []
-    for value in parts or [cand.value]:
-        part = replace(cand, value=value) if parts else cand
-        statement = _literal_evidence(part, text, masked)
-        # Do not let a fuzzy match on one name, or on another clause, supply
-        # a missing condition. Keep the whole request or leave it out.
-        if parts and value not in statement:
-            return "称呼或适用条件缺少原话依据"
+    for value, statement in addresses or [(cand.value, _literal_evidence(cand, text, masked))]:
+        part = replace(cand, value=value) if addresses else cand
         reason = _reject_reason(part, user_text=text, statement=statement, is_group=is_group)
         if reason:
             return reason
