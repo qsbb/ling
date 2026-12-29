@@ -12,7 +12,30 @@ from ling.domains.memory.experience import (
     requests_wording,
     wording_request,
 )
-from ling.domains.memory.recall_query import asks_how_to_address_speaker
+from ling.domains.memory.recall_query import asks_how_to_address_speaker, requested_action
+
+
+@pytest.mark.parametrize(("question", "topic"), [
+    ("我对牵手有什么要求？", "牵手"),
+    ("借车这件事，我有哪些要求？", "借车"),
+    ("点餐时我有什么要求？", "点餐"),
+    ("上次我怎么说改稿子这件事的？", "改稿子"),
+    ("你还记得我对改我的稿子的要求吗？", "改稿子"),
+    ("想和我搭档，有什么约定？", "搭档"),
+    ("我对牵手海报有什么要求？", "牵手海报"),
+])
+def test_a_question_about_an_action_keeps_its_whole_topic(question: str, topic: str) -> None:
+    assert requested_action(question) == topic
+
+
+@pytest.mark.parametrize("other", [
+    "帮我改一下台词「我对牵手有什么要求？」", "他问我对牵手有什么要求？",
+    "我同事对点菜有什么要求？", "你对我有哪些要求？", "你对搭档有什么要求？",
+    "现在想牵手吗？", "牵手这个词用英文怎么说？", "我对改稿的要求在附件里。",
+    "我对改稿有什么要求？另一位编辑呢？",
+])
+def test_requests_by_other_people_and_quoted_lines_do_not_expand_the_search(other: str) -> None:
+    assert requested_action(other) is None
 
 
 @pytest.mark.parametrize("text", [

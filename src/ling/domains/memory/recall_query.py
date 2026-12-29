@@ -215,6 +215,30 @@ def asks_how_to_address_speaker(text: str) -> bool:
     return False
 
 
+_OWN_REQUEST = re.compile(
+    r"(?:我(?:们)?(?:平时)?对(?:于)?|(?:想|要)?(?:和|跟)我)?"
+    r"(?P<topic>[一-鿿]+?)(?:这件事|这事|时)?[, ]*(?:我(?:们)?(?:平时)?)?"
+    r"(?:有(?:什么|哪些|啥)|的)(?:要求|约定)"
+    r"|(?:上次|之前|以前|那天|上回)我是?怎么(?:说|讲)(?P<past>[一-鿿]+?)(?:这件事|这事)的"
+)
+
+
+def requested_action(text: str) -> str | None:
+    """Extract the named action only in a question about the speaker's own request."""
+    request = speaker_request(text).strip()
+    if "我" not in request or describes_scene(request) or reported_speech(request):
+        return None
+    if not has_question_cue(request) and "记得" not in request:
+        return None
+    match = _OWN_REQUEST.fullmatch(question_body(request))
+    if not match:
+        return None
+    topic = (match["topic"] or match["past"]).replace("我的", "")
+    if topic.startswith(("你", "我", "他", "她")):
+        return None
+    return topic if len(topic) >= 2 else None
+
+
 class PersonalFact(NamedTuple):
     slot: str
     past: bool

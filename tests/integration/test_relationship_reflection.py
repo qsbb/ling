@@ -149,6 +149,15 @@ async def test_incomplete_action_preserves_the_speakers_conditions_and_an_indepe
             db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
         )
         assert view and json.loads(view.note)["view"] == "我欣赏对方坦率地说出想法。"
+        await db.execute(update(Message).where(Message.turn_id == packet["turn_id"]).values(
+            created_at=utcnow() - timedelta(days=1),
+        ))
+        for query, expected in [
+            ("我对牵手有什么要求？", "以后不要牵我的手，替我点餐之前要先问我"),
+            ("上次我怎么说牵手这件事的？", packet["user_text"]),
+        ]:
+            later = await ContextCompiler(db).compile(subject_id=env.subject_id, window_id=window, user_text=query)
+            assert any(expected in m.content for m in later.messages if m.role == "system")
 
 
 @pytest.mark.parametrize(("text", "proposal"), [

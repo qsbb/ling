@@ -23,6 +23,7 @@ from ling.domains.memory.recall import MemoryHit, RecallResult, platform_proof
 from ling.domains.memory.recall_query import (
     needs_recent_topic,
     opens_new_topic,
+    requested_action,
     should_skip_automatic_recall,
     speaker_request,
     without_standalone_lines,
@@ -865,6 +866,10 @@ async def search_originals(
         for match in matches:
             rank += case((match, 1), else_=0)
         matched = rank >= required
+        if not anchor_only and (action := requested_action(query)):
+            # A request about “牵手这件事” can refer to “牵我的手”.
+            # Still require an actual message, in this speaker's permitted scope.
+            matched = or_(matched, func.replace(Message.text, "我的", "").contains(action, autoescape=True))
         if interrupted:
             complete = Message.text.regexp_match(interrupted)
             # For two short words a two-thirds bigram score can miss the

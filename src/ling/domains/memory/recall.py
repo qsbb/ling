@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ColumnElement, case, literal, or_, select
+from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
@@ -24,6 +24,7 @@ from ling.domains.memory.recall_query import (
     needs_recent_topic,
     other_person_anchor,
     question_body,
+    requested_action,
     speaker_request,
 )
 from ling.domains.memory_sources import ACTOR_IMPRESSION_SLOT
@@ -465,7 +466,7 @@ def visible_to_audience(row: MemoryRow | MemoryEpisode, audience: MemoryAudience
 async def _assertion_candidates(
     service: MemoryService, subjects: set[str], now: datetime, allowed: set[str],
     audience: MemoryAudience | None, include_history: bool, terms: set[str], entity_ids: list[str],
-    counts: RecallPathCounts,
+    counts: RecallPathCounts, *, action: str | None,
 ) -> list[MemoryRow]:
     from ling.domains.memory.service import active_source
 
@@ -489,9 +490,16 @@ async def _assertion_candidates(
             MemoryRow.access_count.desc(), MemoryRow.last_injected_at.desc().nulls_last(), *recent_order,
         ).limit(_HOT_LIMIT),
     }
-    if terms:
+    if terms or action:
         keywords = sorted(terms, key=lambda term: (-len(term), term))[:_KEYWORD_QUERY_TERMS]
         matches = [MemoryRow.text.icontains(word, autoescape=True) for word in keywords]
+        if action:
+            # “改稿子” and “改我的稿子” name the same action. Keep the
+            # original words and all their conditions for the model.
+            matches.append(and_(
+                MemoryRow.slot == "boundary",
+                func.replace(MemoryRow.value, "我的", "").contains(action, autoescape=True),
+            ))
         relevance: ColumnElement[int] = literal(0)
         for match in matches:
             relevance += case((match, 1), else_=0)
@@ -1046,12 +1054,13 @@ async def recall(
     # “怎么称呼我” and “私下可以叫我…” share no useful bigram. Expand the
     # assertion search only, keeping the original question and other topics.
     address = not other and asks_how_to_address_speaker(query)
+    action = None if other else requested_action(query)
     terms = set().union(*topics)
     if address:
         terms.update(_ADDRESS_TERMS)
     rows = await _assertion_candidates(
         service, subjects, now, allowed, audience, include_history, terms,
-        entity_ids, diag.assertion_paths,
+        entity_ids, diag.assertion_paths, action=action,
     )
     # A person can be mentioned under a different, previously linked alias.
     person_ids = [
@@ -1111,6 +1120,11 @@ async def recall(
 
     procedures = await _procedure_matches(session, query, candidates, subjects)
     admitted: set[str] = set()
+    if action:
+        admitted.update(
+            row.id for row in candidates if row.kind == "assertion" and row.slot == "boundary"
+            and action in (row.value or "").replace("我的", "")
+        )
     if address:
         admitted.update(
             row.id for row in candidates

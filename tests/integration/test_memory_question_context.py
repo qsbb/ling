@@ -27,6 +27,36 @@ async def _ask(env, window, question, *, group=False, policy=None):
     return "\n".join(m.content for m in result.messages if m.role == "system")
 
 
+async def test_an_action_can_recover_the_speakers_original_condition_without_the_possessive(logged_in):
+    env = logged_in
+    window = await _window(env)
+    group = await _window(env, visibility=Visibility.group_scope)
+    before = datetime.now(UTC) - timedelta(days=1)
+    condition = "以后不要替我点餐，牵我的手之前要先问我"
+    draft = "改我的稿子前请保留原稿"
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "touch", condition, slot="boundary", value=condition, created_at=before, updated_at=before),
+            _fact(env, "draft", draft, slot="boundary", value=draft, created_at=before, updated_at=before),
+            _fact(env, "old", "请直接牵我的手", slot="boundary", value="请直接牵我的手", retracted=True),
+        ])
+        # Check the keyword path too, outside the pool of recent records.
+        db.add_all(_fact(env, f"other-{i}", f"店里摆了第{i}盆春兰") for i in range(210))
+    # This fixture has assertions but no original letter. It must not
+    # satisfy a request for the wording of an earlier message.
+    assert condition not in await _ask(env, window, "上次我怎么说牵手这件事的？")
+    for q in ("我对牵手有什么要求？", "你还记得我对牵手的要求吗？", "牵手这件事，我有哪些要求？"):
+        text = await _ask(env, window, q)
+        assert condition in text and draft not in text and "请直接牵我的手" not in text
+    assert draft in await _ask(env, window, "我对改稿子有什么要求？")
+    assert condition not in await _ask(env, group, "我对牵手有什么要求？", group=True)
+    for q in (
+        "帮我修改台词「我对牵手有什么要求？」", "他对牵手有什么要求？",
+        "我对牵手海报有什么要求？", "牵手用英语怎么说？", "帮我写一段牵手的戏。",
+    ):
+        assert condition not in await _ask(env, window, q), q
+
+
 async def test_conversation_distinguishes_other_people_from_the_speaker(logged_in):
     env = logged_in
     window = await _window(env)
