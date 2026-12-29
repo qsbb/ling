@@ -245,18 +245,21 @@ async def test_quoting_the_other_speakers_own_message_does_not_substitute_an_act
     await _untouched(first)
 
 
-async def test_hidden_tail_of_history_is_not_sent_to_behavior(logged_in, dialogue, monkeypatch):
+async def test_recall_and_language_receive_the_same_excerpt_without_the_omitted_text(logged_in, dialogue, monkeypatch):
     from ling.kernel import context
 
     monkeypatch.setattr(context, "HISTORY_TOKEN_BUDGET", 400)
-    dialogue.replies.extend(["树叶" * 300 + "不可见的尾部", "想起来了。"])
+    body = "树叶" * 150 + "不应再出现的中段" + "落叶" * 150 + "更正，是枫叶。"
+    dialogue.replies.extend([body, "想起来了。"])
     dialogue.decisions.append((CONTINUE, "stop"))
     wid = await new_window(logged_in)
     await _web(logged_in, wid, "long")
     await _web(logged_in, wid, "short")
     preview = dialogue.behavior_inputs[-1]["candidates"]["r1"]
-    assert preview.startswith("树叶") and "后文被截掉了" in preview
-    assert "不可见的尾部" not in preview and preview in dialogue.language_inputs[-1]
+    assert preview.startswith("树叶") and preview.endswith("更正，是枫叶。") and "中间省略" in preview
+    assert preview in dialogue.language_inputs[-1]
+    assert "不应再出现的中段" not in dialogue.behavior_prompts[-1] + dialogue.language_inputs[-1]
+    assert context.estimate_tokens(preview) <= 200
 
 
 async def _untouched(mid):

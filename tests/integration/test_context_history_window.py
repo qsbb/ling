@@ -154,7 +154,7 @@ async def test_oversized_message_does_not_wipe_older_context(logged_in: TestEnv)
         sender=None,
         texts=["第一句：我们约好周六去看展", "第二句：几点集合"],
     )
-    huge = "粘贴的长文：" + "很长的内容。" * (HISTORY_TOKEN_BUDGET * 3)
+    huge = "粘贴的长文：" + "很长的内容。" * (HISTORY_TOKEN_BUDGET * 3) + "更正，改到周日。"
     await _seed(logged_in, window_id, sender=None, texts=[huge, "第三句：我说完了"])
 
     compiled = await _compile(logged_in, window_id, text="嗯")
@@ -163,7 +163,8 @@ async def test_oversized_message_does_not_wipe_older_context(logged_in: TestEnv)
     assert "几点集合" in joined
     assert "我说完了" in joined
     # 超长那条被截断保留（留痕），而不是整条消失
-    assert "…（这条太长，后文被截掉了）" in joined
+    long, = [t for t in _history_texts(compiled) if "粘贴的长文：" in t]
+    assert "中间省略" in long and "更正，改到周日。" in long
     # 历史总量仍在预算内
     history_tokens = sum(estimate_tokens(t) for t in _history_texts(compiled))
     assert history_tokens <= HISTORY_TOKEN_BUDGET + 50, history_tokens

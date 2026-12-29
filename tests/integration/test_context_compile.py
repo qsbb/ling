@@ -139,6 +139,23 @@ async def test_group_window_hides_relationship_boundaries(logged_in: TestEnv) ->
     assert "不要提及私下关系细节" in joined and "普通礼貌" not in joined
 
 
+async def test_a_long_manual_handoff_keeps_the_last_change_in_its_budget(logged_in: TestEnv) -> None:
+    from ling.kernel.context import DEFAULT_BUDGETS
+
+    await logged_in.client.put("/v1/consents", json={"scope": "memory.cross_device", "granted": True})
+    source, subject = await _window(logged_in)
+    target, _ = await _window(logged_in)
+    limit = DEFAULT_BUDGETS["short_memory"] * 2
+    topic = "原定周六去看展。" + "路上的细节。" * limit + "最后约的是周日。"
+    async with session_scope() as db:
+        await HandoffService(db).create(subject_id=subject, source_window_id=source, recent_topic=topic)
+    async with session_scope() as db:
+        answer = await ContextCompiler(db).compile(subject_id=subject, window_id=target, user_text="接着聊吧")
+    note, = [row.text for row in answer.contributions if row.lane == "short_memory" and "原定周六" in row.text]
+    assert len(note) <= limit and "中间省略" in note and "最后约的是周日" in note
+    assert any(note in message.content for message in answer.messages)
+
+
 async def test_lane_budget_is_enforced(logged_in: TestEnv) -> None:
     async with session_scope() as session:
         persona = PersonaService(session)

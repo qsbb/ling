@@ -44,7 +44,7 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.deferred.markers import defer_marker_prefix
 from ling.domains.deferred.state import MAX_DELAY_SECONDS
-from ling.domains.memory.evidence import bounded_excerpt, evidence_excerpt
+from ling.domains.memory.evidence import MIN_EXCERPT_CHARS, bounded_excerpt, evidence_excerpt
 from ling.domains.memory.experience import (
     LOCAL_LOOKUP,
     OriginalSearch,
@@ -359,28 +359,23 @@ def _as_local_hint_seconds(value: object) -> str:
 
 
 def _fit_message_text(text: str, budget_tokens: int) -> str:
-    """把一条**单条就超预算**的消息截到装得下（保留头部）。
-
-    这是历史车道的唯一截断点，存在的理由是：宁可截半句，也不要把整块历史丢掉。
-    改之前是"装不下就 break"，于是最近一条一超预算（粘贴一大段、长语音转写），
-    整块历史被压进摘要——本轮提示词里一句上文都没有，而摘要这一轮还看不到。
-
-    截断**必须留痕**：不留痕的话模型会以为对方的话就到这里结束了。
-    """
-    marker = "…（这条太长，后文被截掉了）"
-    if budget_tokens <= 0 or estimate_tokens(text) <= budget_tokens:
+    """单条历史超预算时保留话题开头和末尾更正，标明中间的缺口。"""
+    if budget_tokens <= 0:
+        return ""
+    if estimate_tokens(text) <= budget_tokens:
         return text
-    budget = budget_tokens - estimate_tokens(marker)
-    if budget <= 0:  # pragma: no cover - 预算被调到极小
-        return text[:1] + marker
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if estimate_tokens(text[:mid]) <= budget:
-            lo = mid
+    # 按最终摘录计量。字母和汉字占用不同，首尾也可能混排。
+    lo, hi = MIN_EXCERPT_CHARS, len(text) - 1
+    best = "…"
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = bounded_excerpt(text, mid)
+        if estimate_tokens(candidate) <= budget_tokens:
+            best = candidate
+            lo = mid + 1
         else:
             hi = mid - 1
-    return text[:lo].rstrip() + marker
+    return best
 
 
 def _window_topic_live(ctx: object) -> bool:
@@ -3010,7 +3005,11 @@ class ContextCompiler:
                     len(c.text),
                     budget_chars,
                 )
-                c = c.model_copy(update={"text": _truncate_contribution(c.text, budget_chars)})
+                if c.lane == "short_memory" and c.origin == Origin.user_statement:
+                    excerpt = bounded_excerpt(c.text, budget_chars)
+                else:
+                    excerpt = _truncate_contribution(c.text, budget_chars)
+                c = c.model_copy(update={"text": excerpt})
             capped.append(c)
         contributions = capped
 

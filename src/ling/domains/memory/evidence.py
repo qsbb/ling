@@ -102,16 +102,19 @@ def evidence_group(hit: object, *, conflicting_ids: set[str] | frozenset[str] | 
     return classify_usage(hit)
 
 
+_EXCERPT_GAP = "…（中间省略）…"
+MIN_EXCERPT_CHARS = len(_EXCERPT_GAP) + 2
+
+
 def bounded_excerpt(text: str, max_chars: int) -> str:
     """Keep both ends of a preview, including late corrections, and mark the gap."""
     if len(text) <= max_chars:
         return text
-    gap = "…（中间省略）…"
-    room = max_chars - len(gap)
-    if room < 2:
+    if max_chars < MIN_EXCERPT_CHARS:
         raise ValueError("摘录需要容纳首尾和省略标记")
+    room = max_chars - len(_EXCERPT_GAP)
     tail = room // 2
-    return text[:room - tail].rstrip() + gap + text[-tail:].lstrip()
+    return text[:room - tail].rstrip() + _EXCERPT_GAP + text[-tail:].lstrip()
 
 
 def evidence_excerpt(kind: str, text: str) -> str:

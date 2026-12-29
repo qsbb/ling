@@ -43,24 +43,22 @@ def test_fit_message_text_leaves_fitting_text_untouched() -> None:
     assert _fit_message_text(text, HISTORY_TOKEN_BUDGET) == text
 
 
-def test_fit_message_text_keeps_head_and_marks_the_cut() -> None:
-    """超预算的单条消息：保留**头部**、留痕，而不是整条丢掉。
-
-    为什么不丢尾部：粘贴长文时，通常前半段才是"我要说的事"；
-    而且真正不能丢的是"有这一条"这件事本身。
-    """
-    body = "很长的内容。" * 5000
-    fitted = _fit_message_text(body, 1000)
-    assert estimate_tokens(fitted) <= 1000, estimate_tokens(fitted)
-    assert fitted.startswith("很长的内容。")
-    assert fitted.endswith("…（这条太长，后文被截掉了）")
+def test_fit_message_text_keeps_the_correction_and_marks_the_gap() -> None:
+    for content in ("很长的内容。", "a long note ", "混合文字 + a note ☕"):
+        body = "原定周六。" + content * 5000 + "更正，改到周日。"
+        fitted = _fit_message_text(body, 1000)
+        assert estimate_tokens(fitted) <= 1000
+        assert fitted.startswith("原定周六。") and fitted.endswith("更正，改到周日。")
+        assert fitted.count("中间省略") == 1
 
 
 def test_fit_message_text_survives_absurd_budget() -> None:
-    """预算被调到极小也不能崩、不能返回空串。"""
-    fitted = _fit_message_text("一二三四五", 1)
-    assert fitted.endswith("…（这条太长，后文被截掉了）")
-    assert fitted.startswith("一")
+    """当连摘录标记都放不下时，仍然不能超预算或返回整条原文。"""
+    text = "一二三四五六七八九十" * 5
+    for budget in range(1, 30):
+        fitted = _fit_message_text(text, budget)
+        assert fitted and "…" in fitted and estimate_tokens(fitted) <= budget
+    assert _fit_message_text(text, 0) == ""
 
 
 # ------------------------------------------------------------------ 丢弃顺序
