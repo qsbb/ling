@@ -80,7 +80,6 @@ if TYPE_CHECKING:
 
 SHARE_LIFETIME = timedelta(hours=16)
 DRAFT_FRESHNESS = timedelta(minutes=8)
-_PLACE_ACTIVITY = re.compile(r"散步|走走|经过|路过|去一趟|逛|街景|外出|^walking$|^outing$")
 _REFERENTIAL_PLACE = re.compile(r"(?:这|那)(?:条街|个地方|一带|里)")
 
 
@@ -156,10 +155,10 @@ async def _source(
     window_id: str | None = None,
 ) -> list[ShareEvidence]:
     # The source itself supplies the private target. Session order or a similar
-    # display name must never pick a different recipient.
+    # display name must never pick a different recipient. An observed
+    # activity's place, not a verb in its title, connects it to a memory.
     places = _place_sources(now, retention, experiences)
     memory = places.c
-    title = ActivityRow.simulation_action
     query = (
         select(
             ActivityRow, WorldPlace, Window, memory.subject_id, memory.id,
@@ -176,12 +175,6 @@ async def _source(
             ActivityRow.simulation_observed_at.is_not(None),
             ActivityRow.ended_at <= now, memory.at <= ActivityRow.ended_at,
             ActivityRow.visibility.in_(("subject_private", "public")),
-            or_(
-                ActivityRow.kind.op("~")(_PLACE_ACTIVITY.pattern),
-                title.op("~")(_PLACE_ACTIVITY.pattern),
-                (func.strpos(title, WorldPlace.name) > 0)
-                & title.op("~")("去|看见|见到|到达|取|走访|拜访"),
-            ),
             Window.actor_id == actor_id, Window.subject_id == memory.subject_id,
             Window.visibility == "subject_private", Window.archived.is_(False),
             Window.channel.in_(("web", "onebot", "qqbot")), func.length(WorldPlace.name) >= 2,
@@ -714,10 +707,12 @@ async def _conversation_share(
             continue
         if row.expires_at <= now or not item.activity.ended_at:
             continue
-        context = (
-            f"{simulation_text(item.activity, ended=True)}关联地点是{place}。"
-            if item.activity.schedule_segment_id else f"在模拟活动中经过{place}。"
-        )
+        if item.activity.schedule_segment_id:
+            context = f"{simulation_text(item.activity, ended=True)}关联地点是{place}。"
+        elif item.activity.kind == "walking":
+            context = f"在模拟活动中经过{place}。"
+        else:
+            context = f"模拟活动「{item.activity.kind}」已结束。关联地点是{place}。"
         if blocks_topic(context, boundaries):
             continue
         zone, _ = await load_user_timezone(session, subject_id=subject_id, env=get_settings().user_timezone)

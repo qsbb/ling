@@ -400,8 +400,13 @@ async def test_same_activity_candidate_reaches_only_allowed_qq_delivery(
         assert len(visible) <= 1
 
 
+@pytest.mark.parametrize("first_kind,first_title", [
+    ("walk", "去青桐街散步"),
+    ("reading", "去青桐街读一会儿小说"),
+    ("reading", "青桐街树荫下读一会儿小说"),
+])
 async def test_calendar_advances_offline_and_uses_only_a_simulated_outcome(
-    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, first_kind: str, first_title: str,
 ) -> None:
     from ling.infra.models import ActivityRow, ScheduleSegmentRow
     from tests.integration.test_activity_boundaries import _insert_segment
@@ -418,7 +423,7 @@ async def test_calendar_advances_offline_and_uses_only_a_simulated_outcome(
     base = local.replace(minute=0, second=0, microsecond=0).astimezone(UTC)
     plan = await _insert_plan(local.date())
     inputs = [
-        ("去青桐街散步", "qa-qingtong"),
+        (first_title, "qa-qingtong"),
         ("去房间走一圈", "qa-room"),
         ("再去青桐街散步", "qa-qingtong"),
         ("准备去青桐街散步", "qa-qingtong"),
@@ -427,7 +432,9 @@ async def test_calendar_advances_offline_and_uses_only_a_simulated_outcome(
     for index, (title, place) in enumerate(inputs):
         start = base + timedelta(minutes=25 * index)
         end = start + timedelta(minutes=20)
-        segment = await _insert_segment(plan, start_at=start, end_at=end, title=title, kind="walk")
+        segment = await _insert_segment(
+            plan, start_at=start, end_at=end, title=title, kind=first_kind if index == 0 else "walk",
+        )
         async with session_scope() as session:
             row = await session.get(ScheduleSegmentRow, segment)
             assert row is not None
@@ -478,6 +485,50 @@ async def test_calendar_advances_offline_and_uses_only_a_simulated_outcome(
     await worker.handle_proactive_collect({})
     share, = await _candidates()
     assert expected[keys[0]].id in share.source_event_id
+    if first_kind == "reading":
+        from ling.kernel.continuity_sharing import _share_context_now, share_context, share_evidence
+
+        moment = worker.utcnow()
+        monkeypatch.setattr("ling.kernel.continuity_sharing.utcnow", lambda: moment)
+        async with session_scope() as db:
+            item = await share_evidence(db, share, now=moment)
+            assert item
+            decision = await _share_context_now(db, share, item, persona=None, now=moment)
+            reply = await share_context(db, window=item.window, subject_id=share.subject_id, text="青桐街怎么样？")
+            for material in (str(decision.context), reply):
+                assert "阅读" in material and "青桐街" in material
+                assert "经过青桐街" not in material and "小说" not in material
+
+
+async def test_place_can_bring_up_a_nonwalking_activity_without_inventing_an_outing(logged_in, monkeypatch):
+    from ling.kernel.continuity_sharing import share_context
+
+    transport, target = await _base(logged_in, monkeypatch)
+    before = len(transport.sent)
+    async with session_scope() as db:
+        service = ActivityService(db, actor_id=logged_in.settings.actor_id)
+        for visibility in ("actor_private", "subject_private"):
+            activity = await service.propose(kind="写生", place_id="qa-qingtong", visibility=visibility)
+            await service.transition(activity.activity_id, "running")
+            await service.transition(
+                activity.activity_id, "completed", evidence_kind="simulated_outcome",
+                completion_evidence="在街边画了会儿素描",
+            )
+    model = _SharingModel("chat")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_collect({})
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    share, = await _candidates()
+    assert share.source_event_id == f"activity:{activity.activity_id}"
+    assert len(model.prompts) == 1 and len(transport.sent) == before
+    assert json.loads(model.prompts[0])["模拟活动"] == "写生"
+
+    async with session_scope() as db:
+        window = await db.get_one(Window, target)
+        reply = await share_context(db, window=window, subject_id=share.subject_id, text="聊聊青桐街吧。")
+        assert "写生" in reply and "青桐街" in reply
+        assert "经过" not in reply and "散步" not in reply and "素描" not in reply
 
 
 async def _accepted_share(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> tuple[_Platform, str]:
