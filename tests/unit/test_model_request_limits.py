@@ -40,6 +40,11 @@ def sent(monkeypatch):
     async def handle(request: httpx.Request):
         body = json.loads(request.content)
         bodies.append(body)
+        if body["model"] in {"context", "payload", "other"} and len(bodies) <= ModelRouter.BREAKER_THRESHOLD:
+            return httpx.Response(
+                413 if body["model"] == "payload" else 400,
+                json={"error": {"code": "context_length_exceeded" if body["model"] == "context" else "invalid"}},
+            )
         if body["model"] == "fail":
             return httpx.Response(503)
         rejected = {"retry": "tool_choice", "retry-parallel": "parallel_tool_calls"}.get(body["model"])
@@ -382,6 +387,41 @@ async def test_tool_option_retry_keeps_budget_and_trailing_original_attachment(s
     with pytest.raises(ModelError, match="上下文窗口不足"):
         await _run(_router(), cfg, [replace(CURRENT, content="必" * 2000), attachment], **options)
     assert len(sent) == 2
+
+
+@pytest.mark.parametrize("kind", ["openai_compatible", "chat_responses", "anthropic"])
+@pytest.mark.parametrize("model", ["context", "payload", "other"])
+async def test_size_errors_are_local_to_one_request(sent, kind, model):
+    router = _router()
+    cfg = _config(ProviderModel(model), kind=kind)
+    for _ in range(router.BREAKER_THRESHOLD):
+        with pytest.raises(ModelError):
+            await _run(router, cfg, [ChatMessageIn("user", "长请求" * 100)])
+    if model == "other":
+        with pytest.raises(ModelError):
+            await _run(router, cfg)
+        assert len(sent) == router.BREAKER_THRESHOLD
+    else:
+        await _run(router, cfg)
+        assert len(sent) == router.BREAKER_THRESHOLD + 1
+
+
+@pytest.mark.parametrize("kind", [ProviderKind.chat_responses, ProviderKind.anthropic])
+def test_replay_estimate_counts_accepted_arguments_once(kind):
+    from ling.models.request_limits import _message_tokens
+
+    def cost(placeholder, accepted, reasoning):
+        item = (
+            {"type": "function_call", "call_id": "one", "arguments": placeholder}
+            if kind == ProviderKind.chat_responses else {"type": "tool_use", "id": "one", "input": placeholder}
+        )
+        replay = ProviderToolReplay(kind, "p", "chat", ({"type": "reasoning", "id": reasoning}, item))
+        call = ToolCall("one", "lookup", json.dumps({"value": accepted}), provider_replay=replay)
+        return _message_tokens(ChatMessageIn("assistant", "", tool_calls=(call,)))
+
+    long = "same" * 100
+    assert cost("", long, "") == cost(long, long, "") > cost("", "", "")
+    assert cost("", long, long) > cost("", long, "")
 
 
 async def test_responses_opaque_tool_replay_counts_but_does_not_enter_evidence(sent):

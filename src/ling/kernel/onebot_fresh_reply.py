@@ -243,16 +243,14 @@ class _TextOnly:
         self.test_app = test_app
 
     async def stream(self, cfg: Any, *, profile: str, messages: list, allow_fallback: bool):
-        from ling.ports.model import ModelChunk
+        from ling.ports.model import TEXT_FINISH_REASONS, ModelChunk
 
         resolved = cfg.resolve_profile(profile)
         provider = cfg.providers.get(resolved.provider_id)
-        allowed = {"openai_compatible", "local", "chat_responses"}
+        allowed = {"openai_compatible", "local", "chat_responses", "anthropic"}
         if self.test_app and cfg.test_mode:
             allowed.add("fake")
         if not resolved.usable or provider is None or provider.kind not in allowed:
-            # E.g. the native Anthropic adapter may report end_turn even after
-            # EOF without a final message_stop. Do not disclose fresh group text.
             raise ValueError("provider_not_supported_for_fresh_text")
         pieces: list[str] = []
         frames = 0
@@ -264,7 +262,7 @@ class _TextOnly:
         ):
             frames += 1
             if (frames > 4096 or outcome.error is not None or outcome.tool_call_proposed or chunk.is_tool_event()
-                    or done and (chunk.delta or chunk.done) or chunk.done and chunk.finish_reason != "stop"):
+                    or done and (chunk.delta or chunk.done) or chunk.done and chunk.finish_reason not in TEXT_FINISH_REASONS):
                 raise ValueError("incomplete_model_response")
             pieces.append(chunk.delta or "")
             size += len(pieces[-1])

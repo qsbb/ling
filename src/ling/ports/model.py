@@ -666,6 +666,7 @@ class ToolCall:
         return parsed
 
 
+TEXT_FINISH_REASONS = frozenset({"stop", "end_turn"})
 OUTPUT_LIMIT_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
 
 

@@ -65,6 +65,7 @@ from ling.ops import diagnostics as diag
 from ling.ops.worker_progress import MEDIA_CONSUMER_TOPICS
 from ling.ports.channel import ChannelConnector, ChannelErrorKind, MediaFetchError
 from ling.ports.config import allows_model_fallback
+from ling.ports.model import TEXT_FINISH_REASONS
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -349,21 +350,22 @@ async def _extract_candidates(
                     chunks.append(chunk.delta)
         # 模型明确给出空结果，说明"确实没有可记的"，不用正则硬凑
         raw = "".join(chunks)
-        if not valid_stream or not ended or terminal not in {None, "stop", "end_turn"}:
+        complete = terminal in TEXT_FINISH_REASONS
+        if not valid_stream or not ended or (terminal is not None and not complete):
             logger.warning("memory.extract 结果不完整，略过本次提炼")
             return []
         try:
             picks: list = parse_candidates(
                 raw, strict=True,
-                dossier_count=len(dossier_labels or []) if terminal == "stop" and not is_group else 0,
-                impression_count=len(impression_choices) if terminal == "stop" and not is_group else 0,
+                dossier_count=len(dossier_labels or []) if complete and not is_group else 0,
+                impression_count=len(impression_choices) if complete and not is_group else 0,
             )
         except ValueError:
             logger.warning("memory.extract 返回格式无效，略过本次提炼")
             return []
-        if relationship and terminal == "stop" and (revision := review.parse_reflection(raw)):
+        if relationship and complete and (revision := review.parse_reflection(raw)):
             picks.append(revision)
-        if collective and terminal == "stop" and (revision := review.parse_reflection(raw, group=True)):
+        if collective and complete and (revision := review.parse_reflection(raw, group=True)):
             picks.append(revision)
         return picks
     except Exception as exc:  # noqa: BLE001 - 提炼失败不能影响主流程

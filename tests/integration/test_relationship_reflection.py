@@ -71,10 +71,13 @@ async def _packet(env: TestEnv, window: str, text: str) -> dict:
         ).one()
 
 
+@pytest.mark.parametrize("finish", ["stop", "end_turn"])
 async def test_revision_reuses_extraction_without_changing_trust_or_crossing_windows(
     logged_in: TestEnv,
     extractor: Router,
+    finish: str,
 ) -> None:
+    extractor.finish = finish
     env = logged_in
     window, other = [
         (await env.client.post("/v1/sessions", json={"title": title})).json()["session_id"]

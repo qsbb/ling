@@ -20,7 +20,7 @@ from ling.models import call_evidence
 from ling.models.http_evidence import transport_code
 from ling.models.quota import TokenQuotaStore, estimate_tokens_for
 from ling.models.registry import ProviderRegistry, UnknownProviderError
-from ling.models.request_limits import ContextWindowExceeded, limit_request
+from ling.models.request_limits import ContextWindowExceeded, InputTooLarge, limit_request
 from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected, ToolStreamError
 from ling.ops.diagnostics import current_operation, current_trace, new_ref, record, scope
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
@@ -553,7 +553,10 @@ class ModelRouter:
                     exc.kind is ModelErrorKind.unsupported
                     or (exc.kind is ModelErrorKind.error and exc.http_status in {400, 413, 415, 422})
                 )
-                counts_as_outage = not media_rejection and not isinstance(exc, (ToolEndpointRejected, ToolStreamError))
+                counts_as_outage = (
+                    not media_rejection and exc.http_status != 413
+                    and not isinstance(exc, (InputTooLarge, ToolEndpointRejected, ToolStreamError))
+                )
                 if counts_as_outage:
                     health.consecutive_failures += 1
                 health.last_error = exc.kind.value

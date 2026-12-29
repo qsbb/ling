@@ -239,7 +239,7 @@ async def test_archived_alias_other_at_missing_time_and_route_off_never_prompt(l
 
 @pytest.mark.parametrize(
     ("kind", "test_app", "finish", "expected_calls"),
-    [("anthropic", False, "end_turn", 0), ("fake", False, "stop", 0),
+    [("anthropic", False, "incomplete", 1), ("fake", False, "stop", 0),
      ("openai_compatible", False, "length", 1), ("openai_compatible", False, None, 1),
      ("chat_responses", False, "tool_calls", 1)],
 )

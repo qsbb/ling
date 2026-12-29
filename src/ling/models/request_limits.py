@@ -30,6 +30,21 @@ class ContextWindowExceeded(ModelError):
     """Mandatory input leaves no space for generation. The adapter was never called."""
 
 
+class InputTooLarge(ModelError):
+    """The provider rejected this request's size. Other requests may still fit."""
+
+
+def check_input_size(status: int | None, error: object) -> None:
+    code = error.get("code") if isinstance(error, dict) else None
+    if status == 413 or (
+        status in (400, 422, None) and code in ("context_length_exceeded", "request_too_large")
+    ):
+        raise InputTooLarge(
+            ModelErrorKind.unsupported, "这次请求超过模型或服务的输入上限，请缩短内容或调整模型窗口。",
+            retriable=False, http_status=status, diagnostic_code="context_window_exceeded",
+        )
+
+
 def _text_tokens(text: str) -> int:
     # Roughly one token per CJK character or three ASCII bytes. Round up so
     # small IDs, short tool results and punctuation never disappear entirely.
@@ -41,6 +56,17 @@ def _json_tokens(value: object) -> int:
 
 
 def _message_tokens(message: ChatMessageIn) -> int:
+    # Estimate the same merged batch the adapter sends. The accepted calls
+    # replace their replay placeholders, including in multi-call responses.
+    replay = next((c.provider_replay for c in message.tool_calls if c.provider_replay), None)
+    if replay and replay.kind == ProviderKind.chat_responses:
+        from ling.models.chat_responses import _encode_call_batch as responses_batch
+
+        return _MESSAGE_OVERHEAD + _json_tokens(responses_batch(message, replay))
+    if replay and replay.kind == ProviderKind.anthropic:
+        from ling.models.anthropic import _encode_call_batch as anthropic_batch
+
+        return _MESSAGE_OVERHEAD + _json_tokens(anthropic_batch(message, replay))
     cost = (
         _MESSAGE_OVERHEAD
         + _text_tokens(message.content)
@@ -53,8 +79,6 @@ def _message_tokens(message: ChatMessageIn) -> int:
         cost += _json_tokens({
             "id": call.provider_call_id, "name": call.name, "arguments": call.arguments,
         })
-    # Native adapters replay one opaque context per batch, even for parallel calls.
-    replay = next((c.provider_replay for c in message.tool_calls if c.provider_replay), None)
     if replay is not None:
         cost += _json_tokens(replay.items)
     return cost

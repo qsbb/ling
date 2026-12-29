@@ -183,6 +183,7 @@ from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import (
     OUTPUT_LIMIT_REASONS,
+    TEXT_FINISH_REASONS,
     ChatMessageIn,
     ModelChunk,
     ModelError,
@@ -215,7 +216,7 @@ if TYPE_CHECKING:
 # 排队最长等待：8 秒（32 × 0.25）。超过就放弃对外流式，
 # 内容仍落库，前端最终能拿到完整消息。
 logger = logging.getLogger("ling.kernel.turn")
-_INCOMPLETE_REASONS = OUTPUT_LIMIT_REASONS | {"content_filter"}
+_INCOMPLETE_REASONS = OUTPUT_LIMIT_REASONS | {"content_filter", "incomplete"}
 _GIST_COUNTS = (
     "gist_candidates", "gist_shortlist", "gist_selected",
     "recent_candidates", "recent_shortlist", "recent_selected",
@@ -5470,12 +5471,14 @@ class TurnCoordinator:
             pieces = []
             complete = False
             async for chunk, _ in self._router.stream(config, profile=profile, messages=check, **check_scope):
-                if chunk.is_tool_event() or getattr(token, "stopped", False):
+                if complete or chunk.is_tool_event() or getattr(token, "stopped", False):
                     return False
                 if chunk.delta:
                     pieces.append(chunk.delta)
                 if chunk.done:
-                    complete = chunk.finish_reason == "stop"
+                    if chunk.finish_reason not in TEXT_FINISH_REASONS:
+                        return False
+                    complete = True
             try:
                 answer = parse_model_json("".join(pieces))
             except ValueError:

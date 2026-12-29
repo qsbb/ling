@@ -141,7 +141,8 @@ async def test_openai_compatible_sends_temperature_when_given() -> None:
 
 
 @pytest.mark.asyncio
-async def test_anthropic_parses_content_block_delta() -> None:
+@pytest.mark.parametrize("closed", [True, False])
+async def test_anthropic_parses_content_block_delta(closed: bool) -> None:
     """文本在 ``content_block_delta``，不在 ``choices``。"""
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -159,6 +160,8 @@ async def test_anthropic_parses_content_block_delta() -> None:
             'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":11,"output_tokens":2}}',
             'data: {"type":"message_stop"}',
         ]
+        if not closed:
+            lines.pop()
         return httpx.Response(
             200,
             content=("\n\n".join(lines) + "\n\n").encode(),
@@ -192,6 +195,7 @@ async def test_anthropic_parses_content_block_delta() -> None:
 
     assert "".join(c.delta for c in chunks) == "你好"
     assert chunks[-1].done is True
+    assert chunks[-1].finish_reason == ("end_turn" if closed else "incomplete")
     assert provider.last_usage is not None
     assert provider.last_usage.total_tokens == 13
     assert provider.last_usage.cached_tokens is None

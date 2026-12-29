@@ -32,6 +32,7 @@ from ling.models.native_tools import (
     tool_schema,
     wire_tool_name,
 )
+from ling.models.request_limits import check_input_size
 from ling.models.tool_wire import (
     ToolEndpointRejected,
     check_tools_error,
@@ -188,8 +189,10 @@ class ChatResponsesProvider(ModelUsageTracker):
                         http_status=response.status_code,
                     )
                 if response.status_code >= 400:
-                    if request.tools and response.status_code in {400,404,415,422}:
-                        check_tools_error(wire,request,await safe_error_object(response),response.status_code)
+                    if response.status_code in {400, 404, 413, 415, 422}:
+                        error_data = await safe_error_object(response)
+                        check_input_size(response.status_code, error_data)
+                        check_tools_error(wire, request, error_data, response.status_code)
                     if request.has_media:
                         raise media_request_error(response.status_code)
                     raise ModelError(ModelErrorKind.error, f"供应商返回 HTTP {response.status_code}",

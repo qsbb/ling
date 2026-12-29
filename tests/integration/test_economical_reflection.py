@@ -24,6 +24,7 @@ pytestmark = pytest.mark.w0_web
 
 class Router:
     def __init__(self) -> None:
+        self.finish = "stop"
         self.answer = "整理后。" + ORIGINAL
         self.seen: list[str] = []
         self.instructions: list[str] = []
@@ -38,7 +39,7 @@ class Router:
         self.started.set()
         await asyncio.wait_for(self.resume.wait(), timeout=10)
         yield ModelChunk(delta=self.answer), StreamOutcome()
-        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=self.answer)
+        yield ModelChunk(done=True, finish_reason=self.finish), StreamOutcome(text=self.answer)
 
 
 @pytest.fixture
@@ -143,8 +144,10 @@ FIRST = "我感觉今晚有点冷。"
 SECOND = "我觉得你看稿很细心。"
 
 
-@pytest.mark.parametrize("case", ["pick", "skip", "absent", "single", "undelivered", "group", "withdrawn"])
+@pytest.mark.parametrize("case", ["pick", "skip", "absent", "single", "undelivered", "group", "withdrawn", "end_turn", "incomplete"])
 async def test_one_extraction_two_kinds_of_evidence(logged_in: TestEnv, router: Router, case: str) -> None:
+    if case in {"end_turn", "incomplete"}:
+        router.finish = case
     window = (await logged_in.client.post("/v1/sessions", json={"title": "一起校稿"})).json()["session_id"]
     await _send(logged_in.client, window, "我喜欢下雨天")
     reply = {"absent": "知道啦。", "single": SECOND}.get(case, FIRST + SECOND)
@@ -171,13 +174,16 @@ async def test_one_extraction_two_kinds_of_evidence(logged_in: TestEnv, router: 
         await task
     assert len(router.seen) == 1
     prompt = router.seen[0]
-    assert ("impression_index" in prompt) == (case in {"pick", "skip", "withdrawn"})
+    assert ("impression_index" in prompt) == (case in {"pick", "skip", "withdrawn", "end_turn", "incomplete"})
     assert prompt.count(SECOND) == int(case not in {"absent", "undelivered"})
     async with session_scope() as session:
         rows = list(await session.scalars(select(MemoryRow).where(MemoryRow.turn_id == packet["turn_id"])))
+    if case == "incomplete":
+        assert not rows
+        return
     assert [(row.slot, row.value) for row in rows if row.kind == "assertion"] == [("likes", "下雨天")]
     impressions = [row for row in rows if row.slot == ACTOR_IMPRESSION_SLOT]
-    if case in {"pick", "single"}:
+    if case in {"pick", "single", "end_turn"}:
         assert len(impressions) == 1
         row = impressions[0]
         assert row.text == SECOND and row.visibility == "window_private" and row.kind == "episode"
