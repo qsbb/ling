@@ -16,7 +16,13 @@ from ling.domains.proactive.service import ProactivityService, ShareDecision
 from ling.domains.proactive.sources import CONTACT_DEFERRED, private_followup
 from ling.domains.relationship.preferences import share_pause
 from ling.infra.models import ActivityRow, IntentRow, Message, ProactiveOpportunity, Subject, Window
-from ling.kernel.proactive.conversation import pending_input, plain_text, readable, unquoted, words
+from ling.kernel.proactive.conversation import (
+    pending_input_reason,
+    plain_text,
+    readable,
+    unquoted,
+    words,
+)
 from ling.settings.service import published_dialogue_policy, published_memory_policy
 from ling.settings.user_preferences import load_user_timezone
 
@@ -35,8 +41,8 @@ async def unavailable(db: AsyncSession, row: ProactiveOpportunity, now: datetime
         return ShareDecision("主动投递已关闭")
     if (await share_pause(db, row.subject_id, now=now)).paused:
         return ShareDecision("用户已暂停主动分享")
-    if await pending_input(db, row.target_window_id or "", row.subject_id, now):
-        return ShareDecision("原私聊有未读来信，暂缓联系")
+    if reason := await pending_input_reason(db, row.target_window_id or "", row.subject_id, now):
+        return ShareDecision(reason)
     zone, _ = await load_user_timezone(db, subject_id=row.subject_id, env=get_settings().user_timezone)
     gate = await ProactivityService(db, actor_id=row.actor_id, policy=policy).gate(
         subject_id=row.subject_id, now=now, subject_timezone=zone, channel_can_proactive=True,

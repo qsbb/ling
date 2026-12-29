@@ -401,12 +401,9 @@ async def test_unknown_target_must_be_repaired_and_titles_alone_never_send(logge
         assert view.active_leaf.title == "私聊朋友问网购"
 
 
-@pytest.mark.parametrize("outcome", ["success", "failure", "timeout", "partial", "split"])
-async def test_private_platform_receipt_does_not_trigger_retry(logged_in, monkeypatch, outcome):
+async def _private_platform(logged_in, monkeypatch):
     from dataclasses import replace
 
-    from ling.infra.models import Operation, ProactiveDraftBinding, Turn
-    from ling.kernel import bridge
     from tests.integration.test_independent_activity import _Platform
     from tests.integration.test_independent_onebot import _consent, _install
     from tests.integration.test_onebot_loop import CFG, QQ_USER, _bind
@@ -429,11 +426,71 @@ async def test_private_platform_receipt_does_not_trigger_retry(logged_in, monkey
     monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
     monkeypatch.setattr(worker, "_connector_for_window", route)
     monkeypatch.setattr(worker, "_group_reply_connector", route)
-    platform.result = outcome
     monkeypatch.setenv("LING_USER_TIMEZONE", "Asia/Shanghai")
     monkeypatch.setattr(worker, "_config_reader", lambda _session: _StubConfig(_usable_config()))
     router = Router()
     router.schedule = lambda _, people: {"segments": [_slot(START, "想跟朋友打听网购", next(iter(people)))]}
+    return platform, window, router
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_opening_chat_releases_missed_message_hold_without_exposing_the_words(logged_in, monkeypatch, waiting):
+    from ling.infra.models import AttentionTicketRow
+
+    platform, window, router = await _private_platform(logged_in, monkeypatch)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    await _seed_routine()
+    _clock(monkeypatch, EVENING)
+    await _plan()
+    missed = "她没有看过的天台夜景。"
+    async with session_scope() as db:
+        conversation = ConversationService(db, actor_id=ACTOR)
+        msg = await conversation.add_message(
+            window, role="user", text=missed, sender_subject_id=logged_in.subject_id, attention_state="unseen",
+        )
+        row = await db.get_one(Message, msg.message_id)
+        row.created_at = START - timedelta(minutes=30)
+        if waiting:
+            db.add(AttentionTicketRow(
+                id="ticket", actor_id=ACTOR, window_id=window, subject_id=logged_in.subject_id,
+                message_ids=[row.id], latest_message_id=row.id, envelope={}, channel="qq",
+                first_at=row.created_at, last_at=row.created_at, due_at=START + timedelta(minutes=7),
+            ))
+        else:
+            assert await conversation.mark_missed(window, message_ids=[row.id]) == 1
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert not router.drafts and not router.expressions and not platform.sent
+    async with session_scope() as db:
+        row = await db.get_one(Message, msg.message_id)
+        await ConversationService(db, actor_id=ACTOR).record_platform_open(window, through_sequence=row.sequence)
+    if waiting:
+        _clock(monkeypatch, START + timedelta(minutes=5))
+        await worker.handle_scheduled_contact({})
+        assert not router.drafts and not router.expressions and not platform.sent
+        assert "待处理" in str((await _rows())[0].last_gate_reasons)
+        async with session_scope() as db:
+            ticket = await db.get_one(AttentionTicketRow, "ticket")
+            ticket.state = "done"
+            assert await ConversationService(db, actor_id=ACTOR).mark_missed(window, message_ids=[msg.message_id]) == 1
+    _clock(monkeypatch, START + timedelta(minutes=10))
+    await worker.handle_scheduled_contact({})
+    assert len(router.drafts) == len(router.expressions) == 1
+    assert missed not in str(router.drafts) and missed not in str(router.expressions)
+    assert len(platform.sent) == 1 and ASK in str(platform.sent)
+    async with session_scope() as db:
+        row = await db.get_one(Message, msg.message_id)
+        assert row.attention_state == "missed" and row.seen_at is None
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "timeout", "partial", "split"])
+async def test_private_platform_receipt_does_not_trigger_retry(logged_in, monkeypatch, outcome):
+    from ling.infra.models import Operation, ProactiveDraftBinding, Turn
+    from ling.kernel import bridge
+    from tests.integration.test_onebot_loop import CFG, QQ_USER
+
+    platform, window, router = await _private_platform(logged_in, monkeypatch)
+    platform.result = outcome
     if outcome == "split":
         second = "你上次带的那个好轻。"
         body = ASK + "\n" + second
@@ -647,14 +704,14 @@ async def test_scheduled_contact_waits_for_the_actual_turn_without_a_speaking_le
         )
         message = await db.get_one(Message, view.message_id)
         message.created_at = START - timedelta(minutes=12)
+        message.attention_state, message.seen_at = "seen", message.created_at
     _clock(monkeypatch, START)
     await worker.handle_scheduled_contact({})
     assert not router.drafts and not router.expressions and not await _sent()
+    assert "待处理" in str((await _rows())[0].last_gate_reasons)
     async with session_scope() as db:
         turn = await db.get_one(Turn, "incoming")
         turn.state = "completed"
-        message = await db.get_one(Message, view.message_id)
-        message.attention_state, message.seen_at = "seen", START
     _clock(monkeypatch, START + timedelta(minutes=5))
     await worker.handle_scheduled_contact({})
     assert len(router.drafts) == 1 and await _sent() == [("b", ASK)]

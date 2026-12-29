@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import String, and_, cast, or_, select
+from sqlalchemy import String, and_, cast, func, or_, select
 
 from ling.domains.conversation.service import _platform_unread
 from ling.infra.models import (
     ActorEvent,
+    AttentionTicketRow,
     ConversationAttemptSnapshot,
     Message,
     MessageAttachment,
@@ -18,7 +19,7 @@ from ling.infra.models import (
 from ling.kernel.scheduled_contact import _visible_inbound
 
 
-async def pending_input(db, window: str, subject: str, now: datetime) -> bool:
+async def pending_input_reason(db, window: str, subject: str, now: datetime) -> str | None:
     """A pending turn can interrupt a draft without exposing the unprocessed words.
 
     Use the window's actual unread counter, including missed messages only
@@ -27,9 +28,19 @@ async def pending_input(db, window: str, subject: str, now: datetime) -> bool:
     processing = select(Turn.id).where(
         Turn.id == Message.turn_id, Turn.window_id == window, Turn.state.in_(("pending", "streaming", "stopping")),
     ).correlate(Message).exists()
-    return bool(await db.scalar(select(Message.id).join(Window, Window.id == Message.window_id).where(
-        *_visible_inbound(window, subject, now), or_(_platform_unread(), processing),
-    ).limit(1)))
+    # Opening a window can clear a badge while a burst or a busy-time
+    # ticket is still queued. Only its visible inputs hold this conversation.
+    queued = select(func.json_array_elements_text(AttentionTicketRow.message_ids)).where(
+        AttentionTicketRow.window_id == window, AttentionTicketRow.subject_id == subject,
+        AttentionTicketRow.state.in_(("pending", "claimed")),
+    )
+    unread = _platform_unread().is_(True)
+    is_unread = await db.scalar(select(unread).select_from(Message).join(Window, Window.id == Message.window_id).where(
+        *_visible_inbound(window, subject, now), or_(unread, processing, Message.id.in_(queued)),
+    ).order_by(Message.sequence.desc()).limit(1))
+    if is_unread is None:
+        return None
+    return "原私聊有未读来信，暂缓联系" if is_unread else "原私聊有待处理的来信，暂缓联系"
 
 
 def _heard(window, person, persona, now):

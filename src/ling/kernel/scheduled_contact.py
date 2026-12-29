@@ -41,7 +41,7 @@ from ling.domains.agenda.timeline import (
     resolve_plan_timezone,
     resolve_zone,
 )
-from ling.domains.conversation.service import UNREAD_ATTENTION_STATES
+from ling.domains.conversation.service import UNREAD_ATTENTION_STATES, _platform_unread
 from ling.domains.identity.service import IdentityService, normalize_display_name
 from ling.domains.memory.experience import has_forward_preview
 from ling.domains.memory.self_timeline import SelfTimelineService
@@ -586,8 +586,12 @@ async def _inbound_version(db: AsyncSession, row: ProactiveOpportunity, now: dat
     # Only metadata, never an unread text column (nor an ORM Message object).
     query = select(
         func.coalesce(func.max(Message.sequence), 0),
-        func.count().filter(_unread_inbound()),
-    ).where(*_visible_inbound(row.target_window_id or "", row.subject_id or "", now))
+        # Opening the conversation clears missed notifications. The stricter
+        # readable_contact_text predicate still keeps unseen words out of prompts.
+        func.count().filter(_platform_unread()),
+    ).select_from(Message).join(Window, Window.id == Message.window_id).where(
+        *_visible_inbound(row.target_window_id or "", row.subject_id or "", now),
+    )
     sequence, unread = (await db.execute(query)).one()
     return int(sequence), bool(unread)
 

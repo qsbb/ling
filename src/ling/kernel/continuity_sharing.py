@@ -62,7 +62,7 @@ from ling.kernel.intent_handoff import (
     followup_topic,
     speech_source_available,
 )
-from ling.kernel.proactive.conversation import pending_input, readable, unquoted, words
+from ling.kernel.proactive.conversation import pending_input_reason, readable, unquoted, words
 from ling.kernel.scheduled_contact import (
     modern_contact_disabled,
     modern_contact_window_busy,
@@ -554,12 +554,12 @@ async def share_decision(
         return ShareDecision("这次私聊已不再持有该联系动作")
     if (await share_pause(session, row.subject_id, now=now)).paused:
         return ShareDecision("用户已暂停主动分享")
-    if (
-        (row.reason_code == REASON_ACTIVITY_DONE or private_followup(row)
-             or (row.reason_code == REASON_SCHEDULE_CONTACT and continuation is None))
-        and await pending_input(session, row.target_window_id or "", row.subject_id, now)
-    ):
-        return ShareDecision("原私聊有待处理的来信，暂缓联系")
+    checks_input = (
+        row.reason_code == REASON_ACTIVITY_DONE or private_followup(row)
+        or (row.reason_code == REASON_SCHEDULE_CONTACT and continuation is None)
+    )
+    if checks_input and (reason := await pending_input_reason(session, row.target_window_id or "", row.subject_id, now)):
+        return ShareDecision(reason)
     rules = await preferences(
         session, actor_id=row.actor_id, subject_id=row.subject_id, scope="private", active_only=True,
     )
