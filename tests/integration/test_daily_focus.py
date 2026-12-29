@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 from sqlalchemy import select
@@ -9,7 +10,13 @@ from sqlalchemy import select
 from ling.domains.agenda import state_replan, timeline
 from ling.domains.agenda.calendar import valid_preparation
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow, AgendaObservationItemRow, DayPlanRow, ScheduleSegmentRow
+from ling.infra.models import (
+    ActivityRow,
+    AgendaObservationCheckpointRow,
+    AgendaObservationItemRow,
+    DayPlanRow,
+    ScheduleSegmentRow,
+)
 from ling.kernel.scheduled_contact import planning_reader
 from ling.ports.agenda import PagePlanningScope
 from tests.integration.test_life_timeline import _create_member, _login, _member_client
@@ -24,6 +31,7 @@ from tests.integration.test_schedule_calendars import (
     save,
     slot,
 )
+from tests.integration.test_schedule_intentions import _create
 from tests.integration.test_schedule_outline import _config, _seed, _StubConfig, _StubRouter
 
 pytestmark = pytest.mark.w0_web
@@ -180,6 +188,55 @@ async def test_read_side_verifies_main_content_even_with_same_plan_revision(logg
         root = next(row for row in await _segments(db) if row.title == OTHER)
         root.title = "外出观察"
     assert (await _page(logged_in.client))["day_focus"] is None
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("first", ["keep", "leave_open", "revise"])
+async def test_first_real_choice_sets_baseline_without_masking_a_later_change(logged_in, monkeypatch, first, strict):
+    await _seed()
+    env = replace(logged_in, settings=replace(logged_in.settings, autonomous_life_enabled=strict))
+    monkeypatch.setattr("ling.config.get_settings", lambda: env.settings)
+    await _create(target_start_day=MON, target_end_day=MON, title="去看看老站台", now=NOW)
+    async with session_scope() as db:
+        db.add(AgendaObservationItemRow(
+            actor_id=ACTOR, key="draft", content={"text": "以前没试过的剪纸"},
+        ))
+    payload = _request(_item(MON)) if first == "revise" else {"decision": first, "items": []}
+    outcome, prompts = await _outline(env, payload)
+    assert outcome.state == "ready" and prompts[0].count("去看看老站台") == 1
+    router = _StubRouter([json.dumps({"decision": "keep", "items": []})])
+
+    async def scan():
+        async with session_scope() as db:
+            return await state_replan.replan_on_observation_change(
+                db, actor_id=ACTOR, now=timeline.local_minute_instant(MON, 540, ZONE),
+                router=router, config_reader=_StubConfig(_config()),
+            )
+
+    assert await scan() == "unchanged"
+    assert not router.prompts
+    await _create(
+        target_start_day=MON, target_end_day=MON, title="带上车票去看湖",
+        source_ref="turn:intent-2", now=NOW,
+    )
+    assert await scan() == "kept"
+    assert await scan() == "unchanged"
+    assert len(router.prompts) == 1 and "带上车票去看湖" in router.prompts[0]
+
+
+async def test_rule_fallback_does_not_seed_and_model_never_replaces_a_pending_claim(logged_in):
+    await _seed()
+    failed, _ = await _outline(logged_in, {"decision": "need_info", "items": []})
+    assert failed.state == "degraded"
+    key = {"actor_id": ACTOR, "plan_day": MON}
+    async with session_scope() as db:
+        assert not await db.get(AgendaObservationCheckpointRow, key)
+        db.add(AgendaObservationCheckpointRow(**key, generation=7, pending_stamp="waiting"))
+    recovered, _ = await _outline(logged_in, _request(_item(MON)), force=True)
+    assert recovered.state == "ready"
+    async with session_scope() as db:
+        cursor = await db.get(AgendaObservationCheckpointRow, key)
+        assert (cursor.generation, cursor.pending_stamp, cursor.stamp) == (7, "waiting", None)
 
 
 async def test_verified_focus_follows_automatic_edits_and_later_revocation(logged_in, monkeypatch):

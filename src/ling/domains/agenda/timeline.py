@@ -109,6 +109,7 @@ from ling.domains.agenda.intents import (
     ensure_target_window,
 )
 from ling.domains.agenda.observation import FACT_INSTRUCTION, Observation
+from ling.domains.agenda.observation_sources import seed_observation_checkpoint
 from ling.domains.agenda.planning_projection import private_booking_ids
 from ling.domains.evidence import fact_eligible_experiences
 from ling.domains.memory_sources import active_source, effective_retention_days
@@ -4603,6 +4604,12 @@ async def ensure_day_plan(
             if change:
                 await nights.replace_night(session, row, night_view, change, checked_at, new_revision)
             await bind_heading(session, row)
+            if source == "model" and choice in {"keep", "leave_open", "revise"} and isinstance(
+                planning.observation, Observation,
+            ):
+                await seed_observation_checkpoint(
+                    session, actor_id=actor_id, plan_day=plan_day, observation=planning.observation,
+                )
     except StaleRevisionError:
         await session.refresh(row)
         return _outcome(

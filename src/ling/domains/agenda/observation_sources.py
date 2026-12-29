@@ -6,11 +6,12 @@ import json
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 
 from ling.domains.agenda.intents import IntentService
 from ling.domains.agenda.observation import (
@@ -36,6 +37,7 @@ from ling.infra.agenda_source_refs import (
     lock_agenda_observation as lock_agenda_observation,
 )
 from ling.infra.models import (
+    AgendaObservationCheckpointRow,
     AgendaObservationControlRow,
     AgendaObservationItemRow,
 )
@@ -183,15 +185,14 @@ def _registry(db: AsyncSession, settings: Settings | None) -> ObservationRegistr
         return for_row
 
     async def intentions(q: ObserveRequest) -> Iterable[OfferedFact]:
-        if q.mode == "outline":
-            return []  # Outline already exposes signed future-intention aliases for preparation.
+        planning = q.mode in {"outline", "refine", "replan"}
         day = q.scope_start.astimezone(ZoneInfo(q.timezone)).date()
         rows = await IntentService(db, actor_id=q.actor_id).list_active(
-            start_day=day, end_day=day + timedelta(days=7), limit=8, now=q.now,
+            start_day=day, end_day=day + timedelta(days=7), limit=None if planning else 8, now=q.now,
         )
         return [OfferedFact(
             row.intention_id, q.actor_id, "未来意向，不是约定或经历", str(row.horizon_rev),
-            text=f"{row.title[:100]}（{row.state}，{row.target_start_day} 至 {row.target_end_day}）",
+            text=f"{row.title if planning else row.title[:100]}（{row.state}，{row.target_start_day} 至 {row.target_end_day}）",
             evidence="plan",
         ) for row in rows if row.visibility in {"actor_private", "public"}]
 
@@ -201,7 +202,7 @@ def _registry(db: AsyncSession, settings: Settings | None) -> ObservationRegistr
         return ObservationRegistry([factory(db, settings)] if factory else [])
     registry = ObservationRegistry([
         guarded_source(db, "authored", "供角色感知的作者条目", authored),
-        guarded_source(db, "intentions", "未来意向", intentions),
+        replace(guarded_source(db, "intentions", "未来意向", intentions), projected_elsewhere=frozenset({"outline"})),
     ])
     for identity, factory in sorted(_extra_sources.items()):
         source = factory(db, settings)
@@ -209,6 +210,17 @@ def _registry(db: AsyncSession, settings: Settings | None) -> ObservationRegistr
             raise ValueError("source identity changed after module registration")
         registry.register(source)
     return registry
+
+
+async def seed_observation_checkpoint(
+    db: AsyncSession, *, actor_id: str, plan_day: date, observation: Observation,
+) -> None:
+    """The first successful outline already considered this version. Never overwrite an existing claim."""
+    if observation.source_failure or observation.required_omitted:
+        return
+    await db.execute(insert(AgendaObservationCheckpointRow).values(
+        actor_id=actor_id, plan_day=plan_day, stamp=observation.stamp, generation=0,
+    ).on_conflict_do_nothing())
 
 
 async def observe_agenda(

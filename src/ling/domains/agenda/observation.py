@@ -196,6 +196,8 @@ class ObservationSource:
     change_tracked: bool = True
     resolve: Resolver | None = None
     track_plan_inputs: bool = False
+    # Some planning inputs have their own signed aliases in a separate section.
+    projected_elsewhere: frozenset[Mode] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -442,6 +444,8 @@ class ObservationRegistry:
             for source, fact in distinct
             if self._sources[source].change_tracked and not fact.volatile
         ]
+        distinct = [(source, item) for source, item in distinct
+                    if request.mode not in self._sources[source].projected_elsewhere]
         if planning:
             # Give each distinct source a chance before showing repeats of
             # equal relevance. Necessary constraints and target matches win.
