@@ -466,6 +466,21 @@ class QQBrowse:
         self._read_group_ids = None
         self.chosen_source = None
 
+    async def renew_poll_claim(self, session, profile: str, *, now: datetime) -> bool:
+        """工具调用后可以重新请求模型，但不能接管已被点名或其他执行器取代的查看。"""
+        from ling.infra.models import AttentionCursorRow
+
+        if self.poll_claim is None or self.poll_claim <= now:
+            return False
+        cursor = await session.get(
+            AttentionCursorRow, self.window_id, with_for_update=True, populate_existing=True,
+        )
+        if not cursor or cursor.lease_until != self.poll_claim:
+            return False
+        cursor.lease_until = max(self.poll_claim, now + self.config.model_lease(profile))
+        self.poll_claim = cursor.lease_until
+        return True
+
     async def claim_group_read(self, session, turn_id: str, *, selected_id: str | None = None) -> bool:
         """Only consume admitted originals, even when a later page shows a concurrent question."""
         from sqlalchemy.dialects.postgresql import insert
@@ -488,7 +503,8 @@ class QQBrowse:
                 AttentionCursorRow, self.window_id, with_for_update=True, populate_existing=True,
             )
         if self.poll_claim is not None and (
-            cursor is None or cursor.lease_until != self.poll_claim or (opening and cursor.last_sequence > opening)
+            cursor is None or cursor.lease_until != self.poll_claim or self.poll_claim <= utcnow()
+            or (opening and cursor.last_sequence > opening)
         ):
             return False
         query = select(Message.id).where(

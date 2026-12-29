@@ -2630,9 +2630,15 @@ class TurnCoordinator:
                         # Replace, never union: an abandoned model step is not the selected request.
                         settlement.draft = compiled.draft_in_request(request) if compiled is not None else None
 
+                    polling = group_view is not None and qq_browse is not None and qq_browse.poll_claim is not None
+
                     async def ensure_current(initiative: Initiative | None = self._initiative) -> None:
                         async with session_scope() as current:
                             await settlement.check_attempt(current)
+                            if polling and qq_browse is not None and not await qq_browse.renew_poll_claim(
+                                current, profile, now=utcnow(),
+                            ):
+                                raise RequestWithdrawn
                             if needs_recheck(sources) and not await _projection_allowed(
                                 current, sources=sources, subject_id=subject_id, window_id=window_id,
                                 group_history=group_history, config=config,
@@ -2647,7 +2653,9 @@ class TurnCoordinator:
                         scope: _StreamPrivacyOptions, *, initiative: Initiative | None = self._initiative,
                     ) -> None:
                         await ensure_current(initiative)
-                        if self._resumed_reply or needs_recheck(sources) or (initiative and initiative.recheck_authorization):
+                        if polling or self._resumed_reply or needs_recheck(sources) or (
+                            initiative and initiative.recheck_authorization
+                        ):
                             scope["recheck_authorization"] = partial(ensure_current, initiative)
 
                     tool_ledger.before_call = ensure_current

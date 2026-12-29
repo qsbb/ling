@@ -52,6 +52,36 @@ async def test_platform_draft_is_not_a_confirmed_group_turn(logged_in):
         assert (await participation_counts(session, window)).turns == 1
 
 
+async def test_browse_renews_only_its_own_claim_for_another_request(logged_in):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from ling.infra.models import AttentionCursorRow
+    from ling.kernel.qq_browse import QQBrowse
+    from ling.ports.config import EffectiveConfig, RequestPolicy
+
+    window = await _group_window(logged_in)
+    now = utcnow()
+    claim = now + timedelta(seconds=70)
+    config = EffectiveConfig(revision=3, request_policy=RequestPolicy(timeout_seconds=180))
+    view = SimpleNamespace(window_id=window, poll_claim=claim, config=config)
+    async with session_scope() as db:
+        db.add(AttentionCursorRow(window_id=window, next_due_at=now, lease_until=claim))
+    async with session_scope() as db:
+        assert await QQBrowse.renew_poll_claim(view, db, "dialogue.fast", now=now)
+        assert view.poll_claim == now + timedelta(seconds=210)
+    newer = now + timedelta(seconds=240)
+    async with session_scope() as db:
+        row = await db.get(AttentionCursorRow, window)
+        assert row.lease_until == view.poll_claim
+        row.lease_until = newer
+    async with session_scope() as db:
+        assert not await QQBrowse.renew_poll_claim(view, db, "dialogue.fast", now=now + timedelta(seconds=50))
+        assert (await db.get(AttentionCursorRow, window)).lease_until == newer
+        view.poll_claim = newer
+        assert not await QQBrowse.renew_poll_claim(view, db, "dialogue.fast", now=newer)
+
+
 async def test_native_read_owns_only_its_admitted_intersection(logged_in):
     from datetime import timedelta
     from types import SimpleNamespace

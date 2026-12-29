@@ -560,6 +560,68 @@ async def test_polling_respects_group_budget(logged_in: TestEnv) -> None:  # noq
 # ---------------------------------------------------------------- 跨群调度
 
 
+async def test_expired_focus_and_mentions_cannot_jump_the_waiting_line(logged_in):
+    now = datetime.now(UTC)
+    ids = [await _group_window(logged_in, f"等候{i}") for i in range(5)]
+    async with session_scope() as db:
+        scheduler = GroupAttentionScheduler(db, actor_id=ACTOR)
+        cursors = [
+            await scheduler.ensure_cursor(wid, now=now - timedelta(minutes=5 - i))
+            for i, wid in enumerate(ids)
+        ]
+        cursors[1].mention_deadline = now - timedelta(minutes=1)
+        cursors[2].focused_until = now
+        cursors[3].mention_deadline = now + timedelta(seconds=10)
+        cursors[4].focused_until = now + timedelta(seconds=10)
+        await db.flush()
+        assert await scheduler.due_windows(now=now) == [ids[4], ids[3], *ids[:3]]
+
+
+async def test_serial_group_poll_takes_a_fresh_lease_before_inference(logged_in):
+    window = await _group_window(logged_in)
+    await _seed_unseen(window, ["后来的一扇窗"])
+    now = datetime.now(UTC)
+    async with session_scope() as db:
+        scheduler = GroupAttentionScheduler(db, actor_id=ACTOR)
+        await scheduler.ensure_cursor(window, now=now)
+        assert await scheduler.due_windows(now=now) == [window]
+        await db.commit()
+        started = now + timedelta(seconds=48)
+        result = await scheduler.poll_window(
+            window, chooser=_Chooser(), browse_current=True, now=started,
+            request_lease=timedelta(seconds=210),
+        )
+        assert result.decision == "browse"
+        assert result.browse_claim == started + timedelta(seconds=210)
+    async with session_scope() as other:
+        scheduler = GroupAttentionScheduler(other, actor_id=ACTOR)
+        assert await scheduler.due_windows(now=started + timedelta(seconds=175)) == []
+        assert await scheduler.due_windows(now=started + timedelta(seconds=211)) == [window]
+
+
+async def test_new_mention_interrupts_background_claim_and_can_take_supplement(logged_in):
+    from ling.domains.attention.service import AWAITING_MENTION
+
+    window = await _group_window(logged_in)
+    now = datetime.now(UTC)
+    async with session_scope() as db:
+        scheduler = GroupAttentionScheduler(db, actor_id=ACTOR)
+        await scheduler.ensure_cursor(window, now=now)
+        assert await scheduler.due_windows(now=now) == [window]
+        await db.commit()
+        mid, = await _seed_unseen(window, ["@我"])
+        async with session_scope() as other:
+            foreground = GroupAttentionScheduler(other, actor_id=ACTOR)
+            message = await other.get(Message, mid)
+            message.sender_subject_id = logged_in.subject_id
+            message.handled_reason = AWAITING_MENTION
+            await foreground.await_supplement(window, now=now)
+            assert await foreground.claim_mention(
+                window, logged_in.subject_id, selection_key="incoming", retry=False,
+            ) == (mid,)
+        assert (await scheduler.poll_window(window, chooser=_Chooser())).decision == "skipped"
+
+
 async def test_focused_window_is_polled_first(logged_in: TestEnv) -> None:  # noqa: ARG001
     """正在看的群优先——她此刻就盯着它。"""
     from ling.domains.attention.service import GroupAttentionScheduler

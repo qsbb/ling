@@ -4660,6 +4660,7 @@ async def handle_attention_tick(payload: dict) -> None:
     )
     from ling.inbound_diagnostics import REASONS, publish_inbound
     from ling.infra.security import SecretBox
+    from ling.kernel.autonomy import GROUP_PROFILE
     from ling.kernel.group_focus import (
         focused_mode,
         make_focused_chooser,
@@ -4817,6 +4818,10 @@ async def handle_attention_tick(payload: dict) -> None:
                     window_id, chooser=_chooser, recheck_interest=_recheck,
                     focused_chooser=selection, focused_readiness=readiness,
                     browse_current=browse is not None,
+                    request_lease=(
+                        snapshot.config.model_lease("dialogue.fast" if browse is not None else GROUP_PROFILE)
+                        if snapshot else None
+                    ),
                     phone_sources=selected.message_ids if selected else None,
                     phone_authorized=partial(selected.authorized, session, actor_id) if selected else None,
                     exchange_authorized=partial(current_worker_source, session, window) if window else None,
@@ -4897,9 +4902,11 @@ async def handle_attention_tick(payload: dict) -> None:
                                 result, reason=failure or "未送达"
                             )
             if result.decision == "browse" and browse is not None:
-                if browse.chosen_source:
-                    from dataclasses import replace
+                from dataclasses import replace
 
+                if browse.poll_claim is not None:
+                    result = replace(result, browse_claim=browse.poll_claim)
+                if browse.chosen_source:
                     chosen_id, chosen_author = browse.chosen_source
                     result = replace(result, target_message_id=chosen_id, speaker_subject_id=chosen_author)
                 result = await scheduler.finish_browse(

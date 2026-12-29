@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Protocol
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Visibility
@@ -301,11 +301,13 @@ class GroupAttentionScheduler:
                         | (AttentionCursorRow.lease_until <= moment),
                     )
                     .order_by(
-                        # 聚焦中的优先。NULL 排最后（Postgres 里 DESC 时
-                        # NULL 默认最大，所以要显式把 NULL 压到后面）
-                        AttentionCursorRow.focused_until.desc().nulls_last(),
-                        AttentionCursorRow.mention_deadline.desc().nulls_last(),
+                        case(
+                            (AttentionCursorRow.focused_until > moment, 0),
+                            (AttentionCursorRow.mention_deadline > moment, 1),
+                            else_=2,
+                        ),
                         AttentionCursorRow.next_due_at.asc(),
+                        AttentionCursorRow.window_id.asc(),
                     )
                     .limit(effective_limit)
                     .with_for_update(skip_locked=True)
@@ -377,8 +379,12 @@ class GroupAttentionScheduler:
         变成"永远在等补充、永远不回"。
         """
         moment = now or utcnow()
-        row = await self.ensure_cursor(window_id, now=moment)
-
+        await self.ensure_cursor(window_id, now=moment)
+        row = await self._session.get_one(
+            AttentionCursorRow, window_id, with_for_update=True, populate_existing=True,
+        )
+        # 新点名优先于正在进行的后台查看。旧查看提交前会比对自己的租约。
+        row.lease_until = None
         deadline = row.mention_deadline
         if deadline is not None and deadline.tzinfo is None:
             from datetime import UTC
@@ -477,6 +483,7 @@ class GroupAttentionScheduler:
         focused_readiness: ReadinessCheck | None = None,
         exchange_authorized: SourceCheck | None = None,
         browse_current: bool = False,
+        request_lease: timedelta | None = None,
         phone_sources: tuple[str, ...] | None = None,
         phone_authorized: Callable[[], Awaitable[bool]] | None = None,
         now: datetime | None = None,
@@ -500,6 +507,12 @@ class GroupAttentionScheduler:
             cursor = await self.ensure_cursor(window_id, now=moment)
         elif claim is None and cursor.lease_until is not None and cursor.lease_until > moment:
             return PollResult(window_id=window_id, decision="skipped")
+
+        if claim is not None and request_lease is not None:
+            # 前一个窗口可能刚完成长请求；只在仍持有原租约时给本窗口完整等待时间。
+            claim = max(claim, moment + request_lease)
+            cursor.lease_until = claim
+            await self._session.flush()
 
         conversation = ConversationService(
             self._session, actor_id=self._actor_id
@@ -786,7 +799,7 @@ class GroupAttentionScheduler:
                 self._claims[window_id] = claim
                 fresh_choice = await self.poll_window(
                     window_id, chooser=chooser, exchange_authorized=exchange_authorized,
-                    recheck_interest=recheck_interest, now=now, _reconsidered=True,
+                    recheck_interest=recheck_interest, request_lease=request_lease, now=now, _reconsidered=True,
                 )
                 return replace(fresh_choice, llm_calls=fresh_choice.llm_calls + 1)
             if getattr(choice, "model_status", None) in ("error", "unbound"):
