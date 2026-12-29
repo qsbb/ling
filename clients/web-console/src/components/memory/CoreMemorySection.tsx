@@ -26,9 +26,9 @@ export function CoreMemorySection({
 }: CoreMemorySectionProps): React.ReactElement {
   const items = state.data?.items ?? [];
   const limit = state.data?.limit;
-  const budget = state.data?.char_budget ?? 800;
+  const budget = state.data?.char_budget;
   const tooLarge = (label: string, text: string) =>
-    Array.from(label).length + Array.from(text).length + '- [] '.length > budget;
+    budget != null && Array.from(label).length + Array.from(text).length + '- [] '.length > budget;
   const [form, setForm] = useState<{
     label: string;
     text: string;
@@ -153,10 +153,12 @@ export function CoreMemorySection({
       <details className="mem-core-rules">
         <summary>什么时候会用到这些条目？</summary>
         <p>
-          核心记忆无需检索，但不保证全部注入。群聊里只注入作用域为「群聊 / 全局」的条目；
-          完全隔离模式不注入。单轮 {budget} 字符预算，按优先级逐条选取。放不下的条目会整条跳过，继续看后面的条目。
+          核心记忆无需检索，按优先级选取。群聊里只使用「群聊」或「全局」条目。完全隔离时不使用核心记忆。
+          {budget == null
+            ? '这一轮能带入多少，取决于所选模型的可用上下文。'
+            : <>本轮最多 {budget} 字符，放不下的条目会整条跳过。</>}
         </p>
-        <p>保存同名标签会覆盖原条目。删除是软删除：停用后原文仍保留，页面没有恢复入口。</p>
+        <p>保存同名标签会覆盖原条目。删除是软删除，停用后原文仍保留，页面没有恢复入口。</p>
       </details>
       {atLimit ? <p className="mem-note">已达 {limit} 条上限，可编辑或停用已有条目。</p> : null}
 

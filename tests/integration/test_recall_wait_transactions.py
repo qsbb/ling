@@ -21,8 +21,8 @@ pytestmark = pytest.mark.w0_web
 
 
 async def test_web_deadline_cancels_unfinished_recall(logged_in, monkeypatch):
-    # Exercise the default deadline without adding any database inspection to it.
-    monkeypatch.delenv("LING_RECALL_TIMEOUT_SECONDS", raising=False)
+    # This owner explicitly opted into an independent retrieval limit.
+    monkeypatch.setenv("LING_RECALL_TIMEOUT_SECONDS", "0.5")
     await publish(logged_in, {"dialogue": {"private_may_stay_silent": False}})
     window = await new_window(logged_in)
     started, cancelled = asyncio.Event(), asyncio.Event()

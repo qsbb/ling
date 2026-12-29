@@ -18,9 +18,6 @@ from ling.infra.models import CoreMemoryRow, MemoryRow, Subject, utcnow
 from ling.infra.security import new_id
 from ling.ports.config import MemoryPolicy
 
-# 注入时的字符预算（约等于 token），避免核心块吃掉太多上下文
-DEFAULT_CHAR_BUDGET = 800
-
 
 @dataclass
 class CoreMemoryView:
@@ -232,7 +229,7 @@ class CoreMemoryService:
             await rows.close()
 
     async def render(
-        self, *, subject_id: str, is_group: bool = False, budget: int = DEFAULT_CHAR_BUDGET,
+        self, *, subject_id: str, is_group: bool = False, budget: int | None = None,
         access: Bounds | None = None, receipts: set[str] | None = None,
     ) -> str:
         """渲染成可注入的文本块。
@@ -243,10 +240,10 @@ class CoreMemoryService:
         lines: list[str] = []
         async with aclosing(self._active(subject_id, is_group=is_group, access=access)) as items:
             async for item in items:
-                if budget < len("- [] "):
+                if budget is not None and budget < len("- [] "):
                     break
                 line = f"- [{item.label}] {item.text}"
-                if len(line) <= budget:
+                if budget is None or len(line) <= budget:
                     lines.append(line)
                     # Global owner-authored text is not a derived private
                     # source and must not invalidate an unrelated local reply.
@@ -254,7 +251,8 @@ class CoreMemoryService:
                         receipts.add("private_core:" + digest(
                             access.receipt, item.core_id, item.source_memory_id, item.updated_at, item.scope, line,
                         ))
-                    budget -= len(line)
+                    if budget is not None:
+                        budget -= len(line)
         if not lines:
             return ""
         return (
@@ -288,4 +286,4 @@ class CoreMemoryService:
         )
 
 
-__all__ = ["DEFAULT_CHAR_BUDGET", "CoreMemoryService", "CoreMemoryView"]
+__all__ = ["CoreMemoryService", "CoreMemoryView"]

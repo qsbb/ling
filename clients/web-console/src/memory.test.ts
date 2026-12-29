@@ -465,14 +465,14 @@ describe('核心记忆分段', () => {
     expect(html).not.toContain('data-testid="mem-core-form"');
   });
 
-  it('注入说明写清例外：群聊过滤 / 800 字符预算 / 完全隔离模式', () => {
+  it('核心记忆按受众和模型可用上下文提供，不默认显示旧预算', () => {
     const html = renderToStaticMarkup(
       h(CoreMemorySection, { state: ok(coreResponse([CORE_ITEM])), handlers: HANDLERS, onReload: () => undefined }),
     );
-    expect(html).toContain('不保证全部注入');
-    expect(html).toContain('群聊里只注入作用域为「群聊 / 全局」的条目');
-    expect(html).toContain('800 字符');
-    expect(html).toContain('按优先级逐条选取');
+    expect(html).toContain('群聊里只使用「群聊」或「全局」条目');
+    expect(html).not.toContain('800 字符');
+    expect(html).toContain('按优先级选取');
+    expect(html).toContain('所选模型的可用上下文');
     expect(html).toContain('完全隔离');
     // 旧的绝对化口径不能再出现（实际群聊会过滤、超预算会截断）
     expect(html).not.toContain('每一轮对话都会注入');

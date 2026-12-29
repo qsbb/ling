@@ -106,12 +106,16 @@ def mention_policy_for_request(policy: MentionPolicy, *, asked: bool) -> Mention
 async def with_recall_budget_breaker[T](
     coro: Coroutine[Any, Any, T],
     *,
-    timeout_seconds: float = 0.8,
+    timeout_seconds: float | None = None,
     fallback: T | None = None,
 ) -> tuple[T | None, bool]:
-    """为异步记忆召回施加延迟预算熔断，超时返回 ``(fallback, True)``。"""
+    """只在显式要求的时间到期时熔断，服务自身的超时留给调用者区分。"""
+    timer = asyncio.timeout(timeout_seconds)
     try:
-        result = await asyncio.wait_for(coro, timeout=timeout_seconds)
+        async with timer:
+            result = await coro
     except TimeoutError:
+        if not timer.expired():
+            raise
         return fallback, True
     return result, False

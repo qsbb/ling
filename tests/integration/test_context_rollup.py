@@ -19,6 +19,12 @@ from tests.integration.conftest import TestEnv
 pytestmark = pytest.mark.w0_web
 
 
+@pytest.fixture(autouse=True)
+def scaled_history(monkeypatch):
+    # Explicit scaling enables the fixed-size history buffer under test.
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
+
+
 def _overflow_messages(prefix: str, *, each: int = 40) -> list[str]:
     """生成**足够撞穿当前预算**的消息。
 

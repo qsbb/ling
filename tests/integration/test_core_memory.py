@@ -147,6 +147,16 @@ async def test_private_core_memory_hidden_in_group(logged_in: TestEnv) -> None:
     assert "群里不谈工作" in blob
 
 
+async def test_roomy_model_keeps_core_items_past_legacy_cutoff(logged_in: TestEnv) -> None:
+    async with session_scope() as session:
+        core = CoreMemoryService(session)
+        for index in range(8):
+            await core.upsert(subject_id=logged_in.subject_id, label=f"记录{index}",
+                              text="水仙" * 810 + f"第{index}件事的末尾", priority=index + 1)
+    text = await _compile(logged_in, await _window(logged_in))
+    assert all(f"第{index}件事的末尾" in text for index in range(8))
+
+
 async def test_budget_truncates_by_priority(logged_in: TestEnv) -> None:
     """预算不够时按 priority 保留（小的先留）。"""
     async with session_scope() as session:
@@ -156,8 +166,7 @@ async def test_budget_truncates_by_priority(logged_in: TestEnv) -> None:
         await CoreMemoryService(session).upsert(
             subject_id=logged_in.subject_id, label="次要", text="这句话应该被截掉" * 200, priority=999
         )
-    window_id = await _window(logged_in)
-    blob = await _compile(logged_in, window_id)
+        blob = await CoreMemoryService(session).render(subject_id=logged_in.subject_id, budget=800)
     assert "这句话必须保留" in blob
     assert "这句话应该被截掉" not in blob
 
@@ -376,4 +385,4 @@ async def test_oversized_entries_do_not_hide_later_whole_memories(logged_in: Tes
         assert (await core.render(subject_id=subject, budget=9)).endswith("- [乙] 群里")
         assert (await core.render(subject_id=subject, budget=10, is_group=True)).endswith("- [乙] 群里")
         assert not await core.render(subject_id=subject, budget=7)
-    assert (await logged_in.client.get("/v1/core-memory")).json()["char_budget"] == 800
+    assert (await logged_in.client.get("/v1/core-memory")).json()["char_budget"] is None

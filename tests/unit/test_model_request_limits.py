@@ -261,6 +261,25 @@ async def test_quote_question_and_old_multi_message_turns_are_indivisible(sent):
     assert len(sent) == 1
 
 
+async def test_consecutive_unanswered_history_cannot_displace_current_question(sent):
+    from ling.kernel.context import CompiledMessage
+
+    def history(text):
+        return CompiledMessage(role="user", content=text, key="history", lane="history").as_model_input()
+
+    old = [history("旧" * 160), history("后来改过时间")]
+    quote = ChatMessageIn("user", "引用原计划")
+    cfg = _config(ProviderModel("a", context_window_tokens=128, max_output_tokens=32))
+    await _run(_router(), cfg, [SYSTEM, *old, quote, CURRENT])
+    assert [m["content"] for m in sent[0]["messages"]] == [
+        SYSTEM.content, old[-1].content, quote.content, CURRENT.content,
+    ]
+    assert not any("history_turn" in m for m in sent[0]["messages"])
+    same = [replace(m, history_turn="earlier") for m in old]
+    await _run(_router(), cfg, [SYSTEM, *same, quote, CURRENT])
+    assert [m["content"] for m in sent[1]["messages"]] == [SYSTEM.content, quote.content, CURRENT.content]
+
+
 def _contribution(lane, text):
     from ling.contracts.v1 import ContextContribution, Origin, Visibility
 

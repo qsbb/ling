@@ -104,6 +104,7 @@ const error = (code: string, message: string, status: number) => json({
 }, status);
 
 interface MockOptions {
+  coreBudget?: number;
   start?: Tab;
   mobile?: boolean;
   viewport?: { width: number; height: number };
@@ -164,7 +165,7 @@ async function openWorkspace(options: MockOptions = {}) {
           }));
         case '/v1/version': return route.fulfill(json({ current: '0.0.0' }));
         case '/v1/sessions': return route.fulfill(json({ sessions: [] }));
-        case CORE: return route.fulfill(json({ items: [CORE_ITEM], limit: 20, note: '' }));
+        case CORE: return route.fulfill(json({ items: [CORE_ITEM], limit: 20, note: '', char_budget: options.coreBudget ?? null }));
         case CONFIG: return route.fulfill(json(SETTINGS));
         case '/v1/consents': return route.fulfill(json({ schema_version: 'v1', known_scopes: [], consents: [] }));
         case '/v1/memory/purge/status': return route.fulfill(json({ items: [], note: '' }));
@@ -692,8 +693,11 @@ describe('记忆工作区：独立浏览器验收', () => {
     await hidden(row(page, OUTSIDE_BATCH));
   }, CASE_TIMEOUT);
 
-  it.each([false, true])('核心记忆区分单轮预算和保存长度，窄屏 %s', async (mobile) => {
-    const { page } = await openWorkspace({ mobile });
+  it.each([
+    { mobile: false, coreBudget: undefined }, { mobile: true, coreBudget: undefined },
+    { mobile: false, coreBudget: 800 }, { mobile: true, coreBudget: 800 },
+  ])('核心记忆区分单轮预算和保存长度，窄屏 $mobile，旧预算 $coreBudget', async ({ mobile, coreBudget }) => {
+    const { page } = await openWorkspace({ mobile, coreBudget });
     await goToTab(page, '核心记忆');
     await visible(coreText(page));
     const section = page.getByTestId('mem-core');
@@ -705,7 +709,7 @@ describe('记忆工作区：独立浏览器验收', () => {
     await text.fill('🌟'.repeat(794));
     await hidden(form.getByText(/含标签和格式已超过/));
     await text.fill('🌟'.repeat(795));
-    await visible(form.getByText(/含标签和格式已超过/));
+    await (coreBudget ? visible : hidden)(form.getByText(/含标签和格式已超过/));
     expect(await save.isEnabled()).toBe(true);
     await notWiderThanViewport(page, mobile ? 375 : 1366);
     await text.fill('🌟'.repeat(2001));

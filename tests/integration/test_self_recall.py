@@ -248,6 +248,7 @@ async def test_quoting_the_other_speakers_own_message_does_not_substitute_an_act
 async def test_recall_and_language_receive_the_same_excerpt_without_the_omitted_text(logged_in, dialogue, monkeypatch):
     from ling.kernel import context
 
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
     monkeypatch.setattr(context, "HISTORY_TOKEN_BUDGET", 400)
     body = "树叶" * 150 + "不应再出现的中段" + "落叶" * 150 + "更正，是枫叶。"
     dialogue.replies.extend([body, "想起来了。"])

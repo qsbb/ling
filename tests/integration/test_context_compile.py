@@ -214,9 +214,11 @@ async def test_untrusted_origin_is_wrapped(logged_in: TestEnv) -> None:
 # ------------------------------------------------------------------ 分层上下文
 
 
-async def test_long_history_is_budgeted_and_rolled_up(logged_in: TestEnv) -> None:
+async def test_long_history_is_budgeted_and_rolled_up(logged_in: TestEnv, monkeypatch) -> None:
     """超预算时：只装最近原文，溢出部分压进窗口摘要（ 建议的分层策略）。"""
     from ling.kernel.context import HISTORY_TOKEN_BUDGET, estimate_tokens
+
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
 
     session_id, subject_id = await _window(logged_in)
     # 造足够多的长消息，**按当前历史预算算条数**——

@@ -1484,6 +1484,7 @@ class TurnCoordinator:
                     user_text=user_text,
                     is_group=is_group_window,
                     poll_history_before=self._poll_history_before,
+                    dialogue_profile=profile,
                     # 请求路径已把本轮用户消息落库，这里必须排除以免重复输入
                     current_turn_id=turn_id,
                     defer_draft_use=True,

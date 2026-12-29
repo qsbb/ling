@@ -324,6 +324,53 @@ async def test_selected_model_can_fit_the_compiled_prompt_without_optional_memor
     assert "\n".join(_system_texts(compiled)) == original
 
 
+@pytest.mark.parametrize("limit", [3, 12])
+async def test_roomy_model_keeps_middle_changes_in_the_actual_request(inputs, monkeypatch, limit):
+    from ling.models.request_limits import limit_request
+    from ling.ports.config import MemoryPolicy, ProviderModel
+    from ling.ports.model import ModelRequest
+
+    monkeypatch.delenv("LING_CONTEXT_BUDGET_SCALE", raising=False)
+    inputs.evidence = "晚霞" * 500 + "计划已取消" + "远山" * 500 + "以新回复为准"
+    long = "起始标记" + "甲" * 6000 + "中间更正" + "乙" * 6000 + "末尾取消"
+    message = MessageView(
+        "message-a", "turn-a", "user", long, TurnState.completed, datetime.now(UTC),
+        1, Origin.user_statement, None, None,
+    )
+    monkeypatch.setattr(ConversationService, "messages_for_prompt", AsyncMock(return_value=[message]))
+    compiled = await inputs.compile(memory_policy=MemoryPolicy(max_injected_memories=limit))
+    provider = ProviderConfig("p", "openai_compatible", models=(
+        ProviderModel("large", context_window_tokens=128000, max_output_tokens=8192),
+    ))
+    actual = limit_request(ModelRequest("large", compiled.messages), provider)
+    body = "\n".join(m.content for m in actual.messages)
+    assert long in body
+    assert inputs.evidence in body
+
+
+async def test_recall_has_no_shorter_implicit_deadline(inputs, monkeypatch):
+    monkeypatch.delenv("LING_RECALL_TIMEOUT_SECONDS", raising=False)
+    original = MemoryService.recall
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(2.6)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(MemoryService, "recall", slow)
+    compiled = await inputs.compile()
+    assert not compiled.meta.get("recall_budget_tripped")
+    assert any(inputs.evidence in m.content for m in compiled.messages)
+
+
+async def test_recall_service_timeout_is_not_a_local_budget(inputs, monkeypatch):
+    monkeypatch.setenv("LING_RECALL_TIMEOUT_SECONDS", "10")
+    monkeypatch.setattr(MemoryService, "recall", AsyncMock(side_effect=TimeoutError("adapter timed out")))
+    compiled = await inputs.compile()
+    assert not compiled.meta.get("recall_budget_tripped")
+    assert compiled.meta["recall_error"] == "TimeoutError"
+    assert compiled.messages[-1].content == QUERY
+
+
 def test_coalescer_orders_lanes_and_omits_empty_tiers():
     from ling.kernel.context import coalesce_system_contributions
 
@@ -817,7 +864,10 @@ async def test_turn_measures_recall_inside_compile(tmp_path, run_turn, monkeypat
                 raise
         return await recall(self, *args, **kwargs)
 
-    monkeypatch.delenv("LING_RECALL_TIMEOUT_SECONDS", raising=False)
+    if state == "timeout":
+        monkeypatch.setenv("LING_RECALL_TIMEOUT_SECONDS", "0.2")
+    else:
+        monkeypatch.delenv("LING_RECALL_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setattr(ContextCompiler, "compile", measure)
     monkeypatch.setattr(MemoryService, "recall", observe)
     provider = StreamFixture()
@@ -847,8 +897,8 @@ async def test_turn_measures_recall_inside_compile(tmp_path, run_turn, monkeypat
         assert 0 <= record["recall_ms"] <= record["compile_ms"] <= record["total_ms"]
         assert record["recall_ms"] == round(measured_ms, 2)
         if state == "timeout":
-            # ContextCompiler defaults to 2.5 s. Event-loop timers can fire one clock tick early.
-            assert measured_ms >= (2.5 - time.get_clock_info("monotonic").resolution) * 1000
+            # Event-loop timers can fire one clock tick early.
+            assert measured_ms >= (0.2 - time.get_clock_info("monotonic").resolution) * 1000
 
 
 @pytest.mark.parametrize("inherit", [False, True])

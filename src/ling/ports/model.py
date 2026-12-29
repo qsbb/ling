@@ -475,6 +475,9 @@ class ChatMessageIn:
     provider_call_id: str | None = None
     system_layout: SystemLayout | None = field(default=None, repr=False, compare=False)
 
+    # 仅供装配时按完整历史轮次腾出空间。空字符串表示没有轮次的独立历史气泡。
+    history_turn: str | None = field(default=None, repr=False, compare=False)
+
     def is_tool_result(self) -> bool:
         """这条消息是不是一条工具结果（而不是普通对话）。"""
         return self.role == "tool"

@@ -162,7 +162,7 @@ _MEDIA_KIND_LABELS: dict[str, str] = {
     "emoji": "表情",
 }
 
-# 历史原文受 token 预算限制，普通轮次另有近期取数边界。
+# 显式设置 LING_CONTEXT_BUDGET_SCALE 时使用的历史基准。默认交给所选模型的窗口。
 HISTORY_TOKEN_BUDGET = 20000
 RECENT_HISTORY_MESSAGES = 40
 NEARBY_HISTORY_MESSAGES = 4
@@ -182,15 +182,9 @@ SUMMARY_TOKEN_BUDGET = 400
 # 现在按页往回取，直到预算用尽或取完，见下面"原文层"的装配。
 HISTORY_FETCH_CAP = 2000
 
-# 单条消息最多能占历史车道的百分之几。
-#
-# 为什么需要：一条粘贴的长文（或一段长语音转写）可以单独吃满 20k 预算，
-# 于是**这一轮**她看不到前几句在说什么（内容还在，但要等下一轮才进摘要）。
-# 一条消息把整块上下文挤掉，跟"最近一句被丢了"一样糟——宁可把那条截一半。
+# 只有用户主动缩放历史预算时，才为相邻几句话单独留出空间。
 _HISTORY_SINGLE_MESSAGE_SHARE = 0.5
 _MEMORY_SHORTLIST = 12
-_MEMORY_TOKENS_PER_ITEM = 140
-_MIN_MEMORY_TOKEN_BUDGET = 420
 
 
 def estimate_tokens(text: str) -> int:
@@ -248,7 +242,7 @@ def _media_descriptions(rows: list[tuple[str, str, str, bool]], budget: int) -> 
 
 def _memory_evidence(
     hits: list[MemoryHit], *,
-    window_id: str, budget: int, max_items: int, history_roles: dict[str, set[str]],
+    window_id: str, budget: int | None, max_items: int, history_roles: dict[str, set[str]],
     evidence_notes: dict[str, str], tone_only_ids: set[str], source_links: bool = True,
 ) -> tuple[list[MemoryHit], str, dict[str, MemoryHit]]:
     def render(items: list[MemoryHit], links: dict[str, str], expanded: set[str]) -> str:
@@ -264,7 +258,7 @@ def _memory_evidence(
                 tone_lines.append("- " + line.replace("\n", "\n  "))
             parts.append("仅作语气参考（不要直接提及）：\n" + "\n".join(tone_lines))
         candidate = "\n\n".join(parts)
-        return candidate if len(candidate) <= budget * 2 and estimate_tokens(candidate) <= budget else ""
+        return candidate if budget is None or (len(candidate) <= budget * 2 and estimate_tokens(candidate) <= budget) else ""
 
     expanded: set[str] = set()
     selected: list[MemoryHit] = []
@@ -303,7 +297,7 @@ def _memory_evidence(
         text = candidate
     # 先选齐能共存的材料，再用余量恢复全文，不能用一条长记录挤掉另一条。
     for hit in selected:
-        if len(hit.text) > budget * 2 or evidence_excerpt(hit.kind, hit.text) == hit.text:
+        if (budget is not None and len(hit.text) > budget * 2) or evidence_excerpt(hit.kind, hit.text) == hit.text:
             continue
         if candidate := render(selected, refs, expanded | {hit.memory_id}):
             expanded.add(hit.memory_id)
@@ -418,8 +412,7 @@ def _budget_scale() -> float:
 _SCALE = _budget_scale()
 if _SCALE != 1.0:
     DEFAULT_BUDGETS = {k: max(80, int(v * _SCALE)) for k, v in DEFAULT_BUDGETS.items()}
-    # 最近原文层**也要缩**。它是最宽的一块（20k），漏掉它的话
-    # "整体缩放 0.5"实际只缩到 0.66——旋钮名不副实，比没有更危险。
+    # 用户显式缩放时仍保留历史的相对份额。
     HISTORY_TOKEN_BUDGET = max(400, int(HISTORY_TOKEN_BUDGET * _SCALE))
 
 
@@ -474,13 +467,17 @@ class CompiledMessage:
     source_message_id: str | None = field(default=None, repr=False, compare=False)
     source_attachment_id: str | None = field(default=None, repr=False, compare=False)
     source_reply_token: str | None = field(default=None, repr=False, compare=False)
+    history_turn: str | None = field(default=None, repr=False, compare=False)
 
     def as_model_input(self) -> ChatMessageIn:
         layout = self.system_layout
         if self.role == "system" and self.lane in _OPTIONAL_SYSTEM_PRIORITY:
             # With coalescing disabled each original contribution is its own message.
             layout = _system_layout(self.content, [(self.lane, self.content)])
-        return ChatMessageIn(role=self.role, content=self.content, system_layout=layout)
+        return ChatMessageIn(
+            role=self.role, content=self.content, system_layout=layout,
+            history_turn=(self.history_turn or "") if self.lane == "history" else None,
+        )
 
 
 _DYNAMIC_HEADINGS = {
@@ -805,14 +802,14 @@ class ContextCompiler:
         self._attention_note = (attention_note or "").strip()
         self._shared_media_note = (shared_media_note or "").strip()
         self._coalesce_system = coalesce_system
-        if recall_timeout_seconds is None:
+        if recall_timeout_seconds is None and (raw := os.environ.get("LING_RECALL_TIMEOUT_SECONDS")):
             try:
-                recall_timeout_seconds = float(os.environ.get("LING_RECALL_TIMEOUT_SECONDS", "2.5"))
+                recall_timeout_seconds = float(raw)
             except ValueError:
-                recall_timeout_seconds = 2.5
+                logger.warning("LING_RECALL_TIMEOUT_SECONDS 无效，沿用检索服务本身的超时")
         self._recall_timeout_seconds = (
-            recall_timeout_seconds if math.isfinite(recall_timeout_seconds) and recall_timeout_seconds > 0
-            else 2.5
+            recall_timeout_seconds if recall_timeout_seconds is not None
+            and math.isfinite(recall_timeout_seconds) and recall_timeout_seconds > 0 else None
         )
         self._actor_id = actor_id
         self._data_dir = data_dir
@@ -1085,6 +1082,7 @@ class ContextCompiler:
         initiative_material: str = "",
         initiative_scoped: bool = False,
         history_limit: int = 200,
+        dialogue_profile: str | None = None,
         poll_history_before: int | None = None,
         current_turn_id: str | None = None,
         defer_draft_use: bool = False,
@@ -1497,6 +1495,7 @@ class ContextCompiler:
         compiled_meta["audience"] = snapshot.describe()
         evidence_index = len(contributions)
 
+        manual_scale = bool(os.environ.get("LING_CONTEXT_BUDGET_SCALE"))
         # 核心记忆（每轮常驻，不依赖检索）。
         # 放在证据之前：它是"永远成立"的少量要点，被长尾记忆挤掉就是角色失忆。
         try:
@@ -1512,6 +1511,7 @@ class ContextCompiler:
                 else await CoreMemoryService(self._session, policy=self._memory_policy).render(
                     subject_id=subject_id,
                     is_group=bool(getattr(snapshot, "is_group", False)),
+                    budget=DEFAULT_BUDGETS["core_memory"] * 2 - 20 if manual_scale else None,
                     access=snapshot.private, receipts=learned_dependencies,
                 )
             )
@@ -1526,7 +1526,10 @@ class ContextCompiler:
                     origin=Origin.user_statement,
                     visibility=Visibility.subject_private,
                     source_event_ids=[],
-                    token_budget=DEFAULT_BUDGETS["core_memory"],
+                    token_budget=(
+                        DEFAULT_BUDGETS["core_memory"] if manual_scale
+                        else max(estimate_tokens(core_block), (len(core_block) + 1) // 2)
+                    ),
                 )
             )
             compiled_meta["core_memory_items"] = core_block.count("\n- [")
@@ -2195,7 +2198,7 @@ class ContextCompiler:
         from ling.capabilities.repetition import repetition_hint
 
         # 这里**必须自己查**：历史消息在下面才组装（总预算也只算车道文本，
-        # 不算历史——历史自己有 `HISTORY_TOKEN_BUDGET`）。
+        # 不算历史，原文还要按实际模型的可用窗口选取）。
         # 早期版本读了一个还没赋值的属性，于是提示永远是 None——测试
         # 只测 helper 时看不出来，是接线错了。
         recent_actor: list[tuple[str, list[str] | None]] = []
@@ -2460,7 +2463,22 @@ class ContextCompiler:
         page_size = max(1, min(int(history_limit or 1), HISTORY_FETCH_CAP))
         if not wants_earlier:
             page_size = min(page_size, recent_limit + 1)
-        single_cap = max(1, int(HISTORY_TOKEN_BUDGET * _HISTORY_SINGLE_MESSAGE_SHARE))
+        # 普通检索只按话题、时序和可见性筛选。已知模型时，在历史本身已
+        # 塞不下时按轮次滚动。最终带工具、引用和人设的请求还会按实际路由复核。
+        history_budget: int | None = HISTORY_TOKEN_BUDGET if manual_scale else None
+        single_cap = max(1, int(HISTORY_TOKEN_BUDGET * _HISTORY_SINGLE_MESSAGE_SHARE)) if manual_scale else None
+        if dialogue_profile and self._model_config:
+            from ling.models.request_limits import input_capacity
+
+            resolved = self._model_config.resolve_profile(dialogue_profile)
+            if resolved.usable and resolved.provider_id and resolved.model_id:
+                provider = self._model_config.providers[resolved.provider_id]
+                available, _ = input_capacity(provider, resolved.model_id)
+                if available is not None and available > 0:
+                    history_budget = min(history_budget or available, available)
+                    single_cap = min(single_cap or available, available)
+        if history_budget is not None:
+            compiled_meta["history_token_budget"] = history_budget
         fetched: list[MessageView] = []
         usable: list[MessageView] = []  # 从新到旧，最后翻转
         used_tokens = 0
@@ -2550,12 +2568,11 @@ class ContextCompiler:
                     focus_limited = True
                     break
                 cost = estimate_tokens(msg.text)
-                if cost > single_cap:
-                    # 单条不许吃掉整块历史（见 `_HISTORY_SINGLE_MESSAGE_SHARE`）
+                if single_cap is not None and cost > single_cap:
                     msg = replace(msg, text=_fit_message_text(msg.text, single_cap))
                     cost = estimate_tokens(msg.text)
                     truncated += 1
-                if used_tokens + cost > HISTORY_TOKEN_BUDGET:
+                if history_budget is not None and used_tokens + cost > history_budget:
                     # 预算正好落在问答之间时，不能让答复失去问题。
                     while usable and msg.turn_id and msg.turn_id == usable[-1].turn_id:
                         used_tokens -= estimate_tokens(usable.pop().text)
@@ -2603,14 +2620,15 @@ class ContextCompiler:
             )
             anchor = next((m for m in original if m.message_id == resumed_reply.message_id and m.role == "user"), None)
         if anchor is not None and not any(row.message_id == anchor.message_id for row in usable):
-            clipped = _fit_message_text(anchor.text, single_cap)
+            clipped = _fit_message_text(anchor.text, single_cap) if single_cap is not None else anchor.text
             cost = estimate_tokens(clipped)
             while usable and (
-                used_tokens + cost > HISTORY_TOKEN_BUDGET or (resumed_reply and len(usable) >= recent_limit)
+                (history_budget is not None and used_tokens + cost > history_budget)
+                or (resumed_reply and len(usable) >= recent_limit)
             ):
                 oldest = usable.pop(0)
                 used_tokens -= estimate_tokens(oldest.text)
-            if used_tokens + cost <= HISTORY_TOKEN_BUDGET:
+            if history_budget is None or used_tokens + cost <= history_budget:
                 fetched.append(anchor)
                 usable.append(replace(anchor, text=clipped))
                 usable.sort(key=lambda row: row.sequence)
@@ -2795,7 +2813,7 @@ class ContextCompiler:
                 retrieved, tripped = await with_recall_budget_breaker(
                     wait_for_recall(), timeout_seconds=self._recall_timeout_seconds,
                 )
-            except SQLAlchemyError as exc:
+            except (SQLAlchemyError, TimeoutError) as exc:
                 compiled_meta["recall_error"] = type(exc).__name__
                 retrieved, tripped = None, False
             finally:
@@ -2854,8 +2872,8 @@ class ContextCompiler:
             if recall.strategy == "fact_conflict" and len(visible_hits) != len(recall.hits):
                 recall.strategy = "fulltext+structured"
             recall.hits = visible_hits
-        base_evidence_budget = max(_MIN_MEMORY_TOKEN_BUDGET, max_injected_memories * _MEMORY_TOKENS_PER_ITEM)
-        evidence_budget = min(DEFAULT_BUDGETS["evidence"], int(base_evidence_budget * min(1.0, _SCALE)))
+        # 条数控制相关性，不再由条数反推每条文字能占几行。
+        evidence_budget = DEFAULT_BUDGETS["evidence"] if manual_scale else None
         original_text = {message.message_id: message.text for message in fetched}
         history_roles: dict[str, set[str]] = {}
         for message in usable:
@@ -2906,7 +2924,7 @@ class ContextCompiler:
                     source_event_ids=list(dict.fromkeys(
                         eid for hit in selected for eid in hit.source_event_ids
                     )),
-                    token_budget=evidence_budget,
+                    token_budget=evidence_budget or max(estimate_tokens(evidence_text), (len(evidence_text) + 1) // 2),
                 ),
             )
         experience = None
@@ -3244,7 +3262,10 @@ class ContextCompiler:
         read_source_ids: set[str] = set()
         read_media_ids: set[str] = set()
         short_used = sum(estimate_tokens(c.text) for c in contributions if c.lane == "short_memory")
-        remaining = min(single_cap, DEFAULT_BUDGETS["short_memory"] - short_used, HISTORY_TOKEN_BUDGET - used_tokens) - 160
+        remaining = DEFAULT_BUDGETS["short_memory"] - short_used
+        if history_budget is not None:
+            remaining = min(single_cap or history_budget, remaining, history_budget - used_tokens)
+        remaining -= 160
         if (
             prompt_history and channel == "onebot" and window_ctx is not None and _window_topic_live(window_ctx) and remaining > 100
             and history_scope in {"recent", "nearby"} and not low_information
@@ -3427,6 +3448,7 @@ class ContextCompiler:
                     content=content,
                     key="history",
                     lane="history",
+                    history_turn=msg.turn_id,
                     # 群里这条是谁说的（历史署名用的那个名字）；私聊/她自己的
                     # 发言没有署名，留 None 而不是编一个。
                     sender=name if role == "user" else None,

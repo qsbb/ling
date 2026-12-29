@@ -145,7 +145,7 @@ async def test_paging_walks_back_past_the_page_size(logged_in: TestEnv) -> None:
 # ------------------------------------------------ ② 最近一条超长不能吃掉历史
 
 
-async def test_oversized_message_does_not_wipe_older_context(logged_in: TestEnv) -> None:
+async def test_oversized_message_does_not_wipe_older_context(logged_in: TestEnv, monkeypatch) -> None:
     """一条超长消息只能占**自己那一份**预算，不许把整块历史挤掉。"""
     window_id = await _window(logged_in)
     await _seed(
@@ -154,6 +154,7 @@ async def test_oversized_message_does_not_wipe_older_context(logged_in: TestEnv)
         sender=None,
         texts=["第一句：我们约好周六去看展", "第二句：几点集合"],
     )
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
     huge = "粘贴的长文：" + "很长的内容。" * (HISTORY_TOKEN_BUDGET * 3) + "更正，改到周日。"
     await _seed(logged_in, window_id, sender=None, texts=[huge, "第三句：我说完了"])
 
@@ -170,12 +171,13 @@ async def test_oversized_message_does_not_wipe_older_context(logged_in: TestEnv)
     assert history_tokens <= HISTORY_TOKEN_BUDGET + 50, history_tokens
 
 
-async def test_budget_overflow_rolls_up_without_losing_the_joint(logged_in: TestEnv) -> None:
+async def test_budget_overflow_rolls_up_without_losing_the_joint(logged_in: TestEnv, monkeypatch) -> None:
     """预算溢出时：溢出的进摘要，摘要覆盖位置与保留窗口**严丝合缝**。
 
     不能出现"既不在原文也不在摘要"的缝，也不能两头重复。
     """
     window_id = await _window(logged_in)
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
     body = "比较长的内容，用来把历史车道撑满。" * 40
     per = estimate_tokens(body)
     # 按当前预算算条数：写死条数在预算放大后会静默变成"没撞到上限"的空跑
@@ -221,6 +223,7 @@ async def test_earliest_pages_advance_from_the_verified_prefix(
     # Each turn has two rows. A five-row read limit and a small token budget
     # both fall inside a turn. The index may only advance over complete turns.
     monkeypatch.setattr(context, "HISTORY_FETCH_CAP", 5)
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
     monkeypatch.setattr(context, "HISTORY_TOKEN_BUDGET", 120)
     async with session_scope() as db:
         conv = ConversationService(db)
@@ -251,6 +254,7 @@ async def test_historical_summary_does_not_restore_withdrawn_unseen_content(
     from ling.kernel import context
 
     wid = await _window(logged_in)
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
     monkeypatch.setattr(context, "HISTORY_TOKEN_BUDGET", 70)
     await _seed(logged_in, wid, sender=None, texts=["未读撤回", "可见最早"] + ["乙" * 30] * 8)
     async with session_scope() as db:

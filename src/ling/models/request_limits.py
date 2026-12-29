@@ -154,10 +154,19 @@ def tool_headroom(
 def _turn_starts(messages: list[ChatMessageIn]) -> Iterator[int]:
     """A quote, question, media and follow-up instruction may all be user messages."""
     awaiting_input = True
+    previous_history = None
     for i, message in enumerate(messages):
         if message.tool_calls or message.is_tool_result():
             # The active tool loop and all appended input belong to the same turn.
             break
+        if message.history_turn is not None:
+            if message.role == "user" and (not message.history_turn or previous_history != message.history_turn):
+                yield i
+            previous_history = message.history_turn
+            # The next untagged user block can include a quote, media, or the
+            # actual question. Never split that block to keep older history.
+            awaiting_input = True
+            continue
         if message.role == "assistant":
             awaiting_input = True
         elif message.role == "user" and awaiting_input:
