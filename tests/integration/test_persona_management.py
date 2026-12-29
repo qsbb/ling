@@ -391,3 +391,35 @@ async def test_edit_card_checks_revision_and_keeps_unedited_fields(logged_in: Te
     clear = await client.put(uri, json={"system_prompt": "", "expected_revision": updated["revision"]})
     assert clear.json()["system_prompt"] == ""
     assert clear.json()["traits"] == original["traits"]
+
+
+async def test_two_first_edits_cannot_replace_the_winning_card(logged_in: TestEnv, monkeypatch) -> None:
+    import asyncio
+
+    from ling.domains.persona.service import PersonaService
+
+    create = PersonaService.create
+    ready = asyncio.Barrier(2)
+
+    async def overlap(self, **fields):
+        await ready.wait()
+        return await create(self, **fields)
+
+    monkeypatch.setattr(PersonaService, "create", overlap)
+    client = logged_in.client
+
+    async def edit(name):
+        return await client.put("/v1/persona", json={
+            "display_name": name, "system_prompt": name + "喜欢画画", "expected_revision": 0,
+        })
+
+    async with asyncio.timeout(15):
+        responses = await asyncio.gather(edit("溪月"), edit("小枫"))
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    winner = next(r for r in responses if r.is_success).json()
+    assert winner["revision"] == 1
+    assert winner["system_prompt"] == winner["display_name"] + "喜欢画画"
+    assert "persona_revision_conflict" in next(r for r in responses if not r.is_success).text
+    assert (await client.get("/v1/persona")).json() == winner
+    events = (await client.get("/v1/actor/timeline")).json()["events"]
+    assert [e["type"] for e in events].count("persona.updated") == 1

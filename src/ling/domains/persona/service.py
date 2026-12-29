@@ -14,6 +14,7 @@ from dataclasses import replace as replace_view
 
 from pydantic import ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.persona.profile import (
@@ -613,7 +614,9 @@ class PersonaService:
             await self._session.flush()
             return self._to_view(row)
         pid = persona_id or new_persona_id(label, taken=await self._existing_ids())
-        row = Persona(
+        # Two first saves may have observed the same empty card. Resolve that
+        # race on its primary key without serializing unrelated chat settings.
+        statement = insert(Persona).values(
             id=pid,
             revision=1,
             name=(name or "").strip() or pid,
@@ -632,10 +635,13 @@ class PersonaService:
             typing_chars_per_second=typing_chars_per_second,
             profile=profile.model_dump(mode="json") if profile is not None else None,
         )
-        self._session.add(row)
-        await self._session.flush()
+        created = await self._session.scalar(
+            statement.on_conflict_do_nothing(index_elements=[Persona.id]).returning(Persona)
+        )
+        if created is None:
+            raise PersonaConflictError(f"人格 id 已存在：{pid}")
         logger.info("新建人格 %s（%s）", pid, label or "未命名")
-        return self._to_view(row)
+        return self._to_view(created)
 
     async def update(
         self,

@@ -225,16 +225,13 @@ async def update_persona(
     创建即"设为当前"是**必然**的：它本来就是当前激活id的那个位置。
     """
     validate_scenario_keys(body.scenario_prompts)
-    from ling.settings.window_policy import lock_dialogue_config
-
-    await lock_dialogue_config(session)
     created = False
     if await persona.get_or_none() is None:
         if body.expected_revision not in (None, 0):
             raise persona_revision_conflict()
         from ling.domains.persona import current as persona_current
 
-        active_id = await persona_current.effective_persona_id()
+        active_id = await persona_current.effective_persona_id(session)
         if not active_id:
             # 配置里**没有任何**人格 id（修订里显式写了空串）：这时没有
             # "当前那个位置"可以建，只能让用户去新建一张卡。
@@ -244,22 +241,22 @@ async def update_persona(
                 status_code=409,
                 detail="no_active_persona",
             )
-        await persona.create(
-            persona_id=active_id,
-            display_name=body.display_name or "",
-            system_prompt=body.system_prompt or "",
-            traits=body.traits,
-            boundaries=body.boundaries,
-            scenario_prompts=body.scenario_prompts,
-            anti_prompt_injection=body.anti_prompt_injection,
-            anti_prompt_leak=body.anti_prompt_leak,
-            deny_ai_assistant=body.deny_ai_assistant,
-            typing_chars_per_second=body.typing_chars_per_second,
-        )
+        try:
+            view = await persona.create(
+                persona_id=active_id,
+                display_name=body.display_name or "",
+                system_prompt=body.system_prompt or "",
+                traits=body.traits,
+                boundaries=body.boundaries,
+                scenario_prompts=body.scenario_prompts,
+                anti_prompt_injection=body.anti_prompt_injection,
+                anti_prompt_leak=body.anti_prompt_leak,
+                deny_ai_assistant=body.deny_ai_assistant,
+                typing_chars_per_second=body.typing_chars_per_second,
+            )
+        except PersonaConflictError as exc:
+            raise persona_revision_conflict() from exc
         created = True
-        # 刚建的行已经带上这次提交的内容；下面 `update` 只该"再改一次"时跑，
-        # 否则 revision 会白加一（前端按 revision 判断"有没有人改过"）。
-        view = await persona.get()
     else:
         try:
             view = await persona.update(
