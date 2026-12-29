@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ColumnElement, case, literal, or_, select
+from sqlalchemy import ColumnElement, case, func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
@@ -421,45 +421,61 @@ async def _assertion_candidates(
 ) -> list[MemoryRow]:
     from ling.domains.memory.service import active_source
 
-    base = select(MemoryRow).where(
+    # All paths must rank the same authorized rows. Materialize only the
+    # columns needed to rank, then fetch the text of the bounded union by id.
+    # Keeping the source test inside each LIMIT used to re-plan the complete
+    # source, audience and provenance checks up to four times per prompt.
+    owner = next(iter(subjects)) if len(subjects) == 1 else None
+    eligible = MemoryRow.visibility.in_(allowed) & service._retained_memory(now)
+    if not include_history:
+        eligible = eligible & or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now)
+    relevance: ColumnElement[int] = literal(0)
+    for word in sorted(terms, key=lambda term: (-len(term), term))[:_KEYWORD_QUERY_TERMS]:
+        relevance += case((MemoryRow.text.icontains(word, autoescape=True), 1), else_=0)
+    base = select(
+        MemoryRow.id, MemoryRow.updated_at, MemoryRow.access_count, MemoryRow.last_injected_at,
+        eligible.label("eligible"), relevance.label("relevance"),
+    ).where(
         MemoryRow.subject_id.in_(subjects), MemoryRow.retracted.is_(False),
-        MemoryRow.archived_at.is_(None), active_source(MemoryRow),
+        MemoryRow.archived_at.is_(None), active_source(MemoryRow, scoped_subject_id=owner),
         or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
         audience_predicate(MemoryRow, audience),
     )
     if audience is not None and service.policy.records_on_request:
         base = base.where(or_(MemoryRow.source_message_id.is_(None), MemoryRow.source_window_id == audience.window_id))
-    recent_order = (MemoryRow.updated_at.desc(), MemoryRow.id.asc())
-    # Keep the legacy recent-pool rejection count. Supplementary paths spend
-    # their budgets only on rows within the requested visibility and lifetime.
-    eligible = base.where(MemoryRow.visibility.in_(allowed), service._retained_memory(now))
-    if not include_history:
-        eligible = eligible.where(or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now))
-    paths = {
-        "recent": base.order_by(*recent_order).limit(_RECENT_LIMIT),
-        "hot": eligible.where(MemoryRow.access_count > 0).order_by(
-            MemoryRow.access_count.desc(), MemoryRow.last_injected_at.desc().nulls_last(), *recent_order,
-        ).limit(_HOT_LIMIT),
-    }
-    if terms:
-        keywords = sorted(terms, key=lambda term: (-len(term), term))[:_KEYWORD_QUERY_TERMS]
-        matches = [MemoryRow.text.icontains(word, autoescape=True) for word in keywords]
-        relevance: ColumnElement[int] = literal(0)
-        for match in matches:
-            relevance += case((match, 1), else_=0)
-        paths["keyword"] = eligible.where(or_(*matches)).order_by(
-            relevance.desc(), *recent_order,
-        ).limit(_KEYWORD_LIMIT)
-    if entity_ids:
-        paths["entity"] = eligible.where(MemoryRow.id.in_(_entity_links(entity_ids, "memory"))).order_by(
-            *recent_order,
-        ).limit(_ENTITY_LIMIT)
+    pool = base.cte("authorized_memories").prefix_with("MATERIALIZED").c
+    recent = (pool.updated_at.desc(), pool.id.asc())
 
+    def ranked(index, order, limit):
+        return select(
+            pool.id, literal(index).label("path"), func.row_number().over(order_by=order).label("position"),
+        ).order_by(*order).limit(limit)
+
+    # Preserve the recent-pool rejection count and each path's local ordering.
+    names = ("recent", "hot", "keyword", "entity")
+    paths = [
+        ranked(0, recent, _RECENT_LIMIT),
+        ranked(1, (pool.access_count.desc(), pool.last_injected_at.desc().nulls_last(), *recent), _HOT_LIMIT)
+        .where(pool.eligible, pool.access_count > 0),
+    ]
+    if terms:
+        paths.append(ranked(2, (pool.relevance.desc(), *recent), _KEYWORD_LIMIT).where(pool.eligible, pool.relevance > 0))
+    if entity_ids:
+        paths.append(ranked(3, recent, _ENTITY_LIMIT).where(
+            pool.eligible, pool.id.in_(_entity_links(entity_ids, "memory")),
+        ))
+    choices = union_all(*paths).subquery()
+    result = await service._session.execute(
+        select(MemoryRow, choices.c.path).join(choices, choices.c.id == MemoryRow.id)
+        .order_by(choices.c.path, choices.c.position).execution_options(populate_existing=True)
+    )
     unique: dict[str, MemoryRow] = {}
-    for name, statement in paths.items():
-        rows = list((await service._session.execute(statement)).scalars())
-        setattr(counts, name, len(rows))
-        unique.update((row.id, row) for row in rows)
+    sizes = [0] * len(names)
+    for row, path in result:
+        sizes[path] += 1
+        unique[row.id] = row
+    for name, size in zip(names, sizes, strict=True):
+        setattr(counts, name, size)
     counts.union_total = len(unique)
     return list(unique.values())
 

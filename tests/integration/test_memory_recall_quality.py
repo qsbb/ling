@@ -385,3 +385,53 @@ async def test_model_cannot_replace_an_explicit_field_or_person(logged_in, endpo
     endpoint.arguments = {"slot": "lives_in"}
     await _web_reply(logged_in, text=question)
     assert "青岑里" not in _tool_payload(endpoint)["data"]
+
+
+async def test_all_recall_paths_share_one_authorized_snapshot(logged_in: TestEnv) -> None:
+    from sqlalchemy import event
+
+    from ling.domains.memory.recall import _RECENT_LIMIT, RecallPathCounts, _assertion_candidates
+    from ling.infra.models import MemoryEntityRow
+
+    env = logged_in
+    target = await _window(env)
+    other = await _window(env)
+    now = datetime.now(UTC)
+    old = now - timedelta(days=2)
+    async with session_scope() as db:
+        audience = await AudienceSnapshot.freeze(
+            db, subject_id=env.subject_id, window_id=target, window_visibility="subject_private",
+        )
+        db.add_all(_fact(env, f"local-{i:03d}", "窗边的画册", updated_at=now) for i in range(_RECENT_LIMIT))
+        db.add_all([
+            _fact(env, "hot", "青岑图书馆", access_count=3, updated_at=old),
+            _fact(env, "two", "青岑的周末市集", updated_at=old),
+            _fact(env, "one", "周末去散步", updated_at=old),
+            _fact(env, "place", "这里有小桥", updated_at=old),
+            _fact(env, "expired", "青岑的周末", updated_at=old, access_count=8, valid_until=old),
+            _fact(env, "elsewhere", "青岑的周末", access_count=9, visibility="window_private",
+                  source_visibility="window_private", source_window_id=other),
+        ])
+        db.add_all(MemoryEntityRow(memory_id=mid, entity_id="bridge", record_type="memory")
+                   for mid in ("place", "hot", "expired", "elsewhere"))
+        await db.flush()
+        connection = (await db.connection()).sync_connection
+        reads = []
+
+        def count(_conn, _cursor, statement, _params, _context, _many):
+            if "FROM memories" in statement:
+                reads.append(statement)
+
+        counts = RecallPathCounts()
+        event.listen(connection, "before_cursor_execute", count)
+        try:
+            rows = await _assertion_candidates(
+                MemoryService(db), {env.subject_id}, now, visibility_set(audience), audience, False,
+                {"周末", "青岑"}, ["bridge"], counts,
+            )
+        finally:
+            event.remove(connection, "before_cursor_execute", count)
+        assert counts == RecallPathCounts(_RECENT_LIMIT, 1, 3, 2, _RECENT_LIMIT + 4)
+        assert [row.id for row in rows[:_RECENT_LIMIT]] == [f"local-{i:03d}" for i in range(_RECENT_LIMIT)]
+        assert [row.id for row in rows[-4:]] == ["hot", "two", "one", "place"]
+        assert len(reads) == 1

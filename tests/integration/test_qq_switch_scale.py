@@ -195,6 +195,17 @@ async def test_switch_replay_and_authorized_group_pages(logged_in, tmp_path, mon
         (await db.get_one(MemoryRow, hidden)).retracted = True
     async with session_scope() as db:
         await db.execute(text("ANALYZE memories"))
+    from tests.integration.test_archive_gists import _compile
+
+    for query, marker in (
+        ("我的古典吉他课在哪一天？", "周四晚上"),
+        ("还记得去河边给老桥拍照片吗？", "给老桥拍了一张照片"),
+    ):
+        for sample in ("first", "repeat"):
+            started = perf_counter()
+            prompt, _ = await _compile(env, window, query)
+            print(f"QQ-SCALE private prompt {sample} {perf_counter() - started:.3f}s", flush=True)
+            assert marker in prompt and "合成借阅记录" not in prompt
     await asyncio.gather(_pages(env, gid, originals), _traffic(env, primary, secondary))
     again = await upload("commit", token)
     assert again["imported"] == 0 and again["duplicates"] == TOTAL

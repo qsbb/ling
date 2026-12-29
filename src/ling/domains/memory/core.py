@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import MemoryService, active_source
 from ling.domains.private_continuity import Bounds, digest
+from ling.infra.memory_privacy import open_purge_exists
 from ling.infra.models import CoreMemoryRow, MemoryRow, Subject, utcnow
 from ling.infra.security import new_id
 from ling.ports.config import MemoryPolicy
@@ -192,15 +193,17 @@ class CoreMemoryService:
         self, subject_id: str, *, limit: int | None = None, is_group: bool = False,
         access: Bounds | None = None,
     ) -> AsyncGenerator[CoreMemoryView]:
-        if await has_open_purge(self._session, subject_id=subject_id):
+        # An empty pin list is common. Probe just the index before planning
+        # the full source check. Recheck purge status in the actual read.
+        active = (CoreMemoryRow.subject_id == subject_id, CoreMemoryRow.active.is_(True))
+        if await self._session.scalar(select(CoreMemoryRow.id).where(*active).limit(1)) is None:
             return
         now = utcnow()
         stmt = (
             select(CoreMemoryRow, MemoryRow)
             .outerjoin(MemoryRow, MemoryRow.id == CoreMemoryRow.source_memory_id)
             .where(
-                CoreMemoryRow.subject_id == subject_id,
-                CoreMemoryRow.active.is_(True),
+                *active, ~open_purge_exists(subject_id),
                 or_(
                     CoreMemoryRow.source_memory_id.is_(None),
                     and_(
