@@ -448,6 +448,13 @@ async def test_group_mention_uses_event_self_id_and_stores_card(logged_in: TestE
         ))
         assert followup.json()["decision"] == "deferred_attention", followup.text
         assert "补充" in followup.json()["reason"]
+        # Literal text alone is not a protocol mention. End the preceding
+        # mention's follow-up period so it cannot address this text by itself.
+        from ling.infra.models import AttentionCursorRow, utcnow
+
+        async with session_scope() as db:
+            cursor = (await db.scalars(select(AttentionCursorRow))).one()
+            cursor.mention_deadline = utcnow() - timedelta(seconds=1)
         plain = await _post(logged_in, _event_body(
             **event, message_id=779, message="@10001你好", raw_message="@10001你好",
         ))
