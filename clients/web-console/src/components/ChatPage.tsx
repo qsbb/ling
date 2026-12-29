@@ -516,7 +516,7 @@ export function ChatPage({
   }, []);
 
   const handleSend = useCallback(
-    (text: string, options?: SendTurnOptions) => {
+    (text: string, options?: SendTurnOptions, onDelivery?: Parameters<typeof chat.send>[2]) => {
       stickToBottom.current = true;
       isNearBottomRef.current = true;
       setIsNearBottom(true);
@@ -525,7 +525,8 @@ export function ChatPage({
         chat.send(text, { ...options, videoObservationId: videoReview.id });
         videoReview.remove();
       } else {
-        chat.send(text, options);
+        if (onDelivery) chat.send(text, options, onDelivery);
+        else chat.send(text, options);
       }
     },
     [chat, videoReview],
@@ -976,6 +977,7 @@ export function ChatPage({
               }}
               quoteTarget={quoteTarget}
               onCancelQuote={() => setQuoteTarget(null)}
+              onRestoreQuote={setQuoteTarget}
               onPreviewImage={(src, alt) => setLightboxImage({ src, alt })}
               archived={Boolean(session?.archived)}
               onUnarchive={

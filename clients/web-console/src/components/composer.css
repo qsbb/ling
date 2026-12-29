@@ -282,3 +282,20 @@
     display: none;
   }
 }
+
+.composer__recovery {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.composer__recovery-text {
+  flex: 1;
+  min-width: 3em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

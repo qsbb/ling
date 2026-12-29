@@ -3,7 +3,7 @@ import {
   type ClipboardEvent, type DragEvent, type Ref,
 } from 'react';
 import { api } from '../api';
-import type { MediaUploadResponse, SendTurnOptions } from '../types';
+import type { MediaUploadResponse, PlatformSendState, SendTurnOptions } from '../types';
 import { AttachIcon, MicIcon, PlusIcon, SendIcon, StopIcon } from './Icons';
 import { AudioInputComposer } from './AudioInputComposer';
 import { EmojiStickerPanel } from './chat/EmojiStickerPanel';
@@ -35,7 +35,8 @@ export interface ComposerProps {
   platform?: boolean;
   destinationHint?: string;
   sessionId: string | null;
-  onSend: (text: string, options?: SendTurnOptions) => void;
+  onSend: (text: string, options?: SendTurnOptions, onDelivery?: (state: PlatformSendState) => void) => void;
+  onRestoreQuote?: (quote: QuoteReference | null) => void;
   onStop: () => void;
   /** 附件或语音改变了服务端数据：让页面刷新消息与会话列表。 */
   onAttached?: () => void;
@@ -52,6 +53,13 @@ interface Attachment {
   name: string;
   mime: string;
   previewUrl: string | null;
+}
+
+interface RecoverableDraft {
+  text: string;
+  attachments: Attachment[];
+  quote: QuoteReference | null;
+  state: 'failed' | 'uncertain' | 'draft';
 }
 
 const MAX_HEIGHT = 168;
@@ -142,6 +150,7 @@ export function Composer({
   onAttached,
   quoteTarget = null,
   onCancelQuote,
+  onRestoreQuote,
   onPreviewImage,
   archived = false,
   onUnarchive,
@@ -174,6 +183,7 @@ export function Composer({
   const uploadGeneration = useRef(0);
 
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [recoverable, setRecoverable] = useState<RecoverableDraft[]>([]);
   const [attachingCount, setAttachingCount] = useState(0);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -209,6 +219,7 @@ export function Composer({
   // A pending upload belongs to the open draft, even when we switch away and back.
   useEffect(() => {
     setAttachingCount(0);
+    setRecoverable([]);
     return () => { uploadGeneration.current += 1; };
   }, [sessionId]);
 
@@ -431,9 +442,18 @@ export function Composer({
     if (files.length > 0) uploadMany(files);
   };
 
+  const releasePreviews = (items: Attachment[]) => {
+    for (const { previewUrl } of items) {
+      if (previewUrl && objectUrlsRef.current.delete(previewUrl)) revokePreviewUrl(previewUrl);
+    }
+  };
+
+  const canSend = !busy && !disabled && !archived && !attaching
+    && (text.trim().length > 0 || attachments.length > 0);
+
   const submit = () => {
     const trimmed = text.trim();
-    if ((!trimmed && attachments.length === 0) || busy || disabled || archived) return;
+    if (!canSend) return;
     const attachmentEvidenceIds = attachments.map((item) => item.evidenceId);
     const hasStructuredReply = Boolean(quoteTarget?.messageId);
     const payload =
@@ -447,14 +467,22 @@ export function Composer({
     if (attachmentEvidenceIds.length > 0) {
       options.attachmentEvidenceIds = attachmentEvidenceIds;
     }
-    if (Object.keys(options).length > 0) {
-      onSend(payload, options);
+    if (platform) {
+      const generation = uploadGeneration.current;
+      onSend(payload, options, (state) => {
+        if (generation !== uploadGeneration.current) return;
+        if (state === 'sent') releasePreviews(attachments);
+        else setRecoverable((items) => [...items, { text, attachments, quote: quoteTarget, state }]);
+      });
     } else {
-      onSend(payload);
+      if (Object.keys(options).length > 0) onSend(payload, options);
+      else onSend(payload);
+      releasePreviews(attachments);
     }
     if (quoteTarget) onCancelQuote?.();
     setText('');
-    clearAttachments();
+    setAttachments([]);
+    setAttachError(null);
     setPanel((current) => (current === 'emoji' ? null : current));
     const node = textareaRef.current;
     if (node) {
@@ -466,8 +494,6 @@ export function Composer({
     }
   };
 
-  const canSend =
-    !busy && !disabled && !archived && (text.trim().length > 0 || attachments.length > 0);
 
   if (selectionBar) {
     return (
@@ -641,6 +667,31 @@ export function Composer({
           />
         </div>
       ) : null}
+
+      {recoverable.map((draft, index) => (
+        <div className="composer__recovery" key={index} role="status">
+          <span>{draft.state === 'uncertain' ? '请先核对是否送达' : draft.state === 'failed' ? '未发送' : '暂存草稿'}</span>
+          <span className="composer__recovery-text">{draft.text || '附件'}{draft.attachments.length ? ' · 附件 ' + draft.attachments.length : ''}</span>
+          <button type="button" className="button button--small" disabled={busy || attaching || disabled}
+            onClick={() => {
+              const other = recoverable.filter(item => item !== draft);
+              if (text || attachments.length || quoteTarget) {
+                other.push({ text, attachments, quote: quoteTarget, state: 'draft' });
+              }
+              setRecoverable(other);
+              setText(draft.text);
+              setAttachments(draft.attachments);
+              onRestoreQuote?.(draft.quote);
+              textareaRef.current?.focus();
+            }}>
+            {draft.state === 'uncertain' ? '已核对，恢复草稿' : '恢复草稿'}
+          </button>
+          <button type="button" className="composer__attach-remove" aria-label="丢弃这份草稿" onClick={() => {
+            releasePreviews(draft.attachments);
+            setRecoverable(items => items.filter(item => item !== draft));
+          }}>×</button>
+        </div>
+      ))}
 
       {attachError && panel !== 'attach' ? (
         <div className="composer__error-strip" role="alert">

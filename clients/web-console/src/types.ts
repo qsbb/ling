@@ -89,6 +89,8 @@ export interface MessageReactionSummary {
   reacted_by_me: boolean;
 }
 
+export type PlatformSendState = 'sent' | 'failed' | 'uncertain';
+
 export interface SendTurnOptions {
   videoObservationId?: string;
   replyToMessageId?: string | null;

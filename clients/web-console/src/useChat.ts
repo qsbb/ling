@@ -37,6 +37,7 @@ import type {
   DeltaData,
   MessageAttachment,
   MessageReactionSummary,
+  PlatformSendState,
   ReplyPreview,
   SendTurnOptions,
   SessionRecord,
@@ -416,7 +417,7 @@ export interface ChatState {
   /** 取更早的一页，并把它拼在现有消息前面（失败只落 notice，不动现有视图）。 */
   loadOlder: () => void;
   loadError: ExplainedError | null;
-  send: (text: string, options?: SendTurnOptions) => void;
+  send: (text: string, options?: SendTurnOptions, onDelivery?: (state: PlatformSendState) => void) => void;
   resend: (message: UiMessage) => void;
   retry: (turnId: string, attempt?: number | null) => void;
   stop: () => void;
@@ -1777,14 +1778,14 @@ export function useChat(
 
   /* ------------------------------------------------------------ 用户动作 */
   const send = useCallback(
-    (rawText: string, options?: SendTurnOptions) => {
+    (rawText: string, options?: SendTurnOptions, onDelivery?: (state: PlatformSendState) => void) => {
       const text = rawText.trim();
       const sessionId = currentIdRef.current;
       const evidenceIds = options?.attachmentEvidenceIds?.filter(Boolean) ?? [];
       const stickerId = options?.stickerId?.trim() || null;
       const replyToMessageId = options?.replyToMessageId?.trim() || null;
       const hasPayload = Boolean(text) || evidenceIds.length > 0 || Boolean(stickerId);
-      if (!hasPayload || !sessionId || liveRef.current || (mode && sessionId !== routeSessionId)) return;
+      if (!hasPayload || !sessionId || liveRef.current || (mode && sessionId !== routeSessionId)) return onDelivery?.('failed');
       const review = mode === 'agent' && text && !options?.voiceCall && options?.videoObservationId;
       const normalizedOptions: SendTurnOptions | undefined =
         replyToMessageId || evidenceIds.length > 0 || stickerId || options?.voiceCall || review
@@ -1797,25 +1798,31 @@ export function useChat(
             }
           : undefined;
       if (mode === 'platform') {
-        if (sending.current) return;
+        if (sending.current) return onDelivery?.('failed');
         sending.current = true;
         setPlatformSending(true);
         void api.sendPlatformMessage(sessionId, newClientTurnId(), text, normalizedOptions)
           .then((result) => {
-            if (currentIdRef.current !== sessionId) return;
+            if (currentIdRef.current !== sessionId) return result.state;
             if (result.state !== 'sent') {
               setNotice({ kind: 'error', text: result.detail ||
                 (result.state === 'uncertain' ? '平台未确认发送，未自动重发' : '未能发送') });
             }
             void loadMessages(sessionId);
             void loadSessions().catch(() => undefined);
+            return result.state;
           })
-          .catch((error) => {
-            if (currentIdRef.current !== sessionId) return;
+          .catch((error): PlatformSendState => {
+            const state = error instanceof ApiError && error.status >= 400 && error.status < 500
+              && error.status !== 408 ? 'failed' : 'uncertain';
+            if (currentIdRef.current !== sessionId) return state;
             const explained = explainError(error);
             setNotice({ kind: 'error', text: explained.code
               ? explained.reason : '未收到发送结果，未自动重发' });
+            void loadMessages(sessionId);
+            return state;
           })
+          .then(onDelivery)
           .finally(() => {
             sending.current = false;
             setPlatformSending(false);
@@ -2108,15 +2115,22 @@ export function useChat(
           delete next[sessionId];
           return next;
         });
+        const closed = currentIdRef.current === sessionId && mode === 'platform';
+        if (closed) {
+          // 归档已确认，重新取列表期间也不能向旧目标发送。
+          currentIdRef.current = null;
+          setCurrentId(null);
+          setMessages([]);
+        }
         setSessions((prev) => prev.filter((session) => session.session_id !== sessionId));
         const refreshed = await loadSessions().catch(() => null);
-        if (currentIdRef.current === sessionId) {
+        if (currentIdRef.current === sessionId || (closed && currentIdRef.current === null)) {
           const remaining =
             refreshed?.filter((item) => item.session_id !== sessionId && !item.archived) ??
             sessionsRef.current.filter((item) => item.session_id !== sessionId && !item.archived);
           const next = remaining.find((item) => !mode || sessionMode(item) === mode);
-          if (next) {
-            navigate(routePath({ name: routeName, sessionId: next.session_id }), { replace: true });
+          if (next || closed) {
+            navigate(routePath({ name: routeName, sessionId: next?.session_id ?? null }), { replace: true });
           }
         }
       } catch (error) {

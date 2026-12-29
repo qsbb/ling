@@ -662,6 +662,35 @@ describe('Composer IM 升级与边界守卫', () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['failed', 'uncertain'] as const)('慢上传不串图，平台 %s 后保留原稿和下一稿', async state => {
+    let complete!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { complete = resolve; })));
+    const onSend = vi.fn();
+    const props = { busy: false, stopping: false, disabled: false, onSend, onStop: vi.fn(), platform: true };
+    const { container } = render(<Composer {...props} sessionId="a" />);
+    const box = screen.getByLabelText('消息输入框') as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: '第一条' } });
+    const file = new File(['test'], '第一张.png', { type: 'image/png' });
+    fireEvent.change(container.querySelector('.composer__file')!, { target: { files: [file] } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    fireEvent.click(container.querySelector('.composer__send')!);
+    expect(onSend).not.toHaveBeenCalled();
+    expect(box.value).toBe('第一条');
+    await act(async () => { complete(jsonResponse({ evidence_id: 'first', mime: 'image/png' })); });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledWith('第一条', { attachmentEvidenceIds: ['first'] }, expect.any(Function));
+    fireEvent.change(box, { target: { value: '第二条' } });
+    act(() => onSend.mock.calls[0]![2](state));
+    expect(box.value).toBe('第二条');
+    fireEvent.click(screen.getByRole('button', { name: state === 'failed' ? '恢复草稿' : '已核对，恢复草稿' }));
+    expect(box.value).toBe('第一条');
+    expect(screen.getByText('第一张.png')).toBeTruthy();
+    expect(onSend).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '恢复草稿' }));
+    expect(box.value).toBe('第二条');
+    expect(screen.queryByText('第一张.png')).toBeNull();
+  });
+
   it('切换会话时未完成的上传不会进入当前草稿', async () => {
     let complete!: (response: Response) => void;
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { complete = resolve; })));
