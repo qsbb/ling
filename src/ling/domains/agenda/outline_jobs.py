@@ -585,6 +585,8 @@ __all__ = [
 
 
 REVIEW_NOTES = {
+    "revisit_registered": "安排未动，已记下稍后再看。",
+    "revisit_not_recorded": "已保留有效安排，稍后再看的条件未能登记。",
     "agenda_observation_incomplete": "她还缺少安排这一天所需的信息，现有约定保留。",
     "intentional_keep": "她决定沿用已有安排。",
     "intentional_leave_open": "她决定暂时留白。",

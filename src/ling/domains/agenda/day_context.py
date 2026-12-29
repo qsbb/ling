@@ -169,7 +169,16 @@ def outline_record(
     if not focus and choice not in {"leave_open", "keep"}:
         return None
     return {
-        "choice": choice, "focus": focus, "persona": persona_id, "calendar": calendar.snapshot,
+        "choice": choice, "focus": focus,
+        **source_proofs(persona_id=persona_id, calendar=calendar, refs=refs, memory=memory, anchors=anchors),
+    }
+
+
+def source_proofs(
+    *, persona_id: str, calendar: DayContext, refs: tuple[str, ...], memory: MemoryZone, anchors: Sequence[Anchor],
+) -> dict:
+    return {
+        "persona": persona_id, "calendar": calendar.snapshot,
         "refs": list(refs), "memory": _memory_proofs(memory), "reservations": _reservations(anchors),
     }
 
@@ -198,7 +207,8 @@ async def bind_heading(db: AsyncSession, plan: DayPlanRow) -> None:
 
 
 def clear_heading(plan: DayPlanRow) -> None:
-    plan.outline = None
+    pending = (plan.outline or {}).get("revisit")
+    plan.outline = {"revisit": pending} if pending else None
 
 
 @dataclass(frozen=True)
@@ -225,32 +235,39 @@ async def read_day_heading(
     elif plan.revision != 1:
         # Previously saved choices have no proof that they survived a revision.
         return None
+    if not await valid_sources(db, plan, data, now):
+        return None
+    try:
+        return DayHeading(data["choice"], t.plan_detail(data.get("focus")), tuple(data["refs"]), tuple(data["memory"]))
+    except ValueError:
+        return None
+
+
+async def valid_sources(db: AsyncSession, plan: DayPlanRow, data: dict, now: datetime) -> bool:
+    from ling.domains.agenda import timeline as t
+
+    actor_id = plan.actor_id
     refs, memory = data.get("refs"), data.get("memory")
     if not (
         isinstance(refs, list) and isinstance(memory, list)
         and all(isinstance(item, str) for item in (*refs, *memory))
         and data.get("persona") == await t._resolve_persona_id(db)
     ):
-        return None
+        return False
     if refs and not set(refs) <= await current_authored_references(db, actor_id, now, refs):
-        return None
+        return False
     if memory and not set(memory) <= set(_memory_proofs(await t.build_memory_zone(db, actor_id=actor_id, now=now))):
-        return None
+        return False
     current = await day_context(
         db, actor_id=actor_id, start=plan.window_start_at, end=plan.window_end_at, timezone=plan.timezone,
     )
     if data.get("calendar") != current.snapshot:
-        return None
+        return False
     reservations = await t.load_personal_commitment_anchors(
         db, actor_id=actor_id, window_start=plan.window_start_at, window_end=plan.window_end_at,
         subject_id=None,
     )
-    if data.get("reservations") != _reservations(reservations):
-        return None
-    try:
-        return DayHeading(data["choice"], t.plan_detail(data.get("focus")), tuple(refs), tuple(memory))
-    except ValueError:
-        return None
+    return bool(data.get("reservations") == _reservations(reservations))
 
 
 async def read_day_focus(
@@ -273,8 +290,9 @@ async def revise_heading(
         db, actor_id=plan.actor_id, window_start=plan.window_start_at, window_end=plan.window_end_at,
         subject_id=None,
     )
+    clear_heading(plan)
     plan.outline = {
-        "choice": "revise", "focus": focus, "persona": await t._resolve_persona_id(db),
+        **(plan.outline or {}), "choice": "revise", "focus": focus, "persona": await t._resolve_persona_id(db),
         "calendar": current.snapshot, "reservations": _reservations(reservations),
         "refs": list(dict.fromkeys([*(prior.refs if prior else ()), *refs])),
         "memory": list(prior.memory) if prior else [],

@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import parse_model_json
+from ling.domains.agenda import revisit
 from ling.domains.agenda.calendar import calendar_source_refs
 from ling.domains.agenda.contacts import contact_cue
 from ling.domains.agenda.day_context import clear_heading, read_day_heading, revise_heading
@@ -450,6 +451,8 @@ async def _apply(session, *, actor_id, plan, revision, edits, now, authored_refs
             raise _Conflict("contact_in_flight_or_changed")
 
     for row in rows.values():
+        if not any(prior is row for _, prior in puts):
+            revisit.follow_move(plan, row, now)
         row.status = "superseded"
         row.revision_ended = revision + 1
         row.updated_at = now
@@ -457,6 +460,9 @@ async def _apply(session, *, actor_id, plan, revision, edits, now, authored_refs
     await session.flush()
     for e, prior in puts:
         seg_id = new_id("seg")
+        if prior:
+            rigid = e.op == "move" and e.end - e.start == prior.end_at - prior.start_at
+            revisit.follow_move(plan, prior, now, successor=seg_id if rigid else None)
         refs = list(prior.source_event_ids or []) if prior else []
         if not any(isinstance(ref, str) and ref.startswith(_SEGMENT_ACTION) for ref in refs):
             refs.append(_SEGMENT_ACTION + (prior.id if prior else seg_id))

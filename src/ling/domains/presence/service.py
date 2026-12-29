@@ -25,6 +25,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # presence 只读它，不复制"什么算事实"的第二套判据。
 from ling.domains.evidence_kinds import FACT_KINDS, EvidenceKind
 from ling.domains.fallback import DependencyState, DependencyValue, ResolvedInput
+from ling.domains.presence.action_evidence import verified_actions as verified_actions
+from ling.domains.presence.availability import idle_attention as idle_attention
 from ling.domains.presence.availability import rest as rest
 from ling.domains.presence.clock import (
     REST_RECOVER_THRESHOLD,
@@ -230,6 +232,17 @@ class SceneView:
         # 模拟生活必须明示，不能冒充真实经历
         suffix = "（这是你的模拟生活，不是真实身体经历）" if self.origin == "simulated" else ""
         return f"你此刻的状态：{label}{suffix}"
+
+
+async def can_simulate_food(session: AsyncSession, actor: str) -> bool:
+    """The body profile also constrains which simulated results a planner may wait for."""
+    from ling.domains.presence.outcomes import BodyProfile
+
+    data = await session.scalar(select(PresenceState.body).where(PresenceState.actor_id == actor)) or {}
+    try:
+        return BodyProfile.model_validate(data.get("profile", {})).food
+    except ValueError:
+        return False
 
 
 async def resting_now(session: AsyncSession, actor: str, now: datetime) -> bool:

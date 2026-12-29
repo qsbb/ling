@@ -23,6 +23,7 @@ from ling.ports.agenda import REASON_SCHEDULE_CONTACT
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from ling.domains.agenda.revisit import Offer
     from ling.infra.models import ScheduleSegmentRow
 
 CONTACT_REF = "private_contact:"
@@ -79,6 +80,7 @@ class PlanningContext:
     strict_contact: bool = False
     scoped_topics: dict[str, str] = field(default_factory=dict)
     topic_times: dict[str, str] = field(default_factory=dict)
+    revisit: Offer | None = None
 
     @property
     def facts(self) -> tuple[dict[str, object], ...]:

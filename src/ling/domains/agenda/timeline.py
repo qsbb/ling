@@ -83,6 +83,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.model_output import parse_model_json, unwrap_json_fence
 from ling.contracts.v1 import Visibility
 from ling.domains import behavior_calls
+from ling.domains.agenda import revisit
 from ling.domains.agenda.contacts import (
     CONTACT_INSTRUCTION,
     CONTACT_TITLE,
@@ -99,6 +100,7 @@ from ling.domains.agenda.day_context import (
     clear_heading,
     day_context,
     outline_record,
+    source_proofs,
 )
 from ling.domains.agenda.intents import (
     IntentError,
@@ -1127,6 +1129,7 @@ class PlannedBlock:
     calendar_preparation: tuple[str, ...] = ()
     contact: Contact | None = None
     contact_window: bool = False
+    item_number: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1183,6 +1186,7 @@ class OutlineOutput:
     observed_protocol: bool = False
     night: object = None
     day_focus: str | None = None
+    return_request: object = revisit.MISSING
 
 
 def _day_focus(payload: dict, choice: object) -> str | None:
@@ -1210,7 +1214,7 @@ def _observation_proposal(
     if not isinstance(payload, dict) or "decision" not in payload or "items" not in payload:
         return None
     keys = {"decision", "items", "reason"} | (
-        {"intention_proposals", "night", "day_focus"} if parent is None else set()
+        {"intention_proposals", "night", "day_focus", "revisit"} if parent is None else set()
     )
     choice = payload["decision"]
     if (
@@ -1328,6 +1332,7 @@ def _observation_proposal(
     return OutlineOutput(
         converted, proposals, choice=choice, observed_protocol=True,
         night=payload.get("night"), day_focus=_day_focus(payload, choice),
+        return_request=payload.get("revisit", revisit.MISSING),
     )
 
 
@@ -1437,7 +1442,9 @@ def validate_outline(
     problems: list[str] = []
     if not isinstance(segments, list):
         raise OutlineValidationError(["segments 必须是数组"])
-    segments = [raw for raw in segments if not _repeats_sleep(raw, anchors)]
+    # References use the original 1-based array, before ignoring echoes or rejecting individual items.
+    original = [(i, raw) for i, raw in enumerate(segments, 1) if not _repeats_sleep(raw, anchors)]
+    segments = [raw for _, raw in original]
     if len(segments) < OUTLINE_MIN_BLOCKS and not (
         future_intents and any(item.calendar_timezone for item in future_intents.items)
     ):
@@ -1454,8 +1461,8 @@ def validate_outline(
     blocks: list[PlannedBlock] = []
     selected_calendar: set[str] = set()
     disputed: dict[int, str] = {}
-    for index, raw in enumerate(segments):
-        label = f"segments[{index}]"
+    for number, raw in original:
+        label = f"segments[{number - 1}]"
         if not isinstance(raw, dict):
             problems.append(f"{label} 不是对象")
             continue
@@ -1467,7 +1474,7 @@ def validate_outline(
         kind = raw.get("kind")
         title = raw.get("title")
         if not isinstance(kind, str) or kind not in MODEL_KINDS:
-            field = f"items[{index}]" if observed_protocol else label
+            field = f"items[{number - 1}]" if observed_protocol else label
             problems.append(f"{field}.kind 不在活动类型白名单，请从 {', '.join(sorted(MODEL_KINDS))} 中选取。")
             continue
         if not isinstance(title, str):
@@ -1595,6 +1602,7 @@ def validate_outline(
                 preparation=bool(cited and cited.state == "confirmed" and not cited.calendar_timezone),
                 calendar_target=bool(cited and cited.calendar_timezone),
                 contact_window=bool(contact and observed_protocol),
+                item_number=number if observed_protocol else 0,
             )
         )
 
@@ -3064,6 +3072,8 @@ def build_outline_prompt(
                 '安排时间用 {"op":"reserve_time","title":"活动名称","kind":"活动类型","window":["开始","结束"],"based_on":[]}。'
             )
             focus += "keep 或 need_info 时省略。"
+            if planning.revisit:
+                options.append(planning.revisit.instruction())
             contact_help = FACT_INSTRUCTION + _observation_contact_help(planning) + "\n"
         else:
             optional = []
@@ -3269,6 +3279,7 @@ class SegmentDraft:
     # 来源 id 与 ``reason:<code>``。原因码只落这里和 `day_plans.last_error_code`
     # （设计 §6），不新增列/表。
     source_event_ids: list[str] = field(default_factory=list)
+    item_number: int = field(default=0, compare=False)
 
 
 # ---------------------------------------------------------------- 计划行
@@ -4291,6 +4302,9 @@ async def ensure_day_plan(
         await planning_reader(plan_day, now, False, scope_start=not_before, scope_end=window_end)
         if planning_reader and model_ready and not_before < window_end else PlanningContext()
     )
+    if isinstance(planning.observation, Observation) and model_ready:
+        planning = replace(planning, revisit=await revisit.offer(session, actor_id, config_reader, enabled=True))
+    return_request: object = revisit.MISSING
     presence = None if planning.observation is not None else await _presence_snapshot(session, actor_id, now)
     windows: list[PlannedBlock] = []
     sent_intents, sent_memory = intents, memory
@@ -4435,6 +4449,7 @@ async def ensure_day_plan(
             )
             anchors, anchor_conflicts = proposed_anchors, conflicts
             choice, focus = output.choice, output.day_focus
+            return_request = output.return_request
             change = candidate if candidate != night_view.tonight else None
             model_provider = _resolved_provider_id(
                 await reader.effective(), OUTLINE_PROFILE
@@ -4471,7 +4486,7 @@ async def ensure_day_plan(
                     source_event_ids.append(f"{REASON_TAG_PREFIX}{unplaced_reason}")
                 drafts.append(
                     SegmentDraft(
-                        kind=block.kind,
+                        kind=block.kind, item_number=block.item_number,
                         # The full text was needed by the planner, not the legacy timeline
                         # or chat. Owner calendar can still resolve the source intention.
                         title=CONTACT_TITLE if block.contact else "私人安排" if block.calendar_target else block.title,
@@ -4567,6 +4582,21 @@ async def ensure_day_plan(
             ):
                 raise StaleRevisionError("planner_changed")
             await nights.check_current(session, actor_id, night_view, checked_at, changing=bool(change))
+            def register_return(items: dict[int, ScheduleSegmentRow]) -> bool:
+                if not day:
+                    return False
+                return revisit.register(
+                    row, value=return_request, offered=planning.revisit, now=checked_at, start=not_before,
+                    items=items, proofs=source_proofs(
+                        persona_id=persona_id, calendar=day, refs=traced, memory=sent_memory, anchors=commitment_anchors,
+                    ),
+                )
+
+            if return_request is not revisit.MISSING and planning.revisit is not None and (
+                await revisit.offer(session, actor_id, config_reader, enabled=True, lock=True) != planning.revisit
+                or (await resolve_plan_timezone(session))[0] != timezone
+            ):
+                raise StaleRevisionError("revisit_changed")
             if snapshot_same and int(row.revision) > 0 and choice in {"keep", "leave_open", "need_info"}:
                 # No proposals are authorised. Do not turn an explicit choice
                 # to leave time open, or missing evidence, into a deletion.
@@ -4577,6 +4607,8 @@ async def ensure_day_plan(
                     if not getattr(saved, "rowcount", 0):
                         raise StaleRevisionError("plan_changed")
                     reason_code = "intentional_leave_open" if choice == "leave_open" else "intentional_keep"
+                    if return_request is not revisit.MISSING:
+                        reason_code = "revisit_registered" if register_return({}) else "revisit_not_recorded"
                 return _outcome(
                     row, state="unchanged", segments=await _count_current_segments(session, row.id),
                     source=str(row.generation_source), reason_code=reason_code, timezone=timezone,
@@ -4603,6 +4635,15 @@ async def ensure_day_plan(
             )
             if change:
                 await nights.replace_night(session, row, night_view, change, checked_at, new_revision)
+            if source == "model" and return_request is not revisit.MISSING:
+                registered = register_return({
+                    draft.item_number: segment for segment, draft in created
+                    if draft.item_number and not draft.calendar_intention_id and not draft.contact
+                })
+                if not registered:
+                    reason_code = "revisit_not_recorded"
+                    if row.outline:
+                        row.outline = {**row.outline, "focus": None}
             await bind_heading(session, row)
             if source == "model" and choice in {"keep", "leave_open", "revise"} and isinstance(
                 planning.observation, Observation,
