@@ -866,3 +866,34 @@ async def test_several_memories_of_one_place_do_not_hide_other_activities(logged
     rows = await _candidates()
     assert len(rows) == len(expected)
     assert {row.source_event_id for row in rows} == expected
+
+
+@pytest.mark.parametrize("first_choice", ["chat", "later"])
+async def test_waiting_for_one_outing_does_not_decide_the_next(logged_in, monkeypatch, first_choice):
+    transport, _ = await _base(logged_in, monkeypatch, fact="我喜欢青桐街和房间。")
+    await _publish_dialogue(logged_in, {"proactive_daily_limit": 1})
+    before = len(transport.sent)
+    model = _SharingModel(first_choice)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    first, = await _candidates()
+    assert first.state == "candidate" and first.not_before > datetime.now(UTC)
+    assert not first.sent_at and len(transport.sent) == before
+
+    model.action = "share"
+    await _activity(logged_in, place_id="qa-room", state="completed", evidence_kind="simulated_outcome")
+    for _ in range(2):
+        await worker.handle_proactive_collect({})
+        await worker.handle_proactive_draft({})
+        await worker.handle_proactive_dispatch({})
+    rows = await _candidates()
+    waiting, = [row for row in rows if row.id == first.id]
+    sent, = [row for row in rows if row.id != first.id]
+    assert waiting.state == "candidate" and waiting.not_before == first.not_before
+    assert waiting.related_memory_id == sent.related_memory_id
+    assert sent.state == "sent" and sent.sent_at
+    assert [json.loads(data)["地点"] for data in model.prompts] == ["青桐街", "房间"]
+    assert len(transport.sent) == before + 1 and "刚在房间走了一圈" in str(transport.sent[-1]["body"])
