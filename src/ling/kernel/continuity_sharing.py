@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import String, case, cast, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -307,6 +308,7 @@ async def _share_status(session: AsyncSession, row: ProactiveOpportunity, window
 
 async def _share_context_now(
     session: AsyncSession, row: ProactiveOpportunity, item: ShareEvidence, *, persona: str | None, now: datetime,
+    local: tzinfo = UTC,
 ) -> ActivityDraftInput:
     latest = None
     if persona and not item.experience:
@@ -325,6 +327,7 @@ async def _share_context_now(
     # Silence carries no read receipt or refusal. Only the choice gets
     # timing and acknowledgement, never the other draft or its topic.
     previous = None
+    previous_ref = None
     last = await session.scalar(select(ProactiveOpportunity).where(
         ProactiveOpportunity.actor_id == row.actor_id, ProactiveOpportunity.subject_id == row.subject_id,
         ProactiveOpportunity.target_window_id == item.window.id, ProactiveOpportunity.id != row.id,
@@ -333,12 +336,14 @@ async def _share_context_now(
     ).order_by(ProactiveOpportunity.sent_at.desc(), ProactiveOpportunity.id).limit(1))
     if (last and last.sent_at and (status := await _share_status(session, last, item.window))
             and await share_evidence(session, last, now=now)):
-        previous = {"发出时间": last.sent_at.isoformat(), "回应": status}
+        # Keep the evidence independent of the recipient's display timezone.
+        previous_ref = digest({"发出时间": last.sent_at.isoformat(), "回应": status})
+        previous = {"发出时间": last.sent_at.astimezone(local).isoformat(), "回应": status}
 
     current = await current_view(session, actor=row.actor_id, window=item.window)
     refs = {"message_id": latest.id if latest else None, "activity_id": current.activity_id if current else None}
-    if previous:
-        refs["previous_share"] = digest(previous)
+    if previous_ref:
+        refs["previous_share"] = previous_ref
     if latest:
         refs["remark"] = digest([latest.id, latest.created_at.isoformat(), latest.text])
     if item.experience:
@@ -357,10 +362,10 @@ async def _share_context_now(
             **({"上次在这里分享活动": previous} if previous else {}),
             "模拟活动": simulation_text(item.activity, ended=True) if item.activity.schedule_segment_id else item.activity.kind,
             "地点": item.place.name,
-            "结束时间": str(item.activity.ended_at),
+            "结束时间": item.activity.ended_at.astimezone(local).isoformat() if item.activity.ended_at else None,
             "当时聊过": item.conversation,
             "最近的话题": latest.text if latest else None,
-            **({"最近交谈时间": latest.created_at.isoformat()} if latest else {}),
+            **({"最近交谈时间": latest.created_at.astimezone(local).isoformat()} if latest else {}),
             "当前活动": current.attention.render() if current else None,
         },
     )
@@ -435,6 +440,7 @@ async def activity_draft_context(
 ) -> ActivityDraftInput | ShareDecision:
     if not row.target_window_id:
         return ShareDecision("原会话目标已不可用", True)
+    zone, _ = await load_user_timezone(session, subject_id=row.subject_id, env=timezone)
     if row.reason_code == REASON_SCHEDULE_CONTACT:
         from ling.domains.agenda.observation_sources import agenda_contact_paused
 
@@ -461,12 +467,11 @@ async def activity_draft_context(
         block = await share_decision(session, row, now=now, evidence=item, in_conversation=holding_floor)
         if block:
             return block
-        inputs = await _share_context_now(session, row, item, now=now, persona=persona)
+        inputs = await _share_context_now(session, row, item, now=now, persona=persona, local=ZoneInfo(zone))
     if block:
         return block
     if not policy.proactive_delivery_enabled:
         return ShareDecision("主动投递已关闭")
-    zone, _ = await load_user_timezone(session, subject_id=row.subject_id, env=timezone)
     gate = await ProactivityService(session, actor_id=row.actor_id, policy=policy).gate(
         subject_id=row.subject_id, now=now, subject_timezone=zone, channel_can_proactive=True,
     )
@@ -483,7 +488,7 @@ async def activity_draft_context(
         life_policy=await published_life_policy(session),
     )()
     inputs.context.update({
-        "当前时间": now.isoformat(),
+        "当前时间": now.astimezone(ZoneInfo(zone)).isoformat(),
         "当前精力": situation.energy_label,
         "当前心情": situation.affect_text or None,
         "对这段对话的感受": situation.load_text or None,

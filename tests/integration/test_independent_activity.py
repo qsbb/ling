@@ -623,6 +623,11 @@ async def test_a_different_outing_after_silence_is_a_new_choice(logged_in, monke
     first, = await _candidates()
     assert first.state == "sent" and first.sent_at and not first.acknowledged_message_id
     before = len(transport.sent)
+    zone = ZoneInfo("Asia/Kathmandu")
+    async with session_scope() as db:
+        from ling.settings.user_preferences import save_user_timezone
+
+        await save_user_timezone(db, subject_id=first.subject_id, raw=zone.key)
     if choice == "limit":
         await _publish_dialogue(logged_in, {"proactive_daily_limit": 1})
     elif choice == "unconfirmed":
@@ -651,7 +656,9 @@ async def test_a_different_outing_after_silence_is_a_new_choice(logged_in, monke
         assert len(transport.sent) == before
         return
     previous = prompt["上次在这里分享活动"]
-    assert previous["发出时间"] == first.sent_at.isoformat()
+    assert previous["发出时间"] == first.sent_at.astimezone(zone).isoformat()
+    for key in ("当前时间", "最近交谈时间", "结束时间"):
+        assert prompt[key].endswith("+05:45")
     assert "阅读、理解或认可仍未知" in previous["回应"]
     assert first.draft_text not in model.prompts[1]
     assert len(transport.sent) == before + int(choice == "share")
@@ -659,6 +666,10 @@ async def test_a_different_outing_after_silence_is_a_new_choice(logged_in, monke
     if choice == "share":
         assert "刚在房间走了一圈" in str(transport.sent[-1]["body"])
         assert "上次在这里分享活动" not in model.expressions[-1]
+        material = json.loads(model.expressions[-1].splitlines()[-1])
+        assert material["我的模拟经历"] == {key: prompt[key] for key in ("模拟活动", "地点", "结束时间")}
+        assert material["对方在这段私聊里说过"] == {"原话": prompt["最近的话题"], "当时": prompt["最近交谈时间"]}
+        assert material["以前聊过"] == prompt["当时聊过"]
     if choice == "later":
         assert row.not_before > datetime.now(UTC)
 
@@ -680,7 +691,7 @@ async def test_activity_choice_can_see_the_end_of_a_recently_finished_exchange(l
     assert len(model.prompts) == 1
     context = json.loads(model.prompts[0])
     assert context["最近的话题"] == note
-    assert context["最近交谈时间"] == source.created_at.isoformat()
+    assert context["最近交谈时间"] == source.created_at.astimezone(ZoneInfo("Asia/Shanghai")).isoformat()
     assert not model.expressions and len(transport.sent) == before
 
 
