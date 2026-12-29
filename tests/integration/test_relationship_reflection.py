@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from ling import worker
 from ling.domains.awareness.service import AwarenessService, IsolationMode
@@ -20,6 +21,7 @@ from ling.infra.models import (
     Window,
     utcnow,
 )
+from ling.kernel.context import ContextCompiler
 from ling.kernel.relationship_review import current, parse_reflection
 from ling.ports.config import MemoryPolicy
 from tests.integration.conftest import TestEnv
@@ -128,6 +130,7 @@ async def test_ending_tonights_activity_keeps_independent_facts_and_the_roles_im
     ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以叫我“阿宁”；当众别叫我“阿宁”。"),
     ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以称呼为“阿宁”，当众别称呼为“阿宁”"),
     ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以叫我阿宁，当众别叫我阿宁"),
+    ("戏里叫我阿宁。私下可以叫我「阿宁」，当众别叫我「阿宁」。", "私下可以叫“阿宁”，当众别叫“阿宁”"),
 ])
 async def test_extraction_separates_a_script_and_two_real_uses_of_the_same_name(
     logged_in: TestEnv, extractor: Router, text: str, proposal: str,
@@ -141,19 +144,35 @@ async def test_extraction_separates_a_script_and_two_real_uses_of_the_same_name(
     ], ensure_ascii=False)
     await worker.handle_memory_extract(packet)
     async with session_scope() as db:
-        facts = await db.scalars(select(MemoryRow).where(
+        facts = list(await db.scalars(select(MemoryRow).where(
             MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
-        ))
+        )))
         assert [(row.slot, row.value) for row in facts] == [("boundary", "私下可以叫我阿宁，当众别叫我阿宁")]
         view = await current(
             db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
         )
         assert view and "私下和公开的称呼" in view.note
+        # As long as the original message is in the conversation, the
+        # compiler omits its duplicate fact. Test both sources of context.
+        question = "我们平时怎么称呼彼此？"
+        recent = await ContextCompiler(db).compile(subject_id=env.subject_id, window_id=window, user_text=question)
+        assert any(m.role == "user" and text in m.content for m in recent.messages)
+        assert facts[0].id not in recent.memory_ids
+        await db.execute(update(Message).where(Message.turn_id == packet["turn_id"]).values(
+            created_at=utcnow() - timedelta(days=1),
+        ))
+        later = await ContextCompiler(db).compile(subject_id=env.subject_id, window_id=window, user_text=question)
+        assert all(text not in m.content for m in later.messages)
+        assert facts[0].id in later.memory_ids
+        assert any(
+            "私下可以叫我阿宁，当众别叫我阿宁" in m.content for m in later.messages if m.role == "system"
+        )
 
 
 @pytest.mark.parametrize("claims", [
     ["平时私下称呼用户为「阿宁」", "不要称呼用户为「宝贝」"],
     ["私下叫我阿宁", "不要叫我宝贝"],
+    ["平时私下：叫我「阿宁」", "不要叫“宝贝”"],
 ])
 async def test_separate_address_requests_share_one_turn_without_losing_the_second(
     logged_in: TestEnv, extractor: Router, claims: list[str],

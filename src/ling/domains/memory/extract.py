@@ -375,15 +375,18 @@ def _one_time_choice(text: str) -> bool:
 
 
 _LITERAL_TERM = re.compile(r"[\w· -]+")
-_ADDRESS_SCOPE = r"(?:以后|平时|私下|当众|请|只|就|别|不要|可以|再)*"
+_SCOPE_SEPARATOR = re.compile(r"[ \t]*[：:][ \t]*")
+_ADDRESS_SCOPE = rf"(?:(?:以后|平时|私下|当众|请|只|就|别|不要|可以|再)(?:{_SCOPE_SEPARATOR.pattern})?)*"
 # Model summaries can refer to the speaker in the third person. Only the
 # speaker's own first-person statement below can support that summary.
 _ADDRESS_INTRO = re.compile(rf"({_ADDRESS_SCOPE})(?:称呼(?:用户)?为|(?:叫|喊|称呼)(?:我|用户))(?=.)")
+_SHORT_ADDRESS = re.compile(rf"({_ADDRESS_SCOPE})(?:叫|喊|称呼)(?=.)")
+_ADDRESS_ME = re.compile(r"(?:叫|喊|称呼)我")
 _TERM_INTRO = {
     "name": re.compile(r"我叫|我的名字[叫是]"),
     "likes": re.compile(r"我(?:很|更)?喜欢"),
     "dislikes": re.compile(r"我(?:不喜欢|讨厌)"),
-    "boundary": re.compile(rf"{_ADDRESS_SCOPE}(?:叫|喊|称呼)我"),
+    "boundary": re.compile(rf"{_ADDRESS_SCOPE}{_ADDRESS_ME.pattern}"),
 }
 
 
@@ -428,14 +431,27 @@ def _boundary_clauses(cand: Candidate, statement: str) -> list[str] | None:
     return qualified or [cand.value]
 
 
+def _address_intro(part: str, masked: str) -> re.Match[str] | None:
+    if match := _ADDRESS_INTRO.match(part):
+        return match
+    # A summary may omit “我” before a name. Leave ordinary clauses such
+    # as “不要叫外卖” alone, even alongside an explicit form of address.
+    short = _SHORT_ADDRESS.match(part)
+    if not short or part in masked:
+        return None
+    if QUOTED_TEXT.fullmatch(part[short.end():]) or _ADDRESS_ME.search(masked):
+        return short
+    return None
+
+
 def _address_evidence(cand: Candidate, text: str, masked: str) -> list[tuple[str, str]] | None:
     """Match address requests to the speaker's actual clauses, with or without quotes."""
     parts = [c.strip() for c in _CLAUSE_SPLIT.split(cand.value) if c.strip()]
-    if not any(_ADDRESS_INTRO.match(part) for part in parts):
+    parsed = [(part, _address_intro(part, masked)) for part in parts]
+    if not any(intro for _, intro in parsed):
         return []
     evidence: list[tuple[str, str]] = []
-    for part in parts:
-        intro = _ADDRESS_INTRO.match(part)
+    for part, intro in parsed:
         if not intro:
             # A second request can come before or after the name. It needs
             # independent support and cannot vouch for the address itself.
@@ -450,14 +466,16 @@ def _address_evidence(cand: Candidate, text: str, masked: str) -> list[tuple[str
         statement = _literal_evidence(cand, text, masked, address=term)
         # Match the entire name. A paraphrase can change the verb or drop
         # “就”, but “当众叫我” cannot be supported by “当众别叫我”.
-        scope = intro[1]
-        action = re.compile(r"(?:叫|喊|称呼)我" + re.escape(term) + r"(?=(?:吧|啊|呀|就好)?$)")
+        # Ignore a separator in a qualifier like “私下：”. The literal name
+        # and the stored, source-backed clause keep their original spelling.
+        scope = _SCOPE_SEPARATOR.sub("", intro[1])
+        action = re.compile(_ADDRESS_ME.pattern + re.escape(term) + r"(?=(?:吧|啊|呀|就好)?$)")
         found = False
         for clause, source in _fact_clauses(statement):
             match = action.search(clause)
             if not match or not _fact_source_gate(cand, source)[0]:
                 continue
-            prefix = clause[:match.start()]
+            prefix = _SCOPE_SEPARATOR.sub("", clause[:match.start()])
             if "□" in prefix or not prefix.endswith((scope, scope + "就")):
                 continue
             evidence.append((clause[:match.end()], statement))
