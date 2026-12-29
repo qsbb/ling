@@ -12,7 +12,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import or_, select, update
@@ -20,8 +20,9 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.consent.service import ConsentService
-from ling.domains.conversation.service import ConversationService
+from ling.domains.conversation.service import UNREAD_ATTENTION_STATES, ConversationService
 from ling.domains.identity.service import IdentityService
+from ling.domains.memory.evidence import bounded_excerpt
 from ling.domains.memory.experience import active_message, shares_topic
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.recall_query import opens_new_topic, should_skip_automatic_recall
@@ -30,6 +31,9 @@ from ling.settings.service import published_memory_policy
 
 DEFAULT_TTL_MINUTES = 30
 MAX_TTL_MINUTES = 240
+# Automatic continuation carries a short topic. An explicit note or an
+# approved group excerpt has its own user-selected scope.
+_AUTO_TOPIC_CHARS = 180
 
 
 @dataclass(frozen=True)
@@ -160,7 +164,7 @@ class HandoffService:
         await self._session.execute(insert(HandoffCapsuleRow).values(
             id=f"cap_{message.id}", subject_id=subject_id, source_window_id=source_window.id,
             source_message_id=message.id, target_window_id=target_window.id if target_window else None,
-            recent_topic=text.strip() if target_window else text.strip()[:180],
+            recent_topic=text.strip() if target_window else bounded_excerpt(text.strip(), _AUTO_TOPIC_CHARS),
             open_questions=[], visibility="group_scope" if target_window else "subject_private",
             consent_revision=grant.revision, publish_consent_revision=publish_revision,
             created_at=message.created_at,
@@ -210,7 +214,7 @@ class HandoffService:
             target is None or target.archived or target.contact_unavailable or target.actor_id != self._actor_id
         ):
             return None
-        stmt = select(HandoffCapsuleRow).where(
+        stmt = select(HandoffCapsuleRow, Window).outerjoin(Window, Window.id == HandoffCapsuleRow.source_window_id).where(
             HandoffCapsuleRow.subject_id == subject_id, HandoffCapsuleRow.source_window_id != current_window_id,
             HandoffCapsuleRow.consent_revision.in_((0, 1) if grant.revision == 1 else (grant.revision,)),
         )
@@ -230,72 +234,92 @@ class HandoffService:
             stmt = stmt.where(
                 HandoffCapsuleRow.delivery_until.is_(None), HandoffCapsuleRow.expires_at > now,
             )
-        rows = await self._session.scalars(stmt.order_by(
+        if validate_window:
+            stmt = stmt.where(Window.actor_id == self._actor_id, Window.archived.is_(False))
+        # Older, still-live notes must remain reachable past the first batch.
+        rows = await self._session.stream(stmt.order_by(
             HandoffCapsuleRow.created_at.desc(), HandoffCapsuleRow.id,
-        ).limit(20).execution_options(populate_existing=True))
+        ).execution_options(populate_existing=True, yield_per=20))
         identity = IdentityService(self._session)
-        for row in rows:
-            source = await self._session.get(Window, row.source_window_id, populate_existing=True)
-            manual = row.source_message_id is None
-            if manual and not validate_window and row.target_window_id is None:
-                return self._view(row)
-            if (
-                source is None or source.archived or source.contact_unavailable or source.actor_id != self._actor_id
-                or target is None or target.archived or target.contact_unavailable or target.actor_id != self._actor_id
-            ):
-                continue
-            if manual:
-                if (
-                    row.target_window_id is not None or row.visibility != "subject_private"
-                    or target.visibility != "subject_private" or target.subject_id != subject_id
-                    or source.visibility != "subject_private" or source.subject_id != subject_id
-                    or (source.channel in {"onebot", "qqbot"} and not await identity.owns_private_window(source, subject_id))
-                    or (target.channel in {"onebot", "qqbot"} and not await identity.owns_private_window(target, subject_id))
+        try:
+            async for row, source in rows:
+                manual = row.source_message_id is None
+                legacy_excerpt = False
+                if not manual and user_text is not None and not (
+                    any(cue in user_text for cue in ("接着聊", "刚才那个", "群里说的"))
+                    or shares_topic(user_text, row.recent_topic or "")
                 ):
                     continue
-            else:
-                if source.trusted_instance_key is None or source.trusted_instance_key != target.trusted_instance_key:
+                if manual and not validate_window and row.target_window_id is None:
+                    return self._view(row)
+                if (
+                    source is None or source.archived or source.contact_unavailable or source.actor_id != self._actor_id
+                    or target is None or target.archived or target.contact_unavailable or target.actor_id != self._actor_id
+                ):
                     continue
-                text = await self._session.scalar(select(Message.text).where(
-                    Message.id == row.source_message_id, Message.window_id == source.id, Message.role == "user",
-                    Message.sender_subject_id == subject_id, active_message(),
-                ))
-                if not text or not row.recent_topic or row.recent_topic not in text:
-                    continue
-                if source.visibility == "subject_private" and not await identity.owns_private_window(source, subject_id):
-                    continue
-                if target.visibility == "group_scope":
-                    publish = await self._consent.get(subject_id, "public_publish")
+                if manual:
                     if (
-                        row.target_window_id != target.id or row.visibility != "group_scope"
-                        or (claimed_id is None and user_text is None)
-                        or source.visibility != "subject_private"
-                        or not publish.granted or publish.revision != row.publish_consent_revision
-                        or (publish.valid_until is not None and publish.valid_until <= now)
+                        row.target_window_id is not None or row.visibility != "subject_private"
+                        or target.visibility != "subject_private" or target.subject_id != subject_id
+                        or source.visibility != "subject_private" or source.subject_id != subject_id
+                        or (source.channel in {"onebot", "qqbot"} and not await identity.owns_private_window(source, subject_id))
+                        or (target.channel in {"onebot", "qqbot"} and not await identity.owns_private_window(target, subject_id))
                     ):
                         continue
-                elif (
-                    row.target_window_id is not None or row.visibility != "subject_private"
-                    or source.visibility not in {"group_scope", "subject_private"}
-                    or row.recent_topic != text.strip()[:180]
-                    or not await identity.owns_private_window(target, subject_id)
-                ):
-                    continue
-                if user_text is not None and not (
-                    any(cue in user_text for cue in ("接着聊", "刚才那个", "群里说的"))
-                    or shares_topic(user_text, row.recent_topic)
-                ):
-                    continue
-            if row.target_window_id and claimed_id is None:
-                # Older readers filter only by expires_at. Close discovery atomically
-                # and preserve the original deadline solely for the in-flight reply.
-                claimed = await self._session.scalar(update(HandoffCapsuleRow).where(
-                    HandoffCapsuleRow.id == row.id, HandoffCapsuleRow.expires_at == row.expires_at,
-                    HandoffCapsuleRow.expires_at > now, HandoffCapsuleRow.delivery_until.is_(None),
-                ).values(expires_at=now, delivery_until=row.expires_at).returning(HandoffCapsuleRow.id))
-                if claimed is None:
-                    continue
-            return self._view(row, _authorization(row, source, target, access, grant.revision))
+                else:
+                    if source.trusted_instance_key is None or source.trusted_instance_key != target.trusted_instance_key:
+                        continue
+                    current = select(Message.text).where(
+                        Message.id == row.source_message_id, Message.window_id == source.id, Message.role == "user",
+                        Message.sender_subject_id == subject_id, active_message(), Message.recovery_record_only.is_(False),
+                    )
+                    if not row.target_window_id:
+                        # Capture can precede a group visit. Receiving the message or
+                        # clearing the window badge does not mean she read its words.
+                        current = current.where(or_(
+                            Message.attention_state.is_(None), Message.attention_state.not_in(UNREAD_ATTENTION_STATES),
+                            Message.seen_at.is_not(None),
+                        ))
+                    text = await self._session.scalar(current)
+                    if not text or not row.recent_topic:
+                        continue
+                    if source.visibility == "subject_private" and not await identity.owns_private_window(source, subject_id):
+                        continue
+                    if target.visibility == "group_scope":
+                        publish = await self._consent.get(subject_id, "public_publish")
+                        if (
+                            row.target_window_id != target.id or row.visibility != "group_scope" or row.recent_topic not in text
+                            or (claimed_id is None and user_text is None)
+                            or source.visibility != "subject_private"
+                            or not publish.granted or publish.revision != row.publish_consent_revision
+                            or (publish.valid_until is not None and publish.valid_until <= now)
+                        ):
+                            continue
+                    elif (
+                        row.target_window_id is not None or row.visibility != "subject_private"
+                        or source.visibility not in {"group_scope", "subject_private"}
+                        or not await identity.owns_private_window(target, subject_id)
+                    ):
+                        continue
+                    elif row.recent_topic != bounded_excerpt(text.strip(), _AUTO_TOPIC_CHARS):
+                        # Existing prefix-only notes expire normally. Never append
+                        # original words outside their recorded scope.
+                        if row.recent_topic != text.strip()[:_AUTO_TOPIC_CHARS]:
+                            continue
+                        legacy_excerpt = True
+                if row.target_window_id and claimed_id is None:
+                    # Older readers filter only by expires_at. Close discovery atomically
+                    # and preserve the original deadline solely for the in-flight reply.
+                    claimed = await self._session.scalar(update(HandoffCapsuleRow).where(
+                        HandoffCapsuleRow.id == row.id, HandoffCapsuleRow.expires_at == row.expires_at,
+                        HandoffCapsuleRow.expires_at > now, HandoffCapsuleRow.delivery_until.is_(None),
+                    ).values(expires_at=now, delivery_until=row.expires_at).returning(HandoffCapsuleRow.id))
+                    if claimed is None:
+                        continue
+                view = self._view(row, _authorization(row, source, target, access, grant.revision))
+                return replace(view, recent_topic=f"{row.recent_topic}…（后文省略）") if legacy_excerpt else view
+        finally:
+            await rows.close()
         return None
 
     async def revoke(self, capsule_id: str, *, subject_id: str | None = None) -> bool:

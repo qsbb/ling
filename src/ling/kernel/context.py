@@ -2075,14 +2075,18 @@ class ContextCompiler:
                     subject_id=subject_id, current_window_id=window_id,
                     user_text=user_text, validate_window=True, protected=records_on_request,
                 )
-            if capsule is not None and (capsule.recent_topic or capsule.open_questions) and not blocks_topic(
-                capsule.recent_topic or "", topic_boundaries,
-            ):
-                parts = ["当事人授权在本群续接的这一句：" if is_group else "这个人刚在另一个对话窗口说过："]
+            parts = []
+            if capsule is not None and not blocks_topic(capsule.recent_topic or "", topic_boundaries):
                 if capsule.recent_topic:
                     parts.append(f"话题：{capsule.recent_topic}")
-                if capsule.open_questions:
-                    parts.append("还没答的问题：" + "；".join(capsule.open_questions[:3]))
+                if not is_group:
+                    questions = [q for q in capsule.open_questions if q and not blocks_topic(q, topic_boundaries)]
+                    if questions:
+                        parts.append("还没答的问题：" + "；".join(questions))
+                    if capsule.short_quote and not blocks_topic(capsule.short_quote, topic_boundaries):
+                        parts.append(f"短引文：{capsule.short_quote}")
+            if capsule is not None and parts:
+                parts.insert(0, "当事人授权在本群续接的这一句：" if is_group else "这个人刚在另一个对话窗口留下的内容：")
                 parts.append(
                     f"（还有约 {capsule.remaining_seconds // 60} 分钟失效。只沿用核验过的这一段。）"
                 )
@@ -2097,8 +2101,8 @@ class ContextCompiler:
                         token_budget=DEFAULT_BUDGETS["short_memory"],
                     )
                 )
-        except Exception:  # noqa: BLE001 - 胶囊不可用时静默跳过
-            pass
+        except Exception as exc:  # noqa: BLE001 - 胶囊不可用时保留当前窗口的对话
+            logger.debug("跨窗口交接不可用 type=%s", type(exc).__name__)
 
         if (not initiative and not is_group and not low_information and history_scope != "opening"
                 and snapshot.allows_long_term_memory()):

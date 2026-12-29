@@ -248,6 +248,106 @@ async def test_deliberately_written_note_is_independent_and_revocable(logged_in:
         assert not await service.authorized(ref, **actor)
 
 
+@pytest.mark.parametrize("quote_only", [False, True])
+async def test_manual_handoff_retains_final_question_and_authorized_quote(logged_in: TestEnv, quote_only: bool) -> None:
+    from ling.domains.relationship.preferences import save_preference
+    from ling.kernel.context import ContextCompiler
+
+    env = logged_in
+    await _publish(env, {"memory": {"gist_mode": "records"}})
+    source, target = await _new_session(env), await _new_session(env)
+    await _consent(env, "memory.cross_device")
+    quote = "北门正在修路，暂时不能走。"
+    questions = [] if quote_only else ["哪天？", "从哪里出发？", "背包颜色挑哪个？", "改走南门行吗？"]
+    created = await env.client.post("/v1/handoff", json={
+        "source_window_id": source, "open_questions": questions, "short_quote": quote,
+    })
+    assert created.status_code == 200
+    async with session_scope() as db:
+        await save_preference(
+            db, actor_id=env.settings.actor_id, subject_id=env.subject_id, scope="private",
+            kind="boundary", state="active", text="背包颜色", proactive_only=False,
+        )
+
+    async def continuation():
+        async with session_scope() as session:
+            context = await ContextCompiler(session, actor_id=env.settings.actor_id).compile(
+                subject_id=env.subject_id, window_id=target, user_text="接着聊那趟出门的事吧。",
+            )
+            return "\n".join(m.content for m in context.messages)
+
+    prompt = await continuation()
+    assert quote in prompt and "背包颜色挑哪个" not in prompt
+    if questions:
+        assert questions[0] in prompt and questions[-1] in prompt
+    async with session_scope() as db:
+        assert await HandoffService(db, actor_id=env.settings.actor_id).revoke(
+            created.json()["capsule_id"], subject_id=env.subject_id,
+        )
+    assert quote not in await continuation()
+
+
+async def test_automatic_handoff_keeps_correction_and_waits_for_seen_input(logged_in: TestEnv) -> None:
+    env = logged_in
+    await _publish(env, {"memory": {"gist_mode": "off"}})
+    await _install(env, FakeOneBot())
+    await _bind(env)
+    await _consent(env, "memory.cross_device")
+    end = "改一下，改在落樱书店门口，前面那个地点取消。"
+    first = await _qq(env, 681715, "[CQ:at,qq=10001] " + LANDMARK + "午后沿着长街散步。" * 30 + end, group=True)
+    await _completed_prompt(first)
+    _, message = await source_id(first)
+    private = await _qq(env, 681716, QUESTION)
+    prompt = await _completed_prompt(private)
+    target, _ = await source_id(private)
+    note = str([m["content"] for m in prompt["messages"] if m["lane"] == "short_memory"])
+    assert "银杏摆渡亭" in note and end in note and "中间省略" in note
+    async with session_scope() as db:
+        args = {"subject_id": env.subject_id, "current_window_id": target}
+        service = HandoffService(db, actor_id=env.settings.actor_id)
+        view = await service.read(**args, user_text="落樱书店门口有台阶吗？", validate_window=True)
+        assert view and view.authorization and end in view.recent_topic
+        assert await service.authorized(view.authorization, **args)
+        original = await db.get_one(Message, message)
+        original.attention_state, original.seen_at = "missed", None
+        await db.flush()
+        assert not await service.authorized(view.authorization, **args)
+        assert await service.read(**args, user_text=QUESTION, validate_window=True) is None
+        original.attention_state = "seen"
+        row = await db.get_one(HandoffCapsuleRow, view.capsule_id)
+        row.recent_topic = original.text.strip()[:180]
+        await db.flush()
+        legacy = await service.read(**args, user_text=QUESTION, validate_window=True)
+        assert legacy and "后文省略" in legacy.recent_topic and end not in legacy.recent_topic
+        assert not await service.authorized(view.authorization, **args)
+        row.recent_topic = "另一条消息的内容"
+        await db.flush()
+        assert await service.read(**args, user_text=QUESTION, validate_window=True) is None
+
+
+@pytest.mark.parametrize("reason", ["archived", "different_audience"])
+async def test_valid_handoff_not_hidden_by_twenty_ineligible_notes(logged_in: TestEnv, reason: str) -> None:
+    from ling.infra.models import Window
+
+    env = logged_in
+    source, old, target = await _new_session(env), await _new_session(env), await _new_session(env)
+    await _consent(env, "memory.cross_device")
+    async with session_scope() as db:
+        service = HandoffService(db, actor_id=env.settings.actor_id)
+        topic = "看看自制的蓝花书签。"
+        valid = await service.create(subject_id=env.subject_id, source_window_id=source, recent_topic=topic)
+        for _ in range(20):
+            await service.create(subject_id=env.subject_id, source_window_id=old, recent_topic="手边的其他事。")
+        window = await db.get_one(Window, old)
+        if reason == "archived":
+            window.archived = True
+        else:
+            window.visibility = "group_scope"
+        await db.flush()
+        found = await service.read(subject_id=env.subject_id, current_window_id=target, validate_window=True)
+        assert found and found.capsule_id == valid.capsule_id
+
+
 async def test_concurrent_claim_and_recheck_do_not_issue_a_second_group_copy(logged_in: TestEnv) -> None:
     env = logged_in
     await _publish(env, {"memory": {"gist_mode": "records"}})
