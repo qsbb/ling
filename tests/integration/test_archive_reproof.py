@@ -196,3 +196,23 @@ async def test_previous_decision_or_unrelated_reference_cannot_be_rebuilt(logged
     result = await _save(env, path, args)
     assert result["protected"] == 1 and not result["segments"]
     assert (await _inspect(env, args["target"]))[0] == (False, True)
+
+
+async def test_import_stamp_must_belong_to_the_matching_account(logged_in):
+    env = logged_in
+    original, _, _ = await _scope(env)
+    async with session_scope() as db:
+        other = (await db.scalars(select(ActorAccount).where(
+            ActorAccount.id != original, ActorAccount.external_account_id == OWNER_QQ,
+        ))).one()
+        items = list(await db.scalars(select(MemoryRow).order_by(MemoryRow.id)))
+        assert len(items) == 2
+        # An equally current proof for the same QQ at another endpoint
+        # cannot stand in for the specific binding pinned on the original.
+        stamp = int(other.updated_at.timestamp()) * 1_000_000 + other.updated_at.microsecond
+        for invalid in (f"{other.id}@{stamp}", None):
+            items[0].import_proof = invalid
+            await db.flush()
+            for scope in (env.subject_id, None):
+                visible = list(await db.scalars(select(MemoryRow.id).where(verified_archive(scope))))
+                assert visible == [items[1].id]

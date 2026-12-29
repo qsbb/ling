@@ -155,19 +155,26 @@ def verified_archive(scoped_subject_id: str | None = None) -> ColumnElement[bool
         ActorAccount.proof.in_(("proven", "admin")),
         or_(Subject.id == target, (Subject.merged_into == target) & ~owner_has_login),
     )
+    proof = func.concat(ActorAccount.id, "@", cast(func.extract("epoch", ActorAccount.updated_at) * 1000000, BigInteger))
+    # A matching QQ and a current proof must come from the same binding, even
+    # when this login has verified the same number on several connectors.
+    unversioned = MemoryRow.import_proof.is_(None) & or_(
+        MemoryRow.visibility == "group_scope", MemoryRow.import_source["batch_version"].as_string().is_(None),
+    )
     verified_import: ColumnElement[bool]
     if scoped_subject_id is None:
         verified_import = bindings.where(
             ActorAccount.external_account_id == owner_qq, account_key == MemoryRow.source_account,
+            or_(unversioned, proof == MemoryRow.import_proof),
         ).correlate(MemoryRow).exists()
     else:
-        # One subject's current account pairs can be hashed once in this
-        # statement, not searched once per imported assertion. Never cache
-        # authorization between queries.
-        verified_import = (MemoryRow.subject_id == scoped_subject_id) & tuple_(owner_qq, MemoryRow.source_account).in_(bindings)
-    proof = func.concat(ActorAccount.id, "@", cast(func.extract("epoch", ActorAccount.updated_at) * 1000000, BigInteger))
-    versions = bindings.with_only_columns(proof).correlate(MemoryRow)
-    verified_import = verified_import & or_(MemoryRow.import_proof.is_(None), MemoryRow.import_proof.in_(versions))
+        # The inventory can hash the small set of current accounts once per
+        # statement. No authorization is cached across queries.
+        versions = bindings.add_columns(proof)
+        verified_import = (MemoryRow.subject_id == scoped_subject_id) & or_(
+            unversioned & tuple_(owner_qq, MemoryRow.source_account).in_(bindings),
+            tuple_(owner_qq, MemoryRow.source_account, MemoryRow.import_proof).in_(versions),
+        )
     return and_(
         ~forgotten_import, MemoryRow.archive_reason.is_distinct_from("source_restricted"),
         or_(verified_import, MemoryRow.id.in_(reviewed_items(scoped_subject_id))),
