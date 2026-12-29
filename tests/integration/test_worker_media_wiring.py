@@ -175,6 +175,9 @@ def _fast_worker(
         # 这条用例第一次跑出来的错误。
         return None
 
+    # 模拟进程首次启动，不能沿用前一个应用实例留下的版本号触发失败重试。
+    monkeypatch.setattr(worker_module, "_MEMORY_ROUTER", None)
+    monkeypatch.setattr(worker_module, "_SECRET_CACHE_REVISION", None)
     monkeypatch.setattr(worker_module, "init_engine", fake_init_engine)
     monkeypatch.setattr(worker_module, "dispose_engine", fake_dispose)
     monkeypatch.setattr(worker_module, "init_memory_router", fake_init_router)
