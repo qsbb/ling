@@ -15,9 +15,10 @@ from websockets.asyncio.server import serve
 from ling.infra.db import session_scope
 from ling.infra.models import OutboxEvent
 from ling.infra.voice_calls import CallOutput, VoiceCall
+from ling.kernel.self_recall import RECALL_PROMPT
 from ling.models import bailian_call as ba
 from ling.ports.model import ModelChunk
-from ling.voice_calls import timing
+from ling.voice_calls import decisions, timing
 from tests.integration.test_universal_links import serving
 from tests.integration.test_voice_call_live import history
 from tests.integration.voice_call_support import BASE, create_call_persona
@@ -63,11 +64,11 @@ async def test_private_phone_conversation_with_real_console(logged_in, monkeypat
 
     async def script(request):
         system = request.messages[0].content
-        if "接听选择" in system:
+        if system.startswith(decisions.OPEN):
             text = '{"act":"accept"}'
-        elif "话轮选择" in system:
+        elif system.startswith(decisions.LISTEN):
             text = '{"act":"submit"}'
-        elif "是否撤回自己" in system:
+        elif system.startswith(RECALL_PROMPT):
             text = '{"action":"continue"}'
         else:
             requests.append(str([m.content for m in request.messages]))
