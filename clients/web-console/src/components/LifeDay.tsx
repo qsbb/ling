@@ -107,6 +107,7 @@ export function LifeDay({
   owner = false, calendar, onCalendar,
 }: LifeDayProps) {
   const focus = owner ? timeline?.day_focus?.trim() : '';
+  const revisit = owner ? timeline?.revisit_note?.trim() : '';
   const preparations = calendar?.preparations ?? [];
   const at = useTimelineClock(now, timeline, rest?.since, rest?.until, fallbackCurrent?.ended_at, fallbackValidUntil,
     ...preparations.map(item => item.start));
@@ -234,7 +235,17 @@ export function LifeDay({
           ) : <div className="life-section-heading">
             <h2 id="life-today-title">今天</h2><time>{dayLabel(timeline.display_date)}</time>
           </div>}
-          {focus && <p className="life-day-focus">{focus}</p>}
+          {focus && focus !== revisit && <p className="life-day-focus">{focus}</p>}
+          {revisit && (
+            <p className="life-day-revisit">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+                strokeWidth="1.7" strokeLinecap="round" role="img" aria-label="稍后再想">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3.5 2" />
+              </svg>
+              <span>{revisit}</span>
+            </p>
+          )}
           {calendar?.notes.length && onCalendar ? <button type="button" className="life-day-note" onClick={onCalendar}>
             {calendar.notes.join(' · ')} <span>查看月历 ›</span>
           </button> : null}

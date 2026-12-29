@@ -117,6 +117,17 @@
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
+.life-day-revisit {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: .45rem 0 0;
+  font-size: .84rem;
+  line-height: 1.65;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+.life-day-revisit svg { flex: none; margin-top: .22em; color: var(--accent); }
 .life-day-empty { margin: 20px 0 0 76px; color: var(--ink-soft); font-size: 14px; }
 .life-happened { margin: 1px 0 0 76px; padding: 17px 20px; border-left: 2px solid var(--line-strong); background: var(--paper-sunken); }
 .life-happened h3 { margin: 0 0 7px; color: var(--ink-faint); font-size: 11px; font-weight: 500; }

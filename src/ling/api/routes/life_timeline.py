@@ -79,6 +79,7 @@ from ling.contracts.v1 import (
     VideoActivityLink,
 )
 from ling.domains.activity_phrasing import simulation_category
+from ling.domains.agenda import revisit
 from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
 from ling.domains.agenda.contacts import contact_cue, fixed_contact_window
 from ling.domains.agenda.day_context import read_day_heading
@@ -927,6 +928,7 @@ class TimelineInputs:
     is_owner: bool = False
     plan: DayPlanRow | None = None
     day_focus: str | None = None
+    revisit_note: str | None = None
     last_model_outline_at: datetime | None = None
     segment_rows: tuple[tuple[ScheduleSegmentRow, date], ...] = ()
     facts: tuple[LifeTimelineFact, ...] = ()
@@ -1041,6 +1043,7 @@ def build_timeline(
     return LifeTimelineOut(
         state=state,
         day_focus=inputs.day_focus if inputs.is_owner else None,
+        revisit_note=inputs.revisit_note if inputs.is_owner else None,
         plan_state=str(plan.state) if plan is not None else None,
         revision=int(plan.revision or 0) if plan is not None and inputs.is_owner else 0,
         last_error_code=str(plan.last_error_code) if plan is not None and plan.last_error_code else None,
@@ -1166,6 +1169,7 @@ async def get_life_timeline(
     auth: CurrentAuth,
     session: DbSession,
     settings: SettingsDep,
+    config: ConfigDep,
     day: date | None = Query(
         default=None,
         alias="date",
@@ -1197,6 +1201,14 @@ async def get_life_timeline(
         plan = await _load_plan(session, actor_id=actor_id, plan_day=window.plan_day) if is_owner else None
         heading = await read_day_heading(session, plan, actor_id=actor_id, now=now, is_owner=is_owner)
         focus = heading.focus if heading else None
+        revisit_note = None
+        if is_owner and plan and (pending := revisit.pending(plan)) and not pending.get("deferred"):
+            offered = await revisit.offer(session, actor_id, config, enabled=settings.agenda_observation_enabled)
+            question = await revisit.read(
+                session, plan, actor_id=actor_id, now=now, timezone=pair.actor_timezone, offered=offered,
+            )
+            if question:
+                revisit_note = question.note
         outline_note = None
         if heading and heading.choice == "leave_open":
             outline_note = "这次决定把剩下的时间留空。"
@@ -1295,6 +1307,7 @@ async def get_life_timeline(
             is_owner=is_owner,
             plan=plan,
             day_focus=focus,
+            revisit_note=revisit_note,
             note=outline_note,
             last_model_outline_at=last_model_outline_at,
             segment_rows=tuple(segment_rows),

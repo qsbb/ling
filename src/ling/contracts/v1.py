@@ -1495,6 +1495,7 @@ class LifeTimelineOut(StrictModel):
         default=None, ge=0, description="仅主人可见，读取时间轴时的模拟身体版本，用于核对跨端更正",
     )
     day_focus: str | None = Field(default=None, max_length=120, description="角色当天打算，限主人查看")
+    revisit_note: str | None = Field(default=None, max_length=120, description="角色稍后想再考虑的事，限主人查看")
     last_error_code: str | None = Field(
         default=None, description="最近一次失败/降级/待复核的原因码（不含正文）"
     )

@@ -2311,6 +2311,7 @@ export interface LifeTimelineOut {
   body_generation?: number | null;
   /** 该日大纲中仍有效、可向主人展示的一句话。 */
   day_focus?: string | null;
+  revisit_note?: string | null;
   /** Server-authorized actor day. Display windows can span multiple plan days. */
   action?: {
     position: 'today' | 'tomorrow';

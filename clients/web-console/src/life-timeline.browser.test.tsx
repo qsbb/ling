@@ -3687,3 +3687,54 @@ it('跨午夜换日后沿用实际入睡时间，保留有效的计划截止', a
   await assertNoHorizontalOverflow(page,'跨午夜睡眠记录',['page']);
   if (process.env.SHOTS_DIR) await today.screenshot({path:`${process.env.SHOTS_DIR}/midnight-375.png`});
 }, TIMEOUT);
+
+
+for (const width of [1440, 375, 320]) {
+  it(`稍后再想在 ${width}px 随同一版日程刷新收起`, async ctx => {
+    if (skip(ctx)) return;
+    const focus = '早上慢一点，等太阳出来。';
+    const message = '吃过早餐，再想想下午要不要去湖边画一会儿。';
+    let answered = false;
+    const clock = (time: string) => '2026-11-08T' + time + ':00+08:00';
+    const breakfast = {
+      ...TIMELINE.segments[1]!, title: '在窗边吃早饭', kind: 'meal', is_leaf: true,
+      start_at: clock('08:10'), end_at: clock('08:40'),
+      display_start_at: clock('08:10'), display_end_at: clock('08:40'),
+    };
+    const mock = scheduleMock({
+      timeline: () => ({
+        ...TIMELINE, day_focus: focus, revisit_note: answered ? null : message,
+        segments: [TIMELINE.segments[0]!, breakfast, TIMELINE.segments.at(-1)!],
+        facts: [], intents: [], dream: null,
+      }),
+      poll: () => {
+        answered = true;
+        return {status: 200, body: jobPayload({
+          state: 'unchanged', plan_state: 'ready', revision: TIMELINE.revision,
+          reason_code: 'keep', note: '保留原计划。',
+        })};
+      },
+    });
+    const page = await openRoute('/world', {width, height: 1050}, 'life-timeline', mock);
+    await page.clock.setFixedTime(new Date(clock('07:45')));
+    await page.reload();
+    const today = page.locator('.life-today');
+    const note = page.locator('.life-day-revisit');
+    await expect.poll(() => note.count()).toBe(1);
+    expect(await note.innerText()).toContain(message);
+    expect((await page.locator('body').innerText()).split(message)).toHaveLength(2);
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      await note.scrollIntoViewIfNeeded();
+      await assertNoHorizontalOverflow(page, '稍后再想 ' + width + theme, ['page', 'timeline', 'generate']);
+      if (process.env.SHOTS_DIR) await today.screenshot({
+        path: `${process.env.SHOTS_DIR}/revisit-${width}-${theme}.png`,
+      });
+    }
+    await today.getByTestId('tl-generate-button').click();
+    await today.getByTestId('tl-generate-confirm-ok').click();
+    await expect.poll(() => note.count(), {timeout: 12_000}).toBe(0);
+    expect(await today.innerText()).toContain(focus);
+    expect(mock.calls.posts).toHaveLength(1);
+  }, TIMEOUT);
+}

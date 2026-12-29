@@ -958,6 +958,20 @@
       "title": "Revision",
       "type": "integer"
     },
+    "revisit_note": {
+      "anyOf": [
+        {
+          "maxLength": 120,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "角色稍后想再考虑的事，限主人查看",
+      "title": "Revisit Note"
+    },
     "schema_version": {
       "const": "v1",
       "default": "v1",

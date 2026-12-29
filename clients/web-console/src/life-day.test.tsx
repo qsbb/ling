@@ -573,6 +573,21 @@ it('今天只在主人看到有效大纲时保留原句，不重复标签或空�
   }
 });
 
+it('稍后再想只向主人展示一行，不进入当前活动、接下来或安排列表', () => {
+  const focus = '今天想把旧画翻出来。';
+  const note = '吃过再看看要不要去湖边。';
+  const view = (revisit_note: string | null | undefined, owner = true, timelineFailed = false) =>
+    renderToStaticMarkup(h(LifeDay, {timeline: { ...TIMELINE, day_focus: focus, revisit_note }, owner, timelineFailed}));
+  const owner = view(note);
+  expect(owner.split(note)).toHaveLength(2);
+  expect(owner.indexOf(note)).toBeGreaterThan(owner.indexOf(focus));
+  expect(owner.indexOf(note)).toBeLessThan(owner.indexOf('life-plan-list'));
+  expect(view(note, false)).not.toContain(note);
+  expect(view(note, true, true)).not.toContain(note);
+  expect(view(focus).split(focus)).toHaveLength(2);
+  for (const absent of [null, undefined, '   ']) expect(view(absent)).not.toContain('life-day-revisit');
+});
+
 describe('休息事实和原计划', () => {
   const now = new Date('2026-11-08T00:10:00Z');
   const slept = {kind:'sleep' as const, started_at:'2026-11-07T15:33:00Z', ended_at:'2026-11-07T22:46:00Z',
