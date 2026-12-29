@@ -211,23 +211,23 @@ async def test_legacy_connector_without_nickname_still_works(logged_in: TestEnv)
 
 async def test_lookup_failure_does_not_raise_and_retries(
     logged_in: TestEnv,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """**查库**失败（resolve_account 的 SELECT 抛异常）：返回 None、不抛，下次重试。"""
     subject_id = await _provision()
 
-    async def _boom(*args, **kwargs):  # noqa: ANN002, ANN003
-        raise RuntimeError("db down")
+    failures = []
 
-    from sqlalchemy.ext.asyncio import AsyncSession
-
-    monkeypatch.setattr(AsyncSession, "execute", _boom)
+    def fail_lookup(stmt):
+        if stmt.is_select and "actor_accounts" in str(stmt.statement):
+            failures.append(True)
+            raise RuntimeError("db down")
 
     async with session_scope() as session:
+        event.listen(session.sync_session, "do_orm_execute", fail_lookup)
         svc = IdentityService(session)
         assert await svc.observe_display_name(CONNECTOR, QQ, nickname="阿岚") is None
 
-    monkeypatch.undo()
+    assert failures == [True]
     # 失败后缓存里不能留"已写过"的假状态，否则永远不再重试
     assert await _observe(nickname="阿岚") == "阿岚"
     assert await _display_name(subject_id) == "阿岚"
