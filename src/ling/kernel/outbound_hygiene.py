@@ -238,34 +238,34 @@ def scrub_audio_placeholder(text: str, *, audio_delivered: bool) -> tuple[str, i
 
 _MD_HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
 _MD_HR = re.compile(r"(?m)^[ \t]{0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*(?:\n|$)")
-_MD_BLOCKQUOTE = re.compile(r"(?m)^[ \t]{0,3}>[ \t]?")
-_MD_BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
-_MD_STRIKE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+_MD_BLOCKQUOTE = re.compile(r"(?m)^[ \t]{0,3}>[ \t]+(?=[^\s\d=<>+\-_.])")
+_MD_BOLD = re.compile(r"(?<![A-Za-z0-9_)\]])\*\*(?=\S)(.+?)(?<=\S)\*\*(?![A-Za-z0-9_(\[])")
 _MD_LINK = re.compile(r"\[([^\[\]\n]+)\]\((https?://[^)\s]+)\)")
 _MD_INLINE_CODE = re.compile(r"`([^`\n]+)`")
 
 
 def _strip_markdown_chunk(chunk: str) -> tuple[str, int]:
     count = 0
-    for pattern, repl in (
-        (_MD_HR, ""),
-        (_MD_HEADING, ""),
-        (_MD_BLOCKQUOTE, ""),
-        (_MD_LINK, r"\1 (\2)"),
-        (_MD_BOLD, r"\1"),
-        (_MD_STRIKE, r"\1"),
-        (_MD_INLINE_CODE, r"\1"),
-    ):
-        chunk, n = pattern.subn(repl, chunk)
+    for pattern in (_MD_HR, _MD_HEADING, _MD_BLOCKQUOTE):
+        chunk, n = pattern.subn("", chunk)
         count += n
-    return chunk, count
+    # Strip inline code delimiters only. Operators and pasted Markdown within
+    # that span are literal data, even on a line that also contains bold text.
+    parts = _MD_INLINE_CODE.split(chunk)
+    count += len(parts) // 2
+    for i in range(0, len(parts), 2):
+        parts[i], n = _MD_LINK.subn(r"\1 (\2)", parts[i])
+        count += n
+        parts[i], n = _MD_BOLD.subn(r"\1", parts[i])
+        count += n
+    return "".join(parts), count
 
 
 def strip_im_markdown(text: str) -> tuple[str, int]:
     """剥离代码围栏之外的 ``**粗体**`` / ``# 标题`` / ``~~删除线~~`` / 行内代码 / 链接语法 /
     引用符与分隔线，围栏代码块逐字保留。返回 ``(文本, 命中数)``。
 
-    只做语法符号剥离，不动列表符与单星号（``*笑*`` 这类动作描写保持原样）。
+    保留带删改语义的删除线，不动列表符与单星号（``*笑*`` 这类动作描写保持原样）。
     """
     new_text, count = _apply_outside_code(text, _strip_markdown_chunk)
     return (_tidy(new_text), count) if count else (text, 0)

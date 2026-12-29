@@ -1202,9 +1202,13 @@ class ContextCompiler:
         dialogue_entries = visible_entries(
             persona.profile, purpose="dialogue", audience="group" if is_group else "private",
         )
-        # A shared request may see only what is suitable for choosing and speaking.
         behavior_entries = tuple(entry for entry in dialogue_entries if not entry.expression_only)
-        profile_text = render_entries(behavior_entries if choose_in_reply or choosing_group else dialogue_entries)
+        if choosing_group:
+            # The same model request may listen or speak. Give it the shared voice,
+            # without supplying an example utterance to copy as a decision.
+            profile_text = render_entries(entry for entry in dialogue_entries if entry.kind != "example")
+        else:
+            profile_text = render_entries(behavior_entries if choose_in_reply else dialogue_entries)
         trait_text = format_traits(persona.traits_for(dialogue_entries))
         persona_text = "\n\n".join(
             part for part in (

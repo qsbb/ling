@@ -318,3 +318,24 @@ async def test_all_active_boundaries_reach_the_dialogue_context(logged_in):
         )
         rules = "".join(m.content for m in compiled.messages if m.role == "system")
         assert all(topic in rules for topic in topics), rules
+
+
+@pytest.mark.parametrize("draft,expected", [
+    (">0.75 才能通过", ">0.75 才能通过"),
+    (">_< 你怎么又逗我", ">_< 你怎么又逗我"),
+    ("算式是 \x602**3**2\x60。", "算式是 2**3**2。"),
+    ("你选~~左边~~右边。", "你选~~左边~~右边。"),
+    ("> 这就是**重点**。", "这就是重点。"),
+])
+async def test_im_preserves_meaning_through_storage_and_delivery(logged_in, monkeypatch, draft, expected):
+    transport, _ = await _base(logged_in, monkeypatch)
+    model_outputs(monkeypatch, logged_in, [draft])
+    previous = len(transport.sent)
+    result = await _qq(logged_in, 693218, "你怎么想？")
+    assert result["delivered"]
+    async with session_scope() as db:
+        saved = await db.scalar(
+            select(Message.text).where(Message.turn_id == result["turn_id"], Message.role == "actor")
+        )
+    assert saved == expected
+    assert expected in str(transport.sent[previous:])

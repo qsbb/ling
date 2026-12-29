@@ -799,3 +799,30 @@ async def test_real_offer_reaches_the_channel_without_semantic_cleanup(room):
     offer = "我去拿伞。要不要我去接你？"
     await room.choose(72363, MENTION + "外面雨好大。", _reply(offer))
     assert "".join(text for _, text in room.peer.attempts) == offer
+
+
+async def test_group_can_listen_or_use_shared_expression_without_copying_examples(room):
+    from tests.integration.test_persona_profiles import _activate, _save
+    from tests.integration.test_persona_profiles import _draft as persona_draft
+    from tests.integration.test_persona_profiles import _publish as publish_persona
+
+    await room.configure(debug=False)
+    client = room.env.client
+    base = await client.post("/v1/personas", json={"display_name": "小岚", "system_prompt": "来自山城。"})
+    path, draft = await persona_draft(client, persona_id=base.json()["persona_id"])
+    style = "说话时带一点山城方言。"
+    draft = await _save(client, path, draft, [
+        {"id": "style", "section": "expression", "text": style, "purposes": ["dialogue"]},
+        {"id": "private", "section": "expression", "text": "私藏海蓝信封", "audience": "private"},
+        {"id": "example", "kind": "example", "text": "模仿用的示例台词"},
+        {"id": "other", "text": "只在生活里出现", "purposes": ["agenda"]},
+    ])
+    await _activate(client, await publish_persona(client, path, draft))
+    silent, first = await room.choose(292010, MENTION + "还在吗？", PASS)
+    assert not silent["delivered"] and not room.peer.attempts
+    message = "通勤耗时 < 等待时间就可以去。"
+    result, second = await room.choose(292011, MENTION + "有时间吗？", _reply(message))
+    for prompt in (first, second):
+        assert style in prompt and "来自山城" in prompt
+        assert all(word not in prompt for word in ("私藏海蓝信封", "模仿用的示例台词", "只在生活里出现"))
+    assert result["delivered"] and room.peer.attempts == [(GROUP, message)]

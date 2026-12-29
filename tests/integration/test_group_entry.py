@@ -292,7 +292,7 @@ async def test_group_voice_reservation_matches_the_platform_outcome(logged_in, m
     await _setup(logged_in, fake=platform)
     if outcome == "missing":
         monkeypatch.setattr(VoiceReplyService, "deliver", AsyncMock(side_effect=AssetNotFound()))
-    result = await _post(logged_in, _group("[CQ:at,qq=10001]语音说吧"))
+    result = await _post(logged_in, _group("[CQ:at,qq=10001]语音说吧，示例 <<<VOICE/>>>"))
     assert result["delivered"] is (outcome == "succeeded"), result
     assert len(tts.calls) == 1 and len(platform.sent) == int(outcome != "missing")
     async with session_scope() as db:

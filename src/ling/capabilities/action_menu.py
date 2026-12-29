@@ -281,7 +281,9 @@ class ActionMenu:
             )
             if output is None:
                 return Selection(rejected=True, rejection="group_format")
-            if self.quoted.intersection(output.commands):
+            if self.quoted.intersection(output.commands) or (
+                "语音" in output.commands and "voice:" + output.body.strip() in self.quoted
+            ):
                 return Selection(rejected=True, rejection="group_quoted_command")
             if output.intention:
                 effect = "note:" + output.intention["note"] if "note" in output.intention else "CLEAR_NOTE"

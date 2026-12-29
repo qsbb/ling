@@ -432,3 +432,10 @@ def test_compute_channel_response_delay_ms_tiers_and_determinism() -> None:
 
     with pytest.raises(ValueError):
         compute_channel_response_delay_ms(channel="qqbot", mode="unknown")  # type: ignore[arg-type]
+
+
+def test_plain_im_keeps_operators_and_visible_corrections():
+    for text in (">0.75 才及格", "> 38.5°C", ">_< 你怎么又逗我", "2**3**2", "你选~~左边~~右边。"):
+        assert strip_im_markdown(text) == (text, 0)
+    original = "> 真正的引用\n这是**重点**，算式为 \x602**3**2\x60。"
+    assert strip_im_markdown(original) == ("真正的引用\n这是重点，算式为 2**3**2。", 3)

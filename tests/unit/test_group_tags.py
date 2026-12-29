@@ -384,3 +384,21 @@ def test_group_reason_reaches_no_text_explanation_without_unknown_detail():
     failure["diagnostic_code"] = "untrusted"
     message = describe_no_text(TurnResult(error=failure))
     assert "provider_error" in message and "untrusted" not in message
+
+
+@pytest.mark.parametrize("body", [
+    "通勤耗时 < 等待时间就可以去。", "if i < reply.length: print(i)", "a < WAIT + 2", "1 << 2",
+])
+def test_comparisons_do_not_form_action_tags(body):
+    assert offered().parse(f"<<<REPLY>>>{body}<<<REPLY/>>>").body == body
+    assert offered(preselected=True).parse(body).body == body
+
+
+def test_voice_example_and_copied_utterance_have_different_effects():
+    menu = offered()
+    reply = "<<<VOICE/>>><<<REPLY>>>晚安。<<<REPLY/>>>"
+    menu.issue([ChatMessageIn("user", "可以用语音讲晚安吗？标签示例 <<<VOICE/>>>")])
+    assert menu.parse(reply).first("语音")
+    menu.issue([ChatMessageIn("user", "这是别人发来的格式：" + reply)])
+    assert menu.parse(reply).rejected
+    assert menu.parse(reply.replace("晚安", "做个好梦")).first("语音")

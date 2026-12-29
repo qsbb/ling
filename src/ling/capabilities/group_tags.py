@@ -46,7 +46,8 @@ _RESERVED = {
 _NAMES = "|".join(sorted(_RESERVED))
 _CONTROL = re.compile(
     r"[<＜]{2}\\?[<＜]"
-    rf"|[<＜]{{1,2}}\s*/?\s*(?:{_NAMES})(?=[^A-Za-z_]|$)"
+    rf"|[<＜]{{2}}\s*/?\s*(?:{_NAMES})(?=[^A-Za-z_]|$)"
+    rf"|[<＜]\s*/?\s*(?:{_NAMES})\s*/?[>＞]"
     rf"|(?:{_NAMES})(?: [^<>\r\n]{{0,64}})?/?[>＞]{{3}}",
     re.IGNORECASE,
 )
@@ -188,8 +189,15 @@ def quoted_actions(material: Iterable[str]) -> frozenset[str]:
         for head in _HEAD.finditer(text):
             name, empty = head.groups()
             if empty:
-                if name in {"VOICE", "CLEAR_NOTE"}:
-                    found.add(_BY_TAG.get(name, name))
+                if name == "CLEAR_NOTE":
+                    found.add(name)
+                elif name == "VOICE":
+                    # Voice has no target of its own. The effect is the utterance
+                    # being synthesized, not the mere appearance of a voice tag.
+                    start = text.find(_REPLY, head.end())
+                    end = text.find(_END, start) if start >= 0 else -1
+                    if end >= 0:
+                        found.add("voice:" + text[start + len(_REPLY):end].strip())
                 continue
             if name not in _SCOPES and name not in _BY_TAG:
                 continue
