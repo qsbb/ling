@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta
 
@@ -8,12 +9,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.identity.service import IdentityService
+from ling.domains.persona.current import resolve_active_persona_id
 from ling.infra.db import session_scope
 from ling.infra.models import ConnectorInstance, OutboxEvent, utcnow
 from ling.infra.security import SecretBox, new_id
 from ling.kernel import action_choice
 from ling.kernel.live.events import CUSTOM_SCOPE, plan_from_config
-from ling.kernel.live.room import LiveConflict, LiveForbidden, active_session, open_session
+from ling.kernel.live.room import (
+    LiveConflict,
+    LiveForbidden,
+    active_session,
+    open_session,
+    public_persona,
+)
 from ling.kernel.private_practice import emergency_stopped
 from ling.models.router import ModelRouter
 from ling.ports.model import ChatMessageIn, ModelChunkKind
@@ -95,14 +103,15 @@ def _stage_ready(connector: ConnectorInstance, device_id: str, offer: str) -> bo
     )
 
 
-async def _choose(router: ModelRouter, effective, topic: str) -> str:
+async def _choose(router: ModelRouter, effective, topic: str, public: dict[str, str] | None = None) -> str:
     native = action_choice.use_native(router, effective, "life.action")
     choices = action_choice.definitions(["start_live"]) if native else ()
     prompt = (
-        "你是直播主持人。现在是所有者预先授权的开播时段。按公开主题自行决定。"
+        "你是直播主持人。现在是所有者预先授权的开播时段。结合公开主题和自己的意愿决定是否开场。"
         "稍后再看回复「等待」，本场不播回复「放弃」。"
         + ("若要开场，只提交一次开播工具。" if native else "若要开场回复「开播」。")
     )
+    context = json.dumps({"公开主题": topic, **(public or {})}, ensure_ascii=False)
     call = None
     call_id = None
     done = False
@@ -110,7 +119,7 @@ async def _choose(router: ModelRouter, effective, topic: str) -> str:
     text = ""
     async for chunk, outcome in router.stream(
         effective, **action_choice.options(choices), profile="life.action", allow_fallback=False,
-        messages=[ChatMessageIn(role="system", content=prompt), ChatMessageIn(role="user", content=topic)],
+        messages=[ChatMessageIn(role="system", content=prompt), ChatMessageIn(role="user", content=context)],
     ):
         if done or outcome.error is not None or getattr(outcome, "fallback_used", False):
             return "unavailable"
@@ -163,9 +172,10 @@ async def consider_start(
                         session, SecretBox(settings), test_mode_default=settings.test_mode,
                         persona_id=settings.persona_id,
                     ).effective()
+                    public = await public_persona(session, effective.persona_id)
                     topic = plan_from_config(connector.custom_config or {}).public_topic
             if ready and router is not None:
-                decision = await _choose(router, effective, topic)
+                decision = await _choose(router, effective, topic, public)
     except Exception as exc:
         logger.warning("自主开播决策失败，类型=%s", type(exc).__name__)
 
@@ -178,10 +188,11 @@ async def consider_start(
             owner = await IdentityService(session).owner_subject_id()
             window = authorization(connector)
             if (owner and window and _stage_ready(connector, device_id, offer)
+                    and await resolve_active_persona_id(session) == effective.persona_id
                     and not emergency_stopped(settings) and await active_session(session, settings.actor_id) is None):
                 try:
                     run = await open_session(
-                        session, connector, actor_id=settings.actor_id, persona_id=settings.persona_id,
+                        session, connector, actor_id=settings.actor_id, persona_id=effective.persona_id,
                         subject_id=owner, mode="broadcast", device_id=device_id,
                         ends_at=datetime.fromisoformat(window["ends_at"]),
                     )

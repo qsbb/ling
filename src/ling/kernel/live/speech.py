@@ -9,11 +9,11 @@ from ling.capabilities.voice_reply import VoiceReplyService
 from ling.config import Settings
 from ling.contracts.model_output import parse_model_json
 from ling.domains.deferred.markers import strip_defer_markers
-from ling.domains.persona.scenarios import effective_text
 from ling.infra.db import session_scope
-from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, Persona, Window, utcnow
+from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, Window, utcnow
 from ling.infra.security import SecretBox
 from ling.kernel.activity_focus import current_view
+from ling.kernel.live.room import public_persona
 from ling.kernel.marker_stream import strip_all_markers, strip_bracket_tags
 from ling.models.behavior import BehaviorResponse
 from ling.models.call_evidence import track_calls
@@ -112,10 +112,8 @@ async def build_speech(
                 if account and entry["account_ref"] == account
             ][-3:]
             window = await session.get(Window, run.window_id)
-            persona = await session.get(Persona, window.persona_id) if window else None
             public = {
-                # 只有明确供公开直播使用的作者设定可以随称呼上场。
-                "公开表达": effective_text(persona.scenario_prompts if persona else None, "live"),
+                **(await public_persona(session, window.persona_id) if window else {}),
                 "公开主题": run.runtime["topic"],
                 "称呼": comment["display_name"] or "一位观众",
                 "前文": history,
@@ -123,8 +121,6 @@ async def build_speech(
                 "主播称呼": run.runtime.get("host_name") or "主播",
                 "主持人递话" if comment.get("operator_cue") else "当前弹幕": comment["text"],
             }
-            if persona and persona.display_name.strip():
-                public["我的名字"] = persona.display_name
             # The live decision can follow a witnessed public step; personal chats and
             # private task checkpoints are never part of its input.
             current = await current_view(session, actor=run.actor_id, window=window) if window else None

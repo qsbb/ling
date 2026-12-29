@@ -24,6 +24,7 @@ from ling.api.routes.live_connector import (
 )
 from ling.contracts.v1 import ErrorCode
 from ling.domains.media.assets import AssetError, GeneratedMediaService
+from ling.domains.persona.current import resolve_active_persona_id
 from ling.infra.models import ConnectorInstance, LiveSessionRow, LiveViewerRow, utcnow
 from ling.infra.security import load_signing_root_key
 from ling.kernel.live.autonomy import prepare_autonomy
@@ -179,7 +180,7 @@ async def start_live(
     row = await require_custom(session, body.connector_id, lock=True)
     try:
         run = await open_session(
-            session, row, actor_id=settings.actor_id, persona_id=settings.persona_id,
+            session, row, actor_id=settings.actor_id, persona_id=await resolve_active_persona_id(session),
             subject_id=auth.user.subject_id, mode=body.mode,
         )
     except LiveConflict as exc:

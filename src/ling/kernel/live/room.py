@@ -6,12 +6,14 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.identity.service import IdentityService, normalize_display_name
+from ling.domains.persona.scenarios import effective_text
 from ling.domains.world.danmaku_digest import DanmakuItem, fold_danmaku_digest
 from ling.infra.models import (
     ConnectorInstance,
     LiveSessionRow,
     LiveViewerRow,
     OutboxEvent,
+    Persona,
     Subject,
     Window,
     utcnow,
@@ -37,6 +39,20 @@ class LiveForbidden(PermissionError):
 
 class LiveNotFound(LookupError):
     pass
+
+
+async def public_persona(session: AsyncSession, persona_id: str) -> dict[str, str]:
+    """开场决定与当场发言只用公开称呼和作者指定的直播设定。"""
+    row = (await session.execute(
+        select(Persona.display_name, Persona.scenario_prompts).where(Persona.id == persona_id)
+    )).one_or_none()
+    public = {}
+    if row:
+        if row.display_name.strip():
+            public["我的名字"] = row.display_name
+        if live := effective_text(row.scenario_prompts, "live"):
+            public["公开表达"] = live
+    return public
 
 
 def observed_platform(runtime: dict, now: datetime) -> bool | None:

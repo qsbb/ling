@@ -12,7 +12,15 @@ from ling import worker
 from ling.capabilities.voice_reply import PreparedVoice, VoiceReplyService
 from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow, ActorAccount, MemoryRow, Operation, OutboxEvent
+from ling.infra.models import (
+    ActivityRow,
+    ActorAccount,
+    LiveSessionRow,
+    MemoryRow,
+    Operation,
+    OutboxEvent,
+    Window,
+)
 from ling.kernel.live.autonomy import consider_start
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
@@ -216,11 +224,7 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
     monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", Router())
     monkeypatch.setattr(worker, "refresh_memory_router_if_stale", no_router_refresh)
-    persona = await env.client.put("/v1/persona", json={
-        "system_prompt": "私密人设正文", "traits": {"兴趣": "私密收藏"},
-        "scenario_prompts": {"private": "私聊语气", "live": "喜欢分享电影配乐，语言简练"},
-    })
-    assert persona.status_code == 200
+    await activate_host(env.client)
     async with session_scope() as db:
         db.add(MemoryRow(
             id="private-sentinel", kind="episode", text="不得进直播模型的私聊哨兵",
@@ -280,6 +284,7 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
         assert "reply_to" in rules[-1] and "序号 1 的观众" in rules[-1]
         assert "只输出实际说的话" not in rules[-1] and rules[-1].count("跳过") == 1
         assert "期待管弦乐主题 ×3" in public_prompt["近期公开弹幕摘要"]
+        assert public_prompt["我的名字"] == "雪松"
         assert "digest-viewer" not in prompts[-1]
         remember = f"{RUNS}/{run_id}/viewers"
         body = {"account_ref": "first-id", "note": "常问电影配乐", "merge_into": env.subject_id}
@@ -310,8 +315,21 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
             assert await IdentityService(db).canonical_subject(account.subject_id) == env.subject_id
 
 
+async def activate_host(client):
+    persona = await client.post("/v1/personas", json={
+        "display_name": "雪松", "system_prompt": "私密人设正文", "traits": {"兴趣": "私密收藏"},
+        "scenario_prompts": {"private": "私聊语气", "live": "喜欢分享电影配乐，语言简练"},
+    })
+    assert persona.is_success, persona.text
+    pid = persona.json()["persona_id"]
+    assert (await client.post(f"/v1/personas/{pid}/activate")).is_success
+    return pid
+
+
 async def test_autonomous_start_respects_decision_and_authorization(logged_in):
     env = logged_in
+    pid = await activate_host(env.client)
+    prompts = []
     now = datetime.now(UTC)
 
     def request_window(before, after):
@@ -325,7 +343,7 @@ async def test_autonomous_start_respects_decision_and_authorization(logged_in):
 
         async def stream(self, _effective, *, profile, messages, allow_fallback):
             assert profile == "life.action" and not allow_fallback
-            assert messages[-1].content == "今晚聊配乐"
+            prompts.append(json.loads(messages[-1].content))
             yield ModelChunk(delta=self.answer, done=True), SimpleNamespace(error=None)
 
     router = Router()
@@ -369,6 +387,12 @@ async def test_autonomous_start_respects_decision_and_authorization(logged_in):
         await decide()
         state = (await env.client.get(f"{RUNS}/current")).json()["session"]
         assert state["state"] == "starting"
+        assert prompts == [{
+            "公开主题": "今晚聊配乐", "我的名字": "雪松", "公开表达": "喜欢分享电影配乐，语言简练",
+        }] * 2
+        async with session_scope() as db:
+            run = await db.get(LiveSessionRow, state["id"])
+            assert (await db.get(Window, run.window_id)).persona_id == pid
         assert datetime.fromisoformat(state["deadline_at"]) <= now + timedelta(minutes=2)
         assert (await status(session_id=state["id"], device_id="other_stage_device"))["action"] == "hold"
         assert (await status(session_id=state["id"]))["action"] == "start"
@@ -463,7 +487,7 @@ async def test_plan_authorization_is_bound_to_the_observed_device_and_scene(logg
             )) == 1
 
 
-@pytest.mark.parametrize("first", ["等待", "故障", "放弃", "取消", "换场", "到期", "持续失败", "急停"])
+@pytest.mark.parametrize("first", ["等待", "故障", "放弃", "取消", "换场", "到期", "持续失败", "急停", "换人"])
 async def test_reconsider_start_only_in_current_authorization(logged_in, monkeypatch, first):
     from ling.kernel.live import autonomy
     from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
@@ -499,6 +523,8 @@ async def test_reconsider_start_only_in_current_authorization(logged_in, monkeyp
                 raise TimeoutError
             if first == "急停":
                 stops.activate()
+            if first == "换人" and len(calls) == 1:
+                await activate_host(env.client)
             if first == "换场":
                 await observe("B")
             if first == "取消":
