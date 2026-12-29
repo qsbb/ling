@@ -450,6 +450,8 @@ async def test_graph_import_pairs_revalidated_for_page_count_and_off_page_themes
     assert [p["has_more"] for p in (first, second, beyond)] == [True, False, False]
     events = [first["events"][0], second["events"][0]]
     assert {e["source_ids"][0] for e in events} == {"own", "alias"}
+    index = await page(0, part="themes", atlas="true")
+    assert index["points"] == [[e["id"], e["occurred_start"], e["summary"]] for e in events]
     assert events[0]["id"] > events[1]["id"]  # timestamps tie.
     assert beyond["events"] == [] and beyond["generated_at"] is None
     assert first["themes"] == second["themes"] == beyond["themes"]
@@ -577,3 +579,25 @@ async def test_mixed_event_omits_blank_or_foreign_sources_after_build(logged_in:
     details = await logged_in.client.get("/v1/memory/graph/events/" + body["events"][0]["id"])
     assert [row["source_id"] for row in details.json()["sources"]] == ["kept"]
     assert all("blank-reference" not in r.text and "foreign-reference" not in r.text for r in (response, details))
+
+
+async def test_map_index_covers_independent_events_outside_page_and_honors_range(logged_in: TestEnv) -> None:
+    await _seed_sources(logged_in.subject_id)
+    async with session_scope() as session:
+        await build_memory_graph(session, subject_id=logged_in.subject_id)
+    client = logged_in.client
+    path = "/v1/memory/graph"
+    full = (await client.get(path)).json()
+    atlas = await client.get(path, params={"part": "themes", "limit": 1, "atlas": True})
+    assert "no-store" in atlas.headers["cache-control"]
+    assert atlas.json()["points"] == [[e["id"], e["occurred_start"], e["summary"]] for e in full["events"]]
+    assert len(atlas.json()["points"]) == 3
+    assert atlas.json()["themes"] == full["themes"]
+    assert "ep_graph_same" not in atlas.text
+    detail = f"{path}/themes/{full['themes'][0]['id']}"
+    overview = (await client.get(detail, params={"include_sources": False})).json()
+    assert overview["events"] and all(e["sources"] == [] and e["source_count"] for e in overview["events"])
+    assert all(e["sources"] for e in (await client.get(detail)).json()["events"])
+    recent = await client.get(path, params={"part": "themes", "atlas": True, "from_at": "2026-11-15T00:00:00Z"})
+    assert recent.json()["points"] == atlas.json()["points"][:1]
+    assert not recent.json()["themes"]

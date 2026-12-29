@@ -12,6 +12,7 @@ separate from user statements and model inferences.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -208,14 +209,36 @@ def _event_summary(sources: Sequence[_Source | _SummaryPart]) -> str:
     return "；".join(unique[:2])[:600] or "有来源的往事"
 
 
+_CLOCK = re.compile(
+    r"(?:星期|周)[一二三四五六日天]|凌晨|早上|上午|中午|下午|傍晚|晚上|"
+    r"[零一二两三四五六七八九十百〇\d]+(?:年|月|日|号|点半?|时|分|秒)|\d{1,2}:\d{2}"
+)
+
+
+def _theme_tokens(text: str) -> set[str]:
+    return _topic_tokens(_CLOCK.sub(" ", text)) - _GENERIC_TERMS
+
+
+def _has_topic(terms: set[str]) -> bool:
+    # Sliding bigrams of a single three-character fragment (e.g. 散步时)
+    # are one clue. Require a whole word or two independent clues.
+    if any(len(term) >= 4 for term in terms):
+        return True
+    return any(
+        a != b and (a.isascii() or b.isascii() or (a[-1] != b[0] and b[-1] != a[0]))
+        for a in terms for b in terms
+    )
+
+
 def _topic_terms(texts: list[str]) -> list[str]:
     counts: dict[str, int] = defaultdict(int)
     for text in texts:
-        for term in set(_topic_tokens(text)):
-            if term not in _GENERIC_TERMS:
-                counts[term] += 1
-    # A theme needs terms repeated by independent events. The caller applies
-    # the two-event condition, this function only orders the evidence terms.
+        for term in _theme_tokens(text):
+            counts[term] += 1
+    # Recheck even older materialized groups against the current live text.
+    # Secondary keywords can be displayed, but cannot bridge separate groups.
+    if not _has_topic({term for term, count in counts.items() if count == len(texts)}):
+        return []
     return [
         term for term, count in sorted(counts.items(), key=lambda item: (-item[1], -len(item[0]), item[0]))
         if count >= 2
@@ -291,6 +314,47 @@ def _event_groups(sources: list[_Source]) -> list[list[_Source]]:
     return sorted(groups.values(), key=lambda group: min(item.occurred_at for item in group))
 
 
+def _shared_topics(bucket: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group directly supported sets. A shared member never joins two topics."""
+    postings: dict[str, set[int]] = defaultdict(set)
+    for i, event in enumerate(bucket):
+        for token in _theme_tokens(event["summary"]):
+            postings[token].add(i)
+
+    # Coalesce terms with identical support before intersecting short clues.
+    # The common case of thousands of repeats needs just one membership set.
+    support: dict[frozenset[int], set[str]] = defaultdict(set)
+    for token, matches in postings.items():
+        if len(matches) >= 2:
+            support[frozenset(matches)].add(token)
+    candidates = {ids for ids, terms in support.items() if _has_topic(terms)}
+    singles: dict[int, list[frozenset[int]]] = defaultdict(list)
+    for ids, words in support.items():
+        if ids in candidates:
+            continue
+        compared: set[frozenset[int]] = set()
+        for i in ids:
+            for other in singles[i]:
+                if other in compared:
+                    continue
+                compared.add(other)
+                common = ids & other
+                if len(common) >= 2 and _has_topic(words | support[other]):
+                    candidates.add(common)
+            singles[i].append(ids)
+
+    # Keep maximal memberships. Distinct overlapping sets remain navigable.
+    kept: dict[int, list[frozenset[int]]] = defaultdict(list)
+    result = []
+    for ids in sorted(candidates, key=lambda group: (-len(group), sorted(group))):
+        if any(ids <= larger for larger in kept[min(ids)]):
+            continue
+        result.append([bucket[i] for i in sorted(ids)])
+        for i in ids:
+            kept[i].append(ids)
+    return result
+
+
 def _theme_groups(
     events: list[dict[str, Any]],
 ) -> list[tuple[str, list[dict[str, Any]], list[str]]]:
@@ -310,21 +374,9 @@ def _theme_groups(
 
     themes: list[tuple[str, list[dict[str, Any]], list[str]]] = []
     for (period_start, visibility, source_visibility, source_window_id), bucket in buckets.items():
-        if len(bucket) < 2 or len(bucket) > MAX_TOPIC_EVENTS:
+        if len(bucket) < 2:
             continue
-        parent, find, union = _union_find(len(bucket))
-        token_sets = [set(_topic_tokens(event["summary"])) - _GENERIC_TERMS for event in bucket]
-        for left in range(len(bucket)):
-            for right in range(left + 1, len(bucket)):
-                overlap = token_sets[left] & token_sets[right]
-                if len(overlap) >= 2 or any(len(term) >= 4 for term in overlap):
-                    union(left, right)
-        components: dict[int, list[dict[str, Any]]] = defaultdict(list)
-        for index, event in enumerate(bucket):
-            components[find(index)].append(event)
-        for component in components.values():
-            if len(component) < 2:
-                continue
+        for component in _shared_topics(bucket):
             terms = _topic_terms([event["summary"] for event in component])
             if not terms:
                 continue
@@ -782,6 +834,36 @@ async def _read_graph_page(
     return rows[0].total, [row.id for row in rows if row.id is not None]
 
 
+def _live_summary_parts(scoped, cols, subject_id: str, moment: datetime):
+    memory_parts = select(*cols, MemoryRow.text, func.coalesce(MemoryRow.valid_from, MemoryRow.created_at)).join_from(
+        scoped, MemoryRow, MemoryRow.id == scoped.c.source_id,
+    ).where(scoped.c.source_kind == "memory", _live_memory(subject_id, moment))
+    episode_parts = select(*cols, MemoryEpisode.summary, MemoryEpisode.occurred_at).join_from(
+        scoped, MemoryEpisode, MemoryEpisode.id == scoped.c.source_id,
+    ).where(scoped.c.source_kind == "episode", _live_episode(subject_id))
+    return memory_parts.union_all(episode_parts)
+
+
+async def _graph_points(
+    session: AsyncSession, *, subject_id: str, moment: datetime, event_scope: list[Any],
+) -> list[tuple[str, str, str]]:
+    event = MemoryGraphEventRow
+    link = MemoryGraphEventSourceRow
+    scoped = select(link.event_id, link.source_kind, link.source_id).join_from(
+        event, link, link.event_id == event.id,
+    ).where(*event_scope).cte("atlas_events")
+    cols = (scoped.c.event_id, scoped.c.source_kind, scoped.c.source_id)
+    parts = _live_summary_parts(scoped, cols, subject_id, moment)
+    entries: dict[str, list[_SummaryPart]] = defaultdict(list)
+    for eid, kind, sid, body, at in await session.execute(parts):
+        entries[eid].append(_SummaryPart(kind, sid, body.strip(), _aware(at)))
+    points = [
+        (eid, min(item.occurred_at for item in group).isoformat(), _event_summary(group))
+        for eid, group in entries.items()
+    ]
+    return sorted(points, key=lambda p: (p[1], p[0]), reverse=True)
+
+
 async def _graph_themes(
     session: AsyncSession, *, subject_id: str, moment: datetime,
     event_scope: list[Any], theme_scope: list[Any],
@@ -799,26 +881,19 @@ async def _graph_themes(
     member = MemoryGraphThemeMemberRow
     link = MemoryGraphEventSourceRow
     event = MemoryGraphEventRow
-    scoped = select(member.theme_id, member.event_id, member.position).join(
-        event, member.event_id == event.id,
-    ).join(theme_row, member.theme_id == theme_row.id).where(*event_scope, *theme_scope).cte("theme_members")
-    cols = (scoped.c.theme_id, scoped.c.event_id, scoped.c.position, link.source_kind, link.source_id)
-    memory_parts = select(*cols, MemoryRow.text, func.coalesce(MemoryRow.valid_from, MemoryRow.created_at)).join_from(
-        scoped, link, link.event_id == scoped.c.event_id,
-    ).join(MemoryRow, MemoryRow.id == link.source_id).where(
-        link.source_kind == "memory", _live_memory(subject_id, moment),
-    )
-    episode_parts = select(*cols, MemoryEpisode.summary, MemoryEpisode.occurred_at).join_from(
-        scoped, link, link.event_id == scoped.c.event_id,
-    ).join(MemoryEpisode, MemoryEpisode.id == link.source_id).where(
-        link.source_kind == "episode", _live_episode(subject_id),
-    )
+    scoped = select(member.theme_id, member.event_id, member.position, link.source_kind, link.source_id).join_from(
+        member, event, member.event_id == event.id,
+    ).join(theme_row, member.theme_id == theme_row.id).join(
+        link, link.event_id == member.event_id,
+    ).where(*event_scope, *theme_scope).cte("theme_members")
+    cols = (scoped.c.theme_id, scoped.c.event_id, scoped.c.position, scoped.c.source_kind, scoped.c.source_id)
+    parts = _live_summary_parts(scoped, cols, subject_id, moment)
 
     # Do not hydrate whole source/event ORM objects for a member outside the
     # current page. _event_summary is shared, including episode preference,
     # chronology, distinct memory text and length bounds.
     groups: dict[str, dict[tuple[int, str], list[_SummaryPart]]] = defaultdict(lambda: defaultdict(list))
-    for tid, eid, position, kind, sid, body, at in await session.execute(memory_parts.union_all(episode_parts)):
+    for tid, eid, position, kind, sid, body, at in await session.execute(parts):
         groups[tid][(position, eid)].append(_SummaryPart(kind, sid, body.strip(), _aware(at)))
     result = []
     for theme in themes:
@@ -848,6 +923,7 @@ async def read_graph(
     limit: int = 100,
     offset: int = 0,
     part: GraphPart | None = None,
+    atlas: bool = False,
 ) -> dict[str, Any]:
     purging = await has_open_purge(session, subject_id=subject_id)
     state = "purging" if purging else "ready"
@@ -875,7 +951,12 @@ async def read_graph(
             session, subject_id=subject_id, moment=moment, event_scope=event_scope, theme_scope=theme_scope,
         )
     if part == "themes":
-        return {"part": part, "state": state, "themes": themes, "total_themes": len(themes)}
+        view = {"part": part, "state": state, "themes": themes, "total_themes": len(themes)}
+        if atlas and not purging:
+            view["points"] = await _graph_points(
+                session, subject_id=subject_id, moment=moment, event_scope=event_scope,
+            )
+        return view
 
     page: dict[str, Any] = {
         "graph_version": GRAPH_VERSION,
@@ -905,6 +986,7 @@ async def read_theme(
     *,
     subject_id: str,
     theme_id: str,
+    include_sources: bool = True,
     from_at: datetime | None = None,
     to_at: datetime | None = None,
 ) -> dict[str, Any] | None:
@@ -920,9 +1002,12 @@ async def read_theme(
         MemoryGraphThemeMemberRow.theme_id == theme.id,
     ).order_by(MemoryGraphThemeMemberRow.position, MemoryGraphThemeMemberRow.event_id)))
     events, _ = await _load_events(
-        session, subject_id=subject_id, event_ids=member_ids, moment=utcnow(), with_sources=True,
+        session, subject_id=subject_id, event_ids=member_ids, moment=utcnow(), with_sources=include_sources,
         from_at=from_at, to_at=to_at,
     )
+    if not include_sources:
+        for event in events:
+            event["sources"] = []
     if len(events) < 2:
         return None
     terms = _topic_terms([event["summary"] for event in events])

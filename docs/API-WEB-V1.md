@@ -1130,6 +1130,17 @@ function importBody(files: File[]) {
 
 长摘要和两段经历比较均需明确确认目标模型，传入预览中的 `model.model_ref` 作为 `model_ref`，并传 `allow_model_transfer: true`。批量处理长摘要还必须传对应窗口的 `imports.scope_ref`。默认不发送长摘要。未确认返回 403，接收方、来源版本或范围已经变化时重新预览。短摘要可直接整理，不传模型确认字段。
 
+#### 记忆星图
+
+`GET /v1/memory/graph` 按当前登录主体和时间范围读取。可用 `from_at` 和 `to_at` 指定左闭右开的时间范围。星图分两步加载。
+
+1. `part=events` 返回事件页和总数，默认每页 100 件，最多 200 件。此时归属未知。收到 `snapshot` 时，后续分页和星云查询沿用它及相同的时间范围。
+2. `part=themes&atlas=true` 返回该范围的星云及 `points`。每个元素为 `[事件编号, 时间, 标题]`，也包含没有归属的记忆。经历大意使用本人时区的提及日期，来源汇整使用事件起始时间。省略 `atlas` 时沿用只返回主题的格式。清理中没有全图索引。
+
+星云按 `summary_origin` 区分依据。按经历展示阶段印象（`period_gist`）和明确后续（`followup`），按对象展示共同对象（`shared_object`），按话题展示有依据的名称或标签（`shared_topic`）以及时期关键词汇整（`topic_compilation`）。同一事件可以出现在多组 `event_ids` 中，计数按事件编号去重。年份和月份用于定位。
+
+`GET /v1/memory/graph/themes/{theme_id}` 在相同的时间范围内重新核对成员。传 `include_sources=false` 可省去成员的来源正文，保留来源数量。点开单件记忆时再请求 `GET /v1/memory/graph/events/{event_id}`。快照只固定浏览范围，每次读取都按当下权限和来源状态核对。响应禁止缓存。
+
 ### 10.2 记忆写端点
 
 | 方法 | 路径 | 成功响应（`200`） | 关键错误 |

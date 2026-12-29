@@ -105,17 +105,10 @@ async def paging_scope(db: AsyncSession, subject: str) -> tuple[int, str, int, i
     )
 
 
-async def page(
-    db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int, query: str = "",
-    start: datetime | None = None, end: datetime | None = None, graph_events: bool = False,
-    through: ListingCutoff | None = None,
-    after: tuple[datetime, str] | None = None, cursor: Callable[[datetime, str], str] | None = None,
-) -> dict:
-    if policy.gist_mode != "active":
-        return {
-            "items": [], "total": 0, "offset": offset, "limit": limit, "has_more": False,
-            "pending": 0, "retryable": 0, "oldest_pending_seconds": None,
-        }
+def listing(
+    subject: str, policy: MemoryPolicy, *, start: datetime | None, end: datetime | None,
+    through: ListingCutoff | None, graph_events: bool, query: str = "",
+):
     stmt = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
         *visible(subject, policy), not_folded(subject, policy.max_retention_days),
     )
@@ -133,6 +126,21 @@ async def page(
         stmt = stmt.where(Gist.mentioned_at >= start)
     if end:
         stmt = stmt.where(Gist.mentioned_at < end)
+    return stmt
+
+
+async def page(
+    db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int, query: str = "",
+    start: datetime | None = None, end: datetime | None = None, graph_events: bool = False,
+    through: ListingCutoff | None = None,
+    after: tuple[datetime, str] | None = None, cursor: Callable[[datetime, str], str] | None = None,
+) -> dict:
+    if policy.gist_mode != "active":
+        return {
+            "items": [], "total": 0, "offset": offset, "limit": limit, "has_more": False,
+            "pending": 0, "retryable": 0, "oldest_pending_seconds": None,
+        }
+    stmt = listing(subject, policy, start=start, end=end, through=through, graph_events=graph_events, query=query)
     total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     if after:
         stamp, last_id = after
