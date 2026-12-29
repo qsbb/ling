@@ -6,11 +6,12 @@ import json
 import pytest
 from sqlalchemy import select
 
-from ling.domains.agenda import timeline
+from ling.domains.agenda import state_replan, timeline
 from ling.domains.agenda.calendar import valid_preparation
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, AgendaObservationItemRow, DayPlanRow, ScheduleSegmentRow
 from ling.kernel.scheduled_contact import planning_reader
+from ling.ports.agenda import PagePlanningScope
 from tests.integration.test_life_timeline import _create_member, _login, _member_client
 from tests.integration.test_schedule_calendars import (
     ACTOR,
@@ -100,6 +101,132 @@ async def test_regular_day_first_person_focus_is_optional_private_and_withdrawab
         fact.enabled = False
     page = await _page(env.client)
     assert not page.get("day_focus") and FOCUS not in str(page) and OTHER not in str(page)
+
+
+async def _review(payload, *, while_waiting=None, job="morning", day=MON, minute=540):
+    async def current(_):
+        return True
+
+    class ReadRequest(_StubRouter):
+        async def stream(self, config, **kwargs):
+            self.request = json.loads(kwargs["messages"][-1].content.rsplit("\n", 1)[1])
+            if while_waiting:
+                await while_waiting()
+            async for part in super().stream(config, **kwargs):
+                yield part
+
+    now = timeline.local_minute_instant(day, minute, ZONE)
+    router = ReadRequest([json.dumps(payload, ensure_ascii=False)])
+    async with session_scope() as db:
+        plan = await timeline.load_day_plan(db, actor_id=ACTOR, plan_day=day)
+        result = await state_replan.review_day(
+            db, actor_id=ACTOR, day=day, now=now, timezone=ZONE, revision=plan.revision,
+            job_id=job, page=PagePlanningScope(now, current), router=router, config_reader=_StubConfig(_config()),
+        )
+        return result, router.request
+
+
+async def test_review_replaces_the_old_focus_and_its_open_note_together(logged_in):
+    await _seed()
+    await _outline(logged_in, {"decision": "leave_open", "items": [], "day_focus": FOCUS})
+    result, request = await _review(_request(_item(MON), focus="午后再想想那一页的结尾。"))
+    assert request["day_focus"] == FOCUS
+    assert result == "revised"
+    view = await _page(logged_in.client)
+    assert view["day_focus"] == "午后再想想那一页的结尾。"
+    assert "留空" not in str(view.get("note")) and FOCUS not in str(view)
+    result, request = await _review({"decision": "keep", "items": []}, job="keep")
+    assert result == "keep" and request["day_focus"] == view["day_focus"]
+    assert (await _page(logged_in.client))["day_focus"] == view["day_focus"]
+
+
+async def test_adding_a_main_item_without_replacement_focus_retires_it(logged_in):
+    await _seed()
+    await _outline(logged_in, _request(_item(MON)))
+    result, _ = await _review({
+        "decision": "revise", "items": [_item(MON, 930, 970, "打算看一眼窗外")],
+    })
+    assert result == "revised"
+    view = await _page(logged_in.client)
+    assert view["day_focus"] is None and FOCUS not in str(view)
+    _, request = await _review({"decision": "keep", "items": []}, job="again")
+    assert FOCUS not in str(request)
+
+
+async def test_owner_edit_removes_focus_but_child_refinement_keeps_it(logged_in):
+    from tests.integration.test_life_timeline import _insert_segment
+
+    await _seed()
+    result, _ = await _outline(logged_in, _request(_item(MON)))
+    async with session_scope() as db:
+        root = next(row for row in await _segments(db) if row.title == OTHER)
+        root.is_leaf = False
+        key, start, end = root.id, root.start_at, root.end_at
+    await _insert_segment(result.plan_id, parent_id=key, layer="hour", title="读第一段", start_at=start, end_at=end)
+    assert (await _page(logged_in.client))["day_focus"] == FOCUS
+    response = await logged_in.client.patch(f"/v1/life/agenda-controls/segments/{key}", json={
+        "operation": "correct", "title": "打算学折纸", "revision": 1,
+    })
+    assert response.status_code == 200, response.text
+    assert (await _page(logged_in.client))["day_focus"] is None
+    async with session_scope() as db:
+        assert FOCUS not in str((await db.get(DayPlanRow, result.plan_id)).outline)
+
+
+async def test_read_side_verifies_main_content_even_with_same_plan_revision(logged_in):
+    await _seed()
+    await _outline(logged_in, _request(_item(MON)))
+    async with session_scope() as db:
+        root = next(row for row in await _segments(db) if row.title == OTHER)
+        root.title = "外出观察"
+    assert (await _page(logged_in.client))["day_focus"] is None
+
+
+async def test_verified_focus_follows_automatic_edits_and_later_revocation(logged_in, monkeypatch):
+    await _seed()
+    env = logged_in
+    monkeypatch.setattr("ling.config.get_settings", lambda: env.settings)
+    await _outline(env, {"decision": "leave_open", "items": [], "day_focus": FOCUS})
+    async with session_scope() as db:
+        db.add(AgendaObservationItemRow(
+            actor_id=ACTOR, key="draft_note", content={"text": "以前没试过的剪纸"},
+        ))
+    changed = "下午试着剪一棵小树。"
+    router = _StubRouter([json.dumps(_request(_item(MON, title="试试剪纸"), focus=changed), ensure_ascii=False)])
+    async with session_scope() as db:
+        assert await state_replan.replan_on_observation_change(
+            db, actor_id=ACTOR, now=timeline.local_minute_instant(MON, 540, ZONE),
+            router=router, config_reader=_StubConfig(_config()),
+        ) == "revised"
+    assert FOCUS in router.prompts[0]
+    page = await _page(env.client)
+    assert page["day_focus"] == changed and "留空" not in str(page.get("note"))
+    async with session_scope() as db:
+        (await db.scalar(select(AgendaObservationItemRow))).enabled = False
+    assert changed not in str(await _page(env.client))
+    _, request = await _review({"decision": "keep", "items": []})
+    assert changed not in str(request) and "试试剪纸" not in str(request)
+
+
+async def test_source_revoked_during_manual_review_cannot_be_written_back(logged_in):
+    await _seed()
+    async with session_scope() as db:
+        db.add(AgendaObservationItemRow(
+            actor_id=ACTOR, key="draft_note", content={"text": "旧稿第一段"},
+        ))
+    old, _ = await _outline(logged_in, {"decision": "leave_open", "items": [], "day_focus": FOCUS})
+
+    async def withdraw():
+        async with session_scope() as db:
+            (await db.scalar(select(AgendaObservationItemRow))).enabled = False
+
+    result, request = await _review(_request(_item(MON), focus="下午接着整理旧稿。"), while_waiting=withdraw)
+    assert result == "stale" and request.get("day_focus") == FOCUS
+    page = await _page(logged_in.client)
+    assert not page.get("day_focus") and "留空" not in str(page.get("note"))
+    async with session_scope() as db:
+        plan = await db.get(DayPlanRow, old.plan_id)
+        assert plan.revision == 1 and all(r.title != OTHER for r in await _segments(db))
 
 
 async def test_moving_a_reservation_invalidates_the_day_focus_but_a_point_reminder_does_not(logged_in):

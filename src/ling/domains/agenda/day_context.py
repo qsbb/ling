@@ -4,12 +4,15 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import select
+
 from ling.domains.agenda.calendar import calendar_context
 from ling.infra.agenda_source_refs import current_authored_references
+from ling.infra.models import ScheduleSegmentRow
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -163,23 +166,64 @@ def outline_record(
     *, choice: str, focus: str | None, persona_id: str, calendar: DayContext,
     refs: tuple[str, ...], memory: MemoryZone, anchors: Sequence[Anchor],
 ) -> dict | None:
-    if not focus:
-        return {"choice": choice} if choice in {"leave_open", "keep"} else None
+    if not focus and choice not in {"leave_open", "keep"}:
+        return None
     return {
         "choice": choice, "focus": focus, "persona": persona_id, "calendar": calendar.snapshot,
         "refs": list(refs), "memory": _memory_proofs(memory), "reservations": _reservations(anchors),
     }
 
 
-async def read_day_focus(
+async def main_schedule_stamp(db: AsyncSession, plan: DayPlanRow) -> str:
+    """Bind the sentence to the main plan, independently of steps, receipts and polling time."""
+    seg = ScheduleSegmentRow
+    rows = await db.execute(select(
+        seg.id, seg.kind, seg.start_at, seg.end_at, seg.title, seg.detail, seg.place_id,
+        seg.anchor_kind, seg.commitment_level, seg.visibility, seg.intention_id,
+    ).where(
+        seg.actor_id == plan.actor_id, seg.plan_id == plan.id, seg.status == "current",
+        seg.parent_id.is_(None), seg.kind != "contact",
+    ).order_by(seg.id))
+    return _stamp([
+        plan.id, plan.plan_day.isoformat(), plan.timezone, plan.timezone_revision, plan.routine_revision, plan.night,
+        [[key, kind, start.astimezone(UTC).isoformat(), end.astimezone(UTC).isoformat(), *rest]
+         for key, kind, start, end, *rest in rows],
+    ])
+
+
+async def bind_heading(db: AsyncSession, plan: DayPlanRow) -> None:
+    if plan.outline:
+        await db.flush()
+        plan.outline = {**plan.outline, "schedule": await main_schedule_stamp(db, plan)}
+
+
+def clear_heading(plan: DayPlanRow) -> None:
+    plan.outline = None
+
+
+@dataclass(frozen=True)
+class DayHeading:
+    choice: str
+    focus: str | None
+    refs: tuple[str, ...]
+    memory: tuple[str, ...]
+
+
+async def read_day_heading(
     db: AsyncSession, plan: DayPlanRow | None, *, actor_id: str, now: datetime, is_owner: bool,
-) -> str | None:
+) -> DayHeading | None:
     from ling.domains.agenda import timeline as t
 
     if not is_owner or plan is None or plan.actor_id != actor_id or plan.calendar_refresh_required:
         return None
     data = plan.outline
-    if not isinstance(data, dict) or not data.get("focus") or plan.state != "ready":
+    if not isinstance(data, dict) or plan.state != "ready" or data.get("choice") not in ("keep", "leave_open", "revise"):
+        return None
+    if "schedule" in data:
+        if data["schedule"] != await main_schedule_stamp(db, plan):
+            return None
+    elif plan.revision != 1:
+        # Previously saved choices have no proof that they survived a revision.
         return None
     refs, memory = data.get("refs"), data.get("memory")
     if not (
@@ -204,6 +248,35 @@ async def read_day_focus(
     if data.get("reservations") != _reservations(reservations):
         return None
     try:
-        return t.plan_detail(data.get("focus"))
+        return DayHeading(data["choice"], t.plan_detail(data.get("focus")), tuple(refs), tuple(memory))
     except ValueError:
         return None
+
+
+async def read_day_focus(
+    db: AsyncSession, plan: DayPlanRow | None, *, actor_id: str, now: datetime, is_owner: bool,
+) -> str | None:
+    value = await read_day_heading(db, plan, actor_id=actor_id, now=now, is_owner=is_owner)
+    return value.focus if value else None
+
+
+async def revise_heading(
+    db: AsyncSession, plan: DayPlanRow, *, focus: str, prior: DayHeading | None, refs: Sequence[str],
+) -> None:
+    """Only a verified local change can publish a new, private version of the sentence."""
+    from ling.domains.agenda import timeline as t
+
+    current = await day_context(
+        db, actor_id=plan.actor_id, start=plan.window_start_at, end=plan.window_end_at, timezone=plan.timezone,
+    )
+    reservations = await t.load_personal_commitment_anchors(
+        db, actor_id=plan.actor_id, window_start=plan.window_start_at, window_end=plan.window_end_at,
+        subject_id=None,
+    )
+    plan.outline = {
+        "choice": "revise", "focus": focus, "persona": await t._resolve_persona_id(db),
+        "calendar": current.snapshot, "reservations": _reservations(reservations),
+        "refs": list(dict.fromkeys([*(prior.refs if prior else ()), *refs])),
+        "memory": list(prior.memory) if prior else [],
+    }
+    await bind_heading(db, plan)

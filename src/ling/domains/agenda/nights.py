@@ -270,6 +270,7 @@ async def replace_night(
     if following:
         following.revision += 1
         following.updated_at = now
+        t.clear_heading(following)
     plan.night = change
     await db.flush()
     bounds = interval(change)
@@ -383,6 +384,7 @@ async def reconcile_calendar_night(
         old.status = "superseded"
         old.revision_ended = revision
     plan.night = choice
+    t.clear_heading(plan)
     if not choice.get("open"):
         sources = [f"night:{plan.plan_day}"]
         if choice != original:

@@ -81,7 +81,7 @@ from ling.contracts.v1 import (
 from ling.domains.activity_phrasing import simulation_category
 from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
 from ling.domains.agenda.contacts import contact_cue, fixed_contact_window
-from ling.domains.agenda.day_context import read_day_focus
+from ling.domains.agenda.day_context import read_day_heading
 from ling.domains.agenda.intents import IntentService, IntentView
 from ling.domains.agenda.original_expression import invitation_need, opportunity_source
 from ling.domains.agenda.state_replan import (
@@ -1195,13 +1195,13 @@ async def get_life_timeline(
         display_day = day or display_day_for(now, pair.display_timezone)
         window = resolve_dual_window(display_day, pair.display_timezone, pair.actor_timezone)
         plan = await _load_plan(session, actor_id=actor_id, plan_day=window.plan_day) if is_owner else None
-        focus = await read_day_focus(session, plan, actor_id=actor_id, now=now, is_owner=is_owner)
+        heading = await read_day_heading(session, plan, actor_id=actor_id, now=now, is_owner=is_owner)
+        focus = heading.focus if heading else None
         outline_note = None
-        if plan and plan.state == "ready" and isinstance(plan.outline, dict) and not plan.calendar_refresh_required:
-            if plan.outline.get("choice") == "leave_open":
-                outline_note = "这次决定把剩下的时间留空。"
-            elif plan.outline.get("choice") == "keep":
-                outline_note = "这次决定沿用已有安排。"
+        if heading and heading.choice == "leave_open":
+            outline_note = "这次决定把剩下的时间留空。"
+        elif heading and heading.choice == "keep":
+            outline_note = "这次决定沿用已有安排。"
         action = None
         if is_owner:
             from ling.domains.agenda.outline_jobs import (

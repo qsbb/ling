@@ -331,6 +331,7 @@ async def flag_existing_days(
         plan.revision = revision
         was_dirty = plan.calendar_refresh_required
         plan.calendar_refresh_required = True
+        plan.outline = None
         # A calendar edit is a new chance to decide, not a commitment to
         # schedule the item. Reuse the same worker and model budget as the
         # rest of the agenda, and never pre-generate distant plans.

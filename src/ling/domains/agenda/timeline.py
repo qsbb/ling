@@ -92,7 +92,14 @@ from ling.domains.agenda.contacts import (
     contact_cue,
     contact_need_ref,
 )
-from ling.domains.agenda.day_context import DayContext, FixedTime, day_context, outline_record
+from ling.domains.agenda.day_context import (
+    DayContext,
+    FixedTime,
+    bind_heading,
+    clear_heading,
+    day_context,
+    outline_record,
+)
 from ling.domains.agenda.intents import (
     IntentError,
     IntentService,
@@ -3891,6 +3898,8 @@ async def _replace_scope_in_txn(
             )
         )
         created_ids.append(new_ids[index])
+    if any(s.parent_id is None for s in supersede.values()) or any(scoped.parent_index is None for scoped in edit.drafts):
+        clear_heading(row)
     await session.flush()
     return ScopeReplacement(
         plan_id=plan_id,
@@ -4593,6 +4602,7 @@ async def ensure_day_plan(
             )
             if change:
                 await nights.replace_night(session, row, night_view, change, checked_at, new_revision)
+            await bind_heading(session, row)
     except StaleRevisionError:
         await session.refresh(row)
         return _outcome(
