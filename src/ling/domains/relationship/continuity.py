@@ -69,14 +69,34 @@ async def latest_understanding_event(
 ) -> RelationshipEvent | None:
     if window.visibility != "subject_private" or window.subject_id != subject_id:
         return None
-    return await session.scalar(select(RelationshipEvent).join(
+    item = (await session.execute(select(RelationshipEvent, Message.context_sources).join(
         Message, RelationshipEvent.source_event_ids[0].as_string() == (literal("message:") + Message.id),
     ).where(
         RelationshipEvent.actor_id == window.actor_id, RelationshipEvent.subject_id == subject_id,
         RelationshipEvent.kind.in_(("impression", "clarification")), RelationshipEvent.note.is_not(None),
         Message.window_id == window.id, Message.memory_hidden_at.is_(None), Message.retracted_at.is_(None),
-        Message.recalled_at.is_(None),
-    ).order_by(Message.created_at.desc(), Message.sequence.desc()).limit(1).execution_options(populate_existing=True))
+        Message.recalled_at.is_(None), Message.recovery_record_only.is_(False), Message.state == "completed",
+    ).order_by(Message.created_at.desc(), Message.sequence.desc()).limit(1).execution_options(populate_existing=True))).one_or_none()
+    if not item:
+        return None
+    event, dependencies = item
+    if dependencies:
+        # An interpretation based on a borrowed reply may not become independent
+        # evidence through the local conversation after its sources disappear.
+        from ling.domains.conversation.context_sources import context_sources_available
+
+        mid = event.source_event_ids[0].removeprefix("message:")
+        if not await session.scalar(select(Message.id).where(
+            Message.id == mid, Message.window_id == window.id, context_sources_available(Message),
+        )):
+            return None
+    return event
+
+
+def understanding_ref(window: Window, event: RelationshipEvent, endpoint_stamp: str) -> str:
+    from ling.domains.private_continuity import digest
+
+    return "private_view:" + digest(window.id, endpoint_stamp, event.id, event.kind, event.source_event_ids, event.note)
 
 
 async def reply_boundaries(

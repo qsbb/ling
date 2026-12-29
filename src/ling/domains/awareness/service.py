@@ -67,6 +67,7 @@ class AwarenessView:
     audience: Audience
     created_at: datetime
     expires_at: datetime | None
+    receipt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -247,6 +248,7 @@ class AwarenessService:
         from ling.domains.private_continuity import limits
 
         scope = None if is_group else await limits(self._session, subject_id, window_id)
+        shared = await self._shared_facts(subject_id, rows, scope.grants) if scope and scope.grants else {}
         out: list[AwarenessView] = []
         for row in rows:
             # 模式切换过就不再采信旧修订的派生（ADR-0004 修正）：
@@ -268,7 +270,9 @@ class AwarenessService:
                     continue
             else:
                 # 私聊：只能用 subject_scoped；别的群的内容不进私聊
-                if audience is not Audience.subject_scoped or (scope and row.source_window_id != window_id):
+                if audience is not Audience.subject_scoped:
+                    continue
+                if scope and row.source_window_id != window_id and row.id not in shared:
                     continue
             out.append(
                 AwarenessView(
@@ -278,10 +282,51 @@ class AwarenessService:
                     audience=audience,
                     created_at=row.created_at,
                     expires_at=row.expires_at,
+                    receipt=shared.get(row.id),
                 )
             )
         out.sort(key=lambda v: v.created_at)
         return out
+
+    async def _shared_facts(
+        self, subject_id: str, rows: list[AwarenessItemRow], grants: dict[str, str],
+    ) -> dict[str, str]:
+        """A single, still present statement can lend a fact to the selected private window."""
+        from ling.domains.private_continuity import digest
+        from ling.infra.memory_privacy import has_open_purge
+        from ling.infra.models import Message
+
+        candidates: dict[str, tuple[str, str]] = {}
+        for row in rows:
+            refs = row.source_event_ids
+            if (row.source_window_id and row.source_window_id in grants
+                    and row.source_visibility == "subject_private" and row.kind == "subject_fact"
+                    and row.origin == "user_statement" and isinstance(refs, list) and len(refs) == 1
+                    and isinstance(refs[0], str) and refs[0].startswith("turn:")):
+                candidates[row.id] = (row.source_window_id, refs[0][5:])
+        if not candidates or await has_open_purge(self._session, subject_id=subject_id):
+            return {}
+        # Count before filtering. If two inputs were combined, a surviving one
+        # cannot vouch for a second one that has since been withdrawn.
+        messages = await self._session.execute(select(
+            Message.window_id, Message.turn_id, Message.id, Message.sender_subject_id,
+            Message.recovery_record_only, Message.state, Message.retracted_at, Message.recalled_at,
+            Message.memory_hidden_at,
+        ).where(Message.turn_id.in_({turn for _, turn in candidates.values()}),
+                Message.window_id.in_(grants.keys()), Message.role == "user"))
+        originals: dict[tuple[str, str], str | None] = {}
+        for msg in messages:
+            key = (msg.window_id, msg.turn_id)
+            ok = (key not in originals and msg.sender_subject_id == subject_id and msg.state == "completed"
+                  and not msg.recovery_record_only and not msg.retracted_at and not msg.recalled_at
+                  and not msg.memory_hidden_at)
+            originals[key] = msg.id if ok else None
+        result = {}
+        for row in rows:
+            pair = candidates.get(row.id)
+            if pair and (mid := originals.get(pair)):
+                result[row.id] = "awareness:" + digest(grants[pair[0]], mid, row.id, row.text, row.policy_revision)
+        return result
 
     async def actor_activity_for_private(self, subject_id: str) -> list[AwarenessView]:
         """角色自身经历：**只在私聊**作为极弱背景出现，且禁止复述。"""

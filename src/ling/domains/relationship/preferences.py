@@ -271,3 +271,29 @@ async def previous_group_preferences(
             stamp = hashlib.sha256(f"{view.id}:{view.source_message_id}:{row.updated_at}".encode()).hexdigest()
             result.append((view, "group_rule:" + stamp))
     return result
+
+
+async def local_preferences(
+    session: AsyncSession, window: Window, subject_id: str, endpoint_stamp: str,
+) -> list[tuple[PreferenceView, str]]:
+    """Only disclose the participant's own requests from this particular conversation."""
+    from ling.domains.private_continuity import digest
+
+    if window.visibility != "subject_private" or window.subject_id != subject_id:
+        return []
+    rows = await session.execute(select(RelationshipPreference, Message.text).join(
+        Message, Message.id == RelationshipPreference.source_message_id,
+    ).where(
+        RelationshipPreference.actor_id == window.actor_id, RelationshipPreference.subject_id == subject_id,
+        RelationshipPreference.scope == "private", RelationshipPreference.state == "active",
+        Message.window_id == window.id, Message.role == "user", Message.sender_subject_id == subject_id,
+        Message.state == "completed", Message.recovery_record_only.is_(False),
+        Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None), Message.recalled_at.is_(None),
+    ).order_by(RelationshipPreference.updated_at.desc(), RelationshipPreference.id)
+        .execution_options(populate_existing=True))
+    result = []
+    for row, source in rows:
+        view = preference_view(row, source)
+        if view.state == "active":
+            result.append((view, "private_rule:" + digest(window.id, endpoint_stamp, asdict(view), row.updated_at)))
+    return result

@@ -68,6 +68,7 @@ class Bounds:
     unassigned: frozenset[tuple[str, str]]
     original_accounts: frozenset[str]
     reviews: dict[str, str] = field(default_factory=dict)
+    endpoint_stamp: str = ""
 
     @property
     def receipt(self) -> str:
@@ -195,6 +196,7 @@ class Scope:
         return Bounds(
             target.id, target.window.actor_id, target.window.persona_id, target.account, own,
             grants, frozenset(batches), frozenset(unassigned), frozenset(accounts), self.reviews.get(target.id, {}),
+            digest(physical, target.proof["policy"]),
         )
 
 

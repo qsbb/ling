@@ -178,3 +178,56 @@ async def test_same_person_multiple_bindings_require_one_explicit_proof(logged_i
         assert item.source_account == f"{NEW[0]}:{OWNER_QQ}"
     repeated = await env.client.post(PREFIX + "/preview?binding_id=" + first, content=data, headers=HEADERS)
     assert repeated.json()["duplicates"] == 1
+
+
+async def test_private_expression_and_clarification_remain_local_and_revision_bound(logged_in):
+    from ling.contracts.v1 import Origin
+    from ling.domains.relationship.preferences import save_preference
+    from ling.domains.relationship.service import RelationshipService
+    from ling.infra.models import Message, RelationshipPreference, utcnow
+
+    env = logged_in
+    _, source, target = await _scope(env)
+    details = "那天我在帮同事整理展板。"
+    async with session_scope() as db:
+        db.add_all([
+            Message(id="requested", role="user", window_id=source, text="咱们约定用一个简称。",
+                    sender_subject_id=env.subject_id, sequence=1),
+            Message(id="explained", role="user", window_id=source, text=details,
+                    sender_subject_id=env.subject_id, sequence=2),
+        ])
+        await db.flush()
+        preference = await save_preference(
+            db, actor_id=env.settings.actor_id, subject_id=env.subject_id, scope="private",
+            kind="expression", text="青桐街叫作石榴灯", state="active", source_message_id="requested",
+        )
+        await RelationshipService(db, actor_id=env.settings.actor_id).record_event(
+            subject_id=env.subject_id, kind="clarification", origin=Origin.user_statement, note=details,
+            occurred_at=utcnow(), turn_id="clarification", source_event_ids=["message:explained"],
+            apply_to_projection=False,
+        )
+    question = "青桐街的简称是什么？后来你怎么理解那一刻？"
+    own, refs = await _compile(env, source, question)
+    assert "石榴灯" in own and "用户后来的解释" in own and details in own
+    rule = {r for r in refs if r.startswith("private_rule:")}
+    note = {r for r in refs if r.startswith("private_view:")}
+    assert len(rule) == len(note) == 1
+    for enabled in (False, True):
+        if enabled:
+            assert (await env.client.put(ROUTES, json=await _preview(env, source, target))).is_success
+        other, _ = await _compile(env, target, question)
+        assert "石榴灯" not in other and details not in other
+
+    async with session_scope() as db:
+        async def valid(items):
+            return await projections_current(db, sources=items, subject_id=env.subject_id, window_id=source)
+
+        assert await valid(rule | note)
+        (await db.get_one(RelationshipPreference, preference.id)).text = "青桐街叫作山杏灯"
+        await db.flush()
+        assert not await valid(rule) and await valid(note)
+        (await db.get_one(Message, "explained")).retracted_at = utcnow()
+        await db.flush()
+        assert not await valid(note)
+    after, _ = await _compile(env, source, question)
+    assert "山杏灯" in after and "石榴灯" not in after and details not in after

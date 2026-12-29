@@ -16,7 +16,8 @@ from ling.models.fake import FakeProvider
 from ling.ports.model import ModelChunk
 from tests.integration.test_awareness_isolation import _set_mode, _window
 from tests.integration.test_independent_activity import _base
-from tests.integration.test_independent_onebot import _completed_prompt, _qq
+from tests.integration.test_independent_onebot import _completed_prompt, _consent, _qq
+from tests.integration.test_private_continuity import ROUTES, _preview
 from tests.integration.test_w0_web import _new_session, _send
 
 
@@ -36,21 +37,38 @@ from tests.integration.test_w0_web import _new_session, _send
 )
 async def test_awareness(logged_in, monkeypatch, mode, text, line, expected):
     env = logged_in
-    await _base(env, monkeypatch)
+    _, source = await _base(env, monkeypatch)
     await _set_mode(env, mode)
     await _completed_prompt(await _qq(env, 688411, text))
+    private = await _window(env, title="新窗口")
+    group = await _window(env, visibility="group_scope", title="群")
 
-    async def inspect(visibility):
-        wid = await _window(env, visibility=visibility, title="新窗口")
+    async def inspect(wid):
         async with session_scope() as s:
             result = await ContextCompiler(s, data_dir=env.settings.data_dir).compile(
                 subject_id=env.subject_id, window_id=wid, user_text="今天怎么样"
             )
-            return [m.content for m in result.messages if line in m.content]
+            return [m.content for m in result.messages if line in m.content], result.context_sources
 
-    visible = await inspect("subject_private")
-    group = await inspect("group_scope")
-    assert bool(visible) == expected and not group
+    await _consent(env, "memory.cross_device")
+    if expected:
+        assert not (await inspect(private))[0]
+    if mode == "continuous":
+        assert (await env.client.put(ROUTES, json=await _preview(env, source, private))).is_success
+    visible, refs = await inspect(private)
+    assert bool(visible) == expected and not (await inspect(group))[0]
+    if expected:
+        from ling.kernel.pending_reply import projections_current
+
+        derived = {r for r in refs if r.startswith("awareness:")}
+        assert derived
+        async with session_scope() as db:
+            assert await projections_current(db, sources=derived, window_id=private, subject_id=env.subject_id)
+        changed = await _preview(env, source, private)
+        assert (await env.client.put(ROUTES, json={**changed, "enabled": False})).is_success
+        assert not (await inspect(private))[0]
+        async with session_scope() as db:
+            assert not await projections_current(db, sources=derived, window_id=private, subject_id=env.subject_id)
 
 
 @pytest.mark.parametrize(
