@@ -84,11 +84,15 @@ def wait_until(minutes: object, *, now: datetime, expires_at: datetime) -> datet
 
 
 def interval_choice(
-    answer: str, *, said_at: datetime, now: datetime, expires_at: datetime,
+    answer: str, *, said_at: datetime | None, now: datetime, expires_at: datetime,
 ) -> Literal["draft"] | datetime | None:
     """Only parse the model's choice, never a substring of a user's message."""
     if wait := re.fullmatch(r"wait +([0-9]+)(?: *分钟)?", answer):
         return wait_until(int(wait[1]), now=now, expires_at=expires_at)
+    # Deciding to wait needs only the current clock. An invitation also
+    # needs an unambiguous message to measure its interval from.
+    if said_at is None:
+        return None
     if span := re.fullmatch(r"draft +([0-9]+) *小时 *([0-9]+) *(分钟|刻钟)", answer):
         extra = int(span[2]) * _UNITS[span[3]]
         if extra >= 60:

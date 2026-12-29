@@ -215,16 +215,19 @@ async def test_each_quote_is_distinct_from_the_readers_own_words(logged_in, rout
         assert op.state == "candidate" and op.not_before > route.now and not op.draft_text
 
 
-async def test_when_she_waits_a_new_reply_can_change_her_mind(logged_in, route, edition, monkeypatch):
+@pytest.mark.parametrize(("choice", "minutes"), [("wait", 10), ("wait 27", 27)])
+async def test_when_she_waits_a_new_reply_can_change_her_mind(
+    logged_in, route, edition, monkeypatch, choice, minutes,
+):
     oid, _, _ = await _due(logged_in, route, edition, monkeypatch, initial=WAIT)
-    model = Due("wait")
+    model = Due(choice)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
     [before] = model.calls
     async with session_scope() as db:
         op = await db.get_one(ProactiveOpportunity, oid)
         assert op.state == "candidate" and route.now < op.not_before < op.expires_at
-        assert op.not_before == route.now + timedelta(minutes=10)
+        assert op.not_before == route.now + timedelta(minutes=minutes)
         when = op.not_before
     route.now += timedelta(minutes=1)
     _clock(monkeypatch, route.now)
@@ -232,6 +235,10 @@ async def test_when_she_waits_a_new_reply_can_change_her_mind(logged_in, route, 
     later = await _web(logged_in, route, welcome, key="ready")
     async with session_scope() as db:
         (await db.get_one(Message, later)).created_at = route.now
+    route.now = when - timedelta(seconds=1)
+    _clock(monkeypatch, route.now)
+    await worker.handle_proactive_draft({})
+    assert model.calls == [before]
     route.now = when + timedelta(seconds=1)
     _clock(monkeypatch, route.now)
     model.choice = "draft"

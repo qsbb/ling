@@ -115,6 +115,26 @@ async def test_oversized_numbers_and_nested_data_cannot_turn_into_contact():
     assert await _decision("[" * 1500 + "0" + "]" * 1500) is None
 
 
+@pytest.mark.parametrize("source", ["reader", "conversation", "wish"])
+async def test_choosing_time_to_think_does_not_require_an_invitation(monkeypatch, source):
+    monkeypatch.setattr("ling.domains.proactive.draft.utcnow", lambda: NOW)
+    update = {"现在": NOW.isoformat(), "后来对方说": {"原话": "好呀。"}}
+    ctx = {
+        "reader": update if source == "reader" else None,
+        "conversation": {**CONVERSATION, **update} if source == "conversation" else None,
+    }
+    request = []
+    assert await _decision("wait 27", request=request, **ctx) == NOW + timedelta(minutes=27)
+    prompt = "\n".join(m.content for m in request)
+    assert "wait N" in prompt or "after_minutes" in prompt
+    assert await _decision('{"decision":"wait","after_minutes":41}', **ctx) == NOW + timedelta(minutes=41)
+    assert await _decision("wait 275", **ctx) == END
+    assert await _decision("draft 27分钟", **ctx) is None
+    assert await _decision("wait 27 draft", **ctx) is None
+    assert await _decision('{"decision":"wait","after_minutes":true}', **ctx) is None
+    assert await _decision("skip", **ctx) == "skip"
+
+
 async def test_only_a_single_known_message_can_anchor_the_interval():
     assert await _decision("draft 2小时", conversation=None) is None
     assert await _decision("draft 2小时", conversation=None, reader={"原话": "好啊"}) is None

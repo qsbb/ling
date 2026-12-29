@@ -342,8 +342,8 @@ async def choose_contact(
         )
         occasion = json.dumps({"当时自己的打算": opportunity.reason, **reader}, ensure_ascii=False)
         occasion += (
-            "\n\n想现在主动开口就选 draft。还想自己发起、只是现在不合适，选 wait。"
-            "放下这次打算，或者想由对方先来找你，选 skip。只输出一个词。"
+            "\n\n想现在主动开口就选 draft。还想再考虑，选 wait N，N 填你想等的分钟数。"
+            "放下这次打算，或者想由对方先来找你，选 skip。只输出一个选择。"
         )
     elif conversation:
         if anchored := single_remark(conversation, opportunity.reason, persona):
@@ -354,8 +354,8 @@ async def choose_contact(
     else:
         system = (
             "根据设定和这次的联系理由作决定。设定描述习惯与取舍，允许因处境变化。"
-            "愿意考虑主动开口输出 draft，想等一等输出 wait，这次放弃输出 skip。"
-            "只输出这三个词中的一个。\n\n角色设定\n" + persona
+            "现在想主动开口输出 draft，想再考虑输出 wait N，N 填自己想等的分钟数，这次放弃输出 skip。"
+            "只输出一个选择。\n\n角色设定\n" + persona
         )
         occasion = f"本次联系的缘由\n{opportunity.reason}"
     if attention:
@@ -379,7 +379,8 @@ async def choose_contact(
     except Exception as exc:  # noqa: BLE001 - the opportunity stays unsent on a model error
         logger.info("主动联系意愿读取失败 type=%s", type(exc).__name__)
         return None
-    match raw.lower():
+    command = raw.lower()
+    match command:
         case "draft":
             return "draft"
         case "recent" if conversation and "后来对方说" in conversation:
@@ -388,22 +389,18 @@ async def choose_contact(
             return "wait"
         case "skip":
             return "skip"
-        case _ if conversation:
-            try:
-                if said_at is not None and raw.lower().startswith(("draft ", "wait ")):
-                    return interval_choice(
-                        raw.lower(), said_at=said_at, now=datetime.fromisoformat(str(conversation["现在"])),
-                        expires_at=opportunity.expires_at,
-                    )
-                choice = parse_model_json(raw)
-            except (ValueError, RecursionError):
-                return None
-            if isinstance(choice, dict) and set(choice) == {"decision", "after_minutes"} and choice["decision"] == "wait":
-                now = datetime.fromisoformat(str(conversation["现在"]))
-                return wait_until(choice["after_minutes"], now=now, expires_at=opportunity.expires_at)
-            return None
-        case _:
-            return None
+
+    try:
+        clock = reader or conversation or {}
+        now = datetime.fromisoformat(str(clock["现在"])) if "现在" in clock else utcnow()
+        if command.startswith(("draft ", "wait ")):
+            return interval_choice(command, said_at=said_at, now=now, expires_at=opportunity.expires_at)
+        choice = parse_model_json(raw)
+        if isinstance(choice, dict) and set(choice) == {"decision", "after_minutes"} and choice["decision"] == "wait":
+            return wait_until(choice["after_minutes"], now=now, expires_at=opportunity.expires_at)
+    except (ValueError, RecursionError):
+        return None
+    return None
 
 
 async def draft_for(
