@@ -29,9 +29,52 @@ class ForgottenImport(BaseModel):
     forgotten_at: AwareDatetime
 
 
+class GroupCutoff(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    generation: int = Field(gt=0)
+    before: AwareDatetime
+    sections: dict[str, str]
+
+
+class RestoredGroup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    actor: str
+    namespace: str
+    external_id: str
+    paused: bool
+    primary: str | None
+    held: set[str]
+    forgotten: dict[str, GroupCutoff]
+    request: str | None
+    included: set[str]
+
+
+class Directions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: int
+    directions: dict[str, str | None]
+
+
+class RouteRestrictions(BaseModel):
+    """The intersection of two versions, never a source of new grants."""
+
+    model_config = ConfigDict(extra="forbid")
+    accounts: dict[str, tuple[str, AwareDatetime]]
+    revoked: set[str]
+    claims: set[str]
+    grants: dict[str, tuple[str, int, AwareDatetime | None]]
+    modes: dict[str, tuple[str, int]]
+    edges: dict[str, Directions]
+    reviews: set[str]
+    groups: dict[str, RestoredGroup]
+    withdrawals: dict[str, tuple[str, AwareDatetime | None, AwareDatetime | None]]
+    withdrawn_events: list[tuple[str, str]]
+
+
 class ForgetState(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    routes: RouteRestrictions | None = None
     sources: list[ForgottenSource] = Field(default_factory=list)
     imports: list[ForgottenImport] = Field(default_factory=list)
     decisions: list[Decision] = Field(default_factory=list)

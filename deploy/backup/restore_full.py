@@ -25,7 +25,7 @@ from zipfile import BadZipFile, ZipFile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
-from deploy.backup import current, portable  # noqa: E402
+from deploy.backup import current, portable, qq_privacy  # noqa: E402
 from deploy.cli.ling import (  # noqa: E402
     CONTAINER_VERSION_PROBE,
     ComposeGroup,
@@ -524,7 +524,7 @@ def collect_memory_privacy(stack: Stack) -> dict[str, Any]:
             sql,
         ).strip()
 
-    available = query("""
+    available = query(f"""
         SELECT to_regclass('memory_source_forget_markers') IS NOT NULL,
                EXISTS(SELECT 1 FROM information_schema.columns
                       WHERE table_schema = 'public' AND table_name = 'messages'
@@ -533,9 +533,9 @@ def collect_memory_privacy(stack: Stack) -> dict[str, Any]:
                       WHERE table_schema = 'public' AND table_name = 'subjects'
                         AND column_name = 'forget_generation'),
                to_regclass('memory_import_forget_markers') IS NOT NULL,
-               to_regclass('memory_gist_decisions') IS NOT NULL
+               to_regclass('memory_gist_decisions') IS NOT NULL, ({qq_privacy.AVAILABLE})
     """)
-    has_markers, has_message_flags, has_generations, has_import_markers, has_decisions = (
+    has_markers, has_message_flags, has_generations, has_import_markers, has_decisions, has_routes = (
         available.split("|")
     )
     sources = []
@@ -581,6 +581,8 @@ def collect_memory_privacy(stack: Stack) -> dict[str, Any]:
         )
         if decisions:
             state["decisions"] = decisions
+    if has_routes == "t":
+        state["routes"] = json.loads(query(qq_privacy.READ))
     return state
 
 
@@ -609,6 +611,8 @@ def replay_memory_privacy(
     if not any(state.values()):
         return
     check_tables = "SELECT to_regclass('memory_source_forget_markers') IS NOT NULL"
+    if state.get("routes") is not None:
+        check_tables += f" AND ({qq_privacy.AVAILABLE})"
     if state.get("imports"):
         check_tables += " AND to_regclass('memory_import_forget_markers') IS NOT NULL"
     if state.get("decisions"):
@@ -636,7 +640,7 @@ def replay_memory_privacy(
         check_tables,
     ).strip()
     if compatible != "t":
-        raise BackupError("备份版本无法重放现有遗忘记录，恢复已停止")
+        raise BackupError("备份版本无法重放现有遗忘或接续限制，恢复已停止")
     from urllib.parse import quote
 
     request = stage / "memory-privacy.json"

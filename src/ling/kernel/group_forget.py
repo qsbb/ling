@@ -161,10 +161,24 @@ async def _withdraw_library(session: AsyncSession, scope: Scope, now: datetime) 
         await clear_memory_graph(session, subject_id=subject)
 
 
-async def erase(session: AsyncSession, group: GroupIdentity, scope: Scope) -> dict:
+async def erase(
+    session: AsyncSession, group: GroupIdentity, scope: Scope, *, at: datetime | None = None,
+    restored_generation: int | None = None,
+) -> dict:
     """Run inside the group lock. Refuse stale writes using the same cutoff on ingest and import."""
-    now = utcnow()
+    now = at or utcnow()
+    # A restore must be able to distinguish the old window slices from an
+    # unrelated group that was added or corrected after the backup.
+    sections = {key: wid for key, wid in await session.execute(
+        select(GroupSource.id, GroupSource.window_id).where(GroupSource.id.in_(scope.sections))
+    )}
     generation = forget_through(group, scope.owner, now)
+    marker = group.settings["forgotten"][scope.owner]
+    marker["sections"] = sections
+    if restored_generation is not None:
+        if generation > restored_generation:
+            raise ValueError("stale_group_forget_generation")
+        marker["generation"] = generation = restored_generation
     await session.flush()
     await assignment(session, group, await routes(session, group.id), change=True, at=now)
     mids = scope.messages()

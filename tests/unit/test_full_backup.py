@@ -171,7 +171,7 @@ def test_recovery_refuses_to_open_an_old_schema_without_gist_decisions(monkeypat
             query = args[-1]
             if "to_regclass" in query:
                 assert "memory_gist_decisions" in query
-                return "f|f|f|f|t"
+                return "f|f|f|f|t|f"
             assert "FROM memory_gist_decisions" in query
             return json.dumps([marker])
 
