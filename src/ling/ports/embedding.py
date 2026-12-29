@@ -19,6 +19,10 @@ class EmbeddingError(Exception):
     """向量化失败。调用方应降级而不是让检索整体失败。"""
 
 
+class EmbeddingInputError(EmbeddingError):
+    """Provider rejected the input batch. A smaller request may still work."""
+
+
 class EmbeddingProvider(Protocol):
     """把文本嵌成稠密向量。"""
 
@@ -42,4 +46,4 @@ class RerankProvider(Protocol):
         ...
 
 
-__all__ = ["EmbeddingError", "EmbeddingProvider", "RerankProvider"]
+__all__ = ["EmbeddingError", "EmbeddingInputError", "EmbeddingProvider", "RerankProvider"]

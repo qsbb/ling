@@ -317,3 +317,59 @@ async def test_embedding_checks_shorter_row_limit_and_latest_policy_at_both_ends
     assert len(stub.batches) == 1 and set(stub.batches[0]) == {"expires", "new"}
     async with session_scope() as db:
         assert list(await db.scalars(select(MemoryEmbeddingRow.memory_id))) == ["mem_bf_new"]
+
+
+@pytest.mark.parametrize("fault", ["first", "both_halves", "batch", "network", "withdrawn"])
+async def test_rejected_embedding_batch_preserves_progress_and_rechecks_splits(monkeypatch, fault):
+    from ling import worker
+    from ling.ports.embedding import EmbeddingError, EmbeddingInputError
+
+    ids = await _seed_memories(33)
+    stub = _install_stub(monkeypatch)
+    stub.model_id = "fixture-" + fault
+    monkeypatch.setattr(worker, "_embedding_after", {})
+    monkeypatch.setattr(worker, "_embedding_width", None)
+    monkeypatch.setattr(worker, "_embedding_model", "")
+    bad = {"第 0 条需要向量化的记忆"}
+    if fault == "both_halves":
+        bad.add("第 20 条需要向量化的记忆")
+
+    async def embed(texts):
+        stub.batches.append(texts)
+        if fault == "network":
+            raise EmbeddingError("network")
+        if fault == "withdrawn" and len(stub.batches) == 1:
+            async with session_scope() as db:
+                (await db.get_one(MemoryRow, ids[1])).retracted = True
+        if fault == "batch" or bad.intersection(texts):
+            raise EmbeddingInputError("rejected")
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    monkeypatch.setattr(stub, "embed", embed)
+    await handle_embedding_backfill({})
+    if fault == "network":
+        assert len(stub.batches) == 1
+        return
+    if fault in ("batch", "both_halves"):
+        assert [len(items) for items in stub.batches] == [32, 16, 16]
+        if fault == "batch":
+            return
+    if fault == "withdrawn":
+        assert all("第 1 条需要向量化的记忆" not in items for items in stub.batches[1:])
+    await handle_embedding_backfill({})
+    assert any("第 32 条需要向量化的记忆" in items for items in stub.batches)
+    if fault == "both_halves":
+        for _ in range(3):
+            await handle_embedding_backfill({})
+    async with session_scope() as db:
+        pending = set(ids) - set(await db.scalars(select(MemoryEmbeddingRow.memory_id)))
+        expected = {ids[0]}
+        if fault == "both_halves":
+            expected.add(ids[20])
+        if fault == "withdrawn":
+            expected.add(ids[1])
+        assert pending == expected
+        (await db.get_one(MemoryRow, ids[0])).text = "修正后的记忆"
+    await handle_embedding_backfill({})
+    async with session_scope() as db:
+        assert ids[0] in set(await db.scalars(select(MemoryEmbeddingRow.memory_id)))

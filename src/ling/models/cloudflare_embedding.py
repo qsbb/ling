@@ -10,7 +10,7 @@ from __future__ import annotations
 import httpx
 
 from ling.models.http_evidence import observe_http
-from ling.ports.embedding import EmbeddingError
+from ling.ports.embedding import EmbeddingError, EmbeddingInputError
 
 # 一次请求最多嵌多少条：太少浪费往返，太多单次失败面变大
 MAX_BATCH = 32
@@ -64,10 +64,10 @@ class CloudflareEmbedding:
                     raise EmbeddingError(
                         f"向量化不可达: {type(exc).__name__}"
                     ) from exc
+                if response.status_code in {400, 413, 422}:
+                    raise EmbeddingInputError(f"向量化输入被拒绝 {response.status_code}")
                 if response.status_code != 200:
-                    raise EmbeddingError(
-                        f"向量化失败 {response.status_code}"
-                    )
+                    raise EmbeddingError(f"向量化失败 {response.status_code}")
                 try:
                     body = response.json()
                     data = body.get("data") or []

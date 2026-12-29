@@ -16,7 +16,7 @@ import math
 import httpx
 
 from ling.models.http_evidence import observe_http
-from ling.ports.embedding import EmbeddingError
+from ling.ports.embedding import EmbeddingError, EmbeddingInputError
 
 MAX_BATCH = 32
 
@@ -71,10 +71,10 @@ class OpenAICompatibleEmbedding:
                     raise EmbeddingError(
                         f"向量化不可达: {type(exc).__name__}"
                     ) from exc
+                if response.status_code in {400, 413, 422}:
+                    raise EmbeddingInputError(f"向量化输入被拒绝 {response.status_code}")
                 if response.status_code != 200:
-                    raise EmbeddingError(
-                        f"向量化失败 {response.status_code}"
-                    )
+                    raise EmbeddingError(f"向量化失败 {response.status_code}")
                 try:
                     body = response.json()
                     data = body.get("data")

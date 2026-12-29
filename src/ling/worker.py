@@ -2898,18 +2898,31 @@ async def handle_scheduled_contact(payload: dict) -> None:
 
 
 
+# Scheduling hints only. A restart simply scans from the oldest eligible source.
+# Never persist a rejection as a vector or cache a copy of the rejected text.
+_embedding_after: dict[str, tuple[datetime, str]] = {}
+_embedding_model = ""
+_embedding_width: int | None = None
+
+
 @handler("embedding.backfill")
 async def handle_embedding_backfill(payload: dict) -> None:
     """Pick a bounded batch of still-missing, readable vectors across both pools."""
+    global _embedding_model, _embedding_width
+
     from itertools import zip_longest
 
-    from sqlalchemy import func
+    from sqlalchemy import func, tuple_
 
     from ling.domains.memory.providers import build_embedding
-    from ling.domains.memory.service import embedding_source, store_embeddings
+    from ling.domains.memory.service import (
+        current_embedding_ids,
+        embedding_source,
+        store_embeddings,
+    )
     from ling.infra.memory_privacy import open_purge_exists
     from ling.infra.models import MemoryEmbeddingRow, MemoryEpisode, MemoryRow
-    from ling.ports.embedding import EmbeddingError
+    from ling.ports.embedding import EmbeddingError, EmbeddingInputError
     from ling.settings.service import published_memory_policy
 
     # **必须和检索侧用同一个来源**：向量行按 `(memory_id, model_id)` 存，
@@ -2926,6 +2939,12 @@ async def handle_embedding_backfill(payload: dict) -> None:
     model_id = str(getattr(embedder, "model_id", "") or "")
     batch = max(1, int(payload.get("batch") or 32))
 
+    if _embedding_model != model_id:
+        _embedding_after.clear()
+        _embedding_model, _embedding_width = model_id, None
+    if _embedding_width:
+        batch = min(batch, _embedding_width)
+
     def missing(model, content):  # noqa: ANN001, ANN202
         existing = select(MemoryEmbeddingRow.memory_id).where(
             MemoryEmbeddingRow.memory_id == model.id, MemoryEmbeddingRow.model_id == model_id,
@@ -2934,13 +2953,19 @@ async def handle_embedding_backfill(payload: dict) -> None:
             ~existing, embedding_source(model, policy, selected_at), ~open_purge_exists(model.subject_id),
             func.btrim(content, " \t\r\n\f\v\u3000") != "",
         )
+        if after := _embedding_after.get(model.__tablename__):
+            query = query.where(tuple_(model.created_at, model.id) > after)
         return query.order_by(model.created_at, model.id).limit(batch)
 
     async with session_scope() as session:
         policy = await published_memory_policy(session)
         selected_at = utcnow()
-        assertions = list(await session.scalars(missing(MemoryRow, MemoryRow.text)))
-        episodes = list(await session.scalars(missing(MemoryEpisode, MemoryEpisode.summary)))
+        while True:
+            assertions = list(await session.scalars(missing(MemoryRow, MemoryRow.text)))
+            episodes = list(await session.scalars(missing(MemoryEpisode, MemoryEpisode.summary)))
+            if assertions or episodes or not _embedding_after:
+                break
+            _embedding_after.clear()
 
     # Keep the database connection available while waiting on the provider.
     pools = [assertions, episodes]
@@ -2955,27 +2980,63 @@ async def handle_embedding_backfill(payload: dict) -> None:
         return
     diag.record("memory", "embedding_backfill", "started", stage="embed",
                 count=len(targets), model_id=model_id, owner_only=True)
+
+    async def attempt(rows: list, *, recheck: bool) -> int | None:
+        # A split must not resend material withdrawn during the previous call.
+        if recheck:
+            async with session_scope() as db:
+                current = await current_embedding_ids(db, rows)
+            rows = [row for row in rows if row.id in current]
+            if not rows:
+                return 0
+        try:
+            vectors = await embedder.embed([
+                row.text if isinstance(row, MemoryRow) else row.summary for row in rows
+            ])
+        except EmbeddingInputError:
+            return None
+        try:
+            async with session_scope() as db:
+                return len(await store_embeddings(db, model_id=model_id, rows=rows, vectors=vectors))
+        except Exception:
+            diag.record("memory", "embedding_backfill", "failed", stage="store",
+                        code="embedding_store_failed", model_id=model_id, owner_only=True)
+            raise
+
     try:
-        vectors = await embedder.embed([
-            row.text if isinstance(row, MemoryRow) else row.summary for row in targets
-        ])
+        done = await attempt(targets, recheck=False)
+        if done is None:
+            # Only keep splitting when a sibling worked. Two rejected halves
+            # might be a configuration error. Try smaller batches on the next scan.
+            done = 0
+            rejected = targets
+            while len(rejected) > 1:
+                middle = len(rejected) // 2
+                left, right = rejected[:middle], rejected[middle:]
+                a = await attempt(left, recheck=True)
+                b = await attempt(right, recheck=True)
+                if a is None and b is None:
+                    _embedding_width = middle
+                    break
+                done += (a or 0) + (b or 0)
+                if a is not None and b is not None:
+                    rejected = []
+                    break
+                rejected = left if a is None else right
+            if rejected:
+                for row in targets:
+                    _embedding_after[row.__tablename__] = (row.created_at, row.id)
+                code = "embedding_input_rejected" if len(rejected) == 1 else "embedding_batch_rejected"
+                diag.record("memory", "embedding_backfill", "degraded" if done else "failed",
+                            stage="embed", code=code, count=len(rejected), model_id=model_id, owner_only=True)
+                logger.info("向量补算：本次跳过 %d 条未通过的输入，已复核 %d 条", len(rejected), done)
+                return
+        _embedding_width = None
     except EmbeddingError:
-        # The next periodic scan selects a new set. It is not a confirmed retry.
+        # Authentication, rate limits and transport errors affect the whole batch.
         diag.record("memory", "embedding_backfill", "failed", stage="embed",
-                    code="embedding_failed", count=len(targets), model_id=model_id,
-                    owner_only=True)
-        logger.info("向量补算失败（可重试）")
+                    code="embedding_failed", count=len(targets), model_id=model_id, owner_only=True)
         return
-    # Recheck the original text, source, retention and purge state before writing.
-    try:
-        async with session_scope() as session:
-            done = len(await store_embeddings(
-                session, model_id=model_id, rows=targets, vectors=vectors,
-            ))
-    except Exception:
-        diag.record("memory", "embedding_backfill", "failed", stage="store",
-                    code="embedding_store_failed", model_id=model_id, owner_only=True)
-        raise
     # store_embeddings returns eligible rows, including insert conflicts.
     # Do not claim an insert count or that a previous batch has been repaired.
     diag.record("memory", "embedding_backfill", "succeeded" if done else "skipped",
