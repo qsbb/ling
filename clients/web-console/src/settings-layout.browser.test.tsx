@@ -1740,6 +1740,173 @@ async function openDistribution(width: number, owner = true, config = distributi
   return { config, page };
 }
 
+function withRequestPolicy() {
+  const base = distributionConfig();
+  const request_policy: import('./types').ModelRequestPolicy = {
+    first_response_seconds: 60, timeout_seconds: 120, max_output_tokens: null, daily_token_limit: null,
+  };
+  return { ...base, request_policy, providers: base.providers.map((p, i) => ({
+    ...p, ...request_policy, request_mode: i ? 'custom' as const : 'inherit' as const,
+    first_response_seconds: i ? 15 : 60, timeout_seconds: i ? 45 : 120,
+    daily_token_limit: i ? 60000 : null, max_output_tokens: i ? 4096 : null,
+    effective_max_output_tokens: i ? 4096 : null,
+  })) };
+}
+
+describe('全局模型请求设置', () => {
+  it('直接打开请求页，区分共享用量和在用供应商，校验时限、预览和回读', async ctx => {
+    if (skip(ctx)) return;
+    const config = withRequestPolicy();
+    const writes: import('./types').ModelPatch[] = [];
+    const page = await openSettings('/settings/model?tab=requests', { width: 1440, height: 900 }, '.rp-settings', path => {
+      if (path === '/v1/settings/config') return config;
+      if (path === '/v1/settings/usage') return { usage: { studio: { used_tokens: 4212 } },
+        total_tokens: 65432, total_estimated: true, shared_daily_limit: null };
+    });
+    page.setDefaultTimeout(4500);
+    const ui = page.locator('.rp-settings');
+    const preview = ui.getByRole('button', { name: '预览改动' });
+    const save = ui.getByRole('button', { name: '保存', exact: true });
+    const first = ui.getByLabel('首次有效响应（秒）');
+    expect(await first.inputValue()).toBe('60');
+    expect(await ui.locator('.rp-count').innerText()).toMatch(/约\s*65,432/);
+    expect(await ui.locator('.rp-summary').innerText()).toContain('1 家跟随全局');
+    await first.fill('130.5');
+    expect(await preview.isDisabled()).toBe(true);
+    expect(await ui.getByRole('alert').innerText()).toContain('不能超过');
+    await ui.getByLabel('整体请求（秒）').fill('180');
+    await ui.getByLabel('单次输出上限（tokens）').fill('0');
+    expect(await preview.isDisabled()).toBe(true);
+    await ui.getByLabel('单次输出上限（tokens）').fill('2048');
+    expect(await ui.locator('.rp-row').innerText()).toContain('输出 2,048');
+    await ui.getByLabel('每日共享额度（tokens）').fill('60000');
+    await page.locator('.pm-main').getByText('供应商管理').click();
+    await ui.getByText('继续编辑').click();
+    expect(await first.inputValue()).toBe('130.5');
+    const policy = { first_response_seconds: 130.5, timeout_seconds: 180, max_output_tokens: 2048, daily_token_limit: 60000 };
+    const providers = config.providers.map(p => ({
+      ...p, ...p.request_mode === 'inherit' ? { ...policy, daily_token_limit: null } : {},
+      effective_max_output_tokens: 2048,
+    }));
+    let verified = false;
+    await page.route('**/v1/settings/resolve', route => route.fulfill(json({
+      ...config, request_policy: policy, providers: verified ? providers : config.providers,
+    })));
+    await page.route('**/v1/settings/models', route => {
+      writes.push(route.request().postDataJSON());
+      config.request_policy = policy;
+      return route.fulfill(json({ published_revision: ++config.revision }));
+    });
+    await preview.click();
+    await ui.getByText(/今日已达到拟设额度/).waitFor();
+    await ui.getByText(/服务端未确认请求设置/).waitFor();
+    expect(await save.isDisabled()).toBe(true);
+    verified = true;
+    await ui.getByText('重新预览').click();
+    await ui.getByText(/首次有效响应 · 60 → 130.5 秒/).waitFor();
+    await save.click();
+    await ui.getByText(/当前配置与预览不一致/).waitFor();
+    expect(await ui.getByText('已保存', { exact: true }).count()).toBe(0);
+    config.providers = providers;
+    await ui.getByText('核对保存结果').click();
+    await ui.getByText('已保存', { exact: true }).waitFor();
+    expect(writes).toEqual([{ request_policy: policy, expected_revision: config.revision - 1 }]);
+    expect(await ui.locator('progress').getAttribute('max')).toBe('60000');
+    expect(await ui.locator('.rp-row').innerText()).toContain('首次 15 秒');
+    expect(await preview.isDisabled()).toBe(true);
+
+    for (const width of [1440, 375, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        expect(await overflowX(page)).toBeLessThanOrEqual(1);
+        expect(await page.locator('.pm-main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+        if (process.env.LING_REQUEST_SHOTS_DIR) {
+          const prefix = process.env.LING_REQUEST_SHOTS_DIR + '/global-' + width + '-' + theme;
+          await ui.locator('h2').scrollIntoViewIfNeeded();
+          await page.screenshot({ path: prefix + '.png' });
+          if (width < 500) {
+            await ui.locator('.rp-summary').scrollIntoViewIfNeeded();
+            await page.screenshot({ path: prefix + '-usage.png' });
+          }
+        }
+      }
+    }
+  }, TIMEOUT);
+
+  it('按供应商单独设置后可以切回继承，丢弃草稿不改变全局设置', async ctx => {
+    if (skip(ctx)) return;
+    const config = withRequestPolicy();
+    const { page } = await openDistribution(1360, true, config);
+    const ui = page.locator('.ms-routing');
+    const writes: import('./types').ModelPatch[] = [];
+    function proposed(patch: import('./types').ModelPatch) {
+      const input = patch.providers![0]!;
+      return config.providers.map(p => p.provider_id === input.provider_id
+        ? { ...p, ...input, effective_max_output_tokens: input.max_output_tokens } : p);
+    }
+    await page.route('**/v1/settings/resolve', route => route.fulfill(json({
+      ...config, providers: proposed(route.request().postDataJSON()),
+    })));
+    await page.route('**/v1/settings/models', route => {
+      const patch = route.request().postDataJSON();
+      writes.push(patch);
+      Object.assign(config, { providers: proposed(patch) });
+      return route.fulfill(json({ published_revision: ++config.revision }));
+    });
+    await ui.getByText('供应商管理').click();
+    await ui.locator('.pm-overview-row[data-provider="studio"] .pm-name').first().click();
+    await ui.getByText('连接设置', { exact: true }).click();
+    const detail = ui.locator('.rp-connection');
+    const open = async () => {
+      if (!(await detail.evaluate(e => e.hasAttribute('open')))) await detail.locator('summary').click();
+    };
+    await open();
+    await detail.getByRole('radio', { name: '单独设置' }).check();
+    const first = detail.getByLabel('首次有效响应（秒）');
+    await first.fill('150');
+    expect(await detail.getByRole('alert').innerText()).toContain('不能超过');
+    await first.fill('20');
+    await detail.getByLabel('本供应商每日额度（tokens）').fill('75000');
+    await detail.getByRole('radio', { name: '跟随全局' }).check();
+    expect(await first.count()).toBe(0);
+    await detail.getByRole('radio', { name: '单独设置' }).check();
+    expect(await first.inputValue()).toBe('20');
+    if (process.env.LING_REQUEST_SHOTS_DIR) await page.screenshot({
+      path: process.env.LING_REQUEST_SHOTS_DIR + '/provider.png', fullPage: true,
+    });
+    const save = async () => {
+      await ui.getByText('预览改动').click();
+      await ui.getByRole('button', { name: '保存', exact: true }).click();
+      await ui.getByText('连接设置', { exact: true }).click();
+      await open();
+    };
+    await save();
+    expect(writes[0]!.request_policy).toBeUndefined();
+    expect(writes[0]!.providers?.[0]).toMatchObject({ request_mode: 'custom', first_response_seconds: 20, daily_token_limit: 75000 });
+    await detail.getByRole('radio', { name: '跟随全局' }).check();
+    await save();
+    expect(writes[1]!.providers?.[0]).toMatchObject({ request_mode: 'inherit', first_response_seconds: 60, daily_token_limit: null });
+    await ui.locator('.pm-main').getByText('请求设置').click();
+    await ui.getByLabel('整体请求（秒）').fill('180');
+    await ui.locator('.pm-main').getByText('模型分配').click();
+    await ui.getByText('放弃改动').click();
+    await ui.locator('.pm-main').getByText('请求设置').click();
+    expect(await ui.getByLabel('整体请求（秒）').inputValue()).toBe('120');
+  }, TIMEOUT);
+
+  it('只读用户能看有效值，用量读取不完整时不显示零', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openDistribution(375, false, withRequestPolicy());
+    await page.locator('.pm-main').getByText('请求设置').click();
+    const ui = page.locator('.rp-settings');
+    await ui.getByText('暂时读不到用量。').waitFor();
+    expect(await ui.getByLabel('首次有效响应（秒）').isDisabled()).toBe(true);
+    expect(await ui.locator('input:enabled').count()).toBe(0);
+    expect(await ui.getByText('预览改动').count()).toBe(0);
+  }, TIMEOUT);
+});
+
 describe('模型分工与场景选择', () => {
   it('默认模型只改备用也能保存、回读和清除，独立场景不变', async ctx => {
     if (skip(ctx)) return;

@@ -361,12 +361,14 @@
             "string"
           ],
           "daily_token_limit": "null",
+          "effective_max_output_tokens": "null",
           "enabled": "boolean",
           "extra": {
             "$map": [
               "number"
             ]
           },
+          "first_response_seconds": "number",
           "has_secret": "boolean",
           "kind": "string",
           "max_output_tokens": "null",
@@ -385,11 +387,18 @@
             }
           ],
           "provider_id": "string",
+          "request_mode": "string",
           "secret_fingerprint": "string",
           "secret_last4": "string",
           "timeout_seconds": "number"
         }
       ],
+      "request_policy": {
+        "daily_token_limit": "null",
+        "first_response_seconds": "number",
+        "max_output_tokens": "null",
+        "timeout_seconds": "number"
+      },
       "reserved_profiles": {
         "dialogue.deep": "string",
         "moderation.advisory": "string",
@@ -566,6 +575,9 @@
       ],
       "providers": [
         {
+          "daily_token_limit": "null",
+          "effective_max_output_tokens": "null",
+          "first_response_seconds": "number",
           "max_output_tokens": "null",
           "models": [
             {
@@ -581,9 +593,17 @@
               "note": "string"
             }
           ],
-          "provider_id": "string"
+          "provider_id": "string",
+          "request_mode": "string",
+          "timeout_seconds": "number"
         }
       ],
+      "request_policy": {
+        "daily_token_limit": "null",
+        "first_response_seconds": "number",
+        "max_output_tokens": "null",
+        "timeout_seconds": "number"
+      },
       "revision": "integer",
       "schema_version": "string",
       "slots": [
@@ -649,6 +669,9 @@
           "tokens": "integer"
         }
       ],
+      "shared_daily_limit": "null",
+      "total_estimated": "boolean",
+      "total_tokens": "integer",
       "usage": {
         "$map": [
           {

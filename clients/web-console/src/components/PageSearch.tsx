@@ -41,6 +41,8 @@ export function searchPages(owner: boolean, admin: boolean, term: string): Page[
     ({label, path, aliases: aliases[id] ?? ''}));
   if (pages.some(page => page.path === '/settings/model')) pages.push({
     label: '供应商管理', path: '/settings/model?tab=providers', aliases: '模型库 管理连接 API 密钥 上下文窗口 输出上限',
+  }, {
+    label: '请求设置', path: '/settings/model?tab=requests', aliases: '模型 超时 首次响应 整体请求 token 额度 单次输出上限',
   });
   pages.push(
     {label: '权限与隐私', path: '/settings/privacy', aliases: '同意 撤回'},

@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { api } from '../../api';
+import { inheritPolicy, requestIssues } from './requestPolicy';
 import { explainError } from '../../errors';
 import type { ModelRef, ProviderDraftInput, ProbeResult, SecretStatus } from '../../types';
 import { PlusIcon } from '../Icons';
@@ -103,7 +104,7 @@ export function ConnectionPicker({ config, initialId, capability, primary, sameP
       </> : <div className="lx-note">{wrongProvider ? '媒体备用模型须与首选使用同一条连接。' : '此连接已停用或不支持当前职责，可进入连接设置检查。'}</div>)}
     </>}
     {editor && <ProviderDrawer
-      knownKinds={config.known_kinds} providers={providers} provider={draft} saved={saved}
+      policy={config.request_policy} knownKinds={config.known_kinds} providers={providers} provider={draft} saved={saved}
       resolutions={config.profile_resolutions} profiles={config.profiles} secretStatus={status}
       supportsCatalog={!!saved?.capabilities?.some(c => c === 'chat' || c === 'asr')}
       saving={busy} probe={probe} dirtyCount={dirty ? 1 : 0} onProbe={id => void test(id)}
@@ -111,7 +112,8 @@ export function ConnectionPicker({ config, initialId, capability, primary, sameP
       assignedModels={new Set(providerUses(config, id).map(use => use.model))}
       onCreate={provider => {
         change(provider.provider_id);
-        setEditor({ ...provider, enabled: true, capabilities: config.kind_capabilities?.[provider.kind] });
+        setEditor({ ...provider, enabled: true, capabilities: config.kind_capabilities?.[provider.kind],
+          ...(config.request_policy && inheritPolicy(config.request_policy)) });
       }}
       onPatch={(_, patch) => {
         if (!draft) return;
@@ -121,6 +123,8 @@ export function ConnectionPicker({ config, initialId, capability, primary, sameP
       }}
       onReview={() => {
         if (!draft) return;
+        const errors = draft.request_mode ? requestIssues(draft) : [];
+        if (errors.length) { setFeedback(errors.join('。')); return; }
         const issues = providerShapeIssues(draft);
         if (issues.length) { setFeedback(issues.map(i => i.message).join('。')); return; }
         setEditor(null);

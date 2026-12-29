@@ -49,7 +49,9 @@ export function modelChanges(base: ModelDraft, draft: ModelDraft) {
         connections.add(id);
       }
       if (!modelsEqual(prev.models, provider.models)) fields.push('模型清单');
-      if (prev.timeout_seconds !== provider.timeout_seconds) fields.push('超时');
+      if (prev.request_mode !== provider.request_mode) fields.push(provider.request_mode === 'custom' ? '单独设置' : '跟随全局');
+      if (prev.first_response_seconds !== provider.first_response_seconds) fields.push('首次响应');
+      if (prev.timeout_seconds !== provider.timeout_seconds) fields.push('整体请求时间');
       if (prev.max_output_tokens !== provider.max_output_tokens) fields.push('输出上限');
       if (prev.daily_token_limit !== provider.daily_token_limit) fields.push('每日额度');
     }

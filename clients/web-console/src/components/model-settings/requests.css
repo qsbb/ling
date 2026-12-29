@@ -1,0 +1,32 @@
+.ms-routing .rp-layout { display:grid;grid-template-columns:minmax(0,1.7fr) minmax(245px,1fr);gap:18px;align-items:start }
+.ms-routing .rp-summary, .ms-routing .rp-main, .rp-fields { display:grid;gap:16px;min-width:0 }
+.ms-routing .rp-main fieldset { margin:0;min-width:0;border:0;padding:0 }
+.rp-pair { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px }
+.rp-pair .ms-field { display:flex;flex-direction:column;gap:7px;min-width:0 }
+.rp-pair .ms-field__label { white-space:normal;line-height:1.4 }
+.rp-pair .ms-input { width:100%;min-width:0;font-variant-numeric:tabular-nums }
+.ms-routing .rp-fields p, .ms-routing .rp-summary p, .rp-connection p { margin:0;color:var(--ink-faint);line-height:1.65;font-size:13px }
+.ms-routing .rp-summary .pm-panel { display:grid;gap:10px;overflow-wrap:anywhere }
+.ms-routing .rp-summary progress { width:100%;height:6px;accent-color:var(--accent) }
+.ms-routing .rp-summary .lx-warn { color:var(--danger) }
+.ms-routing .rp-count { font-variant-numeric:tabular-nums;color:var(--ink-faint) }
+.ms-routing .rp-count strong { color:var(--ink);font-weight:600;font-size:24px }
+.ms-routing .rp-row { display:grid;gap:4px }
+.rp-connection[open] > :not(summary) { margin-top:14px }
+.rp-connection { container:rp-connection / inline-size }
+.ms-routing .rp-settings .lx-actions { flex-wrap:wrap }
+@container lr (max-width: 780px) {
+  .ms-routing .rp-layout { grid-template-columns:minmax(0,1fr);gap:12px }
+}
+@container lr (max-width: 550px) {
+  .ms-routing .rp-pair { grid-template-columns:minmax(0,1fr) }
+  .ms-routing .rp-layout .pm-panel { padding:15px }
+  .ms-routing .pm-main:has(.rp-tab) { gap:8px;justify-content:space-between }
+  .ms-routing .pm-main:has(.rp-tab) button svg { display:none }
+}
+@container lr (max-width: 345px) {
+  .ms-routing .pm-main:has(.rp-tab) button span { display:none }
+}
+@container rp-connection (max-width: 430px) {
+  .rp-connection .rp-pair { grid-template-columns:minmax(0,1fr) }
+}

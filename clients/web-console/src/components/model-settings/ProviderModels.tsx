@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ProviderDraftInput, ProviderModel } from '../../types';
+import { outputCeiling } from './requestPolicy';
+import type { ModelRequestPolicy, ProviderDraftInput, ProviderModel } from '../../types';
 import { ChevronIcon, PlusIcon, RefreshIcon, SettingsIcon } from '../Icons';
 import { Glyph, matches } from './ModelPicker';
 import { ProbeStatus, supportsProbe, type Probes } from './ProviderProbes';
@@ -9,6 +10,7 @@ import type { ProviderUse } from './distribution';
 
 interface Props {
   draft: ProviderDraftInput;
+  policy?: ModelRequestPolicy;
   chat: boolean;
   owner: boolean;
   dirty: boolean;
@@ -23,7 +25,7 @@ interface Props {
   showCap: () => void;
 }
 
-export function ProviderModels({ draft, chat, owner, dirty, probes, uses, selected, expand,
+export function ProviderModels({ draft, policy, chat, owner, dirty, probes, uses, selected, expand,
   inputs, setInputs, change, showUsage, showCap }: Props) {
   const [query, setQuery] = useState('');
   const [adding, setAdding] = useState<'manual' | 'catalog'>();
@@ -33,7 +35,8 @@ export function ProviderModels({ draft, chat, owner, dirty, probes, uses, select
   const expanded = useRef<HTMLDivElement>(null);
   const id = draft.provider_id;
   const models = draft.models ?? [];
-  const cap = draft.max_output_tokens;
+  const cap = outputCeiling(draft, policy);
+  const source = cap != null && cap === policy?.max_output_tokens ? '全局' : '供应商';
   const connection = probes.result(id);
   const ids = new Set(models.map(m => m.model_id));
   const visible = models.filter(m => matches(query, m.model_id, m.note));
@@ -67,7 +70,7 @@ export function ProviderModels({ draft, chat, owner, dirty, probes, uses, select
     const edit = (patch: Partial<ProviderModel>) => change(models.map(m => m === model ? { ...m, ...patch } : m));
     const toggle = () => expand(open ? '' : name);
     const errors = limitErrors(model);
-    const output = outputLimit(model, cap);
+    const output = outputLimit(model, cap, source);
     function field(key: Limit, label: string) {
       const context = key === 'context_window_tokens';
       const hint = context ? model[key] ? '自定义 · 输入和输出合计' : '自动 · 沿用原有上下文策略' : output.hint;
@@ -162,7 +165,7 @@ export function ProviderModels({ draft, chat, owner, dirty, probes, uses, select
     </section>}
     <div className="lx-between lx-wrap pm-summary">
       <small>已配置的模型　{models.filter(m => m.enabled).length} / {models.length} 已启用</small>
-      {chat && <button className="lx-link" onClick={showCap}>供应商输出上限 {cap && cap > 0 ? tokenLabel(cap) : '不限'}<ChevronIcon /></button>}
+      {chat && <button className="lx-link" onClick={showCap}>{source}输出上限 {cap && cap > 0 ? tokenLabel(cap) : '不限'}<ChevronIcon /></button>}
     </div>
     {visible.map(row)}
     {!visible.length && <p className="lx-empty">{query ? '没有匹配的模型' : '尚未添加模型'}</p>}

@@ -1547,6 +1547,9 @@ export const api = {
   /** 今日各供应商和职责的调用次数、token 用量与缓存命中率。 */
   settingsUsage(): Promise<{
     day: string | null;
+    total_tokens?: number | null;
+    shared_daily_limit?: number | null;
+    total_estimated?: boolean | null;
     usage: Record<string, ProviderUsage>;
     profile_usage?: ProfileUsage[] | null;
     limits: Record<string, number | null>;

@@ -2,6 +2,7 @@ import type {
   ModelChoice, ModelPatch, ModelRef, ModelRouting, ProfileDraftInput, ProfileResolution, ProviderDraftInput,
   ResolveResponse, Scene, SettingsConfig, SpeechChoice, SpeechEndpoint,
 } from '../../types';
+import { confirmsPolicy } from './requestPolicy';
 import { configuredFallback, providerEquals, providerHasCapability, roleMeta, toProviderDraft } from './shared';
 import roleGroups from './roleGroups.json';
 import type { PickerItem } from './ModelPicker';
@@ -174,7 +175,8 @@ export function connectionUses(cfg: Config, id: string) {
   return [...uses].map(([model, labels]) => `${model} · ${[...labels].join('、')}`);
 }
 
-export function readMatches(view: Config, patch: ModelPatch, preview?: ResolveResponse) {
+export function readMatches(view: Config, patch: ModelPatch, preview?: ResolveResponse, before: Config = view) {
+  if (!confirmsPolicy(before, patch, view)) return false;
   if (patch.test_mode !== undefined && view.test_mode !== patch.test_mode) return false;
   if (patch.log_access_denials !== undefined && view.log_access_denials !== patch.log_access_denials) return false;
   for (const p of patch.providers ?? []) {

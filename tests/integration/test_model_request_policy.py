@@ -164,10 +164,11 @@ async def test_shared_usage_covers_retired_providers_and_is_checked_before_fallb
     before = (await c.get("/v1/settings/usage")).json()
     assert before["shared_daily_limit"] == 10000
     assert 30 < before["total_tokens"] < 10000
-    await state.quota.record("retired", 10000 - before["total_tokens"])
+    await state.quota.record("retired", 10000 - before["total_tokens"], estimated=True)
     after = (await c.get("/v1/settings/usage")).json()
     assert "retired" not in after["usage"]
     assert after["total_tokens"] == 10000
+    assert after["total_estimated"] is True
     with pytest.raises(ModelError) as exc:
         await invoke()
     assert exc.value.kind == ModelErrorKind.quota_exhausted
@@ -189,4 +190,5 @@ async def test_shared_accounting_outage_is_reported_without_dispatch_or_false_ze
     monkeypatch.setattr(state.quota, "usage_today", AsyncMock(return_value=({}, None)))
     error = await state.router._quota_block(cfg.providers["fake"])
     assert error.diagnostic_code == "quota_unavailable"
-    assert (await c.get("/v1/settings/usage")).json()["total_tokens"] is None
+    current = (await c.get("/v1/settings/usage")).json()
+    assert current["total_tokens"] is None and current["total_estimated"] is None

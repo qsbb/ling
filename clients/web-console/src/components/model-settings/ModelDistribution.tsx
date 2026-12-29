@@ -17,6 +17,8 @@ import {
 import { fallbackWarning, providerEquals, roleMeta, toProviderDraft } from './shared';
 import { VideoModeSection } from './VideoModeSection';
 import { ProviderManager } from './ProviderManager';
+import { RequestSettings } from './RequestSettings';
+import { samePolicy } from './requestPolicy';
 import { useModelGuard } from './useModelGuard';
 import './distribution.css';
 import './providerManagement.css';
@@ -29,6 +31,7 @@ type Props = {
   onConfig: (config: Config) => void;
   usage: Awaited<ReturnType<typeof api.settingsUsage>>['usage'];
   profileUsage: ProfileUsage[] | null;
+  daily: Awaited<ReturnType<typeof api.settingsUsage>> | null;
   onRefreshUsage: () => Promise<void>;
   health: ModelHealthResponse | null;
 };
@@ -60,7 +63,7 @@ function Allocations({ config }: { config: Config }) {
   </>;
 }
 
-export function ModelDistribution({ config, owner, onBack, onConfig, usage, profileUsage, health, onRefreshUsage }: Props) {
+export function ModelDistribution({ config, owner, onBack, onConfig, usage, profileUsage, daily, health, onRefreshUsage }: Props) {
   const [index, setIndex] = useState(2);
   const [view, setView] = useState<View>('home');
   const [session, setSession] = useState(0);
@@ -71,7 +74,9 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
   const [saved, setSaved] = useState('');
   const [warning, setWarning] = useState('');
   const { pending, setPending, guard } = useModelGuard(dirty, saving);
-  const providers = new URLSearchParams(useLocationHref().split('?')[1]).get('tab') === 'providers';
+  const tab = new URLSearchParams(useLocationHref().split('?')[1]).get('tab');
+  const providers = tab === 'providers';
+  const requests = tab === 'requests' && !!config.request_policy;
   const lastProvider = useRef<ModelRef | undefined>(undefined);
   const focusTarget = useRef('');
   const sheet = useRef<HTMLElement>(null);
@@ -100,7 +105,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
     if (pending) sheet.current?.querySelector('.lx-alert')?.scrollIntoView({ block: 'nearest' });
   }, [pending]);
   useEffect(() => {
-    if (providers) return;
+    if (providers || requests) return;
     const target = focusTarget.current;
     if (target) {
       const node = document.querySelector<HTMLElement>('[data-allocation="' + CSS.escape(target) + '"]');
@@ -109,7 +114,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
     }
     focusTarget.current = '';
     lastProvider.current = lastProvider.current && { ...lastProvider.current, model_id: '' };
-  }, [providers]);
+  }, [providers, requests]);
 
   function settingsButton(ref: ModelRef | null | undefined, target: string) {
     if (!ref || !config.providers.some(p => p.provider_id === ref.provider_id)) return null;
@@ -148,7 +153,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
       const read = next.providers.find(n => n.provider_id === p.provider_id);
       return read && providerEquals(toProviderDraft(p), toProviderDraft(read));
     });
-    if (secret && (!sameConnections || config.test_mode !== next.test_mode ||
+    if (secret && (!sameConnections || !samePolicy(config.request_policy, next.request_policy) || config.test_mode !== next.test_mode ||
       config.log_access_denials !== next.log_access_denials ||
       JSON.stringify([config.profiles, config.model_routing]) !== JSON.stringify([next.profiles, next.model_routing]))) {
       throw new Error('连接已更新，请重新读取配置');
@@ -275,7 +280,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
       <header className="lx-between lx-top">
         <div className="lx-flex"><button type="button" title="返回系统" aria-label="返回系统" onClick={onBack}><ArrowLeftIcon /></button>
           <h1>模型与生成</h1></div>
-        {!providers && <div className="lx-flex">
+        {!providers && !requests && <div className="lx-flex">
           {config.test_mode && <small>测试模式</small>}
           <button type="button" onClick={() => open('usage')}><Glyph name="stats" /> 今日用量</button>
           <button title="重新读取" aria-label="重新读取" disabled={saving} onClick={() => guard(async () => {
@@ -285,15 +290,20 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
         </div>}
       </header>
       <nav className="pm-tabs pm-main" aria-label="模型与生成">
-        <button aria-pressed={!providers} onClick={() => providers && navigate('/settings/model')}>
+        <button aria-pressed={!providers && !requests} onClick={() => (providers || requests) && navigate('/settings/model')}>
           <SlidersIcon />模型分配</button>
         <button aria-pressed={providers} onClick={() => {
           if (providers) return;
           navigate('/settings/model?tab=providers');
         }}>
           <Glyph name="local" />供应商管理<span>{config.providers.length}</span></button>
+        {config.request_policy && <button className="rp-tab" aria-pressed={requests}
+          onClick={() => !requests && navigate('/settings/model?tab=requests')}>
+          <SettingsIcon />请求设置</button>}
       </nav>
-      {providers ? <ProviderManager config={config} owner={owner} refresh={refresh} onConfig={onConfig}
+      {requests && config.request_policy ? <RequestSettings config={config} policy={config.request_policy}
+        owner={owner} daily={daily} onConfig={onConfig} refresh={refresh} refreshUsage={onRefreshUsage} /> :
+        providers ? <ProviderManager config={config} owner={owner} refresh={refresh} onConfig={onConfig}
         startOverview={!lastProvider.current?.model_id}
         initial={lastProvider.current} remember={provider_id => { lastProvider.current = { provider_id, model_id: '' }; }}
         onJump={jump} /> : <>

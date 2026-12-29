@@ -3,6 +3,7 @@ import { api, ApiError } from '../../api';
 import { explainError } from '../../errors';
 import type { ModelChoice, ModelPatch, ProfileDraftInput, ProfileResolution, ResolveResponse } from '../../types';
 import { backupOf, choice, describe, modelKey, own, readMatches, roleName, routeOf, sameChoice, sceneKeys, scenes, speech, type Config } from './distribution';
+import { confirmsPolicy, policyChanges } from './requestPolicy';
 import { configuredFallback, modelsEqual, targetChanged } from './shared';
 
 export function isDistribution(config: Awaited<ReturnType<typeof api.settingsConfig>>): config is Config {
@@ -27,7 +28,8 @@ function roleChoice(profiles: ProfileDraftInput[], row: ProfileResolution | unde
 }
 
 function impact(config: Config, preview: ResolveResponse, patch: ModelPatch) {
-  const changes: string[] = [];
+  const changes = patch.request_policy && config.request_policy
+    ? policyChanges(config.request_policy, patch.request_policy) : [];
   const warnings = new Set<string>();
   const affected = new Set<string>();
   const indirect: string[] = [];
@@ -151,6 +153,7 @@ export function ModelSave({ config, patch, saving, setSaving, cancel, saved, pre
             (proposed.max_output_tokens ?? null) === (provider.max_output_tokens ?? null);
         });
         if (data.revision !== config.revision) setResult({ key, error: '配置已更新，请重新读取后再选择。' });
+        else if (!confirmsPolicy(config, patch, data)) setResult({ key, error: '服务端未确认请求设置，请重新读取并核对生效值。' });
         else if (!validLimits) setResult({ key, error: '服务端未确认型号参数，请核对版本及设置后重试。' });
         else if (!complete) setResult({ key, error: '分配预览不完整，请重新预览。' });
         else setResult({ key, data });
@@ -184,7 +187,7 @@ export function ModelSave({ config, patch, saving, setSaving, cancel, saved, pre
       }
       const read = await api.settingsConfig();
       if (isDistribution(read) && read.revision > config.revision
-        && (expected === undefined || expected === read.revision) && readMatches(read, patch, preview)) {
+        && (expected === undefined || expected === read.revision) && readMatches(read, patch, preview, config)) {
         saved(read);
       } else if (read.revision === config.revision && expected === undefined) {
         setVerify(undefined);

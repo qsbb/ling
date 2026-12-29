@@ -476,7 +476,7 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
   // 旧服务端不认识固定、默认、场景分配和带修订检查的保存接口。
   if (isDistribution(config)) {
     return <ModelDistribution config={config} owner={owner} onBack={onBack}
-      usage={usage} profileUsage={profileUsage} health={health} onRefreshUsage={loadUsage}
+      usage={usage} profileUsage={profileUsage} daily={daily} health={health} onRefreshUsage={loadUsage}
       onConfig={next => { setConfig(next); onTestMode(next.test_mode); }} />;
   }
 

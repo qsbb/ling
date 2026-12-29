@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../api';
 import { explainError } from '../../errors';
-import type { ProbeResult, ProfileDraftInput, ProfileResolution, ProviderDraftInput, ProviderView, SecretStatus } from '../../types';
+import { RequestFields } from './RequestFields';
+import { displayCap, inheritPolicy, outputCeiling, requestIssues } from './requestPolicy';
+import type { ModelRequestPolicy, ProbeResult, ProfileDraftInput, ProfileResolution, ProviderDraftInput, ProviderView, SecretStatus } from '../../types';
 import { PlusIcon, RefreshIcon } from '../Icons';
 import { BinaryChoice } from '../EditorControls';
 import { probeAdvice, probeOutcome } from './ProviderProbes';
@@ -24,6 +26,7 @@ import {
 } from './shared';
 
 interface Props {
+  policy?: ModelRequestPolicy;
   readOnly?: boolean;
   profiles?: ProfileDraftInput[];
   knownKinds: readonly string[] | undefined;
@@ -227,6 +230,7 @@ function CreateProviderForm({
 
 function EditProviderForm({
   provider,
+  policy,
   kindOptions,
   saved,
   secretStatus,
@@ -414,7 +418,7 @@ function EditProviderForm({
             {modelError ? <p className="ms-error-text" role="alert">{modelError}</p> : null}
           </section>
 
-          <ProviderLimits provider={provider} patch={patch} />
+          <ProviderLimits provider={provider} policy={policy} patch={patch} />
         </fieldset>
       </div>
       <footer className="ms-drawer__foot">
@@ -508,10 +512,35 @@ export function ProviderSecret({
   );
 }
 
-export function ProviderLimits({ provider, patch }: {
+export function ProviderLimits({ provider, patch, policy }: {
   provider: ProviderDraftInput;
+  policy?: ModelRequestPolicy;
   patch: (change: Partial<ProviderDraftInput>) => void;
 }) {
+  const custom = useRef<ModelRequestPolicy | undefined>(undefined);
+  if (policy && provider.request_mode) {
+    const override = provider.request_mode === 'custom';
+    const value = {
+      first_response_seconds: provider.first_response_seconds ?? policy.first_response_seconds,
+      timeout_seconds: provider.timeout_seconds,
+      max_output_tokens: provider.max_output_tokens,
+      daily_token_limit: provider.daily_token_limit,
+    };
+    const errors = requestIssues(value);
+    const ceiling = outputCeiling(provider, policy);
+    return <details className="ms-drawer__advanced rp-connection">
+      <summary>请求设置 · {override ? '单独设置' : '跟随全局'}</summary>
+      <BinaryChoice label="供应商请求设置" options={['跟随全局', '单独设置']} value={override}
+        onChange={enabled => {
+          if (!enabled) custom.current = value;
+          patch(enabled ? { ...(custom.current ?? inheritPolicy(policy)), request_mode: 'custom' } : inheritPolicy(policy));
+        }} />
+      {override ? <RequestFields value={value} change={patch} local /> :
+        <p>首次有效响应 {value.first_response_seconds} 秒，整体请求 {value.timeout_seconds} 秒。</p>}
+      {errors.length ? <p className="lx-warn" role="alert">{errors.join('。')}</p> :
+        <p>单次输出上限 {displayCap(ceiling)}，每日共享额度 {displayCap(policy.daily_token_limit)}。</p>}
+    </details>;
+  }
   return (
     <details className="ms-drawer__advanced">
       <summary>高级参数（超时与额度）</summary>

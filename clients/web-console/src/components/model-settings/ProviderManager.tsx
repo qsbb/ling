@@ -11,6 +11,7 @@ import { providerUses, type Config } from './distribution';
 import { limitErrors, providerChanges, type InputValues } from './modelLimits';
 import { catalogCapabilities, kindLabel, providerEquals, providerShapeIssues, targetChanged, newProviderDraft, toProviderDraft } from './shared';
 import { useModelGuard } from './useModelGuard';
+import { requestIssues } from './requestPolicy';
 
 interface Props {
   config: Config;
@@ -47,7 +48,7 @@ export function ProviderManager({ config, owner, initial, startOverview, remembe
   const probes = useProviderProbes(config.providers);
   const saved = newProvider ? undefined : config.providers.find(p => p.provider_id === id);
   const overview = !newProvider && (!saved || all || (narrow && !detail));
-  const draft = edits ?? (saved ? toProviderDraft(saved) : newProviderDraft(protocolOptions(config.known_kinds)[0]?.value ?? '', true));
+  const draft = edits ?? (saved ? toProviderDraft(saved) : newProviderDraft(protocolOptions(config.known_kinds)[0]?.value ?? '', true, config.request_policy));
   const dirty = !!edits && (!saved || !providerEquals(draft, toProviderDraft(saved)));
   const { guard, pending, setPending } = useModelGuard(dirty, busy);
   const uses = saved ? providerUses(config, id) : [];
@@ -60,11 +61,11 @@ export function ProviderManager({ config, owner, initial, startOverview, remembe
     if (!draft.provider_id.trim() || draft.provider_id.trim().length > 64) issues.push('名称需填写 1 至 64 个字符');
     if (config.providers.some(p => p.provider_id === draft.provider_id.trim())) issues.push('供应商名称已存在');
   }
-  if (draft.timeout_seconds < 1 || draft.timeout_seconds > 600) issues.push('超时范围为 1 到 600 秒');
-  if ([draft.max_output_tokens, draft.daily_token_limit].some(v => v != null && v !== -1 && (!Number.isSafeInteger(v) || v <= 0)))
-    issues.push('额度请填写正整数或 -1');
+  issues.push(...requestIssues(draft.request_mode ? draft : {
+    ...draft, first_response_seconds: Math.min(draft.timeout_seconds, 60),
+  }));
   const invalid = models.find(m => Object.keys(limitErrors(m)).length);
-  const changes = preview && providerChanges(draft, saved, uses, chat);
+  const changes = preview && providerChanges(draft, saved, uses, chat, config.request_policy);
   const prepared = { ...draft, provider_id: draft.provider_id.trim(), base_url: draft.base_url?.trim() || null };
 
   useLayoutEffect(() => {
@@ -226,7 +227,7 @@ export function ProviderManager({ config, owner, initial, startOverview, remembe
             <div className="lx-alert">{selected} 尚未登记。
               {owner && <button onClick={() => update({ models: [...models, { model_id: selected, note: '', enabled: true }] })}>
                 加入清单</button>}</div>}
-          {pane === 'models' && <ProviderModels key={id} draft={draft} owner={owner} chat={chat} dirty={dirty || secretError || busy}
+          {pane === 'models' && <ProviderModels key={id} draft={draft} policy={config.request_policy} owner={owner} chat={chat} dirty={dirty || secretError || busy}
             uses={uses} probes={probes} selected={selected} expand={setSelected} inputs={inputs} setInputs={setInputs}
             change={models => update({ models })} showCap={showCap} showUsage={model => { setSelected(model); setTab('usage'); }} />}
           {pane === 'connection' && <fieldset className="pm-connection" disabled={!owner || busy} key={newProvider ? '' : id}>
@@ -243,7 +244,7 @@ export function ProviderManager({ config, owner, initial, startOverview, remembe
               {supportsProbe(saved) && <button className="lx-btn" disabled={!draft.enabled || dirty || secretError || probes.busy}
                 onClick={() => void probes.run(id)}>探测连接</button>}
             </> : newProvider ? <small>保存后可添加密钥和模型。</small> : null}
-            <ProviderLimits provider={draft} patch={update} />
+            <ProviderLimits provider={draft} policy={config.request_policy} patch={update} />
             {changedTarget && saved?.has_secret && <small className="lx-warn">新地址会沿用现有密钥，请确认地址可信。</small>}
           </fieldset>}
           {pane === 'usage' && <>

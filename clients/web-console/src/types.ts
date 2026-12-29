@@ -307,7 +307,19 @@ export interface ProviderModel {
   max_output_tokens?: number | null;
 }
 
+export interface ModelRequestPolicy {
+  first_response_seconds: number;
+  timeout_seconds: number;
+  max_output_tokens: number | null;
+  daily_token_limit: number | null;
+}
+
+export type RequestMode = 'inherit' | 'custom';
+
 export interface ProviderView {
+  request_mode?: RequestMode;
+  first_response_seconds?: number;
+  effective_max_output_tokens?: number | null;
   provider_id: string;
   kind: string;
   /**
@@ -322,10 +334,7 @@ export interface ProviderView {
   secret_fingerprint: string;
   extra: Record<string, unknown>;
   models: ProviderModel[];
-  /**
-   * 传输与额度属于**供应商**：同一家下面所有职责共用一份。
-   * `-1`（或 null）= 不限制。
-   */
+  /** 时限为解析后的值。供应商日限额独立于共享额度。 */
   timeout_seconds: number;
   max_output_tokens: number | null;
   daily_token_limit: number | null;
@@ -380,6 +389,7 @@ export interface SpeechEndpoint {
   reason: string;
 }
 export interface ModelPatch {
+  request_policy?: ModelRequestPolicy;
   providers?: ProviderDraftInput[];
   profiles?: ProfileDraftInput[];
   model_routing?: ModelRouting;
@@ -486,7 +496,10 @@ export interface QuickConfigPreview {
 }
 
 export interface ResolveResponse {
-  providers?: Pick<ProviderView, 'provider_id' | 'max_output_tokens' | 'models'>[];
+  request_policy?: ModelRequestPolicy;
+  providers?: (Pick<ProviderView, 'provider_id' | 'max_output_tokens' | 'models'> &
+    Partial<Pick<ProviderView, 'request_mode' | 'effective_max_output_tokens' |
+      'first_response_seconds' | 'timeout_seconds' | 'daily_token_limit'>>)[];
   revision?: number;
   model_routing?: ModelRouting;
   speech_endpoints?: SpeechEndpoint[];
@@ -1160,6 +1173,7 @@ export interface OutboundAttachment {
 }
 
 export interface SettingsConfig {
+  request_policy?: ModelRequestPolicy;
   model_routing?: ModelRouting;
   speech_endpoints?: SpeechEndpoint[];
   schema_version: string;
@@ -1561,6 +1575,8 @@ export interface ModelHealthResponse {
 }
 
 export interface ProviderDraftInput {
+  request_mode?: RequestMode;
+  first_response_seconds?: number;
   provider_id: string;
   kind: string;
   base_url: string | null;

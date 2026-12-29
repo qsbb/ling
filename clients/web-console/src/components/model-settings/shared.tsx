@@ -561,10 +561,11 @@ export function providerShapeIssues(input: {
   return issues;
 }
 
-export function newProviderDraft(kind: string, enabled: boolean): ProviderDraftInput {
+export function newProviderDraft(kind: string, enabled: boolean, policy?: SettingsConfig['request_policy']): ProviderDraftInput {
   return {
     provider_id: '', kind, enabled, base_url: null, models: [],
-    timeout_seconds: 60, max_output_tokens: -1, daily_token_limit: -1,
+    ...(policy ? { ...policy, request_mode: 'inherit' as const, daily_token_limit: null } :
+      { timeout_seconds: 60, max_output_tokens: -1, daily_token_limit: -1 }),
   };
 }
 
@@ -577,6 +578,9 @@ export function toProviderDraft(view: ProviderView | ProviderDraftInput): Provid
     extra: 'extra' in view ? view.extra : undefined,
     capabilities: 'capabilities' in view ? view.capabilities : undefined,
     models: ('models' in view ? view.models ?? [] : []).map((model) => ({ ...model })),
+    ...(view.request_mode && {
+      request_mode: view.request_mode, first_response_seconds: view.first_response_seconds,
+    }),
     timeout_seconds: view.timeout_seconds ?? 60,
     max_output_tokens: view.max_output_tokens ?? null,
     daily_token_limit: view.daily_token_limit ?? null,
@@ -786,6 +790,8 @@ export function providerEquals(a: ProviderDraftInput, b: ProviderDraftInput): bo
     a.enabled === b.enabled &&
     extraEquals(a.extra, b.extra) &&
     modelsEqual(a.models, b.models) &&
+    a.request_mode === b.request_mode &&
+    a.first_response_seconds === b.first_response_seconds &&
     a.timeout_seconds === b.timeout_seconds &&
     (a.max_output_tokens ?? null) === (b.max_output_tokens ?? null) &&
     (a.daily_token_limit ?? null) === (b.daily_token_limit ?? null)
@@ -946,13 +952,15 @@ export function MessageBanner({ message }: { message: PanelMessage }) {
 export function LimitField({
   label,
   value,
+  placeholder = '-1',
   onChange,
 }: {
   label: string;
   value: number | null;
+  placeholder?: string;
   onChange: (value: number | null) => void;
 }) {
-  const shown = value === null || value < 0 ? '' : String(value);
+  const shown = value == null || value === -1 || !Number.isFinite(value) ? '' : String(value);
   return (
     <label className="ms-field">
       <span className="ms-field__label">{label}</span>
@@ -961,8 +969,12 @@ export function LimitField({
         type="number"
         min={-1}
         value={shown}
-        placeholder="-1"
+        placeholder={placeholder}
         onChange={(event) => {
+          if (event.target.validity.badInput) {
+            onChange(Number.NaN);
+            return;
+          }
           const raw = event.target.value.trim();
           if (raw === '') {
             onChange(-1);

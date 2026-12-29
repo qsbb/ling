@@ -2412,6 +2412,7 @@ async def provider_usage(
         "day": day.isoformat(),
         "shared_daily_limit": effective.request_policy.daily_limit_effective(),
         "total_tokens": total_tokens(snapshot) if profile_usage is not None else None,
+        "total_estimated": any(row.get("estimated") for row in snapshot.values()) if profile_usage is not None else None,
         "usage": {pid: entry for pid, entry in snapshot.items() if pid in effective.providers},
         "profile_usage": profile_usage,
         "limits": {
