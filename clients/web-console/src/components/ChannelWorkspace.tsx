@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ExtensionsIcon } from './Icons';
 import { linkState, transports, UniversalPanel, useUniversal } from './UniversalPanel';
 import { api } from '../api';
@@ -127,15 +127,21 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
   const devices = links.data?.instances ?? [];
   const root = useRef<HTMLDivElement>(null);
   const position = useRef(0);
+  const pendingMove = useRef<Screen | null>(null);
   const move = (next: Screen) => {
     const parent = root.current?.closest('.page') ?? document.scrollingElement;
     if (parent && screen.task === 'list') position.current = parent.scrollTop;
+    pendingMove.current = next;
     show(next);
-    requestAnimationFrame(() => {
-      if (parent) parent.scrollTop = next.task === 'list' ? position.current : 0;
-      root.current?.focus({preventScroll:true});
-    });
   };
+  // 在切换完成时同步定位，下一帧用户可能已经选中了新页面上的控件。
+  useLayoutEffect(() => {
+    if (pendingMove.current !== screen) return;
+    pendingMove.current = null;
+    const parent = root.current?.closest('.page') ?? document.scrollingElement;
+    if (parent) parent.scrollTop = screen.task === 'list' ? position.current : 0;
+    root.current?.focus({preventScroll:true});
+  }, [screen]);
   const back = () => {
     if (target) navigate('/extensions', {replace:true});
     move({task:'list'});

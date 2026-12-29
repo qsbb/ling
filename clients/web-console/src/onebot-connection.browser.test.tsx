@@ -729,3 +729,29 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
     expect(errors).toEqual([]);
   },30000,
 );
+
+
+it('进入连接设置后，新的键盘焦点能停在换接按钮', async ctx => {
+  if (launchError) ctx.skip(launchError);
+  const {page, button} = await open({ mode: 'reverse_ws', width: 1280 });
+  await button('返回连接列表').click();
+  await button('日常 QQ · 连接设置').waitFor();
+  // 模拟键盘辅助工具在控件出现时立刻移入焦点。
+  await page.evaluate(() => {
+    const watcher = new MutationObserver(() => {
+      const action = Array.from(document.querySelectorAll<HTMLButtonElement>('.channels button'))
+        .find(el => el.textContent === '核对换接');
+      if (action) {
+        watcher.disconnect();
+        action.focus();
+      }
+    });
+    watcher.observe(document.body, { childList: true, subtree: true });
+  });
+  await button('日常 QQ · 连接设置').click();
+  await button('核对换接').waitFor();
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+  expect(await button('核对换接').evaluate(el => el === document.activeElement)).toBe(true);
+  await page.keyboard.press('Enter');
+  await page.getByRole('dialog', {name: '核对换接'}).waitFor();
+}, 30000);
