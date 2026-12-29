@@ -15,7 +15,7 @@
 
 7. ``outline_work`` 三档：``late`` 零模型、``catchup`` 只排 now 之后（不回填）
    且只补试**可恢复**原因、相位只会更保守；
-8. ``build_persona_projection``：结构化、缺字段写"未知"、≤400 粗略 token、
+8. ``build_persona_projection``：结构化、缺字段写"未知"、按需限制投影大小、
    **完整 system_prompt 不进日程输入**；
 9. ``seam_check``：冲突可选段置 superseded + ``reason:needs_review``，两日睡眠
    边界重叠只注解；幂等——无变化**不增 revision**、不写重复原因码、零模型；
@@ -949,7 +949,7 @@ async def test_persona_projection_marks_unknowns_and_never_leaks_system_prompt(
     assert projection.token_estimate == estimate_tokens(dumped), (
         "token 数必须是同一个粗略估算口径，不能是编的"
     )
-    assert projection.token_estimate <= projection.token_limit == 400
+    assert projection.token_limit is None
     assert projection.truncated is False
 
 
@@ -975,7 +975,7 @@ async def test_persona_projection_keeps_motives_and_exceptions(web_env: TestEnv)
             projection = await build_persona_projection(db, web_env.settings.persona_id)
         assert motive in projection.as_dict()["personality"]
         assert "私下的身份说明" not in str(projection.as_dict())
-        assert projection.token_estimate <= projection.token_limit
+        assert projection.token_limit is None
 
 
 async def test_persona_projection_keeps_an_exception_and_skips_chat_rules(web_env: TestEnv) -> None:
@@ -1015,7 +1015,7 @@ async def test_persona_projection_fits_complete_preferences_before_dropping_them
     assert len(hobby) > 60 and len(motive + exception) > 60
     assert hobby in str(projection.interests)
     assert f"{motive}。{exception}" in projection.personality
-    assert not projection.truncated and projection.token_estimate <= projection.token_limit
+    assert not projection.truncated and projection.token_limit is None
     assert "开场白" not in str(projection.as_dict())
 
 
@@ -1051,7 +1051,7 @@ async def test_persona_projection_is_bounded_and_truncated(web_env: TestEnv) -> 
     )
     async with session_scope() as session:
         projection = await build_persona_projection(
-            session, "persona_ling", actor_id=ACTOR, now=NOW
+            session, "persona_ling", actor_id=ACTOR, now=NOW, token_limit=400
         )
 
     payload = projection.as_dict()
@@ -1699,8 +1699,8 @@ async def test_same_day_candidates_share_prompt_space_without_a_count_limit(web_
         await _create_intent(source_ref=f"turn:goal-{n}", title=f"写生{n}")
     async with session_scope() as db:
         zone = await load_future_intents(db, actor_id=ACTOR, plan_day=PLAN_DAY, now=NOW)
-    assert len(zone.items) > 2 and len(zone.items) + zone.omitted == 21
-    assert zone.token_estimate <= zone.token_limit and zone.truncated
+    assert len(zone.items) == 21 and zone.omitted == 0
+    assert zone.token_estimate > 600 and zone.token_limit is None and not zone.truncated
 
 
 async def test_model_proposal_lands_as_proposed_only(

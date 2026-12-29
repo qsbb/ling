@@ -269,7 +269,6 @@ EXPERIENCE_LOOKBACK_HOURS = 72
 #
 # 近期展望按优先级和本轮可用上下文选取。更远的目标仍可保留。
 FUTURE_INTENT_DAYS = 7
-FUTURE_INTENT_TITLE_CHARS = 40
 FUTURE_INTENT_TOKEN_LIMIT = 600
 
 # ---------------------------------------------------------------- 记忆区
@@ -281,7 +280,6 @@ MEMORY_TOKEN_LIMIT = 400
 MEMORY_MAX_CORE = 6
 MEMORY_MAX_RELATIONSHIP = 1
 MEMORY_MAX_OWNER_SUMMARY = 4
-MEMORY_CORE_ITEM_CHARS = 48
 MEMORY_OWNER_ITEM_CHARS = 40
 # 意向区的受众过滤：意向进 prompt 的只是短字段（无正文、无来源引用），
 # 所以只排除"永不进普通可读集"的 `admin_only`。
@@ -304,10 +302,8 @@ PREPARATION_MIN_GAP_MINUTES = 30
 
 # ---------------------------------------------------------------- 人设投影限额
 #
-# 设计 §3：人设进大纲 prompt 的硬上限是 **400 输入 token**，边界与作息相关习惯
-# 优先，超预算时先删可选场景与口癖细节。这些条数是**工程初值**，不是研究结论。
+# 保留旧调用方可显式指定的投影大小。日程默认按完整请求的可用窗口取舍。
 PERSONA_TOKEN_LIMIT = 400
-PERSONA_MAX_ITEMS = 4  # 每类先限条数，再按优先级压 token
 # 缺字段的占位。**不能**从空白处编人格。
 PERSONA_UNKNOWN = "未知"
 # token 估算口径：复用项目里预算裁剪那把"尺子"，并**如实**说明它只是粗略估算。
@@ -1954,7 +1950,7 @@ class PersonaProjection:
     """写进大纲 prompt 的**结构化**人设投影（不是完整 ``system_prompt``）。
 
     ``token_estimate`` 是粗略估算（见 :data:`PERSONA_ESTIMATE_METHOD`）：
-    它用来保证不超 :data:`PERSONA_TOKEN_LIMIT`，不冒充 provider 的精确计数。
+    仅在调用方给出限制时用于裁剪，和供应商的实际计数可能有差异。
     缺字段一律 :data:`PERSONA_UNKNOWN`，不从空白处编人格。
     """
 
@@ -1969,7 +1965,7 @@ class PersonaProjection:
     relationships: tuple[str, ...] = ()
     situation: tuple[str, ...] = ()
     token_estimate: int = 0
-    token_limit: int = PERSONA_TOKEN_LIMIT
+    token_limit: int | None = None
     estimate_method: str = PERSONA_ESTIMATE_METHOD
     truncated: bool = False
 
@@ -2040,7 +2036,7 @@ async def _persona_situation(
     return lines
 
 
-def motivation_excerpts(narrative: str) -> list[str]:
+def motivation_excerpts(narrative: str, *, token_limit: int | None = None) -> list[str]:
     """旧正文仅摘取可识别的短自述，连同紧接着的例外。新档案按作者所写整条取用。"""
     items: list[str] = []
     sentences = [s.strip() for s in re.split(r"[。！？!?\n]", narrative) if s.strip()]
@@ -2056,12 +2052,10 @@ def motivation_excerpts(narrative: str) -> list[str]:
                     or re.search(r"(?:时|天|日|的话)就(?:改|不|只|留)", following)):
                 break
             text += "。" + following
-            if _estimate_text_tokens(text) > PERSONA_TOKEN_LIMIT:
+            if token_limit is not None and _estimate_text_tokens(text) > token_limit:
                 break
-        if _estimate_text_tokens(text) <= PERSONA_TOKEN_LIMIT and text not in items:
+        if (token_limit is None or _estimate_text_tokens(text) <= token_limit) and text not in items:
             items.append(text)
-            if len(items) == PERSONA_MAX_ITEMS:
-                break
     return items
 
 
@@ -2071,6 +2065,7 @@ async def build_persona_projection(
     *,
     actor_id: str | None = None,
     now: datetime | None = None,
+    token_limit: int | None = None,
 ) -> PersonaProjection:
     """生成日程所需的简短设定。兼容旧字段，不带聊天指令、私人关系或完整人设。"""
     from ling.domains.persona.service import (
@@ -2096,9 +2091,9 @@ async def build_persona_projection(
         # Use the same projection budget for complete preferences, including
         # their exceptions, regardless of how the owner entered them.
         minimal = {part: [text if part == key else PERSONA_UNKNOWN] for part in sections}
-        if (
-            not text or (key != "boundaries" and len(sections[key]) >= PERSONA_MAX_ITEMS)
-            or _estimate_projection_tokens({"name": name, "identity": identity, **minimal}) > PERSONA_TOKEN_LIMIT
+        if not text or (
+            token_limit is not None
+            and _estimate_projection_tokens({"name": name, "identity": identity, **minimal}) > token_limit
         ):
             truncated = True
             if not sections[key] and key in {"values", "habits", "boundaries"}:
@@ -2124,7 +2119,7 @@ async def build_persona_projection(
             include(bucket, render_entries((entry,)))
 
         narrative = legacy_narrative(persona.system_prompt or "", entries)
-        for motive in motivation_excerpts(narrative):
+        for motive in motivation_excerpts(narrative, token_limit=token_limit):
             include("personality", motive)
         traits = persona.traits_for(entries)
         for key in sorted(traits):
@@ -2155,7 +2150,7 @@ async def build_persona_projection(
 
     # Preserve higher-priority constraints by dropping whole optional items first.
     for key in (*_PERSONA_TRIM_ORDER, "habits", "values", "boundaries"):
-        while estimate > PERSONA_TOKEN_LIMIT and sections[key] not in ([PERSONA_UNKNOWN], [omitted]):
+        while token_limit is not None and estimate > token_limit and sections[key] not in ([PERSONA_UNKNOWN], [omitted]):
             if len(sections[key]) > 1:
                 sections[key].pop()
             else:
@@ -2175,6 +2170,7 @@ async def build_persona_projection(
         relationships=tuple(sections["relationships"]),
         situation=tuple(sections["situation"]),
         token_estimate=estimate,
+        token_limit=token_limit,
         truncated=truncated,
     )
 
@@ -2217,7 +2213,7 @@ async def _experience_summary(
     eligible = await fact_eligible_experiences(
         session, rows, limit=MAX_EXPERIENCE_SUMMARIES
     )
-    return [_short(str(item.summary), 120) for item in eligible]
+    return [str(item.summary).strip() for item in eligible if str(item.summary or "").strip()]
 
 
 async def _presence_snapshot(session: AsyncSession, actor_id: str, now: datetime) -> dict[str, int]:
@@ -2295,7 +2291,7 @@ class FutureIntentZone:
     horizon_start: date | None = None
     horizon_end: date | None = None
     token_estimate: int = 0
-    token_limit: int = FUTURE_INTENT_TOKEN_LIMIT
+    token_limit: int | None = None
     truncated: bool = False
 
     @property
@@ -2345,7 +2341,7 @@ def fit_future_intents(
     omitted: int = 0,
     horizon_start: date | None = None,
     horizon_end: date | None = None,
-    token_limit: int = FUTURE_INTENT_TOKEN_LIMIT,
+    token_limit: int | None = None,
 ) -> FutureIntentZone:
     """按**固定优先级**把意向压进 token 上限（纯函数，单测可直接打表）。
 
@@ -2362,7 +2358,7 @@ def fit_future_intents(
     kept: list[FutureIntent] = []
     for item in items:
         kept.append(item)
-        if cost(kept) > token_limit:
+        if token_limit is not None and cost(kept) > token_limit:
             kept.pop()
             break
     truncated = len(kept) < len(items)
@@ -2420,7 +2416,7 @@ async def load_future_intents(
                 short_id=alias,
                 intention_id=view.intention_id,
                 kind=view.kind,
-                title=_short(view.title, FUTURE_INTENT_TITLE_CHARS),
+                title=view.title,
                 target_start_day=view.target_start_day,
                 target_end_day=view.target_end_day,
                 state=view.state,
@@ -2474,7 +2470,7 @@ class MemoryZone:
     core_memories: tuple[MemoryItem, ...] = ()
     owner_summaries: tuple[MemoryItem, ...] = ()
     token_estimate: int = 0
-    token_limit: int = MEMORY_TOKEN_LIMIT
+    token_limit: int | None = None
     truncated: bool = False
 
     def as_dict(self) -> dict[str, object]:
@@ -2498,7 +2494,7 @@ def fit_memory_zone(
     relationship_notes: list[str],
     core_memories: list[str],
     owner_summaries: list[str],
-    token_limit: int = MEMORY_TOKEN_LIMIT,
+    token_limit: int | None = None,
 ) -> MemoryZone:
     """按上面的固定优先级把四桶装进 token 上限（纯函数，单测可直接打表）。
 
@@ -2530,17 +2526,13 @@ def fit_memory_zone(
     def cost() -> int:
         return _estimate_json_tokens(payload())
 
-    overflowed = False
     truncated = False
     for key, (values, cap) in sources.items():
-        for index, text in enumerate([str(item) for item in values[:cap]], start=1):
-            if overflowed:
-                truncated = True
-                break
+        truncated |= len(values) > cap
+        for index, text in enumerate(values[:cap], start=1):
             buckets[key].append(MemoryItem(short_id=f"{prefixes[key]}{index}", text=text))
-            if cost() > token_limit:
+            if token_limit is not None and cost() > token_limit:
                 buckets[key].pop()
-                overflowed = True
                 truncated = True
     return MemoryZone(
         evidenced_experiences=tuple(buckets["evidenced_experiences"]),
@@ -2571,7 +2563,7 @@ async def _owner_core_memories(session: AsyncSession, owner: str) -> list[str]:
     ).scalars()
     return [
         f"{row.label}：{row.text}" for row in rows
-        if str(row.text or "").strip() and len(f"{row.label}：{row.text}") <= MEMORY_CORE_ITEM_CHARS
+        if str(row.text or "").strip()
     ]
 
 
@@ -2893,6 +2885,28 @@ def _observation_contact_help(planning: PlanningContext) -> str:
     )
 
 
+def fit_persona_input(
+    persona: dict[str, object], render: Callable[[dict[str, object]], str], budget: int | None,
+) -> dict[str, object]:
+    """Retain every boundary. If necessary offer only whole preferences and their qualifications."""
+    if budget is None or fits_planning_input(render(persona), budget):
+        return persona
+    sections = ("values", "habits", "interests", "personality", "relationships", "situation", "scenario_rules")
+    selected = {**persona, "truncated": True}
+    options: list[tuple[int, int, str, object]] = []
+    for priority, key in enumerate(sections):
+        items = selected.get(key)
+        if isinstance(items, list):
+            options.extend((i, priority, key, item) for i, item in enumerate(items) if item != PERSONA_UNKNOWN)
+            del selected[key]
+    for _, _, key, value in sorted(options):
+        previous = selected.get(key)
+        trial = {**selected, key: [*(previous if isinstance(previous, list) else []), value]}
+        if fits_planning_input(render(trial), budget):
+            selected = trial
+    return selected
+
+
 def build_outline_prompt(
     *,
     persona: dict[str, object],
@@ -2911,6 +2925,7 @@ def build_outline_prompt(
     memory: MemoryZone | None = None,
     planning: PlanningContext | None = None,
     on_material: Callable[[FutureIntentZone, MemoryZone], None] | None = None,
+    on_places: Callable[[frozenset[str]], None] | None = None,
     night_help: str = "",
     day: DayContext | None = None,
     input_budget: int | None = None,
@@ -2926,9 +2941,8 @@ def build_outline_prompt(
     没有未来意向）——那是为了不打破直接调用本函数的旧入口；调度路径
     :func:`ensure_day_plan` 两个都会给。``memory`` 给了以后它**已经**包含经历
     摘要（见 :func:`build_memory_zone`），``experiences`` 参数不再重复注入，
-    否则同一份经历在 prompt 里会出现两次。两块各自有 token 上限（见
-    :data:`FUTURE_INTENT_TOKEN_LIMIT` / :data:`MEMORY_TOKEN_LIMIT`），
-    压缩**发生在装配时**，不在拼字符串时——超预算的内容根本不会出现在这里。
+    否则会重复出现。仅在整份请求超出可用容量时精简可选材料，
+    交给校验器的引用与最终模型输入保持一致。
     """
     zone = memory or fit_memory_zone(
         experiences=list(experiences),
@@ -2960,9 +2974,9 @@ def build_outline_prompt(
             opening = f"最早可安排活动的时间是 {first.astimezone(local).isoformat(timespec='minutes')}。"
             break
 
-    def render(intent_view: FutureIntentZone, memory_view: MemoryZone) -> str:
-        if on_material:
-            on_material(intent_view, memory_view)
+    def render(
+        intent_view: FutureIntentZone, memory_view: MemoryZone, *, profile: dict[str, object] | None = None,
+    ) -> str:
         calendar = any(item.calendar_timezone for item in intent_view.items)
         observed = bool(planning and planning.observation is not None)
         snapshot: dict[str, object] = {
@@ -2974,7 +2988,7 @@ def build_outline_prompt(
                 "rest_local": _minute_hhmm(routine.rest_minute),
             },
             "immutable_anchors": [local_anchor(anchor) for anchor in fixed],
-            "persona_summary": persona,
+            "persona_summary": persona if profile is None else profile,
             "memory": memory_view.as_dict(),
             "future_intents": intent_view.as_dict(),
             "current_energy_satiety": presence,
@@ -3049,38 +3063,80 @@ def build_outline_prompt(
         )
 
     prompt = render(intent_zone, zone)
-    if planning and (len(planning.people) > 2 or planning.topics):
-        # Leave room for the day's actual memories and intentions before
-        # adding extra contacts and optional conversation topics.
-        return prompt
-    # 有实际容量压力时再压缩可选材料，完整保留约定和硬约束。
-    while (
-        intent_zone.items or zone.evidenced_experiences or zone.relationship_notes
-        or zone.core_memories or zone.owner_summaries
+    # Extra contacts and topics are considered by the outer loop first. Under
+    # real pressure, test whole items in the final message, including the cost of
+    # enabling any additional instructions. Keep the original reference IDs.
+    if not fits_planning_input(prompt, input_budget) and not (
+        planning and (len(planning.people) > 2 or planning.topics)
     ):
-        if fits_planning_input(prompt, input_budget):
-            break
-        intent_zone = fit_future_intents(
-            list(intent_zone.items),
-            omitted=intent_zone.omitted,
-            horizon_start=intent_zone.horizon_start,
-            horizon_end=intent_zone.horizon_end,
-            token_limit=int(intent_zone.token_limit) // 2,
+        eligible, history, candidates = intent_zone, zone, places
+        places = []
+
+        def prefix(count: int) -> FutureIntentZone:
+            items = eligible.items[:count]
+            left = len(eligible.items) - count
+            return replace(
+                eligible, items=items, omitted=eligible.omitted + left,
+                truncated=eligible.truncated or bool(left),
+                token_estimate=_estimate_json_tokens([item.as_dict() for item in items]),
+            )
+
+        sources = ("evidenced_experiences", "core_memories", "relationship_notes", "owner_summaries")
+        total = sum(len(getattr(history, key)) for key in sources)
+        zone = MemoryZone(truncated=bool(total) or history.truncated, token_limit=history.token_limit)
+        intent_zone = prefix(0)
+
+        persona = fit_persona_input(
+            persona, lambda visible: render(intent_zone, zone, profile=visible), input_budget,
         )
-        zone = _refit_memory_zone(zone, token_limit=int(zone.token_limit) // 2)
+        if eligible.items and fits_planning_input(render(prefix(1), zone), input_budget):
+            intent_zone = prefix(1)
+        # One per source before repeats. A single oversized experience cannot
+        # suppress a compact core memory or a shorter, later experience.
+        selected: dict[str, tuple[MemoryItem, ...]] = {key: () for key in sources}
+        for i in range(max(len(getattr(history, key)) for key in sources)):
+            for key in sources:
+                bucket = getattr(history, key)
+                if i >= len(bucket):
+                    continue
+                before = selected[key]
+                selected[key] = (*before, bucket[i])
+                trial = MemoryZone(
+                    evidenced_experiences=selected["evidenced_experiences"],
+                    core_memories=selected["core_memories"],
+                    relationship_notes=selected["relationship_notes"],
+                    owner_summaries=selected["owner_summaries"],
+                    token_limit=history.token_limit,
+                    truncated=history.truncated or sum(map(len, selected.values())) < total,
+                )
+                if fits_planning_input(render(intent_zone, trial), input_budget):
+                    zone = trial
+                else:
+                    selected[key] = before
+        zone = replace(zone, token_estimate=_estimate_json_tokens({
+            key: [entry.as_dict() for entry in getattr(zone, key)] for key in sources
+        }))
+        # Find the longest remaining prefix in priority order without rendering
+        # an unbounded queue once per intention.
+        low, high = len(intent_zone.items), len(eligible.items)
+        while low < high:
+            count = (low + high + 1) // 2
+            trial_intents = prefix(count)
+            if fits_planning_input(render(trial_intents, zone), input_budget):
+                low = count
+                intent_zone = trial_intents
+            else:
+                high = count - 1
+        for place in candidates:
+            places.append(place)
+            if not fits_planning_input(render(intent_zone, zone), input_budget):
+                places.pop()
         prompt = render(intent_zone, zone)
+    if on_material:
+        on_material(intent_zone, zone)
+    if on_places:
+        on_places(frozenset(p["id"] for p in places))
     return prompt
-
-
-def _refit_memory_zone(memory: MemoryZone, *, token_limit: int) -> MemoryZone:
-    """用**已有**条目重装一遍记忆区（给总量兜底用：短 ID 按原顺序重排即可）。"""
-    return fit_memory_zone(
-        experiences=[item.text for item in memory.evidenced_experiences],
-        relationship_notes=[item.text for item in memory.relationship_notes],
-        core_memories=[item.text for item in memory.core_memories],
-        owner_summaries=[item.text for item in memory.owner_summaries],
-        token_limit=max(0, token_limit),
-    )
 
 
 def _estimate_text_tokens(text: str) -> int:
@@ -4169,13 +4225,15 @@ async def ensure_day_plan(
             reason_code="no_window", timezone=timezone, timezone_source=timezone_source, routine=routine,
         )
     places = await _valid_places(session, actor_id)
-    place_ids = {item["id"] for item in places}
+    sent_places: frozenset[str] = frozenset()
+
+    def retain_places(ids: frozenset[str]) -> None:
+        nonlocal sent_places
+        sent_places = ids
+
     persona_id = await _resolve_persona_id(session)
     persona = (await build_persona_projection(session, persona_id, actor_id=actor_id, now=now)).as_dict()
-    experiences = await _experience_summary(session, actor_id=actor_id, now=now)
-    # 设计 §3A 的两块夜间输入：未来意向（按可用上下文选取）与记忆
-    # （经历/核心记忆/关系/owner 授权摘要）。两块都在装配时压到 token 上限，
-    # 过期清理由作业入口 `outline_work` 先做（零模型）。
+    # 从记忆区统一读取经历，避免同一轮重复查原件或两次读取之间发生变化。
     intents = await load_future_intents(
         session, actor_id=actor_id, plan_day=plan_day, now=now
     )
@@ -4217,8 +4275,9 @@ async def ensure_day_plan(
         lambda context: build_outline_prompt(
             persona=persona, plan_day=plan_day, timezone=timezone, now=now,
             window_start=window_start, window_end=window_end, not_before=not_before,
-            routine=routine, anchors=anchors, experiences=experiences, presence=presence,
-            places=places, intents=intents, memory=memory, planning=context, on_material=retain_material,
+            routine=routine, anchors=anchors, experiences=[], presence=presence,
+            places=places, intents=intents, memory=memory, planning=context,
+            on_material=retain_material, on_places=retain_places,
             night_help=night_view.help(), day=day, input_budget=input_budget,
         ),
         input_budget,
@@ -4283,7 +4342,7 @@ async def ensure_day_plan(
                 window_end=window_end,
                 not_before=not_before,
                 anchors=proposed_anchors,
-                valid_place_ids=place_ids,
+                valid_place_ids=set(sent_places),
                 future_intents=sent_intents,
                 planning=planning,
                 observed_protocol=output.observed_protocol,

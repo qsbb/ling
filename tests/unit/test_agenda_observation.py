@@ -126,6 +126,31 @@ async def test_strict_observation_dedupes_resampling_and_derived_roots_before_ve
 
 
 @pytest.mark.asyncio
+async def test_planning_coexists_with_eight_new_goals_and_an_older_draft_when_space_is_tight():
+    async def goals(_):
+        return [OfferedFact(
+            str(i), "main", "仍在意的目标", "g", observed_at=NOW - timedelta(minutes=i),
+            text=f"第{i}份小样的颜色想仔细比一下，留意不同时间的光线变化。",
+        ) for i in range(8)]
+
+    async def drafts(_):
+        return [OfferedFact("d", "main", "稿件", "r", text="上次停在第三行，还可以接着写。",
+                            observed_at=NOW - timedelta(hours=28))]
+
+    registry = ObservationRegistry((ObservationSource("goals", "目标", goals),
+                                    ObservationSource("work_progress", "可续稿", drafts)))
+    small = await registry.observe(request(strict_time=True, budget=200))
+    full = await registry.observe(request(strict_time=True, budget=None))
+    assert len(full.facts) == 9
+    assert {fact.source for fact in small.facts} == {"goals", "work_progress"}
+    assert small.stamp == full.stamp and dict(small.coverage)["goals"] == "partial"
+    trimmed = full
+    while len(trimmed.facts) > 2:
+        trimmed = trimmed.trim_one()
+    assert {fact.source for fact in trimmed.facts} == {"goals", "work_progress"}
+
+
+@pytest.mark.asyncio
 async def test_strict_future_scope_and_recheck_do_not_export_stale_or_future_content():
     async def authored(_):
         return [

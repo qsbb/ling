@@ -385,6 +385,10 @@ async def test_agenda_keeps_complete_conditions_that_fit_the_persona_budget(logg
     publication = await _publish(logged_in.client, path, draft)
     async with session_scope() as db:
         profile = await build_persona_projection(db, publication["persona_id"])
+        limited = await build_persona_projection(db, publication["persona_id"], token_limit=PERSONA_TOKEN_LIMIT)
+    assert "先去河边" in str(profile.as_dict()) and "悄悄约好的人" not in str(profile.as_dict())
+    assert not profile.truncated and profile.token_estimate > PERSONA_TOKEN_LIMIT
+    profile = limited
     assert any(study in line and exception in line for line in profile.habits)
     assert "收拾好就去看书" in "".join(profile.habits)
     assert "先去河边" not in str(profile.as_dict()) and "悄悄约好的人" not in str(profile.as_dict())

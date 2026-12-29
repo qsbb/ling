@@ -1030,6 +1030,89 @@ def test_fit_memory_zone_keeps_experiences_before_owner_summaries() -> None:
     assert [item.short_id for item in zone.evidenced_experiences] == ["e1"]
 
 
+def test_ample_window_keeps_eligible_intentions_and_core_condition_after_long_experiences() -> None:
+    import json
+
+    start, end = plan_day_window(PLAN_DAY, SHANGHAI)
+    items = [
+        _intent(
+            short_id=f"i{index}", intention_id=f"intent_{index:024x}",
+            title=f"到城北看展的第{index}种打算" + "，还没有买票" * 4,
+        )
+        for index in range(18)
+    ]
+    memory = fit_memory_zone(
+        experiences=[f"第{i}天" + "观察到院子里的橘猫在窗边晒太阳。" * 10 for i in range(3)],
+        relationship_notes=[], core_memories=["周末喜欢速写，但考试前暂停"], owner_summaries=[],
+    )
+    prompt = build_outline_prompt(
+        persona={}, plan_day=PLAN_DAY, timezone=SHANGHAI, now=start,
+        window_start=start, window_end=end, not_before=start, routine=_routine(8, 23),
+        anchors=[], experiences=[], presence=None, places=[], intents=fit_future_intents(items),
+        memory=memory, input_budget=100000,
+    )
+    snapshot = json.loads(prompt.split("输入快照（JSON）：\n", 1)[1])
+    assert [item["id"] for item in snapshot["future_intents"]["items"]] == [item.short_id for item in items]
+    assert [item["text"] for item in snapshot["memory"]["core_memories"]] == ["周末喜欢速写，但考试前暂停"]
+    assert not snapshot["memory"]["truncated"]
+
+
+def test_outline_actual_window_preserves_short_conditions_and_rebuilds_reference_lists() -> None:
+    import json
+
+    from ling.domains.agenda.timeline import fits_planning_input
+
+    start, end = plan_day_window(PLAN_DAY, SHANGHAI)
+    memory = fit_memory_zone(
+        experiences=["很长的经历" * 500, "上次停在签名处"], relationship_notes=[],
+        core_memories=["周末喜欢写生，但不占用备考时间"], owner_summaries=[],
+    )
+    captured, place_ids = [], set()
+    prompt = build_outline_prompt(
+        persona={"name": "金雨", "boundaries": ["不谈及其他人的联系方式"]},
+        plan_day=PLAN_DAY, timezone=SHANGHAI, now=start, window_start=start, window_end=end,
+        not_before=start, routine=_routine(8, 23), anchors=[], experiences=[], presence=None,
+        places=[{"id": "p1", "name": "长地点" * 900}, {"id": "p2", "name": "客厅"}],
+        intents=_zone(_intent(title="星期五前完成准备", prep_ready=True)),
+        memory=memory, input_budget=1800, on_places=place_ids.update,
+        on_material=lambda goals, history: captured.append((goals, history)),
+    )
+    assert fits_planning_input(prompt, 1800)
+    snapshot = json.loads(prompt.split("输入快照（JSON）：\n", 1)[1])
+    assert {p["id"] for p in snapshot["valid_places"]} == place_ids == {"p2"}
+    assert len(captured) == 1
+    goals, history = captured[0]
+    assert goals.as_dict() == snapshot["future_intents"] and goals.prep_ready_ids == ("i0a1b2c",)
+    assert history.as_dict() == snapshot["memory"] and history.reference_ids == ("e2",)
+    assert "不谈及其他人的联系方式" in prompt and "周末喜欢写生，但不占用备考时间" in prompt
+    assert "很长的经历" not in prompt and history.truncated
+
+
+def test_outline_under_pressure_skips_one_whole_preference_including_its_exception():
+    from ling.domains.agenda.timeline import fits_planning_input
+
+    start, end = plan_day_window(PLAN_DAY, SHANGHAI)
+    prompt = build_outline_prompt(
+        persona={"name": "柳", "boundaries": ["绝不展示别人的便条"],
+                 "interests": ["我喜欢出门" + "在车站" * 500 + "，除非明天有考试", "下午想写一段歌"]},
+        plan_day=PLAN_DAY, timezone=SHANGHAI, now=start, window_start=start, window_end=end,
+        not_before=start, routine=_routine(8, 23), anchors=[], experiences=[], presence=None, places=[],
+        input_budget=1200,
+    )
+    assert fits_planning_input(prompt, 1200)
+    assert "我喜欢出门" not in prompt and "明天有考试" not in prompt
+    assert "下午想写一段歌" in prompt and "绝不展示别人的便条" in prompt and '"truncated": true' in prompt
+
+
+def test_oversized_optional_memory_cannot_starve_later_complete_items() -> None:
+    zone = fit_memory_zone(
+        experiences=["很长的经历" * 300, "第二天又去了"], relationship_notes=[],
+        core_memories=["留意天气"], owner_summaries=[], token_limit=100,
+    )
+    assert zone.truncated and zone.reference_ids == ("e2",)
+    assert zone.core_memories[0].text == "留意天气"
+
+
 def test_outline_omits_only_the_offer_that_does_not_fit() -> None:
     import json
 

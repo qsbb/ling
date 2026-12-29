@@ -418,6 +418,19 @@ class ObservationRegistry:
             for source, fact in distinct
             if self._sources[source].change_tracked and not fact.volatile
         ]
+        if request.audience == "actor" and request.mode in {"outline", "replan", "refine"}:
+            # Give each distinct source a chance before showing repeats of
+            # equal relevance. Necessary constraints and target matches win.
+            ranks: dict[str, int] = {}
+
+            def planning_order(pair: tuple[str, OfferedFact]) -> tuple[int, int, int, int]:
+                source, item = pair
+                required, impact, matching, _, _ = _score(item, request, words, source)
+                rank = ranks.get(source, 0)
+                ranks[source] = rank + 1
+                return -required, -impact, -matching, rank
+
+            distinct.sort(key=planning_order)
         chosen: list[ObservedFact] = []
         missed_sources: set[str] = set()
         required_omitted = False
