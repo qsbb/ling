@@ -7,6 +7,7 @@ import { explainError, type ExplainedError } from '../errors';
 import type { ConsentRecord } from '../types';
 import '../settings.css';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
+import { PrivateContinuity } from './PrivateContinuity';
 
 interface ConsentPageProps {
   subjectId?: string;
@@ -22,7 +23,7 @@ const SCOPE_LABELS: Record<string, { label: string; hint: string }> = {
   },
   'memory.cross_device': {
     label: '跨设备记忆召回',
-    hint: '允许同一个人的已绑定设备之间互相召回记忆。',
+    hint: '允许使用已核准的跨端资料。新接入的 QQ 需另选私聊来源，撤回会停止全部跨端接续。',
   },
   proactive_contact: { label: '主动联系', hint: '允许它在没有新消息时主动找你。' },
   media_upload: { label: '上传媒体', hint: '允许把本地媒体上传到外部服务。' },
@@ -129,6 +130,7 @@ export function ConsentPage({ onBack, subjectId }: ConsentPageProps) {
       </header>
 
       {subjectId && <StopProfileOrganization key={subjectId} subjectId={subjectId} />}
+      {subjectId && !loading && <PrivateContinuity key={subjectId + ':' + recordOf('memory.cross_device')?.revision} />}
       {loading ? <p className="page__hint">加载中…</p> : null}
 
       {error ? (

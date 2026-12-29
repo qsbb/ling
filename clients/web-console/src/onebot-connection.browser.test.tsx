@@ -75,9 +75,11 @@ beforeAll(async () => {
 afterEach(async () => { await Promise.all((browser?.contexts() ?? []).map(ctx => ctx.close())); });
 afterAll(async () => { await browser?.close(); await server?.close(); });
 
-async function open(options: { fresh?: boolean; mode?: OneBotMode; width?: number; participation?: string } = {}) {
+async function open(options: { fresh?: boolean; mode?: OneBotMode; width?: number; participation?: string;
+  dark?: boolean; identity?: () => unknown } = {}) {
   const context = await browser.newContext({viewport:{width:options.width ?? 1200,height:900}, permissions:['clipboard-read','clipboard-write']});
   const page = await context.newPage();
+  if (options.dark) await page.addInitScript(() => localStorage.setItem('ling.theme', 'dark'));
   page.setDefaultTimeout(7000);
   const errors: string[] = [];
   page.on('pageerror', err => errors.push(err.message));
@@ -99,6 +101,8 @@ async function open(options: { fresh?: boolean; mode?: OneBotMode; width?: numbe
     const path = url.pathname;
     const respond = (json:unknown,status = 200) => route.fulfill({json,status});
     const method = request.method();
+    if (path === '/v1/onebot/private-identity') return respond(options.identity?.() ??
+      {endpoints:[],accounts:[],subject:'小鹿',subject_id:'owner'});
     if (method !== 'GET') {
       const payload = request.postDataJSON();
       writes.push({url:path + url.search,method,match:request.headers()['if-match'],payload});
@@ -384,3 +388,92 @@ it('HTTP 上报使用固定实例路径，按实际观察的上报数量更新�
   await page.getByText('已收到 HTTP 上报').waitFor();
   expect(await page.getByText('连接就绪').count()).toBe(0);
 },30000);
+
+
+it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
+  '本人验证、取消、恢复和定向接续（宽 %i 深色 %s）', async (width, dark) => {
+    const claims = '/v1/onebot/instances/daily/private-claims';
+    const home = {id:'old', channel:'onebot', receiver:'100200100', instance:'old', title:'上次'};
+    const target = {id:'new', channel:'onebot', receiver:'100200300', instance:'daily', title:'今天'};
+    const sender = '200300400';
+    let current = '';
+    let counter = 0;
+    const account = {account:sender, namespace:'first', receiver:home.receiver, instance:'old', id:'a',
+      proof:'proven', revoked:false, window:'old'};
+    const body = () => ({id:'check-' + counter, instance_id:'daily', status:current, account:sender,
+      receiver:target.receiver, expires_at:'2032-01-02T14:00:00Z', subject_id:'owner', existing:true});
+    const identity = () => ({
+      endpoints:[{id:'daily', name:'日常 QQ', namespace:'onebot-daily', receiver:target.receiver,
+        pending:['waiting','received'].includes(current) ? body() : null}],
+      subject:'小鹿', subject_id:'owner',
+      accounts:[account, ...(current === 'confirmed' ?
+        [{...account,id:'b',instance:'daily',receiver:target.receiver,namespace:'onebot-daily',window:null}] : [])],
+    });
+    const {page, button, errors} = await open({mode:'reverse_ws',width,dark,identity});
+    const submitted: unknown[] = [];
+    const cmd = 'Ling验证-' + 'z'.repeat(24);
+    await page.route('**/v1/onebot/instances/daily/private-claims**', async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path === claims) {
+        expect(request.postDataJSON()).toEqual({account:sender});
+        current = 'waiting'; counter++;
+        return route.fulfill({json:{...body(),command:cmd}});
+      }
+      expect(path.startsWith(claims + '/check-' + counter)).toBe(true);
+      if (request.method() === 'DELETE') current = 'cancelled';
+      else if (path.endsWith('/confirm')) { expect(current).toBe('received'); current = 'confirmed'; }
+      else current = 'received';
+      return route.fulfill({json:body()});
+    });
+    await page.route('**/v1/consents**', async route => {
+      const req = route.request();
+      if (new URL(req.url()).pathname === '/v1/consents') return route.fulfill({json:{
+        known_scopes:['memory.cross_device'],consents:[{scope:'memory.cross_device',granted:true,revision:1}],
+      }});
+      if (req.method() === 'PUT') {
+        submitted.push(req.postDataJSON());
+        return route.fulfill({json:{enabled:true,revision:1}});
+      }
+      return route.fulfill({json:{targets:[home,target],active:true,grant:true,mode:'continuous',
+        sources:[{...home,preview:'proof-v' + submitted.length, enabled:!!submitted.length, selected:[],
+          experiences:4,batches:[{id:'sample-batch',originals:3,statements:1,exporter:'100200100',
+            first_at:'2026-01-01', last_at:'2026-03-09'}]}],
+      }});
+    });
+    const layout = async (name: string) => {
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+      const overflow = await page.locator('.qq-identity:visible,.qq-proof:visible').evaluateAll(
+        els => els.some(el => el.scrollWidth > el.clientWidth + 1));
+      expect(overflow, name).toBe(false);
+      if (process.env.LING_WEB_SCREENSHOTS) await page.screenshot({
+        path:process.env.LING_WEB_SCREENSHOTS + '/' + name + '-' + width + '-' + dark + '.png'});
+    };
+    await button('验证本人 QQ').click();
+    expect(await page.getByRole('dialog').getByRole('textbox').inputValue()).toBe(sender);
+    await button('生成验证指令').press('Enter');
+    await page.getByText(cmd).waitFor();
+    await layout('verify');
+    await button('取消本次验证').click();
+    await button('生成验证指令').click();
+    await page.getByText(cmd).waitFor();
+    await page.keyboard.press('Escape');
+    await page.goto(origin + '/settings/account');
+    await button('继续验证').click();
+    expect(await page.getByText(cmd).count()).toBe(0);
+    await button('已发送，检查收件').click();
+    await button('确认关联').click();
+    await page.getByText('已确认本人 QQ ' + sender).waitFor();
+    expect(submitted).toEqual([]);
+    await button('管理接续').click();
+    await page.getByLabel('接续到哪里').selectOption('new');
+    await page.getByRole('radio',{name:'接续到这里'}).check();
+    await page.getByLabel(/含 1 条明确陈述/).check();
+    await layout('continuity');
+    await button('确认这个方向').click();
+    await page.getByText(/已保存这个方向/).waitFor();
+    expect(submitted).toEqual([{source:'old',target:'new',preview:'proof-v0',enabled:true,
+      batches:['sample-batch'],until:null}]);
+    expect(errors).toEqual([]);
+  },40000,
+);

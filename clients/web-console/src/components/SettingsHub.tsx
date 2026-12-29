@@ -75,7 +75,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       },
       {
         key: 'account',
-        label: '登录名与密码',
+        label: '我的身份、登录名与密码',
         verb: '修改密码会让其他设备退出登录。',
         path: '/settings/account',
         testid: 'open-account',

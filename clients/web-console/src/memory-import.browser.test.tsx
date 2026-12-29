@@ -103,6 +103,7 @@ interface MockOptions {
   commitBody?: Record<string, unknown>;
   commitError?: { detail: string; status: number; code: string; message: string };
   previewError?: { detail: string; status: number; code: string; message: string };
+  bindingChoices?: boolean;
   sourceChoices?: Array<{ owner_qq: string; bot_qq: string; persona_id?: string }>;
   morePages?: boolean;
   waitForPage?: (offset: number) => Promise<void>;
@@ -121,7 +122,7 @@ async function open(options: MockOptions = {}) {
   const imports: {
     path: string; contentType: string | null; token: string | null; bytes: number; digest: string;
     ownerQq: string | null; botQq: string | null; includeGroup: boolean;
-    persona: string; library: string; window: string | null;
+    persona: string; library: string; window: string | null; binding?: string;
   }[] = [];
 
   await context.route('**/v1/**', async (route) => {
@@ -141,6 +142,7 @@ async function open(options: MockOptions = {}) {
         persona: decodeURIComponent(request.headers()['x-ling-import-persona'] ?? ''),
         library: decodeURIComponent(request.headers()['x-ling-import-library'] ?? ''),
         window: url.searchParams.get('window_id'),
+        ...(url.searchParams.has('binding_id') ? { binding: url.searchParams.get('binding_id')! } : {}),
         bytes: body?.length ?? 0,
         /*
          * 摘要而非"字节数相同"：两次请求同样大小、内容不同也算不同文件。
@@ -155,6 +157,12 @@ async function open(options: MockOptions = {}) {
         }
         if (options.sourceChoices && !request.headers()['x-ling-import-owner-qq']) {
           return route.fulfill(json({ sources: options.sourceChoices }));
+        }
+        if (options.bindingChoices && !url.searchParams.get('binding_id')) {
+          return route.fulfill(json({ bindings: [
+            { id: 'one', namespace: 'first', receiver: '550001', account: DESTINATION.qq },
+            { id: 'two', namespace: 'second', receiver: '550002', account: DESTINATION.qq },
+          ] }));
         }
         const windowId = url.searchParams.get('window_id');
         return route.fulfill(json(preview({
@@ -384,6 +392,23 @@ describe('导入旧记忆', () => {
       ownerQq: DESTINATION.qq, botQq: DESTINATION.bot_qq, digest: imports[0]?.digest,
       token: '1700000000.deadbeef',
     });
+  }, CASE_TIMEOUT);
+
+  it('同一人有多个接收号时，先选证明，再按同一份证明提交', async () => {
+    const { page, imports } = await open({
+      mobile: true, dark: true, bindingChoices: true,
+      previewBody: { binding_id: 'two', binding_namespace: 'second' },
+    });
+    await previewFile(page);
+    const select = page.getByRole('combobox', { name: '选择本次导入使用的本人证明' });
+    expect(await select.inputValue()).toBe('');
+    await select.selectOption('two');
+    await page.getByRole('button', { name: '预览导入' }).click();
+    await page.getByText('本次使用 second 的本人证明').waitFor();
+    await page.getByTestId('import-confirm').click();
+    await page.getByTestId('import-result').waitFor();
+    expect(imports.map(i => i.binding)).toEqual([undefined, 'two', 'two']);
+    expect(new Set(imports.map(i => i.digest)).size).toBe(1);
   }, CASE_TIMEOUT);
 
   it('多组匹配时从档案中的来源选择一组', async () => {

@@ -202,7 +202,8 @@ export function SubjectDetail({
           {accounts.page?.items.length === 0 ? <p className="page__hint">没有绑定账号</p> : null}
           {unverified > 0 && !accounts.loading ? (
             <p className="page__hint" data-testid="detail-unverified">
-              {unverified} 个账号还没有验证：它们能记录关系，但不能用来确定"这句话是谁说的"。
+              {unverified} 个账号还没有验证，群里仍会保留原发言归属。
+              如果其中有你的 QQ，请去<a href="/settings/account">我的身份</a>完成验证。
             </p>
           ) : null}
           {accountRows.map((account) => {

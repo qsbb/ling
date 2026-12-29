@@ -5,16 +5,18 @@ import { useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { AlertIcon, ArrowLeftIcon } from './Icons';
+import { QQIdentity } from './QQIdentity';
 import '../settings.css';
 
 interface AccountPageProps {
   username: string;
+  owner?: boolean;
   onBack: () => void;
   onRenamed: (username: string) => void;
   onLogout: () => void;
 }
 
-export function AccountPage({ username, onBack, onRenamed, onLogout }: AccountPageProps) {
+export function AccountPage({ username, onBack, onRenamed, onLogout, owner }: AccountPageProps) {
   const [currentForName, setCurrentForName] = useState('');
   const [newName, setNewName] = useState('');
   const [namePending, setNamePending] = useState(false);
@@ -79,8 +81,9 @@ export function AccountPage({ username, onBack, onRenamed, onLogout }: AccountPa
           <ArrowLeftIcon /> 返回个人设置
         </button>
         <h1 className="page__title">账号</h1>
-        <p className="page__subtitle">这里的改动只影响你的登录，不改她的人设。</p>
+        <p className="page__subtitle">{owner ? '管理本人 QQ、登录名和密码。' : '管理登录名和密码。'}</p>
       </header>
+      {owner && <QQIdentity />}
 
       <section className="card">
         <h2 className="card__title">登录名</h2>

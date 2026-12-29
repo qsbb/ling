@@ -6,6 +6,7 @@ import { formatYmdHm, memoryTabHref } from '../memory/memoryHelpers';
 import { navigate } from '../route';
 import type {
   MemoryImportCommit,
+  MemoryBindingChoices,
   MemoryImportDestination,
   MemoryImportPreview,
   MemoryImportSample,
@@ -231,6 +232,7 @@ export function fileSizeText(file: Pick<File, 'size'>): string {
 /* ==================================================================== 状态机 */
 
 type ImportSelection = {
+  bindingId?: string;
   file: File;
   source?: MemoryImportSourcePair;
   choices?: MemoryImportSourcePair[];
@@ -251,6 +253,7 @@ export function importFiles(files: File[]): File {
 
 export type ImportStep =
   | { name: 'pick' }
+  | { name: 'binding'; selection: ImportSelection; bindings: MemoryBindingChoices['bindings'] }
   | { name: 'source'; selection: ImportSelection; sources: MemoryImportSourcePair[] }
   | { name: 'previewing'; selection: ImportSelection }
   | { name: 'preview' | 'committing'; selection: ImportSelection; preview: MemoryImportPreview }
@@ -310,12 +313,12 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
     setStep({ name: 'previewing', selection });
     try {
       const preview = await api.previewMemoryImport(file, {
-        signal: controller.signal, source, includeGroup, windowId, library: selection.library,
+        signal: controller.signal, source, includeGroup, windowId, library: selection.library, bindingId: selection.bindingId,
       });
       if (!alive.current || controller.signal.aborted) return;
-      setStep('sources' in preview
-        ? { name: 'source', selection, sources: preview.sources }
-        : { name: 'preview', selection, preview });
+      if ('sources' in preview) setStep({ name: 'source', selection, sources: preview.sources });
+      else if ('bindings' in preview) setStep({ name: 'binding', selection, bindings: preview.bindings });
+      else setStep({ name: 'preview', selection: { ...selection, bindingId: preview.binding_id }, preview });
     } catch (cause) {
       if (!alive.current || controller.signal.aborted) return;
       setStep({ name: 'pick' });
@@ -336,6 +339,7 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
       const result = await api.commitMemoryImport(selection.file, preview.confirmation_token, {
         source: { owner_qq: qq, bot_qq, persona_id: preview.source_persona },
         windowId: preview.window_id ?? undefined, library: preview.library ?? selection.library,
+        bindingId: preview.binding_id,
         includeGroup: selection.includeGroup,
       });
       if (!alive.current) return;
@@ -402,12 +406,37 @@ export function MemoryImportPanel({ onCommitted, onViewImported, onClose }: Memo
           file={step.selection.file}
           sources={step.sources}
           onPreview={(source) => void runPreview({
-            ...step.selection, source, choices: step.sources, windowId: undefined, includeGroup: false,
+            ...step.selection, source, choices: step.sources, windowId: undefined, bindingId: undefined, includeGroup: false,
           })}
           onChooseAnother={reset}
         />
       ) : null}
 
+      {step.name === 'binding' && (
+        <form className="import-source-form" onSubmit={event => {
+          event.preventDefault();
+          const bindingId = new FormData(event.currentTarget).get('binding');
+          if (typeof bindingId === 'string' && bindingId) void runPreview({
+            ...step.selection, bindingId, windowId: undefined,
+          });
+        }}>
+          <p className="import-source-file"><strong>{step.selection.file.name}</strong></p>
+          <label className="field">
+            <span className="field__label">选择本次导入使用的本人证明</span>
+            <select className="field__input" name="binding" required defaultValue="">
+              <option disabled value="">同一个 QQ 有多条有效证明</option>
+              {step.bindings.map(row => <option key={row.id} value={row.id}>
+                本人 {row.account} · {row.namespace}{row.receiver ? ' · 接收机器人 ' + row.receiver : ''}
+              </option>)}
+            </select>
+          </label>
+          <p className="card__hint">解除这条绑定可能使导入资料暂时不可用。导出时的机器人和原始记录会保留。</p>
+          <div className="import-actions">
+            <button type="submit" className="button">预览导入</button>
+            <button type="button" className="ghost-button" onClick={reset}>换个文件</button>
+          </div>
+        </form>
+      )}
       {canPreview ? (
         <PreviewStage
           file={step.selection.file}
@@ -866,6 +895,7 @@ function PreviewStage({
 
       {speakerLinks > 0 ? <p className="import-scope-counts">可补充 {speakerLinks} 条有来源的人物关联</p> : null}
       <Handling preview={preview} busy={busy} onWindow={onWindow} />
+      {preview.binding_namespace && <p className="card__hint">本次使用 {preview.binding_namespace} 的本人证明</p>}
 
       {empty && zeroHint ? (
         <div className="import-zero" data-testid="import-zero">

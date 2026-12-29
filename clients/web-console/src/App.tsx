@@ -165,6 +165,8 @@ export function mainPage(props: MainPageProps): ReactElement {
       return (
         <AccountPage
           username={user.username}
+          owner={user.role === 'owner'}
+          key={user.id}
           onBack={goSettings}
           onRenamed={(name) => onUserChange({ ...user, username: name })}
           onLogout={onLogout}

@@ -902,6 +902,10 @@ export interface MemoryImportSourceChoices {
   sources: MemoryImportSourcePair[];
 }
 
+export interface MemoryBindingChoices {
+  bindings: Array<{id: string; namespace: string; receiver: string; account: string}>;
+}
+
 /** 服务端确定的目标：`qq` 是本人，`bot_qq` 是导出的旧 Bot。 */
 export interface MemoryImportDestination {
   subject_id: string;
@@ -961,6 +965,8 @@ export interface MemoryImportCounts {
 }
 
 export interface MemoryImportPreview extends MemoryImportCounts {
+  binding_id?: string;
+  binding_namespace?: string;
   destination: MemoryImportDestination;
   windows?: ArchiveWindow[];
   window_id?: string | null;

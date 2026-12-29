@@ -90,6 +90,7 @@ import type {
   MemoryInclude,
   MemoryLibraryKind,
   MemoryImportCommit,
+  MemoryBindingChoices,
   MemoryImportPreview,
   MemoryImportSourceChoices,
   MemoryImportSourcePair,
@@ -188,6 +189,7 @@ import type { DesktopActivityStatus, DesktopStatus, DesktopTask } from './deskto
 export const IMPORT_CONTENT_TYPE = 'application/x-ndjson';
 
 interface MemoryImportOptions {
+  bindingId?: string;
   signal?: AbortSignal;
   source?: MemoryImportSourcePair;
   includeGroup?: boolean;
@@ -206,10 +208,11 @@ function memoryImportHeaders(source?: MemoryImportSourcePair, library?: string):
   return headers;
 }
 
-function importQuery(includeGroup?: boolean, windowId?: string): string {
+function importQuery(includeGroup?: boolean, windowId?: string, bindingId?: string): string {
   const params = new URLSearchParams();
   if (includeGroup) params.set('include_group', 'true');
   if (windowId) params.set('window_id', windowId);
+  if (bindingId) params.set('binding_id', bindingId);
   return params.size ? '?' + params.toString() : '';
 }
 
@@ -2027,10 +2030,10 @@ export const api = {
    * `file.text()` 会让摘要对不上，确认时必然 `preview_invalid`。
    */
   previewMemoryImport(
-    file: File, { signal, source, includeGroup, library, windowId }: MemoryImportOptions = {},
-  ): Promise<MemoryImportPreview | MemoryImportSourceChoices> {
-    const path = '/v1/memory/import/preview' + importQuery(includeGroup, windowId);
-    return request<MemoryImportPreview | MemoryImportSourceChoices>(path, {
+    file: File, { signal, source, includeGroup, library, windowId, bindingId }: MemoryImportOptions = {},
+  ): Promise<MemoryImportPreview | MemoryImportSourceChoices | MemoryBindingChoices> {
+    const path = '/v1/memory/import/preview' + importQuery(includeGroup, windowId, bindingId);
+    return request<MemoryImportPreview | MemoryImportSourceChoices | MemoryBindingChoices>(path, {
       method: 'POST',
       headers: memoryImportHeaders(source, library),
       body: file,
@@ -2045,8 +2048,8 @@ export const api = {
    * 已写入的都算重复），页面以这个值为准。
    */
   commitMemoryImport(file: File, token: string,
-    { signal, source, includeGroup, library, windowId }: MemoryImportOptions = {}): Promise<MemoryImportCommit> {
-    const path = '/v1/memory/import/commit' + importQuery(includeGroup, windowId);
+    { signal, source, includeGroup, library, windowId, bindingId }: MemoryImportOptions = {}): Promise<MemoryImportCommit> {
+    const path = '/v1/memory/import/commit' + importQuery(includeGroup, windowId, bindingId);
     return request<MemoryImportCommit>(path, {
       method: 'POST',
       headers: { ...memoryImportHeaders(source, library), 'X-Ling-Import-Token': token },
