@@ -545,3 +545,104 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
     expect(errors).toEqual([]);
   },40000,
 );
+
+
+it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
+  '核对换接保留原号和单群边界，冲突重查，区分候选与可补原件（宽 %i 深色 %s）', async (width, dark) => {
+    const {page, button, errors} = await open({mode:'reverse_ws', width, dark});
+    const base = '/v1/onebot/instances/daily/handover';
+    const now = '2025-06-01T11:12:23Z';
+    const identity = {group:'grp_1',number:'97888'};
+    const from = {instance:'daily', receiver:'100200300',namespace:'onebot-daily'};
+    const to = {instance:'new', receiver:'100200301',namespace:'second'};
+    const activity = {connections:[{generation:7,opened_at:now,closed_at:now,reason:'event_queue_full',unprocessed:4}],
+      first_received:now, last_received:now, last_occurred:now, last_send:now, lag_seconds:89, unread:3,
+      read_through:10, pending:['op-1']};
+    const common = {...activity, mode:'reverse_ws',generation:7, enabled_at:now, opened_at:now, ready:true,
+      login:true, worker:'ready', queue:0, stale_inputs:2};
+    let checks = 0;
+    let prepared = false;
+    let previewed = false;
+    const writes:string[] = [];
+    const transition = () => prepared ? {from,to,state:'preparing',began:now} : null;
+    await page.route('**' + base + '**',async r => {
+      const req = r.request();
+      const path = new URL(req.url()).pathname;
+      const answer = (json:unknown,status=200) => r.fulfill({json,status});
+      if (path === base) return answer({instances:[{instance:'daily',name:'原',enabled:true},
+        {instance:'new',name:'新账号',enabled:true}],groups:[{id:'grp_1',number:'97888'}]});
+      if (path === base + '/grp_1/records') return answer({...identity,...from,activity,records:[],transition:transition()});
+      const body = req.postDataJSON();
+      if (path === base + '/grp_1/inspect' && body.target === 'new') {
+        checks++;
+        return answer({...identity, token:'proof' + checks, source:{...common,...from,private_verified:true},
+          target:{...common,...to, ready:prepared,issue:prepared ? null : 'waiting', last_send:null, pending:[]},
+          transition:transition(), policy:'listed_only'});
+      }
+      if (req.method() === 'PUT' && path === base + '/grp_1' && body.target === 'new') {
+        writes.push(body.action + '-' + body.token);
+        if (checks === 1) return answer({error:{code:'conflict',message:'群来源已变化，请重新核对'}},409);
+        prepared = true;
+        return answer({...identity, transition:transition(), at:now, boundaries:[{...common, ...from}]});
+      }
+      if (path.startsWith(base + '/grp_1/history/') && body.candidates === 18) {
+        const info = {...identity, ...from, period:[body.start,body.end,body.candidates],cutoff:now,
+          native:2, counts:{missing:2}, eligible:2,local:{stored:0,late:0,archived:0},coverage:'partial'};
+        if (path.endsWith('/preview')) {
+          previewed = true;
+          return answer({...info,token:'gap-token',expires:now});
+        }
+        if (previewed && path.endsWith('/archive') && body.token === 'gap-token') {
+          writes.push('archive');
+          return answer({...info,state:'archived',added:1,skipped:1});
+        }
+      }
+      return answer({error:{code:'invalid_request',message:'unexpected path'}},400);
+    });
+    const layout = async (key:string) => {
+      const overflow = await page.locator('.handover,.handover *:visible').evaluateAll(els => els.filter(el =>
+        el instanceof HTMLElement && el.clientWidth && el.scrollWidth > el.clientWidth + 1 &&
+        !['INPUT','SELECT'].includes(el.nodeName)).map(el => el.className));
+      expect(overflow).toEqual([]);
+      if (process.env.LING_WEB_SCREENSHOTS) await page.screenshot({
+        path:process.env.LING_WEB_SCREENSHOTS + '/' + key + '-' + width + '-' + dark + '.png'});
+    };
+    await button('核对换接').press('Enter');
+    const sheet = page.getByRole('dialog');
+    await button('检查两端').click();
+    await sheet.getByText('等待本群首条入站').waitFor();
+    await sheet.getByText(/尚无发件回执/).waitFor();
+    await sheet.locator('summary').first().click();
+    await sheet.getByText(/未处理帧 4/).first().waitFor();
+    await sheet.locator('summary').first().click();
+    await layout('handover');
+    await button('开始并行准备').click();
+    await button('确认开始并行准备').press('Enter');
+    await sheet.getByRole('alert').waitFor();
+    expect(await button('确认开始并行准备').count()).toBe(0);
+    await button('检查两端').click();
+    await button('开始并行准备').click();
+    await button('确认开始并行准备').click();
+    await sheet.getByText(/连接完成并收到/).waitFor();
+    await page.keyboard.press('Escape');
+    await button('核对换接').click();
+    await sheet.getByText(/原号工作，新号只留档/).first().waitFor();
+    await button('检查两端').click();
+    await button('交给新号').waitFor();
+    await sheet.getByRole('radio',{name:'参与换接'}).press('ArrowRight');
+    await sheet.getByLabel('开始时间').fill('2025-06-01T13:10');
+    await sheet.getByLabel('结束时间').fill('2025-06-01T13:11:33');
+    await sheet.getByLabel(/日志候选数/).fill('18');
+    await button('核对原件').click();
+    await sheet.getByText(/日志候选 18 · 可核实原件 2/).waitFor();
+    await layout('handover-gap');
+    await sheet.getByLabel(/日志候选数/).fill('19');
+    expect(await button('确认补档 2 条').count()).toBe(0);
+    await sheet.getByLabel(/日志候选数/).fill('18');
+    await button('核对原件').click();
+    await button('确认补档 2 条').press('Enter');
+    await sheet.getByText('已补入 1 条，跳过 1 条').waitFor();
+    expect(writes).toEqual(['prepare-proof1','prepare-proof2','archive']);
+    expect(errors).toEqual([]);
+  },40000,
+);

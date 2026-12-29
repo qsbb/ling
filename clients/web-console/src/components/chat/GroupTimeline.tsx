@@ -107,7 +107,7 @@ export function GroupTimeline({ id, session, owner, operator, onRefresh, density
     return <button type="button" className="group-line__origin" title={'收件时间 ' + received + ' · 查看原件'}
       onClick={() => openOriginal(row.window_id, row.message_id)}>
       {row.receiver} · {row.role === 'actor' ? row.delivery_confirmed_at ? '已确认发出' : '发出未确认'
-        : row.record_only ? '仅留档' : '接收'} · #{row.sequence} ↗
+        : row.history_only ? '历史补档' : row.record_only ? '仅留档' : '接收'} · #{row.sequence} ↗
     </button>;
   }
   return <>

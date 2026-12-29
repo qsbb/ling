@@ -1,0 +1,33 @@
+.qq-proof.handover {
+  width: min(720px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+}
+.handover :is(.handover__line, .handover__summary, .handover__route) {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  font-size: .91rem;
+  line-height: 1.55;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.handover .handover__line {
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  padding: 8px 0;
+  margin-top: 8px;
+}
+.handover__pair {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr));
+}
+.handover summary { cursor: pointer; padding-block: 5px; }
+.handover details { min-width: 0; font-size: .9rem; line-height: 1.6; }
+.handover .input { box-sizing: border-box; width: 100%; }
+.handover .binary-choice { max-width: 100%; }
+.handover .qq-identity__line { align-items: center; }
+.handover .qq-identity__line button { margin: 0; }

@@ -41,6 +41,7 @@ export interface Received extends ChatMessage {
   occurred_at: string;
   received_at: string;
   record_only: boolean;
+  history_only?: boolean;
   delivery_confirmed_at?: string | null;
 }
 

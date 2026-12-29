@@ -9,6 +9,7 @@ import type { ConnectorField, ConnectorView, OneBotCheck, OneBotTransport } from
 import type { ConnectorFormProps } from './ConnectorsPage';
 import { RefreshGroupIntake } from './GroupIntakePanel';
 import { RefreshIcon } from './Icons';
+import { OneBotHandover } from './OneBotHandover';
 import { QQIdentity } from './QQIdentity';
 
 function NapCatTarget({ saved, id }: { saved: SavedOneBot; id: string }) {
@@ -218,6 +219,8 @@ export function OneBotConnection({ connector, saved, instanceId, enabled, form, 
       {enabled && editable && <TransportStatus key={generation} saved={saved} id={instanceId} generation={generation}
         httpReceived={connector.runtime.http_received ?? 0} clean={!disabled && !dirty} onConfirm={account => choose(ACCOUNT, account)}/>}
       {enabled && editable && saved.account && <QQIdentity key={instanceId + generation + saved.account}
+        instance={instanceId} receiver={saved.account} disabled={dirty || form.saving} />}
+      {editable && saved.account && <OneBotHandover key={'switch-' + instanceId + generation + saved.account}
         instance={instanceId} receiver={saved.account} disabled={dirty || form.saving} />}
     </>}
     <div className="ob-options">
