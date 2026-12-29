@@ -323,6 +323,20 @@ async def test_A_recall_after_she_saw_it_keeps_it_with_a_note(logged_in: TestEnv
         assert row.retracted_after_seen is True, "判定没被冻结下来"
         assert row.text == target.text, "原文仍在（可追溯）"
 
+    # Platform polling must not need a new message (or a full reload) to
+    # discover an update to an old sequence. The patch contains no body.
+    url = f"/v1/sessions/{window_id}/messages"
+    cursor = max(m.sequence for m in before)
+    result = (await logged_in.client.get(url, params={
+        "after_sequence": cursor, "recall_from_sequence": target.sequence,
+    })).json()
+    assert result["messages"] == []
+    assert len(result["recalls"]) == 1
+    mark = result["recalls"][0]
+    assert set(mark) == {"message_id", "retracted_at", "recalled_at"}
+    assert mark["message_id"] == target.id and mark["retracted_at"] and not mark["recalled_at"]
+    assert "recalls" not in (await logged_in.client.get(url)).json()
+
     # 上下文里**仍然可见**，且带注记
     async with session_scope() as session:
         prompt = await ConversationService(session).messages_for_prompt(window_id)

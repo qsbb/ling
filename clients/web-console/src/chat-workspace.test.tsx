@@ -437,6 +437,21 @@ describe('轮询/刷新与历史分页：合并而不是替换', () => {
     },
   );
 
+  it('翻页后原位同步撤回和引用，空增量及迟到的快照不回滚状态', () => {
+    const view = series(1, 260);
+    const quote = { message_id: 'm-1', role: 'user' as const, excerpt: '第一条' };
+    view[259] = { ...view[259]!, replyPreview: quote };
+    const mark = '2026-01-02T00:00:00Z';
+    const changed = mergeLatestPage(view, [], [
+      { message_id: 'm-1', retracted_at: mark }, { message_id: 'm-2', recalled_at: mark },
+    ]);
+    const result = mergeLatestPage(changed, view);
+    expect(result).toHaveLength(260);
+    expect(result[0]).toMatchObject({ recalledAt: mark, recalledByActor: false, text: '第 1 条' });
+    expect(result[1]).toMatchObject({ recalledAt: mark, recalledByActor: true });
+    expect(result[259]?.replyPreview).toMatchObject({ recalled: true, excerpt: '原消息已撤回' });
+  });
+
   it('最新一页不会删掉已经往上加载的更早历史', () => {
     // 视图里已经有全部 260 条（分页加载过两次）
     const view = series(1, 260);

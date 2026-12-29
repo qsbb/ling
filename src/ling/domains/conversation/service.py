@@ -1671,6 +1671,28 @@ class ConversationService:
             window_id, rows, viewer_subject_id=viewer_subject_id
         )
 
+    async def recall_marks(
+        self, window_id: str, first_sequence: int, through: int | None,
+    ) -> list[tuple[str, datetime | None, datetime | None]]:
+        """Only in-place changes to the displayed range and its quoted originals."""
+        source = aliased(Message)
+        displayed = source.sequence >= first_sequence
+        if through is not None:
+            displayed = and_(displayed, source.sequence <= through)
+        targets = select(source.reply_to_message_id).where(
+            source.window_id == window_id, displayed, source.reply_to_message_id.is_not(None),
+        )
+        in_range = Message.sequence >= first_sequence
+        if through is not None:
+            in_range = and_(in_range, Message.sequence <= through)
+        rows = await self._session.execute(select(
+            Message.id, Message.retracted_at, Message.recalled_at,
+        ).where(
+            Message.window_id == window_id, or_(in_range, Message.id.in_(targets)),
+            or_(Message.recalled_at.is_not(None), Message.retracted_at.is_not(None)),
+        ))
+        return [(mid, inbound, outbound) for mid, inbound, outbound in rows]
+
     async def get_message(
         self,
         window_id: str,

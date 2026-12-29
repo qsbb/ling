@@ -1085,10 +1085,12 @@ export const api = {
     limit = 200,
     beforeSequence?: number | null,
     afterSequence?: number,
+    recallFromSequence?: number,
   ): Promise<MessagesResponse> {
     const query = new URLSearchParams({ limit: String(limit) });
     if (beforeSequence != null) query.set('before_sequence', String(beforeSequence));
     if (afterSequence != null) query.set('after_sequence', String(afterSequence));
+    if (recallFromSequence != null) query.set('recall_from_sequence', String(recallFromSequence));
     return request<MessagesResponse>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/messages?${query.toString()}`,
     );

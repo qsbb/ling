@@ -75,9 +75,16 @@ class UpdateSessionBody(BaseModel):
     archived: bool | None = None
 
 
+class RecallMark(BaseModel):
+    message_id: str
+    retracted_at: datetime | None
+    recalled_at: datetime | None
+
+
 class MessagesOut(BaseModel):
     messages: list[dict]
     active_turn: dict | None = None
+    recalls: list[RecallMark] = Field(default_factory=list)
 
 
 class MarkSessionReadBody(BaseModel):
@@ -739,7 +746,7 @@ async def archive_session(
     return await _session_record(request, conversation, window)
 
 
-@router.get("/sessions/{session_id}/messages", response_model=MessagesOut)
+@router.get("/sessions/{session_id}/messages", response_model=MessagesOut, response_model_exclude_unset=True)
 async def list_messages(
     session_id: str,
     request: Request,
@@ -748,6 +755,7 @@ async def list_messages(
     limit: int = 100,
     before_sequence: int | None = None,
     after_sequence: Annotated[int | None, Query(ge=0)] = None,
+    recall_from_sequence: Annotated[int | None, Query(ge=0)] = None,
     view: str = "participant",
 ) -> MessagesOut:
     operator = authorize_message_view(auth, view)
@@ -772,10 +780,18 @@ async def list_messages(
             if voice_message is not None:
                 partial = ""
         active_view = (await conversation.turn_view(active, partial_text=partial)).to_dict()
-    return MessagesOut(
+    result = MessagesOut(
         messages=[v.to_contract(operator=operator).model_dump(mode="json") for v in views],
         active_turn=active_view,
     )
+    if recall_from_sequence is not None:
+        result.recalls = [
+            RecallMark(message_id=mid, retracted_at=inbound, recalled_at=outbound)
+            for mid, inbound, outbound in await conversation.recall_marks(
+                session_id, recall_from_sequence, after_sequence,
+            )
+        ]
+    return result
 
 
 @router.post("/sessions/{session_id}/read", response_model=MarkSessionReadOut)

@@ -38,6 +38,7 @@ import type {
   MessageAttachment,
   MessageReactionSummary,
   PlatformSendState,
+  RecallMark,
   ReplyPreview,
   SendTurnOptions,
   SessionRecord,
@@ -502,8 +503,8 @@ export function describeDeferral(info: TurnDeferredData): string {
  *
  * `serverFloor` 是这一批里最小的 `sequence`：比它更早的条目来自分页，保留。
  */
-export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[]): UiMessage[] {
-  if (latest.length === 0) return prev;
+export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[], recalls?: RecallMark[]): UiMessage[] {
+  if (latest.length === 0) return applyRecalls(prev, recalls);
 
   /*
    * 去重必须按**服务端身份**（`messageId`）先匹配，`key` 只是退路。
@@ -551,6 +552,8 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[]): UiMessa
         retryNeedsCheck: isTerminalState(message.state) ? message.retryNeedsCheck : fresh.retryNeedsCheck,
         recalledAt: fresh.recalledAt ?? message.recalledAt,
         recalledByActor: fresh.recalledByActor || message.recalledByActor,
+        replyPreview: message.replyPreview?.recalled
+          && message.replyPreview.message_id === fresh.replyPreview?.message_id ? message.replyPreview : fresh.replyPreview,
         clientTurnId: message.clientTurnId ?? fresh.clientTurnId,
       });
       continue;
@@ -578,7 +581,30 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[]): UiMessa
     if (b === null) return -1;
     return a - b;
   });
-  return ordered;
+  return applyRecalls(ordered, recalls);
+}
+
+/** 撤回在原序号上生效，增量消息为空时也要同步。正文仍留在控制台历史里。 */
+function applyRecalls(rows: UiMessage[], recalls?: RecallMark[]): UiMessage[] {
+  if (!recalls?.length) return rows;
+  const byId = new Map(recalls.filter(m => m.recalled_at || m.retracted_at).map(m => [m.message_id, m]));
+  const affected = new Set(rows.filter(r => r.role === 'user' && r.messageId && byId.has(r.messageId))
+    .map(r => r.turnId));
+  let changed = false;
+  const result = rows.map(row => {
+    const mark = row.messageId ? byId.get(row.messageId) : undefined;
+    const preview = row.replyPreview;
+    const recalledAt = mark?.recalled_at ?? row.recalledAt ?? mark?.retracted_at ?? null;
+    const recalledByActor = row.recalledByActor || Boolean(mark?.recalled_at);
+    const quote = preview && !preview.recalled && byId.has(preview.message_id)
+      ? { ...preview, recalled: true, excerpt: '原消息已撤回' } : preview;
+    const retriable = row.retriable && !mark && !(row.turnId && affected.has(row.turnId));
+    if (recalledAt === row.recalledAt && recalledByActor === row.recalledByActor
+        && quote === preview && retriable === row.retriable) return row;
+    changed = true;
+    return { ...row, recalledAt, recalledByActor, replyPreview: quote, retriable };
+  });
+  return changed ? result : rows;
 }
 
 export function useChat(
@@ -1164,6 +1190,7 @@ export function useChat(
     if (!currentId || loadingMessages || hasLocalStream || (!watchPlatform && !activeTurnId && !webBehind)) return;
     let cancelled = false;
     let busy = false;
+    let legacyPlatform = false;
     let timer: number;
     const tick = async () => {
       window.clearTimeout(timer);
@@ -1174,19 +1201,22 @@ export function useChat(
         || revision !== historyRevision.current || Boolean(liveRef.current);
       try {
         const cursor = maxSequenceFromMessages(messagesRef.current);
-        const after = !activeTurnId ? cursor : undefined;
-        let data = await api.messages(currentId, PAGE_SIZE, undefined, after);
+        const after = !activeTurnId && !legacyPlatform ? cursor : undefined;
+        const first = watchPlatform ? messagesRef.current.find(m => m.sequence != null)?.sequence ?? undefined : undefined;
+        let data = await api.messages(currentId, PAGE_SIZE, undefined, after, first);
+        // Old servers only expose retractions on a page read.
+        if (first !== undefined) legacyPlatform = !Array.isArray(data.recalls);
         // A busy group can advance by more than a full page during a turn.
         // Bridge that gap from our cursor instead of jumping to the latest page.
-        if (activeTurnId && data.messages.length === PAGE_SIZE
+        if (after === undefined && data.messages.length === PAGE_SIZE
             && (data.messages[0]?.sequence ?? 0) > cursor + 1) {
           if (stale()) return;
-          data = await api.messages(currentId, PAGE_SIZE, undefined, cursor);
+          data = await api.messages(currentId, PAGE_SIZE, undefined, cursor, first);
         }
         if (stale() || document.visibilityState !== 'visible') return;
-        if (data.messages.length) {
+        if (data.messages.length || data.recalls?.length) {
           const latest = mapServerMessages(data.messages);
-          setMessages((prev) => mergeLatestPage(prev, latest));
+          setMessages((prev) => mergeLatestPage(prev, latest, data.recalls));
         }
         setActiveTurn(data.active_turn);
       } catch {

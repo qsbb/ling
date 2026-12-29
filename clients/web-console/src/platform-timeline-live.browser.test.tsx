@@ -34,6 +34,7 @@ it.each(['private', 'group'])('updates an open %s chat and keeps Ling’s status
   const messages = Array.from({ length: 45 }, (_, i) => msg(i + 1, i % 2 ? 'user' : 'actor', `历史 ${i + 1}`));
   const other = [msg(1, 'user', '另一个会话')];
   let reads = 0;
+  let withdrawn = false;
   try {
     await page.route('**/*', async (route) => {
       const url = new URL(route.request().url());
@@ -54,7 +55,9 @@ it.each(['private', 'group'])('updates an open %s chat and keeps Ling’s status
         const batch = after === null ? source.slice(-limit)
           : source.filter((m) => m.sequence > Number(after)).slice(0, limit);
         if (here) reads++;
+        const watch = url.searchParams.get('recall_from_sequence');
         return route.fulfill({ json: { messages: batch,
+          recalls: withdrawn && here && watch === '1' ? [{ message_id: 'm2', retracted_at: DATE }] : [],
           active_turn: here ? active : null } });
       }
       if (url.pathname.startsWith('/v1/')) return route.fulfill({ json: { unread_count: 0, voices: [], proposals: [] } });
@@ -85,6 +88,11 @@ it.each(['private', 'group'])('updates an open %s chat and keeps Ling’s status
     if (kind === 'private') expect(await scroll.getByText('Ling 已回复', { exact: true }).count()).toBe(1);
     await expect.poll(() => rows.count(), { timeout: 8000 }).toBe(messages.length);
     if (kind === 'group') expect(await scroll.getByText('群消息 47', { exact: true }).count()).toBe(1);
+    withdrawn = true;
+    if (kind === 'group') messages.push(msg(150, 'user', '后续消息'));
+    await scroll.getByText('对方撤回了一条消息').waitFor({ timeout: 8000 });
+    expect(await scroll.getByText('历史 2', { exact: true }).count()).toBe(1);
+    expect(await rows.count()).toBe(messages.length);
     expect(await scroll.getByText('另一个会话').count()).toBe(0);
     expect(new URL(page.url()).pathname).toBe('/s/here');
     expect(reads).toBeGreaterThan(1);

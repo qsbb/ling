@@ -174,8 +174,11 @@ export interface TurnView {
   retriable: boolean;
 }
 
+export type RecallMark = Pick<ChatMessage, 'message_id' | 'retracted_at' | 'recalled_at'>;
+
 export interface MessagesResponse {
   messages: ChatMessage[];
+  recalls?: RecallMark[];
   active_turn: TurnView | null;
 }
 
