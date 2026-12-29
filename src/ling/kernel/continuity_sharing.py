@@ -201,19 +201,30 @@ async def _source(
         query = query.where(memory.subject_id == subject_id)
     if window_id is not None:
         query = query.where(Window.id == window_id)
-    rows = await session.execute(query.order_by(
-        ActivityRow.ended_at.desc(), memory.at.desc(), memory.id,
-    ).limit(80))
+    # A single place can match many memories. Read in batches and retain
+    # the newest source per window, so an inaccessible window can be skipped
+    # without losing another eligible source for the same outing.
+    rows = await session.stream(query.order_by(
+        ActivityRow.ended_at.desc(), memory.at.desc(), memory.id, ActivityRow.id,
+    ).execution_options(yield_per=80))
     evidence = []
     eligible: dict[str, bool] = {}
-    for row in rows:
-        activity = row[0]
-        if activity_evidence_kind(activity) is not EvidenceKind.simulated_outcome:
-            continue
-        if activity.id not in eligible:
-            eligible[activity.id] = await can_recount(session, activity)
-        if eligible[activity.id]:
-            evidence.append(ShareEvidence(*row))
+    seen: set[tuple[str, str, str]] = set()
+    try:
+        async for row in rows:
+            item = ShareEvidence(*row)
+            activity = item.activity
+            key = activity.id, item.subject_id, item.window.id
+            if key in seen:
+                continue
+            seen.add(key)
+            if activity.id not in eligible:
+                eligible[activity.id] = (activity_evidence_kind(activity) is EvidenceKind.simulated_outcome
+                                         and await can_recount(session, activity))
+            if eligible[activity.id]:
+                evidence.append(item)
+    finally:
+        await rows.close()
     return evidence
 
 

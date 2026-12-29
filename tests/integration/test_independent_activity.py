@@ -840,3 +840,29 @@ async def test_initiating_is_separate_from_answering_about_an_outing(logged_in, 
     assert "刚在模拟活动中经过青桐街" not in materials
     if allowed:
         assert "结束时间" in materials and "+08:00" in materials
+
+
+async def test_several_memories_of_one_place_do_not_hide_other_activities(logged_in, monkeypatch):
+    from ling.infra.models import MemoryRow
+
+    _, target = await _base(logged_in, monkeypatch)
+    source = await _row(FACT)
+    flowers = ["木槿", "栀子", "茶花", "茉莉", "兰花", "山茶", "月季", "海棠", "桂花"]
+    async with session_scope() as db:
+        message = await db.get_one(Message, source.id)
+        message.text += "".join(f"我喜欢房间的{name}。" for name in flowers)
+        for pos, name in enumerate(flowers):
+            db.add(MemoryRow(
+                id=f"room-{pos}", subject_id=source.sender_subject_id, kind="assertion", text=f"喜欢房间的{name}",
+                slot="likes", value=f"房间的{name}", origin="user_statement", visibility="subject_private",
+                source_window_id=target, source_message_id=source.id, valid_from=source.created_at,
+            ))
+
+    expected = set()
+    for place in ["qa-qingtong", *(["qa-room"] * 9)]:
+        uid = await _activity(logged_in, place_id=place, state="completed", evidence_kind="simulated_outcome")
+        expected.add(f"activity:{uid}")
+    await asyncio.gather(worker.handle_proactive_collect({}), worker.handle_proactive_collect({}))
+    rows = await _candidates()
+    assert len(rows) == len(expected)
+    assert {row.source_event_id for row in rows} == expected
