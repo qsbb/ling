@@ -2808,7 +2808,16 @@ def _fit_planning(
         if len(context.people) > 2:
             context = replace(context, people=dict(list(context.people.items())[:-1]))
         elif context.topics:
-            context = replace(context, topics=dict(list(context.topics.items())[:-1]))
+            # A single long offer must not crowd out every later one. Keep
+            # priority order, whole messages and the exact aliases in scope.
+            admitted: dict[str, tuple[str, str]] = {}
+            for alias, topic in context.topics.items():
+                if context.strict_contact and context.scoped_topics.get(alias) not in context.people:
+                    continue
+                trial = replace(context, topics={**admitted, alias: topic})
+                if _estimate_text_tokens(render(trial)) <= budget:
+                    admitted[alias] = topic
+            context = replace(context, topics=admitted)
         elif len(context.people) > 1:
             context = replace(context, people=dict(list(context.people.items())[:1]))
         elif context.selected_facts is not None and context.selected_facts:

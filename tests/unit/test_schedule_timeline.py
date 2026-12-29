@@ -1005,6 +1005,32 @@ def test_fit_memory_zone_keeps_experiences_before_owner_summaries() -> None:
     assert [item.short_id for item in zone.evidenced_experiences] == ["e1"]
 
 
+def test_outline_omits_only_the_offer_that_does_not_fit() -> None:
+    import json
+
+    from ling.domains.agenda.contacts import PlanningContext
+    from ling.domains.agenda.timeline import _fit_planning
+    from ling.kernel.context import estimate_tokens
+
+    full = "之前聊过这个话题。" * 30 + "不过只聊到周五。"
+    large = "不应把这句话读一半。" * 1000
+    other = "也可以找我讨论木雕。"
+    topics = {"t1": ("a", full), "t2": ("b", large), "t3": ("c", other)}
+    context = PlanningContext(
+        people={"p1": {}, "p2": {}}, topics=topics, strict_contact=True,
+        scoped_topics={"t1": "p1", "t2": "p1", "t3": "p2"},
+    )
+
+    def render(view):
+        return json.dumps(view.snapshot(), ensure_ascii=False)
+
+    prompt, admitted = _fit_planning(context, render, OUTLINE_RESERVED_INPUT_TOKENS)
+    assert estimate_tokens(prompt) <= OUTLINE_RESERVED_INPUT_TOKENS
+    assert full in prompt and other in prompt and large[:20] not in prompt
+    assert set(admitted.topics) == {"t1", "t3"}
+    assert set(json.loads(prompt)["topics"]) == set(admitted.topics)
+
+
 def test_outline_prompt_carries_zones_and_stays_inside_input_budget() -> None:
     """两块都要进 prompt，且**总输入**不许超过预算行预留的 token。"""
     start, end = plan_day_window(PLAN_DAY, SHANGHAI)
