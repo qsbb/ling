@@ -53,8 +53,6 @@ def captured(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         ("[CQ:at,qq=10002]你好", 10001, (False, True, False, False, "waiting")),
         ("有人在吗", 10001, (False, False, False, False, "waiting")),
         ("[CQ:at,qq=10001]", 10001, (True, True, True, True, "waiting")),
-        ("[CQ:at,qq=10002]你好", 10002, (True, True, False, False, "waiting")),
-        ("[CQ:at,qq=10001]你好", 10002, (False, True, True, True, "delivered")),
         ("你好", None, (None, False, False, False, "waiting")),
         ("[CQ:at,qq=all]你好", 10001, (False, True, False, False, "waiting")),
     ],
@@ -93,6 +91,44 @@ async def test_signed_group_ingress_records_addressing_and_final_outcome(
     else:
         assert result["reason"] == "group_attention_wait"
         assert result["settings"] == [{"key": "dialogue.group_attention_deferred", "source": "global", "value": True}]
+
+
+@pytest.mark.usefixtures("enabled_group_replies")
+@pytest.mark.parametrize(("target", "event_at", "normalized_at"), [
+    ("10002", True, False), ("10001", False, True),
+])
+async def test_signed_wrong_receiver_preserves_flags_without_accepting_or_stealing_delivery(
+    logged_in: TestEnv, captured, target, event_at, normalized_at,
+) -> None:
+    from sqlalchemy import select
+
+    from ling.infra.db import session_scope
+    from ling.infra.models import Window
+
+    fake = _FakeOneBot()
+    _install(logged_in, fake)
+
+    async def send(bot, at):
+        text = f"[CQ:at,qq={at}]你好"
+        return await _post(logged_in, _event_body(
+            message_type="group", group_id=int(GROUP), self_id=bot, message=text, raw_message=text,
+        ))
+
+    bad = await send(10002, target)
+    assert bad.status_code == 200 and not bad.json()["accepted"]
+    assert not fake.sent and len(captured) == 1
+    row = captured[0]
+    assert row["status"] == "rule_skip" and row["reason"] == "receiver_mismatch"
+    assert row["platform_at_self"] is event_at and row["platform_has_at"] is True
+    assert row["mentions_actor"] is normalized_at and row.get("directed") is None
+    assert not row.get("message_ids") and not row.get("turn_id")
+    async with session_scope() as db:
+        assert not await db.scalar(select(Window.id).where(Window.channel == "onebot"))
+    valid = await send(10001, "10001")
+    assert valid.status_code == 200 and valid.json()["accepted"]
+    assert captured[-1]["scope"] != row["scope"]
+    assert captured[-1]["status"] == "delivered" and captured[-1]["reason"] == "delivery_confirmed"
+    assert len([part for part in fake.sent if part["action"] == "send_group_msg"]) == captured[-1]["parts_sent"] > 0
 
 
 async def test_invalid_signature_never_creates_diagnostic(

@@ -148,6 +148,7 @@ REASONS = {
     "model_replied": "决定回复，尚不等于送达",
     "resting": "休息规则允许本次不回复",
     "access_denied": "出入许可不允许回应",
+    "receiver_mismatch": "接收账号与当前接入不一致，未写入会话",
     "quiet_hours": "处于勿扰时段",
     "duplicate_event": "重复事件",
     "connector_unavailable": "连接器暂不可用",

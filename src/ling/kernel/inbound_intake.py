@@ -185,6 +185,15 @@ def _processing_status(result: BridgeResult) -> tuple[str, str]:
     return "unknown", reason
 
 
+def _mention_facts(connector: Any, payload: dict) -> tuple[bool | None, bool | None]:
+    probe = getattr(connector, "inbound_mention_diagnostic", None)
+    if callable(probe):
+        with contextlib.suppress(Exception):
+            at_self, has_at = probe(payload)
+            return at_self, has_at
+    return None, None
+
+
 async def _publish_processing(
     envelope: InteractionEnvelope,
     *,
@@ -526,7 +535,23 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             if ((claimed_receiver and claimed_receiver != receiver)
                     or (recorded_receiver and recorded_receiver != receiver)
                     or getattr(connector, "login_account_mismatch", False)):
-                return {"accepted": False, "reason": "通知与当前接收账号不一致"}
+                if (not instruction and not _resume and payload.get("post_type") == "message"
+                        and payload.get("message_type") == "group"):
+                    # Keep protocol evidence without claiming or attaching to a legitimate
+                    # delivery with the same platform ID on this connector.
+                    from ling.inbound_diagnostics import publish_inbound
+
+                    at_self, has_at = _mention_facts(connector, payload)
+                    try:
+                        await publish_inbound(
+                            scope=_connector_event_scope(connector.instance_id, trusted_instance_key) + ":mismatch",
+                            event_id=envelope.external_event_id, channel="onebot", is_group=True,
+                            status="rule_skip", reason="receiver_mismatch", platform_at_self=at_self,
+                            platform_has_at=has_at, mentions_actor=envelope.mentions_actor,
+                        )
+                    except Exception:  # noqa: BLE001 - do not retry rejected events
+                        logger.debug("接收账号冲突诊断未能记录")
+                return {"accepted": False, "reason": "上报与当前接收账号不一致"}
     if isinstance(envelope, RecallEvent):
         return await _process_recall(
             app, envelope, trusted_instance_key=trusted_instance_key, receiver=receiver,
@@ -763,10 +788,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
         # In particular, no raw QQ account/target/user ID is written into the projection.
         protocol_at_self = protocol_has_at = None
         if not _resume and group_id and getattr(connector, "connector_id", "") == "onebot":
-            probe = getattr(connector, "inbound_mention_diagnostic", None)
-            if callable(probe):
-                with contextlib.suppress(Exception):
-                    protocol_at_self, protocol_has_at = probe(payload)
+            protocol_at_self, protocol_has_at = _mention_facts(connector, payload)
         source_ids = (
             tuple(_ticket_resume[3].message_ids) if _ticket_resume else
             (_asr_resume[1],) if _asr_resume and _asr_resume[1] else ()
