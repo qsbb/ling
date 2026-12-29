@@ -37,7 +37,7 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/v1/sessions` | `{sessions: SessionRecord[]}`，只含调用者自己的窗口 |
+| GET | `/v1/sessions` | `{sessions: SessionRecord[]}`，按登录权限列出可见会话，同群来源汇总后搜索、分页 |
 | POST | `/v1/sessions` | `{title?}` → `SessionRecord` |
 | GET | `/v1/sessions/{id}` | `SessionRecord` |
 | PATCH | `/v1/sessions/{id}` | `{title?, archived?}` → `SessionRecord` |
@@ -68,6 +68,29 @@ OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对�
 
 `partial_text` 是当前进程内存里已产出的文本，供刷新后继续显示；进程重启后为空
 （那时轮次会被标记 `failed` 并允许重试）。
+
+### 2.1 QQ 账号和群接入
+
+操作顺序见[换接指南](QQ-ACCOUNT-SWITCH.md)。沿用控制台认证和写请求校验。本人验证、导入复核、群配置、换接和历史核对使用所有者权限。每次写入只针对预览所示对象，遇到 `409` 需刷新相关对象并重新核对。一次性指令、预览凭据和确认凭据不应写入日志或 URL。
+
+| 操作 | 请求与关键字段 |
+| --- | --- |
+| 本人接入 | `GET /v1/onebot/private-identity` 返回当前登录的 `endpoints`、`accounts` 和待完成验证状态。读取不建聊天窗口 |
+| 本人验证 | `POST /v1/onebot/instances/{instance_id}/private-claims` 传 `{account}`。生成响应单独返回 `command`。在这个路径下用 `GET /{claim_id}` 检查收件，`POST /{claim_id}/confirm` 确认，`DELETE /{claim_id}` 取消 |
+| 解绑 | `GET /v1/onebot/private-identity/{account_id}/impact` 查看影响。向 `DELETE /v1/accounts/{account_id}` 传带双引号的 `If-Match`。通常使用影响预览的 `revision`。统计不可用且本人另行确认停止使用时，用本人接入返回的 `binding_revision`，仍检查当前绑定 |
+| 私聊授权 | `GET /v1/consents/private-continuity?target={window_id}` 查看来源、批次和预览版本。在同一路径 `PUT` 提交 `{source, target, preview, enabled, batches, until?}`。来源和目标都是具体窗口，反向单独保存 |
+| 旧档复核 | `GET /v1/onebot/private-identity/{account_id}/archive` 取批次、证明和目标。其下 `POST /preview` 提交 `{batch, proof, target}`，仅核准出处时目标为 `null`。`POST /confirm` 提交相同范围及 `preview`。`DELETE /{review_id}` 撤回该项复核 |
+
+会话列表支持 `search`、`offset` 和 `limit`。群汇总行提供 `group_id`、`group_revision`、`group_paused` 和 `group_source_count`。群 ID、来源区间 ID 和原窗口 ID 分别使用。查询原消息、查看附件和手动发送仍使用实际窗口。
+
+| 操作 | 请求与关键字段 |
+| --- | --- |
+| 群汇总 | `GET /v1/groups/{group_id}` 查来源和状态，`GET /v1/groups/{group_id}/messages` 支持 `before`、`limit`、`search`、`source`、`view`。按来源窗口和原消息 ID 打开原件 |
+| 纠正与参与 | `PUT /v1/groups/{group_id}/sources/{source_id}` 提交 `{revision, excluded, start?, end?}`，序号属于原窗口。`PUT /v1/groups/{group_id}/participation` 提交 `{revision, primary, paused}`，普通入口 `primary` 为窗口 ID 或 `null` |
+| 群遗忘 | `GET /v1/groups/{group_id}/forget` 先查范围，确认后在同一路径 `POST` 提交 `{revision, token, confirm_group}`。不得自动重试确认 |
+| 附件预览 | 按附件提供的 `preview_url` 读取 `GET /v1/sessions/{session_id}/messages/{message_id}/attachments/{attachment_id}/preview`。用附件 ID 和 `preview_version` 区分来源变化。原件无权读取时不披露失败细节 |
+| 交接 | `GET /v1/onebot/instances/{instance_id}/handover` 列出可核对的群。在这个路径下用 `POST /{group_id}/inspect` 传 `{target}`，然后 `PUT /{group_id}` 传 `{target, token, action}`。按当前可执行动作选择 `prepare`、`disconnect`、`activate`、`restore` 或 `release` |
+| 历史核对 | 在相同换接路径下，`POST /{group_id}/history/preview` 传带时区的 `start` 和 `end`，可附 `candidates`。确认时携带相同范围和 `token`，操作为 `record` 或 `archive`。用 `GET /{group_id}/records` 查核对记录 |
 
 ## 3. 发送与流式回复
 
@@ -1098,6 +1121,7 @@ function importBody(files: File[]) {
 ```
 
 - 第一次预览可省略账号。若返回多组 `sources`，选中一组后通过 `X-Ling-Import-Owner-QQ`、`X-Ling-Import-Bot-QQ` 和 `X-Ling-Import-Persona` 重新预览。原生文件确认时分别采用 `destination.qq`、`destination.bot_qq` 和 `source_persona`。LivingMemory 导出未提供旧 Bot 时，旧 Bot 值可为空。单份 Ling 迁移 JSONL 使用文件头指定的账号。
+- 同一本人 QQ 有多个合格实例时，预览会返回 `bindings`，每项包含 `id`、`namespace`、`receiver` 和 `account`。按接收账号选择绑定，将所选 `id` 作为查询参数 `binding_id` 重新预览并提交。正常预览返回 `binding_id` 和 `binding_namespace`。切换依据后需要新的预览凭据。
 - 可选的 `X-Ling-Import-Library` 标识旧库，同一库保持一致。库名最长 64 个可见字符，库名与旧人格请求头都按 `encodeURIComponent` 编码。不指定库名时使用空字符串。
 - `include_group=true` 另选合格的群聊记录。`window_id` 指定接续私聊，使用预览返回的 `windows[].id`。两个参数都放在查询串。只有一个符合条件的窗口时可自动选中。改选后重新预览，确认以最新预览为准。
 - `total = accepted + duplicates + skipped`，确认后用 `imported` 替代 `accepted`。`formats` 按格式统计文件数，`incomplete` 提示数量不符的类别。`scope_counts` 和 `scope_skip_reasons` 分范围统计，`skip_reasons` 只列非零项。`sample` 最多 12 条，每条最多 400 字符。
