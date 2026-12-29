@@ -308,6 +308,48 @@ async def test_public_contact_can_distinguish_recipients_with_the_same_name_pref
     assert prefix + "小雨" in str(router.calls) and prefix + "小雪" not in str(router.calls)
 
 
+async def test_live_chooser_keeps_its_own_model_deadline_when_sweeps_overlap(logged_in, monkeypatch):
+    from ling.kernel.scheduled_contact import (
+        PUBLIC_CHOICE_SCOPE,
+        collect_independent_contact_opportunities,
+    )
+    from ling.ports.config import EffectiveConfig
+
+    moment = await _public_broadcast(logged_in, monkeypatch, multiple=True)
+    await _public_persona(logged_in)
+    _clock(monkeypatch, moment)
+    monkeypatch.setattr(EffectiveConfig, "model_timeout", lambda _self, profile: 300 if profile == "dialogue.fast" else 60)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Delayed(_ResultRouter):
+        async def stream(self, config, *, messages, **kwargs):
+            if not self.choices:
+                entered.set()
+                await release.wait()
+            async for item in super().stream(config, messages=messages, **kwargs):
+                yield item
+
+    router = Delayed()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    running = asyncio.create_task(worker.handle_scheduled_contact({}))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=12)
+        # A shorter policy published during the request cannot shorten a lease already taken.
+        monkeypatch.setattr(EffectiveConfig, "model_timeout", lambda _self, profile: 60)
+        async with session_scope() as db:
+            assert not await collect_independent_contact_opportunities(
+                db, settings=worker.get_settings(), now=moment + timedelta(seconds=180),
+            )
+    finally:
+        release.set()
+        await running
+    assert len(router.choices) == 1
+    async with session_scope() as db:
+        ledger = (await db.scalars(select(IdempotencyKey).where(IdempotencyKey.scope == PUBLIC_CHOICE_SCOPE))).one()
+        assert ledger.result_ref == "selected"
+        assert len(list(await db.scalars(select(ProactiveOpportunity)))) == 1
+
+
 async def test_interrupted_chooser_never_claims_again_or_becomes_a_role_pass(logged_in, monkeypatch):
     moment = await _public_broadcast(logged_in, monkeypatch, multiple=True)
     entered = asyncio.Event()

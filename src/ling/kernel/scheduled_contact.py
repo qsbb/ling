@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -49,6 +50,7 @@ from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.persona.profile import render_entries, visible_entries
 from ling.domains.persona.service import active_persona_view
 from ling.domains.proactive.binding import target_fingerprint
+from ling.domains.proactive.draft import PROFILE as PUBLIC_CONTACT_PROFILE
 from ling.domains.proactive.draft import ActivityDraftInput, choose_public_contact
 from ling.domains.proactive.service import ProactivityService, ShareDecision
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
@@ -279,6 +281,16 @@ async def _latest_contact_text(
 PUBLIC_CHOICE_SCOPE = "public-result-contact-choice"
 
 
+def _choice_expired(ledger: IdempotencyKey, now: datetime) -> bool:
+    # Old reservations used two minutes. A newly published policy cannot
+    # retroactively shorten a live request or extend its source authorization.
+    state, _, seconds = (ledger.result_ref or "").partition(":")
+    if state != "choosing":
+        return False
+    lease = int(seconds) if seconds.isdigit() else 120
+    return (now - ledger.created_at).total_seconds() >= lease
+
+
 async def _public_contact_options(
     db: AsyncSession, actor: str, source_key: str, now: datetime,
 ) -> dict[str, tuple[Recipient, dict[str, object]]]:
@@ -410,16 +422,18 @@ async def select_public_contact_for_sweep(
         except Exception:  # noqa: BLE001 - unavailable config is not a refusal
             return None
         persona = await _public_choice_persona(db)
+        duration = config.model_lease(PUBLIC_CONTACT_PROFILE)
+        reservation = f"choosing:{math.ceil(duration.total_seconds())}"
         if ledger is None:
             claim = new_id("idem")
             acquired = await db.scalar(insert(IdempotencyKey).values(
-                id=claim, scope=PUBLIC_CHOICE_SCOPE, key=key, result_ref="choosing", created_at=now,
+                id=claim, scope=PUBLIC_CHOICE_SCOPE, key=key, result_ref=reservation, created_at=now,
             ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id))
             if not acquired:
                 return None
         else:
             claim = ledger.id
-            ledger.result_ref, ledger.created_at = "choosing", now
+            ledger.result_ref, ledger.created_at = reservation, now
 
     inputs_changed = False
 
@@ -441,7 +455,7 @@ async def select_public_contact_for_sweep(
     )
     async with session_scope() as db:
         ledger = await db.get(IdempotencyKey, claim, populate_existing=True, with_for_update=True)
-        if ledger is None or ledger.result_ref != "choosing":
+        if ledger is None or ledger.result_ref != reservation:
             return None
         if inputs_changed or persona != await _public_choice_persona(db):
             # No action exists yet. Keep the multi-recipient reservation:
@@ -505,7 +519,7 @@ async def collect_independent_contact_opportunities(
         IdempotencyKey.scope == PUBLIC_CHOICE_SCOPE, IdempotencyKey.key == chosen_key,
     ).with_for_update())
     if ledger is not None:
-        if ledger.result_ref == "choosing" and ledger.created_at + timedelta(minutes=2) <= now:
+        if _choice_expired(ledger, now):
             ledger.result_ref = "interrupted"
         return ledger.result_ref == "choice_changed"  # never fall back to a single default recipient
     if await db.scalar(select(ProactiveOpportunity.id).where(ProactiveOpportunity.dedupe_key == chosen_key)):
