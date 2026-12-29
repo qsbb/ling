@@ -204,7 +204,10 @@ async def test_shutdown_then_reclaim_commits_only_one_verified_note(run):
         await future
     assert (await poll(client, task))["artifact_text"] is None
     assert await worker.release_outbox_leases() == 1
-    clock.now += practice.LEASE_TTL
+    async with session_scope() as db:
+        lease_until = (await db.get(PrivatePracticeRow, task)).lease_until
+    assert lease_until > clock.now + timedelta(seconds=120)
+    clock.now = lease_until
     model.release.set()
     assert await drain() == 1 and (await poll(client, task))["state"] == "verified"
     assert len(model.calls) == 3  # After crash the bounded model call may be rebilled, artifact never duplicated.

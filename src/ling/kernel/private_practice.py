@@ -28,7 +28,6 @@ TOPIC = "private_practice.run"
 ACTIVE_STATES = frozenset({"proposing", "proposed", "scheduled"})
 MAX_WINDOW = timedelta(hours=8)
 MIN_WINDOW = timedelta(minutes=5)
-LEASE_TTL = timedelta(seconds=45)
 PLAN_PROMPT = (
     "你可以为自己安排一次私下练习，也可以不做。根据给定目标、角色气质和可用窗口决定，"
     "不用取悦发起的人。不读素材、不操作工具、不承诺给任何人。"
@@ -135,9 +134,9 @@ async def _choose(router: ModelRouter | None, cfg: EffectiveConfig, prompt: str,
                   intake: dict, seconds: float) -> dict | None:
     if router is None or seconds <= 0:
         return None
-    response = BehaviorResponse(allow_fallback=False, accept_bare_done=True, limit=8192)
+    response = BehaviorResponse(allow_fallback=False, accept_bare_done=True)
     try:
-        async with asyncio.timeout(min(15, seconds)):
+        async with asyncio.timeout(seconds):
             async for chunk, outcome in router.stream(
                 cfg, profile="life.action", allow_fallback=False,
                 messages=[ChatMessageIn(role="system", content=prompt),
@@ -215,8 +214,9 @@ async def perform(settings: Settings, router: ModelRouter | None, *,
         if phase == "note" and (cfg.persona_id, revision) != (row.persona_id, row.persona_revision):
             finish(row, "cancelled", now, code="persona_changed")
             return
-        row.lease_token, row.lease_until = token, now + LEASE_TTL
         deadline = row.begins_at if phase == "plan" else row.ends_at
+        row.lease_token = token
+        row.lease_until = min(deadline, now + cfg.model_lease("life.action"))
         intake = {
             "目标": row.title, "角色": persona, "时区": row.timezone,
             "当前时间": now.astimezone(ZoneInfo(row.timezone)).isoformat(),

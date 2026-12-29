@@ -164,9 +164,8 @@ async def perform_study(
         row, book, cfg, persona, route, texts, deadline = first
         original_route, original_identity, original_book = route, (cfg.persona_id, persona["revision"]), row.study
         now = clock()
-        timeout = min(cfg.providers[route.target.provider_id].timeout_seconds, (deadline - now).total_seconds())
         row.lease_token = token
-        row.lease_until = now + max(practice.LEASE_TTL, timedelta(seconds=timeout + 1))
+        row.lease_until = min(deadline, now + cfg.model_lease(PROFILE))
         if planning:
             zone = ZoneInfo(row.timezone)
             prompt = practice.PLAN_PROMPT
@@ -192,8 +191,9 @@ async def perform_study(
         except ModelError:
             return
         result = await request_behavior(
-            router, cfg, prompt=prompt, observation=data, profile=PROFILE, timeout=timeout,
-            limit=8192, require_stop=True, pinned_target=route.target, recheck_authorization=recheck,
+            router, cfg, prompt=prompt, observation=data, profile=PROFILE,
+            timeout=(deadline - clock()).total_seconds(), require_stop=True,
+            pinned_target=route.target, recheck_authorization=recheck,
             on_failure=failure.append,
         )
 

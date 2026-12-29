@@ -1,7 +1,5 @@
 """Spend a single trial permission from the existing work loop, without holding locks across inference."""
 
-from datetime import timedelta
-
 from sqlalchemy import delete, or_, select, update
 
 from ling.domains.work import service
@@ -11,17 +9,27 @@ from ling.infra.security import SecretBox
 from ling.infra.work_trial import WorkTrial
 from ling.kernel.behavior import request_behavior
 from ling.kernel.life_association import Withdrawn
+from ling.kernel.solitude import config
 from ling.kernel.work import boundaries, calls, invitation, trial, trial_text
 
-# Same decision window as creating a private manuscript. A lost claim never makes a second call.
-LEASE = timedelta(seconds=90)
 
-
-async def busy(db, actor, now):
-    return await db.scalar(select(WorkTrial.id).where(
-        WorkTrial.actor_id == actor, WorkTrial.state == "writing",
-        WorkTrial.claimed_at > now - LEASE, WorkTrial.expires_at > now,
-    ).limit(1)) is not None
+async def busy(db, settings, now, *, interrupt_expired=False):
+    # 试写单次授权有独立的失效时间。过期的执行只能标记中断，不能再消费授权。
+    writing = (
+        WorkTrial.actor_id == settings.actor_id, WorkTrial.state == "writing",
+        WorkTrial.expires_at > now,
+    )
+    started = await db.scalar(select(WorkTrial.claimed_at).where(*writing).order_by(
+        WorkTrial.claimed_at.desc(),
+    ).limit(1))
+    if started is None:
+        return False
+    cutoff = now - (await config(db, settings)).model_lease("life.action")
+    if interrupt_expired:
+        await db.execute(update(WorkTrial).where(
+            *writing, WorkTrial.claimed_at <= cutoff,
+        ).values(state="interrupted", finished_at=now))
+    return started > cutoff
 
 
 async def _current(db, settings, work, row, now):
@@ -52,10 +60,7 @@ async def _claim(db, settings, now, *, ready=True):
         return
     await service.serialize(db, actor)
     await db.execute(delete(WorkTrial).where(owned, WorkTrial.expires_at <= now))
-    await db.execute(update(WorkTrial).where(
-        owned, WorkTrial.state == "writing", WorkTrial.claimed_at <= now - LEASE,
-    ).values(state="interrupted", finished_at=now))
-    if not ready or await busy(db, actor, now) or await calls.busy(db, actor, now):
+    if await busy(db, settings, now, interrupt_expired=True) or not ready or await calls.busy(db, actor, now):
         return
     if await db.scalar(select(WorkRow.id).where(
         WorkRow.actor_id == actor, WorkRow.state == "thinking", WorkRow.wake_at > now,
@@ -85,11 +90,11 @@ async def _claim(db, settings, now, *, ready=True):
     return row.work_id, row.id, view.cfg, observation
 
 
-async def _active(db, settings, work_id, ident, now):
+async def _active(db, settings, work_id, ident, now, lease):
     work = await db.get(WorkRow, work_id, with_for_update=True)
     row = await db.get(WorkTrial, work_id)
     if (not work or not row or row.id != ident or row.state != "writing"
-            or row.actor_id != settings.actor_id or row.claimed_at + LEASE <= now):
+            or row.actor_id != settings.actor_id or row.claimed_at + lease <= now):
         return None, None
     current = await _current(db, settings, work, row, now)
     return row, current
@@ -101,11 +106,12 @@ async def advance(settings, router, *, clock=utcnow):
     if not claim:
         return False
     work_id, ident, cfg, observation = claim
+    lease = cfg.model_lease("life.action")
 
     async def recheck():
         async with session_scope() as db:
-            row, current = await _active(db, settings, work_id, ident, clock())
-            if not current or min(row.expires_at, row.claimed_at + LEASE) <= clock():
+            row, current = await _active(db, settings, work_id, ident, clock(), lease)
+            if not current or min(row.expires_at, row.claimed_at + lease) <= clock():
                 raise Withdrawn
 
     try:
@@ -114,13 +120,12 @@ async def advance(settings, router, *, clock=utcnow):
         await recheck()
         response = await request_behavior(
             router, cfg, prompt=trial_text.PROMPT, observation=observation, profile="life.action",
-            # An edit can contain both 16,000-character versions and its JSON envelope.
-            require_stop=True, timeout=60, limit=40000, recheck_authorization=recheck,
+            require_stop=True, recheck_authorization=recheck,
         )
     except Withdrawn:
         response = {}
     async with session_scope() as db:
-        row, current = await _active(db, settings, work_id, ident, clock())
+        row, current = await _active(db, settings, work_id, ident, clock(), lease)
         if row:
             row.finished_at = clock()
             if not current or row.expires_at <= row.finished_at:

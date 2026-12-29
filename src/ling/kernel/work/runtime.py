@@ -299,7 +299,7 @@ async def claim(settings, now):
         await serialize(db, actor)
         rev, opt = await policy(db, actor)
         if (not opt.enabled or emergency_stopped(settings) or await calls.busy(db, actor, now)
-                or await trial_runtime.busy(db, actor, now)):
+                or await trial_runtime.busy(db, settings, now)):
             return
         q = select(WorkRow).where(WorkRow.actor_id == actor)
         await plan.wake_conditions(db, actor, now, on_completed=remember_completed_activity)
@@ -415,7 +415,7 @@ async def claim(settings, now):
             record(db, w, "changed")
             return
         w.state = "thinking"
-        w.wake_at = now + timedelta(seconds=90)
+        w.wake_at = now + cfg.model_lease("life.action")
         w.spent += 1
         a = WorkAttempt(
             id=new_id("wa"),
@@ -772,7 +772,7 @@ async def advance(settings, router, *, clock=utcnow):
         else:
             choice = await request_behavior(
                 router, cfg, prompt=work_prompt(view), observation=observation, profile="life.action",
-                require_stop=True, timeout=60, limit=20000, **checks,
+                require_stop=True, **checks,
             )
     except Withdrawn:
         withdrawn = True

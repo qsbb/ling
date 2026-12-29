@@ -436,8 +436,8 @@ async def reserve(settings, now):
             w.spent += 1
             a.package = {**a.package, "calls": a.package["calls"] + 1}
             a.state = "active"
-            a.expires_at = now + timedelta(seconds=90)
             cfg = await config(db, settings)
+            a.expires_at = now + cfg.model_lease("life.action")
             return w.id, a, cfg, w.budget - w.spent
         if w.state != "forgotten":
             wake(db, w, a, now)
@@ -486,8 +486,6 @@ async def advance(settings, router, *, clock=utcnow):
         observation=view,
         profile="life.action",
         require_stop=True,
-        timeout=60,
-        limit=5000,
     )
     async with session_scope() as db:
         w = await db.get(WorkRow, wid, with_for_update=True)

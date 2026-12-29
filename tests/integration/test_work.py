@@ -99,6 +99,23 @@ async def test_resume_uses_actual_draft_and_separate_experiences(logged_in):
         )
 
 
+async def test_slow_draft_keeps_the_claim_until_the_model_can_finish(logged_in):
+    env = logged_in
+    wid = (await post(env, dict(objective="听雨")))["id"]
+    now = utcnow()
+
+    async def slow():
+        nonlocal now
+        now += timedelta(seconds=100)
+        assert not await advance(env.settings, Model(), clock=lambda: now)
+        return dict(action="write", text="雨停了")
+
+    assert await advance(env.settings, Model(slow), clock=lambda: now)
+    state = await get(env, wid)
+    assert (await get(env, wid, f"/artifacts/{state['latest']}"))["body"] == "雨停了"
+    assert [e["kind"] for e in await get(env, wid, "/events")].count("artifact") == 1
+
+
 async def test_claim_exclusive_late_observation_and_forget(logged_in):
     env = logged_in
     wid = (await post(env, dict(objective="保留经历")))["id"]

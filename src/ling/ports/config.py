@@ -6,6 +6,7 @@ ConfigService 实现本协议；Router 只读生效快照，不读草稿。
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
@@ -753,6 +754,10 @@ class EffectiveConfig:
         target = self.resolve_profile(profile)
         provider = self.providers.get(target.provider_id) if target.provider_id else None
         return provider.timeout_seconds if provider else self.request_policy.timeout_seconds
+
+    def model_lease(self, profile: str, *, grace_seconds: float = 30) -> timedelta:
+        """一个模型请求的执行占用，另留事务收尾时间。不能用它延长来源或操作授权。"""
+        return timedelta(seconds=self.model_timeout(profile) + grace_seconds)
 
     def slot_of(self, profile: str) -> str | None:
         key = slot_for_profile(profile)

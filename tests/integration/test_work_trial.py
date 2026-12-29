@@ -228,6 +228,7 @@ async def test_concurrent_approval_and_worker_retry_never_spend_the_same_permiss
     job = asyncio.create_task(_step(route, writer))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
+        route.now += timedelta(seconds=100)  # 仍在默认请求时限内。
         assert not await _step(route, writer)
         assert (await listings(logged_in, path))["trial"]["state"] == "writing"
     finally:
