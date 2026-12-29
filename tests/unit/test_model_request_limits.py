@@ -40,6 +40,16 @@ def sent(monkeypatch):
     async def handle(request: httpx.Request):
         body = json.loads(request.content)
         bodies.append(body)
+        if body["model"] == "stream-size" and len(bodies) <= ModelRouter.BREAKER_THRESHOLD:
+            error = {"code": "context_length_exceeded", "message": "synthetic echoed text"}
+            event = {"type": "error", "error": error}
+            if request.url.path.endswith("/responses"):
+                event = {"type": "response.failed", "response": {"error": error}}
+            if request.url.path.endswith("/messages"):
+                event = {"type": "error", "error": {"type": "request_too_large", "message": error["message"]}}
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(event)}\n\n",
+            )
         if body["model"] in {"context", "payload", "other"} and len(bodies) <= ModelRouter.BREAKER_THRESHOLD:
             return httpx.Response(
                 413 if body["model"] == "payload" else 400,
@@ -393,13 +403,16 @@ async def test_tool_option_retry_keeps_budget_and_trailing_original_attachment(s
 
 
 @pytest.mark.parametrize("kind", ["openai_compatible", "chat_responses", "anthropic"])
-@pytest.mark.parametrize("model", ["context", "payload", "other"])
+@pytest.mark.parametrize("model", ["context", "payload", "stream-size", "other"])
 async def test_size_errors_are_local_to_one_request(sent, kind, model):
     router = _router()
     cfg = _config(ProviderModel(model), kind=kind)
     for _ in range(router.BREAKER_THRESHOLD):
-        with pytest.raises(ModelError):
+        with pytest.raises(ModelError) as exc:
             await _run(router, cfg, [ChatMessageIn("user", "长请求" * 100)])
+        if model != "other":
+            assert exc.value.diagnostic_code == "context_window_exceeded"
+            assert "synthetic echoed text" not in str(exc.value)
     if model == "other":
         with pytest.raises(ModelError):
             await _run(router, cfg)
@@ -407,6 +420,19 @@ async def test_size_errors_are_local_to_one_request(sent, kind, model):
     else:
         await _run(router, cfg)
         assert len(sent) == router.BREAKER_THRESHOLD + 1
+
+
+@pytest.mark.parametrize("kind", ["openai_compatible", "chat_responses", "anthropic"])
+async def test_large_attachment_retains_media_diagnosis_and_text_still_works(sent, kind):
+    router = _router()
+    cfg = _config(ProviderModel("payload"), kind=kind)
+    image = ChatMessageIn("user", "看一下", images=(ImagePart.from_bytes(b"synthetic media"),))
+    for _ in range(router.BREAKER_THRESHOLD):
+        with pytest.raises(ModelError, match="媒体.*大小") as exc:
+            await _run(router, cfg, [image])
+        assert exc.value.http_status == 413 and not exc.value.retriable
+    await _run(router, cfg)
+    assert len(sent) == router.BREAKER_THRESHOLD + 1
 
 
 @pytest.mark.parametrize("kind", [ProviderKind.chat_responses, ProviderKind.anthropic])

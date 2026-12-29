@@ -16,6 +16,7 @@ from ling.ports.model import (
     ModelRequest,
     ProviderKind,
     ToolDefinition,
+    media_request_error,
 )
 
 # No provider tokenizer, image dimensions or video duration is part of the port.
@@ -34,8 +35,10 @@ class InputTooLarge(ModelError):
     """The provider rejected this request's size. Other requests may still fit."""
 
 
-def check_input_size(status: int | None, error: object) -> None:
-    code = error.get("code") if isinstance(error, dict) else None
+def check_input_size(request: ModelRequest, status: int | None, error: object) -> None:
+    if status == 413 and request.has_media:
+        raise media_request_error(status)
+    code = (error.get("code") or error.get("type")) if isinstance(error, dict) else None
     if status == 413 or (
         status in (400, 422, None) and code in ("context_length_exceeded", "request_too_large")
     ):

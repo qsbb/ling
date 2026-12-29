@@ -288,7 +288,7 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             # Read at most a bounded error prefix for known codes. Arbitrary error
                             # bodies can contain credentials and must not be repeated in exceptions.
                             error_data = await safe_error_object(response)
-                            check_input_size(response.status_code, error_data)
+                            check_input_size(request, response.status_code, error_data)
                             _raise_known_api_error(error_data)
                             # 只接受明确归因。后续独立调用省略此选项，不为统计补发请求。
                             if (
@@ -319,7 +319,7 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                         parsed = frame.data
                         if parsed.get("error") is not None:
                             wire_state(wire, "stream_error")
-                            check_input_size(None, parsed["error"])
+                            check_input_size(request, None, parsed["error"])
                             _raise_known_api_error(parsed["error"])
                             if request.tools and explicit_tool_error(parsed["error"]):
                                 wire_state(wire, "upstream_rejected")

@@ -191,7 +191,7 @@ class ChatResponsesProvider(ModelUsageTracker):
                 if response.status_code >= 400:
                     if response.status_code in {400, 404, 413, 415, 422}:
                         error_data = await safe_error_object(response)
-                        check_input_size(response.status_code, error_data)
+                        check_input_size(request, response.status_code, error_data)
                         check_tools_error(wire, request, error_data, response.status_code)
                     if request.has_media:
                         raise media_request_error(response.status_code)
@@ -279,9 +279,10 @@ class ChatResponsesProvider(ModelUsageTracker):
                         return
                     elif event in {"response.failed", "error"}:
                         wire_state(wire, "stream_error")
+                        error = (parsed.get("response") or {}).get("error") or parsed.get("error") or parsed
+                        check_input_size(request, None, error)
                         if request.has_media:
                             raise media_request_error()
-                        error = (parsed.get("response") or {}).get("error") or parsed.get("error") or parsed
                         if request.tools and explicit_tool_error(error):
                             wire_state(wire, "upstream_rejected")
                             raise ToolEndpointRejected()
