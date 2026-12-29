@@ -251,6 +251,7 @@ _REASONS = {
     "group_attention_wait": "等待群聊查看",
     "model_chose_silence": "已选择不回复",
     "operation_unconfirmed": "未能核实本轮独立消息请求，未执行",
+    "operation_not_requested": "本轮未要求另行发送，按普通对话继续",
     "model_deferred": "已选择稍后回复",
     "provider_timeout": "模型请求超时",
     "context_window_exceeded": "上下文窗口不足",

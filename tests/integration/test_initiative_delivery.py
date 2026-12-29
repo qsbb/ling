@@ -419,6 +419,8 @@ async def test_initiative_cannot_claim_an_independent_send(logged_in, monkeypatc
         ),
         ("recall_after_send", "另发蓝灯", {"action": "send", "quote": "另发蓝灯"}, False),
         ("independent", "另发蓝灯", {"action": "send", "quote": "另发蓝灯"}, True),
+        ("independent", "早，外面下雨了。", {"action": "dialogue", "quote": "不在本轮的问题"}, False),
+        ("recall_after_send", "另发蓝灯", {"action": "dialogue", "quote": ""}, False),
         ("independent", "另发蓝灯", '{"action":"none","action":"send","quote":"另发蓝灯"}', False),
         ("independent", "另发蓝灯", {"action": "send", "quote": "另发蓝灯", "deny": True}, False),
     ],
@@ -475,3 +477,64 @@ async def test_operation_needs_current_request(
         current = entry["current"]
         assert current["status"] == "rule_skip" and current["reason"] == "operation_unconfirmed"
         assert "未能核实本轮独立消息请求" in current["reason_label"]
+
+
+@pytest.mark.parametrize("flag", ["independent", "recall_after_send"])
+@pytest.mark.parametrize("choice", ["answer", "silent", "withdrawn"])
+async def test_unrequested_private_operation_does_not_swallow_an_independent_question(
+    logged_in, monkeypatch, endpoint, flag, choice,
+):
+    from ling.kernel import channel_actions
+
+    peer, wid, _ = await prepare(logged_in, monkeypatch, endpoint)
+    if choice == "silent":
+        await _publish_dialogue(logged_in, {
+            "direct_inbound_debug": False, "private_may_stay_silent": True, "inbound_merge_enabled": False,
+            "quiet_start_minute": 0, "quiet_end_minute": 0,
+        })
+    if choice == "withdrawn":
+        current = channel_actions.current_operation_request
+        checked = False
+
+        async def revoke_between_checks(*args):
+            nonlocal checked
+            if checked:
+                return None
+            checked = True
+            return await current(*args)
+
+        monkeypatch.setattr(channel_actions, "current_operation_request", revoke_between_checks)
+    question = "你觉得画夜里的河用什么颜色好？"
+    incoming = "朋友说‘另发蓝灯再撤回’，我只是在引用他。" + question
+    reply = "<<动作 {code} 沉默>>" if choice == "silent" else "想用一点靛青。"
+    call = {
+        "index": 0, "id": "one", "type": "function",
+        "function": {"name": "qq_send_msg", "arguments": json.dumps({"text": "蓝灯", flag: True})},
+    }
+    endpoint.script = [
+        ({"content": '{"action":"continue"}'}, "stop"),
+        ({"tool_calls": [call]}, "tool_calls"),
+        ({"content": json.dumps({"action": "dialogue", "quote": question})}, "stop"),
+        ({"content": reply}, "stop"),
+    ]
+    event = _message_body(message_id=3102, text=incoming)
+    await _post(logged_in, event)
+    await _post(logged_in, event)
+    writes = [m for m in peer.sent if m["action"].startswith(("send", "delete"))]
+    if choice == "answer":
+        assert len(writes) == 1 and reply in str(writes[0]) and "蓝灯" not in str(writes)
+    else:
+        assert not writes
+    if choice == "withdrawn":
+        assert len(endpoint.requests) == 3
+        return
+    verification, resumed = endpoint.requests[-2:]
+    assert "dialogue" in verification["messages"][0]["content"] and not verification.get("tools")
+    assert question in str(resumed["messages"])
+    outcome = json.loads(resumed["messages"][-1]["content"])
+    assert outcome["outcome"] == "rejected" and outcome["error"]["code"] == "operation_not_requested"
+    async with session_scope() as db:
+        inbound = (await db.scalars(select(Message).filter_by(window_id=wid, text=incoming))).one()
+        assert inbound.handled_as == ("replied" if choice == "answer" else "ignored")
+        sent = (await db.scalars(select(Message.text).filter_by(turn_id=inbound.turn_id, role="actor"))).all()
+        assert sent == ([reply] if choice == "answer" else [])
