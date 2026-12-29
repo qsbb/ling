@@ -188,7 +188,7 @@ async def current(db, w):
 
 def request_sources(w: WorkRow) -> tuple[str, ...]:
     """Return complete, distinct sources of the current edition after current()."""
-    fields = (w.objective, w.requirements, w.progress.get("material") or "")
+    fields: tuple[str, ...] = (w.objective, w.requirements, w.progress.get("material") or "")
     if w.source.get("kind") == "chat" and "material" in w.progress:
         # Chat storage divides a single message across fields. Never join
         # a later answer, a revision or separately authored console fields.

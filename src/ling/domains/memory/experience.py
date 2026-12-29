@@ -434,7 +434,7 @@ async def local_lookups_current(
         Message.id.in_(messages), Message.window_id == window_id, active_message(),
         or_(user_in(window, subject_id), actor_delivered(window)),
     ).execution_options(populate_existing=True)
-    checked = set()
+    checked: set[str] = set()
     if not policy.records_on_request and any(":text:" in ref for ref in sources):
         rows = await session.scalars(visible.where(Message.created_at >= cutoff))
         checked.update(_receipt(row) for row in rows)
