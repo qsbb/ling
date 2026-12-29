@@ -120,7 +120,8 @@ async def test_legacy_quoted_private_card_reaches_last_node_and_followup(logged_
     assert len([r for r in fake.sent if r["action"] == "get_forward_msg"]) == 2
 
 
-async def test_private_mention_opens_only_the_visible_public_link(logged_in, monkeypatch, endpoint):
+@pytest.mark.parametrize("question", ["打开刚才那个链接", "别看上面的图片，打开刚才那个链接"])
+async def test_private_mention_opens_only_the_visible_public_link(logged_in, monkeypatch, endpoint, question):
     from ling.capabilities.web_read import PublicWebPage
 
     _install(logged_in, FakeOneBot())
@@ -148,7 +149,7 @@ async def test_private_mention_opens_only_the_visible_public_link(logged_in, mon
     monkeypatch.setattr("ling.capabilities.web_read.read_public_page", read_public_page)
     for mid, words in [
         (32621, "资料 https://events.example.test/schedule。另一个 https://events.example.test/a?token=private-fixture"),
-        (32622, "打开刚才那个链接"),
+        (32622, question),
     ]:
         result = await _post(logged_in, _event_body(
             message_id=mid, message=[{"type": "text", "data": {"text": words}}], raw_message="",

@@ -40,7 +40,7 @@ _SCOPE = "qq_browse_observation"
 _ADDRESS = re.compile(r"(?:[a-z][a-z0-9+.-]*://|www\.)" + CHAT_URL_TAIL, re.I)
 
 
-def _grounded_fact(raw: str, observed: str) -> str | None:
+def _grounded_fact(raw: str, observed: str, *, attachment: bool = False) -> str | None:
     try:
         answer = parse_model_json(raw)
     except (ValueError, RecursionError):
@@ -52,7 +52,12 @@ def _grounded_fact(raw: str, observed: str) -> str | None:
         return None
     fact, evidence = fact.strip(), evidence.strip()
     if (not fact or len(fact) > 160 or not evidence or evidence not in observed
-            or observed.strip() in fact or _ADDRESS.search(fact) or redact_value(fact) != fact):
+            or _ADDRESS.search(fact) or redact_value(fact) != fact):
+        return None
+    # A short, seen group message can itself be the complete fact. The
+    # no-copy rule protects material opened from an attachment.
+    original = observed.strip().rstrip("。！？.!?").strip()
+    if attachment and original and original in fact:
         return None
     return fact
 
@@ -145,7 +150,7 @@ async def after_browse(
             )
             if attempt == 1 or not retriable:
                 return None
-    fact = _grounded_fact(raw, observed)
+    fact = _grounded_fact(raw, observed, attachment=attachment_id is not None)
     if not fact:
         return None
     # Same final forget/retraction fence as ordinary after-turn extraction. No raw staging

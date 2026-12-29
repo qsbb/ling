@@ -396,3 +396,16 @@ def test_negative_reference_does_not_auto_open(question: str) -> None:
     assert not mentioned_card_kinds(question)
     assert mentioned_card_kinds("打开刚才那个链接") == {"link"}
     assert mentioned_card_kinds("上面那个聊天记录讲了啥") == {"forward"}
+
+
+def test_opening_requests_and_negations_are_scoped_to_the_object():
+    from ling.kernel.qq_browse import mentioned_card_kinds
+
+    assert mentioned_card_kinds("别看图，打开链接") == {"link"}
+    assert not mentioned_card_kinds("不用看图片，链接看起来很怪")
+    assert mentioned_card_kinds("别看上面的图片，打开刚才那个链接") == {"link"}
+    assert mentioned_card_kinds("不要点那个链接，展开上面的聊天记录") == {"forward"}
+    assert mentioned_card_kinds("看看前面那份转发记录。不要打开那篇文章") == {"forward"}
+    assert not mentioned_card_kinds("打开上面那个链接。算了，还是不要点")
+    assert not mentioned_card_kinds("别看那个链接，打开图片")
+    assert not mentioned_card_kinds("先别打开图片和链接，看这个链接也不急")

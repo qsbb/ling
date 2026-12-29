@@ -73,10 +73,24 @@ _OPEN = ToolSpec(
 
 
 def mentioned_card_kinds(question: str) -> set[str]:
-    if "[合并转发记录" in question or _DO_NOT_OPEN.search(question) or not _REFERENCE_WORDS.search(question):
+    if "[合并转发记录" in question or not _REFERENCE_WORDS.search(question):
         return set()
-    return {kind for kind, words in (("forward", _FORWARD_WORDS), ("link", _LINK_WORDS))
-            if words.search(question)}
+    cards = (("forward", _FORWARD_WORDS), ("link", _LINK_WORDS))
+    if not _DO_NOT_OPEN.search(question):
+        return {kind for kind, words in cards if words.search(question)}
+    # Only a separate, affirmative request for a different object can
+    # survive a prohibition. An unqualified "不用打开了" cancels the request.
+    wanted: set[str] = set()
+    excluded: set[str] = set()
+    for clause in re.split(r"[，,。！？!?；;\n]", question):
+        kinds = {kind for kind, words in cards if words.search(clause)}
+        if _DO_NOT_OPEN.search(clause):
+            if not kinds and not re.search(r"图|照片|视频|语音|文件|表情", clause):
+                return set()
+            excluded.update(kinds)
+        elif re.search(r"打开|展开|点开|看看|看下|看一下|看(?:那个|这个)?(?:链接|网页|文章|网址|聊天记录|转发记录)", clause):
+            wanted.update(kinds)
+    return wanted - excluded
 
 
 class QQBrowse:
@@ -322,17 +336,16 @@ class QQBrowse:
 
     async def _card_context(self, view: dict) -> list[ChatMessageIn]:
         """Private/ordinary text-only providers can still open an unambiguous referenced card."""
-        if _DO_NOT_OPEN.search(self.question):
-            return []
+        wanted = mentioned_card_kinds(self.question)
         rows = view.get("messages", [])
         if self.quoted_mid and self.current_mid:
+            # The bridge's targeted quote reader already supplies opened forwards.
+            if _DO_NOT_OPEN.search(self.question) and "link" not in wanted:
+                return []
+            wanted = {"link"}
             async with session_scope() as db:
                 quoted = await self.viewport.navigate(db, "quote", self.current_mid)
             rows = [row for row in quoted.get("messages", []) if row["message_id"] == self.quoted_mid]
-            # The bridge's targeted quote reader already supplies opened forwards.
-            wanted = {"link"}
-        else:
-            wanted = mentioned_card_kinds(self.question)
         if not wanted:
             return []
         candidates = [(row["message_id"], item["number"]) for row in rows
@@ -375,7 +388,7 @@ class QQBrowse:
         options = [{"number": n, "message_id": mid, "kind": kind}
                    for n, (mid, _, kind) in enumerate(choices, 1)]
         selection = await _quoted_choice_response(
-            self.router, self.config, json.dumps({"utterance": self.question[:1000], "pictures": options},
+            self.router, self.config, json.dumps({"utterance": self.question, "pictures": options},
                                                 ensure_ascii=False),
             prompt=("你在当前 QQ 会话。独立决定要不要打开哪一张图片或哪一段视频来理解当前发言；"
                     "单独发图也可以看，也可以不看。话题无关、只确认收没收到、不想看、或指代不清时不打开。"

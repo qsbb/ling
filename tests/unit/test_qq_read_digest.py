@@ -67,3 +67,14 @@ def test_duplicate_evidence_and_visibility_are_not_permissions():
     assert parse_jargon(f"[{term}]", ["换一张琥珀叶"])["琥珀叶"]["visibility"] == "group_only"
     with pytest.raises(ValueError):
         parse_jargon("[" + term[:-1] + ',"visibility":"cross_group_ok"}]', ["换一张琥珀叶"])
+
+
+@pytest.mark.parametrize("ending", ["", "。", "！"])
+def test_short_group_fact_does_not_depend_on_final_punctuation(ending):
+    from ling.kernel.qq_browse_aftercare import _grounded_fact
+
+    raw = json.dumps({"fact": "群友说，明早九点集合", "evidence": "明早九点集合"})
+    observed = "明早九点集合" + ending
+    assert _grounded_fact(raw, observed) == "群友说，明早九点集合"
+    assert _grounded_fact(raw, observed, attachment=True) is None
+    assert _grounded_fact(raw, "明早十点集合" + ending) is None
