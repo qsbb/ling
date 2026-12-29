@@ -362,7 +362,10 @@ async def test_natural_continuation_uses_timer_ledger_and_requires_exact_active_
         assert len(claims) == 1 and claims[0].result_ref == "v1:sent"
 
 
-@pytest.mark.parametrize("fields", [{}, {"ref": "c1", "based_on": []}, {"reason": ""}])
+@pytest.mark.parametrize("fields", [
+    {}, {"ref": "c1", "based_on": []}, {"reason": ""},
+    {"ref": "c1", "review_at": (START + timedelta(minutes=10)).isoformat()},
+])
 async def test_declining_contact_needs_no_justification_or_retry(logged_in, monkeypatch, fields):
     from ling.domains.proactive.sources import CONTACT_DECLINED
 

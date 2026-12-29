@@ -126,6 +126,13 @@ async def test_clock_comes_from_the_message_record_and_cannot_be_set_by_quoted_w
 @pytest.mark.parametrize(("answer", "expected"), [
     ({"decision": "draft", "ref": "c1", "topic": "s1"}, WindowDecision("draft")),
     ({"decision": "pass"}, WindowDecision("pass")),
+    ({"decision": "pass", "ref": "c1", "review_at": NOW.isoformat()}, WindowDecision("pass")),
+    ({"decision": "pass", "ref": "c1", "topic": "s1"}, WindowDecision("pass")),
+    ({"decision": "pass", "ref": "c2", "review_at": NOW.isoformat()}, None),
+    ({"decision": "pass", "ref": "c1", "topic": "s2"}, None),
+    ({"decision": "pass", "based_on": ["f2"]}, None),
+    ({"decision": "pass", "text": "发给别人"}, None),
+    ({"decision": "draft", "ref": "c1", "topic": "s1", "review_at": NOW.isoformat()}, None),
     ({"decision": "later", "ref": "c1", "review_at": "2026-04-05T08:00:00+08:00"},
      WindowDecision("later", AT + timedelta(minutes=90))),
     ({"decision": "draft", "ref": "c1", "topic": "s1", "based_on": ["f1"], "reason": "此刻合适"},

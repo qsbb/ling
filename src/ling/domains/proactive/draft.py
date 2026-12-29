@@ -258,9 +258,12 @@ async def decide_window_contact(
     if decision not in ("draft", "pass", "later") or answer.get("ref") != "c1":
         return None
     keys = {"decision", "ref"}
-    if decision == "later":
+    # A decline ends the opportunity. A leftover time cannot turn it
+    # into a retry. A draft and a review still have distinct requirements.
+    if decision == "later" or (decision == "pass" and "review_at" in answer):
         keys.add("review_at")
-    if decision == "draft" and isinstance(basis := context.get("releasable_topic"), dict):
+    basis = context.get("releasable_topic")
+    if isinstance(basis, dict) and (decision == "draft" or "topic" in answer):
         keys.add("topic")
         if answer.get("topic") != basis.get("id"):
             return None
