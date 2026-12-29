@@ -1976,3 +1976,65 @@ async def test_proactive_unavailable_instance_falls_back_to_web_and_other_instan
                if getattr(record, "event_name", "") == "proactive_dispatch_skipped"
                and getattr(record, "attributes", {}).get("reason_code") == "no_proactive_channel"]
     assert [attributes["opportunity_id"] for attributes in skipped] == [opportunities["alpha"]]
+
+
+@pytest.mark.parametrize("lost_source", [False, True])
+async def test_onebot_http_blank_receiver_keeps_history_after_restart(logged_in: TestEnv, lost_source: bool):
+    from sqlalchemy import delete
+
+    from ling.infra.models import IdempotencyKey
+    from ling.infra.platform_messages import ONEBOT_VIEW_SOURCE_SCOPE
+    from tests.integration.test_onebot_loop import _event_body
+    from tests.integration.test_onebot_loop import _headers as sign
+
+    env = logged_in
+    path = "/v1/onebot/instances/azure/events"
+    await _create(env, "onebot", "azure")
+    response = await _save(env, "onebot", "azure", {
+        "LING_ONEBOT_TRANSPORT": "http", "LING_ONEBOT_API_BASE": "https://azure.onebot.example.test",
+        "LING_ONEBOT_SECRET": "sec",
+    }, generation=0)
+    assert response.status_code == 202, response.text
+
+    async def report(client, mid, receiver=10001):
+        body = _event_body(message_type="group", group_id=89999, sub_type="normal",
+                           self_id=receiver, message_id=mid, message="山路很美", raw_message="山路很美")
+        result = await client.post(path, content=body, headers=sign(body, self_id=str(receiver)))
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    first = await report(env.client, 917)
+    assert first["accepted"]
+    assert not (await report(env.client, 918, 10002))["accepted"]
+    for generation, secret in enumerate(("new-fixture", "sec"), start=1):
+        response = await _save(env, "onebot", "azure", {"LING_ONEBOT_SECRET": secret}, generation=generation)
+        assert response.status_code == 202, response.text
+    await env.app.state.connector_runtime.shutdown()
+    restarted = create_app(env.settings)
+    try:
+        async with (
+            restarted.router.lifespan_context(restarted),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=restarted), base_url="http://testserver") as client,
+        ):
+            login = await client.post("/v1/auth/login", json={"username": "tester", "password": "tester-password"})
+            assert login.status_code == 200, login.text
+            after = TestEnv(client=client, settings=env.settings, schema=env.schema,
+                            app=restarted, subject_id=env.subject_id)
+            assert not (await report(client, 919, 10002))["accepted"]
+            assert (await report(client, 920))["accepted"]
+            if lost_source:
+                async with session_scope() as db:
+                    await db.execute(delete(IdempotencyKey).where(
+                        IdempotencyKey.scope == ONEBOT_VIEW_SOURCE_SCOPE, IdempotencyKey.key == first["message_id"],
+                    ))
+                    await db.commit()
+            assert (await _save(after, "onebot", "azure", {"LING_ONEBOT_SELF_ID": "10002"}, generation=3)).status_code == 409
+            same = await _save(after, "onebot", "azure", {"LING_ONEBOT_SELF_ID": "10001"}, generation=3)
+            assert same.status_code == (409 if lost_source else 202), same.text
+            assert (await report(client, 921))["accepted"]
+            async with session_scope() as db:
+                windows = list(await db.scalars(select(Window).where(Window.origin_instance_id == "azure")))
+                assert len(windows) == 1
+                assert windows[0].platform_account_ref == (None if lost_source else "10001")
+    finally:
+        init_engine(env.settings)

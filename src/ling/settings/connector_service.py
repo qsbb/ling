@@ -337,9 +337,9 @@ async def _validate_account_history(
 
     account = str(values.get("LING_ONEBOT_SELF_ID") or "").strip()
     previous = str(current.get("LING_ONEBOT_SELF_ID") or "").strip()
-    if previous == account and (values.get("LING_ONEBOT_TRANSPORT") or "legacy") == (
-        current.get("LING_ONEBOT_TRANSPORT") or "legacy"
-    ) == "legacy":
+    transport = values.get("LING_ONEBOT_TRANSPORT") or "legacy"
+    old_transport = current.get("LING_ONEBOT_TRANSPORT") or "legacy"
+    if previous == account and transport == old_transport == "legacy":
         return
     binding = await session.get(OneBotRecoveryReceiver, (actor, instance))
     history = select(Window.platform_account_ref).where(
@@ -357,14 +357,35 @@ async def _validate_account_history(
     ).limit(1)))
     if not has_binding:
         return
-    if (not account or (previous and previous != account)
-            or (binding and binding.account_digest != _account_digest(account))
-            or any(known and known != account for known in accounts)
-            or (not previous and not binding and account not in accounts)):
-        raise ConnectorServiceError(
-            "account_history_conflict", "此实例已有绑定或会话，不能更换或清除登录号。请核对原账号或创建新实例",
-            field_name="LING_ONEBOT_SELF_ID", status_code=409,
-        )
+    if not previous and not account and not binding and not any(accounts) and old_transport == transport:
+        # Restarting or rotating credentials at the same endpoint does not assign
+        # a receiver to old messages. An explicit receiver still needs evidence.
+        endpoint = {"http": "LING_ONEBOT_API_BASE", "forward_ws": "LING_ONEBOT_WS_URL"}.get(transport)
+        if not endpoint or current.get(endpoint) == values.get(endpoint):
+            return
+    if (account and (not previous or previous == account)
+            and (not binding or binding.account_digest == _account_digest(account))
+            and all(not known or known == account for known in accounts)):
+        if previous or binding or (account in accounts and None not in accounts):
+            return
+        if None in accounts:
+            from ling.infra.platform_window import historical_receiver, split_window_ref
+
+            # Use the same proof that will later be required to reuse each window.
+            # A new login, a peer binding, or a single matching bubble is insufficient.
+            windows = await session.scalars(history.with_only_columns(Window).where(Window.platform_account_ref.is_(None)))
+            for window in windows:
+                parts = split_window_ref(window.connector_window_ref or window.title)
+                if not parts or not await historical_receiver(
+                    session, window, account=account, target=parts[2],
+                ):
+                    break
+            else:
+                return
+    raise ConnectorServiceError(
+        "account_history_conflict", "账号与已有记录冲突或无法核实历史归属。请保留原配置，换号时创建新实例",
+        field_name="LING_ONEBOT_SELF_ID", status_code=409,
+    )
 
 
 async def validate_instance_config(

@@ -191,6 +191,8 @@ class OneBotV11Connector(ChannelConnector):
         self.instance_id = config.instance_id
         # HTTP 上报按当前实例的运行周期计数，与 WebSocket 帧计数独立。
         self.http_received = 0
+        # A report can contradict another one. It cannot authorize account-bound actions.
+        self.observed_http_receiver: str | None = None
         self._login_account_mismatch = False
         # 探活结果的短缓存。``health()`` 会**外呼** NapCat（``get_login_info``），
         # 之前端点没有鉴权也没缓存：任何能访问 6520 的人都能用它当放大器，
@@ -1285,6 +1287,10 @@ class OneBotV11Connector(ChannelConnector):
         except Exception as exc:  # noqa: BLE001 - 辅助记账失败不改变事件语义
             logger.debug("回显记账失败（不影响对账，只少一条加速证据）：%s", type(exc).__name__)
 
+
+    @property
+    def single_http(self) -> bool:
+        return self._config.transport == "http"
 
     @property
     def single_ws(self) -> bool:

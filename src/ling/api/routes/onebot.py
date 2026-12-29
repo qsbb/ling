@@ -83,8 +83,31 @@ async def onebot_events(request: Request, instance_id: str = "default") -> JSONR
     if not isinstance(payload, dict):
         raise LingError(ErrorCode.invalid_request, "上报正文必须是对象", status_code=400)
 
-    # 统计通过入口校验的 OneBot 事件，心跳与消息都计入。
     post_type = payload.get("post_type")
+    if getattr(connector, "single_http", False) and post_type in ("message", "notice", "request"):
+        reported = str(payload.get("self_id") or "").strip()
+        header = request.headers.get("x-self-id", "").strip()
+        expected = connector.configured_account_id or connector.observed_http_receiver
+        if ((reported and header and reported != header)
+                or (expected and (reported or header) != expected)
+                or (not expected and (not reported.isascii() or not reported.isdecimal() or reported.startswith("0")))):
+            return JSONResponse({"accepted": False, "reason": "上报与当前接收账号不一致"})
+        if not expected:
+            from ling.infra.db import session_scope
+            from ling.infra.platform_window import conflicting_onebot_receiver
+
+            async with session_scope() as db:
+                conflict = await conflicting_onebot_receiver(
+                    db, actor=request.app.state.settings.actor_id, instance=instance_id,
+                    namespace=connector.instance_id, account=reported,
+                )
+            # Another first report can have completed during the history lookup.
+            if conflict or connector.observed_http_receiver not in (None, reported):
+                return JSONResponse({"accepted": False, "reason": "上报与历史接收账号不一致"})
+            if post_type == "message":
+                connector.observed_http_receiver = reported
+
+    # 统计通过入口校验的 OneBot 事件，心跳与消息都计入。
     if isinstance(post_type, str) and post_type.strip():
         connector.http_received += 1
 

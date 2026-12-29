@@ -39,7 +39,25 @@ def platform_window_identity(actor_id: str, channel: str, account: str, referenc
                                     separators=(",", ":")).encode()).hexdigest()
 
 
-async def _historical_receiver(
+async def conflicting_onebot_receiver(
+    db: AsyncSession, *, actor: str, instance: str, namespace: str, account: str,
+) -> bool:
+    """Reject a conflicting report without promoting a reported ID to a configured one."""
+    from ling.infra.platform_messages import ONEBOT_VIEW_SOURCE_SCOPE
+
+    observed = select(IdempotencyKey.id).join(Message, Message.id == IdempotencyKey.key).join(
+        Window, Window.id == Message.window_id,
+    ).where(
+        Window.actor_id == actor, Window.channel == "onebot",
+        ((Window.origin_scope == "onebot") & (Window.origin_instance_id == instance))
+        | (Window.origin_instance_id.is_(None) & Window.title.startswith(namespace + ":", autoescape=True)),
+        IdempotencyKey.scope == ONEBOT_VIEW_SOURCE_SCOPE,
+        func.split_part(IdempotencyKey.result_ref, ":", 1) != account,
+    )
+    return await db.scalar(observed.limit(1)) is not None
+
+
+async def historical_receiver(
     db: AsyncSession, window: Window, *, account: str, target: str,
 ) -> bool:
     # The former window title or a current listener is not historical evidence.
@@ -142,7 +160,7 @@ async def resolve_platform_window(
                     continue
                 if instance_key is not None and instance_key != origin:
                     continue
-            if await _historical_receiver(db, window, account=account, target=target):
+            if await historical_receiver(db, window, account=account, target=target):
                 matching.append(window)
         primary = next((row for row in matching if not row.archived), None)
         if not primary and instance_key is not None and len(pinned) == 1:
@@ -183,7 +201,7 @@ async def resolve_platform_window(
                 if row.platform_identity == archive_key:
                     archive = row
                 elif (row.platform_account_ref == account or (row.platform_account_ref is None
-                        and await _historical_receiver(db, row, account=account, target=target))):
+                        and await historical_receiver(db, row, account=account, target=target))):
                     proven.append(row)
             if len(proven) == 1:
                 preferred = proven[0]
