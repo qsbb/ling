@@ -238,8 +238,9 @@ async def test_uncertain_group_receipt_rechecks_source_without_resending(group_p
         assert len([frame for frame in frames if frame["action"] == "send_group_msg"]) == 1
 
 
+@pytest.mark.parametrize("sibling", [False, True])
 @pytest.mark.parametrize("fail_backup", [False, True])
-async def test_reconnect_with_action_model_outage(group_peer, logged_in, endpoint, monkeypatch, fail_backup):
+async def test_reconnect_with_action_model_outage(group_peer, logged_in, endpoint, monkeypatch, fail_backup, sibling):
     """完整复现新连接、旧积压、空账号窗口和上游 500 同时发生。"""
     from functools import partial
     from types import SimpleNamespace
@@ -273,6 +274,18 @@ async def test_reconnect_with_action_model_outage(group_peer, logged_in, endpoin
         previous = [await receive(3000 + n) for n in range(20)]
     async with group_peer() as (receive, frames):
         new = await receive(3100)
+        if sibling:
+            # A regular account window now shares the pilot's reference. Only
+            # the pilot has the original receipt and the new message.
+            async with session_scope() as db:
+                target = await db.get_one(Window, (await db.get_one(Message, new)).window_id)
+                db.add(Window(
+                    id="parallel-window", actor_id=target.actor_id, persona_id=target.persona_id,
+                    subject_id=target.subject_id, visibility=target.visibility, channel=target.channel,
+                    origin_status="known", origin_scope="onebot", origin_instance_id=INSTANCE,
+                    platform_account_ref=ACCOUNT, connector_window_ref=target.connector_window_ref,
+                ))
+        await worker.handle_attention_tick({})
         await worker.handle_attention_tick({})
         assert calls == ["main", "backup"]
         async with session_scope() as db:
@@ -288,3 +301,9 @@ async def test_reconnect_with_action_model_outage(group_peer, logged_in, endpoin
             else:
                 assert message.handled_as == "replied" and receipts == ["delivered"]
                 assert len(sent) == 1 and str(sent[0]["params"]["group_id"]) == str(GROUP)
+                op = (await db.scalars(select(Operation).join(
+                    DeliveryReceiptRow, DeliveryReceiptRow.operation_id == Operation.id,
+                ))).one()
+                assert op.payload["attention_source_id"] == new
+            if sibling:
+                assert not await db.scalar(select(Message.id).where(Message.window_id == "parallel-window"))
