@@ -17,6 +17,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
+import { layoutReady } from './layout.browser.test-helpers';
 import type { ProfileDraftInput, ProfileResolution, QuickConfigRow } from './types';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -154,11 +155,8 @@ async function openSettings(
   });
 
   await page.goto(`${baseUrl}${path}`, { waitUntil: 'domcontentloaded' });
-  // Vite 开发态下样式是模块注入的：等**样式真的生效**再量，否则量到的是
-  // 注入前的裸 DOM（这一个文件第一版就是这么误判"设置页没生效"的）。
+  await page.waitForFunction(layoutReady, waitFor, { timeout: 20_000 });
   await page.locator(waitFor).first().waitFor({ timeout: 20_000 });
-  await page.waitForFunction(() => document.styleSheets.length > 3, undefined, { timeout: 20_000 });
-  await page.waitForTimeout(400);
   return page;
 }
 
@@ -2465,6 +2463,8 @@ describe('我的提醒与约定', () => {
         display_name:'示例', must_change_password:false}, csrf_token:'test'};
       if (path === '/v1/commitments') ++early;
     });
+    // 未展开前不应预取个人约定，保留观察延迟请求的时间。
+    await page.waitForTimeout(400);
     page.setDefaultTimeout(9_000);
     await page.clock.setFixedTime(new Date('2035-01-15T00:00:00Z'));
     if (width === 375) await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });

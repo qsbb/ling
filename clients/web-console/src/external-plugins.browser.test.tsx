@@ -24,6 +24,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
+import { layoutReady } from './layout.browser.test-helpers';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TIMEOUT = 60_000;
@@ -285,10 +286,8 @@ async function openPage(
   });
 
   await page.goto(`${baseUrl}/settings/plugins`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(layoutReady, '[data-testid="external-plugins-page"] .ep-refresh:enabled', { timeout: 20_000 });
   await page.locator('[data-testid="external-plugins-page"]').first().waitFor({ timeout: 20_000 });
-  // Vite 开发态样式是模块注入的：等样式真的生效再量。
-  await page.waitForFunction(() => document.styleSheets.length > 3, undefined, { timeout: 20_000 });
-  await page.waitForTimeout(300);
   return page;
 }
 
