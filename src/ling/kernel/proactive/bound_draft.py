@@ -276,20 +276,20 @@ async def _generate(
             if await current_attention(db, row.actor_id, utcnow()) != attention:
                 return ShareDecision("手头活动已变化，稍后重新考虑")
             current_snapshot = snapshot
-            if personal or sharing:
+            if personal or activity is not None:
                 current_snapshot = await runtime_window_snapshot(config, window.id)
                 if (current_snapshot.resolved.persona_id.value != snapshot.resolved.persona_id.value
                         or current_snapshot.persona_revision != snapshot.persona_revision):
                     return ShareDecision("原会话人设已变化，稍后重新考虑")
-            if activity is not None and (check_activity or invitation or sharing):
+            if activity is not None:
                 if check_activity or sharing:
                     fresh = await activity_input(
                         db, row, now=utcnow(), policy=current_snapshot.config.dialogue,
                         persona=snapshot.resolved.persona_id.value, holding_floor=not check_activity,
                     )
                 else:
-                    # While holding the speaking lease, revalidate the edition
-                    # and reader's words without treating our own turn as busy.
+                    # Revalidate the authorized sources without treating
+                    # the speaking lease held by our own turn as busy.
                     from ling.kernel.scheduled_contact import scheduled_input
 
                     fresh = await scheduled_input(db, row, utcnow())
@@ -320,7 +320,7 @@ async def _generate(
         if not await current():
             raise RequestWithdrawn
 
-    guard = recheck if invitation or reader or personal or sharing else None
+    guard = recheck if activity is not None or reader or personal else None
     choice = await _decide(
         opportunity, router, snapshot.config.for_window(window), snapshot.persona.view, activity, now, guard,
         attention.for_choice(), reader, followup,

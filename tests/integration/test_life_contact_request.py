@@ -513,3 +513,48 @@ async def test_contact_does_not_act_without_the_original_need_in_current_materia
         assert item.state == "candidate" and item.draft_text is None and item.delivery_operation_id is None
     assert len(model.requests) == (2 if already_drafted else 0)
     assert not await _sent()
+
+
+@pytest.mark.parametrize("at", ["decision", "wording"])
+@pytest.mark.parametrize("change", ["recall", "persona", "unrelated"])
+async def test_contact_still_has_the_same_basis_when_the_model_queue_opens(logged_in, monkeypatch, at, change):
+    from tests.integration.test_persona_injection import _write_persona
+
+    settings, source_id = await _request_env(logged_in, monkeypatch)
+    async with session_scope() as db:
+        await _register(db, settings)
+    queued, sent_to_provider = [], []
+
+    class Queued(ContactRouter):
+        async def stream(self, *args, messages, **kwargs):
+            step = "wording" if contact_material(messages) else "decision"
+            if step == at:
+                queued.append(step)
+                recheck = kwargs.get("recheck_authorization")
+                if recheck:
+                    await recheck()
+                if change == "persona":
+                    await _write_persona(logged_in, system_prompt="换了想法，习惯先写进自己的日记。")
+                else:
+                    async with session_scope() as db:
+                        msg = await db.get_one(Message, source_id)
+                        if change == "unrelated":
+                            msg.seen_at = START
+                        else:
+                            msg.recalled_at = START
+                if recheck:
+                    await recheck()
+            sent_to_provider.append(step)
+            async for part in super().stream(*args, messages=messages, **kwargs):
+                yield part
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Queued())
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert queued == [at]
+    if change == "unrelated":
+        assert sent_to_provider == ["decision", "wording"]
+        assert len(await _sent()) == 1
+    else:
+        assert sent_to_provider == ([] if at == "decision" else ["decision"])
+        assert not await _sent()
