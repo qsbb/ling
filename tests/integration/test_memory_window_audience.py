@@ -229,3 +229,68 @@ async def test_owner_debug_without_snapshot_keeps_aggregate_scopes(logged_in: Te
             counts = result["diagnostics"]
             fetched = counts["episode_fetched"] if model is MemoryEpisode else counts["assertion_paths"]["recent"]
             assert fetched == len(expected)
+
+
+async def test_read_only_preview_preserves_local_limits_and_refreshes_other_candidates(logged_in: TestEnv):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        ids = [await _write(db, env.subject_id, window, name, model=MemoryRow)
+               for name in (LOCAL, ANSWER, OTHER, "旧车票", "花名册", "口琴")]
+    async with session_scope() as db:
+        local, restricted, revoked, deleted, outdated, valid = [
+            await db.get_one(MemoryRow, key) for key in ids
+        ]
+        async with session_scope() as writer:
+            await writer.execute(update(MemoryRow).where(MemoryRow.id == outdated.id).values(retracted=True))
+            await writer.execute(update(MemoryRow).where(MemoryRow.id == valid.id).values(text="雪松码头的礼物是口琴与花束"))
+        local.source_visibility = WINDOW
+        restricted.visibility = WINDOW
+        revoked.retracted = True
+        await db.delete(deleted)
+        result = await MemoryService(db).recall(
+            subject_id=env.subject_id, query=QUESTION,
+            visibility_allow={Visibility(SUBJECT), Visibility(WINDOW)},
+            trace_window_id=window, source_filter=lambda row: True, record_log=False,
+        )
+        assert (local.source_visibility, restricted.visibility, revoked.retracted) == (WINDOW, WINDOW, True)
+        assert deleted in db.deleted
+        assert [(hit.memory_id, hit.text) for hit in result.hits] == [(valid.id, "雪松码头的礼物是口琴与花束")]
+        assert result.diagnostics.assertion_paths.recent == 5
+        with db.no_autoflush:
+            stored = await db.scalar(select(MemoryRow.visibility).where(MemoryRow.id == restricted.id))
+            assert stored == SUBJECT
+        await db.rollback()
+
+
+@pytest.mark.parametrize("model,slot", [
+    (MemoryRow, None), (MemoryEpisode, None), (MemoryRow, "works_at"),
+])
+async def test_preview_never_revives_pending_removals(logged_in: TestEnv, model, slot):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        mid = await _write(db, env.subject_id, window, LOCAL, model=model, slot=slot)
+    async with session_scope() as db:
+        row = await db.get_one(model, mid)
+
+        async def preview():
+            result = await MemoryService(db).recall(
+                subject_id=env.subject_id, query=QUESTION, visibility_allow={Visibility(SUBJECT)},
+                trace_window_id=window, fact_slot=slot, record_log=False,
+            )
+            return [hit.memory_id for hit in result.hits]
+
+        assert await preview() == [mid]
+        row.archived_at = datetime.now(UTC)
+        assert not await preview()
+        row.archived_at = None
+        if isinstance(row, MemoryRow):
+            row.retracted = True
+            assert not await preview()
+            row.retracted = False
+        assert await preview() == [mid]
+        await db.delete(row)
+        assert not await preview()
+        assert row in db.deleted
+        await db.rollback()

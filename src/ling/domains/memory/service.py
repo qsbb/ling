@@ -743,9 +743,10 @@ class MemoryService:
                 MemoryRow.id.asc(),
             ).limit(_CURRENT_FACT_CANDIDATE_LIMIT)
         )
+        deleted = self._session.deleted
         eligible = [
             row for row in candidates
-            if recall_engine.visible_to_audience(row, audience)
+            if recall_engine.visible_to_audience(row, audience, subjects=subjects, allowed=allowed, deleted=deleted)
             and (source_filter is None or source_filter(row))
         ]
         if past or slot in {"has_pet", "ongoing_project"}:

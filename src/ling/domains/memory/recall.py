@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
@@ -406,7 +406,15 @@ def audience_predicate(
     return audience.episode_predicate() if model is MemoryEpisode else audience.memory_row_predicate()
 
 
-def visible_to_audience(row: MemoryRow | MemoryEpisode, audience: MemoryAudience | None) -> bool:
+def visible_to_audience(
+    row: MemoryRow | MemoryEpisode, audience: MemoryAudience | None, *,
+    subjects: set[str], allowed: set[str], deleted: Container[object],
+) -> bool:
+    """The caller's unflushed edits can narrow, but never extend, SQL visibility."""
+    if row in deleted or row.archived_at is not None or (isinstance(row, MemoryRow) and row.retracted):
+        return False
+    if row.subject_id not in subjects or row.visibility not in allowed:
+        return False
     if audience is None:
         return "window_private" not in (row.visibility, row.source_visibility)
     if isinstance(row, MemoryEpisode):
@@ -465,15 +473,26 @@ async def _assertion_candidates(
             pool.eligible, pool.id.in_(_entity_links(entity_ids, "memory")),
         ))
     choices = union_all(*paths).subquery()
-    result = await service._session.execute(
-        select(MemoryRow, choices.c.path).join(choices, choices.c.id == MemoryRow.id)
+    session = service._session
+    # A read-only preview suppresses autoflush. Refreshing those objects would
+    # discard an in-flight restriction. Keep the SQL ranks and apply the local
+    # view of these rows at the second gate, refreshing every other candidate.
+    pending = {} if session.autoflush else {
+        row.id: row for row in (*session.dirty, *session.deleted) if isinstance(row, MemoryRow)
+    }
+    match = choices.c.id == MemoryRow.id
+    if pending:
+        match = match & MemoryRow.id.not_in(pending.keys())
+    result = await session.execute(
+        select(MemoryRow, choices.c.path, choices.c.id).select_from(choices)
+        .join(MemoryRow, match, isouter=bool(pending))
         .order_by(choices.c.path, choices.c.position).execution_options(populate_existing=True)
     )
     unique: dict[str, MemoryRow] = {}
     sizes = [0] * len(names)
-    for row, path in result:
+    for row, path, key in result:
         sizes[path] += 1
-        unique[row.id] = row
+        unique[key] = row if row is not None else pending[key]
     for name, size in zip(names, sizes, strict=True):
         setattr(counts, name, size)
     counts.union_total = len(unique)
@@ -1033,18 +1052,19 @@ async def recall(
     use_gists = service.policy.gist_mode == "active"
     records_on_request = service.policy.records_on_request
     candidates = []
+    deleted = session.deleted
     for row in rows:
+        if not visible_to_audience(row, audience, subjects=subjects, allowed=allowed, deleted=deleted):
+            continue
         if records_on_request and row.kind == "episode":
             continue
         # Overlap on a field like "birthday" alone cannot identify a person.
         if (other and row.kind in {"assertion", "episode"}
                 and other not in row.text.casefold() and row.id not in associated):
             continue
-        if row.visibility not in allowed or service._retention_expired(row, now):
+        if service._retention_expired(row, now):
             continue
         if source_filter is not None and not source_filter(row):
-            continue
-        if not visible_to_audience(row, audience):
             continue
         if row.valid_until is not None and not include_history:
             until = row.valid_until
@@ -1069,10 +1089,10 @@ async def recall(
     # A summary of the speaker's own message can also match the predicate alone.
     associated_episodes = await _linked_ids(session, person_ids, "experience", episode_rows)
     episodes = [
-        ep for ep in episode_rows if ep.visibility in allowed
+        ep for ep in episode_rows
+        if visible_to_audience(ep, audience, subjects=subjects, allowed=allowed, deleted=deleted)
         and not service._episode_retention_expired(ep, now)
         and (source_filter is None or source_filter(ep))
-        and visible_to_audience(ep, audience)
         and (not other or other in ep.summary.casefold() or ep.id in associated_episodes)
     ]
     diag.filtered_out = len(rows) - len(candidates) + len(episode_rows) - len(episodes)
