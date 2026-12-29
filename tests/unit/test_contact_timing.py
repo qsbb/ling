@@ -94,6 +94,24 @@ async def test_only_the_correspondents_supply_the_delays(review):
     assert await _decision("skip", conversation=conversation) == "skip"
 
 
+@pytest.mark.parametrize(("words", "answer", "expected"), [
+    ("这幅画我三小时后自己拿过来。", "skip", "skip"),
+    ("三小时后你来找我聊聊画。", "skip", "skip"),
+    ("我说过自己来，后来改了主意。你三小时后来吧。", "draft 3小时", AT + timedelta(hours=3)),
+    ("今天的水彩里有海风的味道。", "draft", "draft"),
+    ("今天的水彩里有海风的味道。", "wait 27", NOW + timedelta(minutes=27)),
+    ("今天的水彩里有海风的味道。", "skip", "skip"),
+])
+async def test_a_remark_informs_the_choice_without_making_it(words, answer, expected):
+    conversation = {**CONVERSATION, "当初对方说": {**CONVERSATION["当初对方说"], "原话": words}}
+    request = []
+    assert await _decision(answer, conversation=conversation, request=request) == expected
+    system, data = request
+    assert words not in system.content
+    payload, _ = json.JSONDecoder().raw_decode(data.content)
+    assert payload == {"当时自己的打算": "想聊画面", "对方的原话": words}
+
+
 async def test_quarters_are_measured_from_the_recorded_remark():
     earlier = {**CONVERSATION, "现在": (AT + timedelta(minutes=12)).isoformat()}
     assert await _decision("draft 3刻钟", conversation=earlier) == AT + timedelta(minutes=45)
