@@ -128,6 +128,24 @@ async def test_worker_extracts_episode_and_assertion(logged_in: TestEnv) -> None
     assert all(m.source_event_ids for m in memories)
 
 
+async def test_episode_preview_keeps_a_late_correction_without_copying_the_transcript(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ling import worker
+
+    window = (await logged_in.client.post("/v1/sessions", json={"title": "改期"})).json()["session_id"]
+    text = "先前约在周六。" + "路上说了很多话。" * 170 + "更正一下，见面改到周日。"
+    await _send(logged_in.client, window, text)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", None)
+    await worker.drain_outbox(limit=1, only_topic="memory.extract")
+    async with session_scope() as db:
+        episode = await db.scalar(select(MemoryEpisode).where(MemoryEpisode.window_id == window))
+        assert episode and episode.summary.startswith("用户：先前约在周六")
+        assert "中间省略" in episode.summary and episode.summary.endswith("更正一下，见面改到周日。")
+        assert len(episode.summary) < len(text)
+        assert (await db.get(Message, episode.source_message_id)).text == text
+
+
 async def test_episode_is_recallable_later(logged_in: TestEnv) -> None:
     """Episode 必须能被后续轮次检索到（"三天后接上上次那个事"的基础）。"""
     from ling.contracts.v1 import Visibility

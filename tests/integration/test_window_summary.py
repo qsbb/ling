@@ -112,6 +112,35 @@ async def test_rewrite_keeps_through_and_count(logged_in: TestEnv, router) -> No
     assert row.summary_message_count == 17, "消息计数被改动了"
 
 
+@pytest.mark.parametrize("finish", ["stop", "end_turn", "length", "disconnected", "tool", "after_stop"])
+async def test_rewrite_requires_complete_input_and_output(logged_in: TestEnv, router, finish) -> None:
+    from ling.models.router import StreamOutcome
+
+    original = "早些时候的话。" * 910 + "后来改到下周。"
+    rewritten = "回想起先前聊到的事情。" * 760 + "结尾改到下周。"
+    seen = []
+
+    class Streaming:
+        async def stream(self, effective, *, messages, **kwargs):
+            seen.append(messages[-1].content)
+            yield ModelChunk(delta=rewritten), StreamOutcome()
+            if finish == "tool":
+                yield ModelChunk(tool_arguments_delta="{"), StreamOutcome(tool_call_proposed=True)
+            if finish != "disconnected":
+                reason = "stop" if finish in {"tool", "after_stop"} else finish
+                yield ModelChunk(done=True, finish_reason=reason), StreamOutcome(text=rewritten)
+            if finish == "after_stop":
+                yield ModelChunk(delta="后续"), StreamOutcome()
+
+    await _seed("win_sum_long", summary=original)
+    router(Streaming())
+    await handle_window_summary({"window_id": "win_sum_long"})
+    assert seen == [original]
+    row = await _read("win_sum_long")
+    assert row.summary == (rewritten if finish in {"stop", "end_turn"} else original)
+    assert row.summary_through_sequence == 42
+
+
 async def test_uses_memory_extract_profile(logged_in: TestEnv, router) -> None:  # noqa: ANN001, ARG001
     """必须走 memory.extract 职责，不跨职责回退。
 

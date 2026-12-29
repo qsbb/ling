@@ -41,7 +41,13 @@ from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
 from ling.ports.config import allows_model_fallback
 from ling.ports.memory_extract import DossierPick
-from ling.ports.model import ChatMessageIn, ModelChunk, ModelChunkKind, ModelError
+from ling.ports.model import (
+    TEXT_FINISH_REASONS,
+    ChatMessageIn,
+    ModelChunk,
+    ModelChunkKind,
+    ModelError,
+)
 
 # 允许的槽位。与契约 Skill/Assertion 的稳定标识对应，**不含文本**，
 # 这样换措辞、换模型都不影响去重（文本作键的老问题已修过一次）。
@@ -616,21 +622,30 @@ async def stream_memory_extract(
         allow_fallback=allow_fallback and allows_model_fallback(effective, "memory.extract"),
     )
     chunks: list[str] = []
+    ended = False
+    valid_stream = True
     try:
         async for chunk, outcome in stream:
-            if isinstance(chunk, ModelChunk) and (
+            # Consume the stream through accounting. A partial or tool response
+            # is not a completed rewrite, even if its text looks plausible.
+            if ended or outcome.tool_call_proposed or (isinstance(chunk, ModelChunk) and (
                 chunk.is_tool_event() or chunk.kind == ModelChunkKind.tool_call
                 or chunk.provider_call_id is not None
-            ):
-                raise InterruptedExtraction("记忆提炼不接受工具调用")
+            )):
+                valid_stream = False
+            ended = chunk.done
+            if chunk.finish_reason is not None and (not ended or chunk.finish_reason not in TEXT_FINISH_REASONS):
+                valid_stream = False
             if chunk.delta:
                 chunks.append(chunk.delta)
             if outcome.error is not None:
                 raise RuntimeError(outcome.error.message) from outcome.error
     except (TimeoutError, ConnectionError, ModelError, RuntimeError) as exc:
-        if chunks:
+        if chunks or not valid_stream:
             raise InterruptedExtraction("记忆提炼已收到部分输出，不能重放") from exc
         raise
+    if not ended or not valid_stream:
+        raise InterruptedExtraction("记忆提炼未正常结束")
     return "".join(chunks).strip()
 
 

@@ -102,15 +102,26 @@ def evidence_group(hit: object, *, conflicting_ids: set[str] | frozenset[str] | 
     return classify_usage(hit)
 
 
+def bounded_excerpt(text: str, max_chars: int) -> str:
+    """Keep both ends of a preview, including late corrections, and mark the gap."""
+    if len(text) <= max_chars:
+        return text
+    gap = "…（中间省略）…"
+    room = max_chars - len(gap)
+    if room < 2:
+        raise ValueError("摘录需要容纳首尾和省略标记")
+    tail = room // 2
+    return text[:room - tail].rstrip() + gap + text[-tail:].lstrip()
+
+
 def evidence_excerpt(kind: str, text: str) -> str:
     """Compiled recollections have bounded parts. Keep their conditions with them."""
-    if kind in {"recent", "gist"} or len(text) <= 240:
-        return text
-    return text[:239].rstrip() + "…"
+    return text if kind in {"recent", "gist"} else bounded_excerpt(text, 240)
 
 
 def render_evidence(
     hits: list, *, refs: dict[str, str] | None = None, notes: dict[str, str] | None = None,
+    expanded: set[str] | None = None,
 ) -> str:
     """Give the character context, with only the distinctions that change its use."""
     from ling.domains.memory.conflicts import find_conflicting_hit_ids
@@ -154,7 +165,7 @@ def render_evidence(
             for hit in groups[key]:
                 ref = refs.get(getattr(hit, "memory_id", ""))
                 marker = f"[{ref}] " if ref else ""
-                excerpt = evidence_excerpt(key, hit.text)
+                excerpt = hit.text if expanded and hit.memory_id in expanded else evidence_excerpt(key, hit.text)
                 if hit.kind == "assertion" and hit.origin == Origin.user_statement and excerpt.startswith("我"):
                     marker += "用户提供的记录（第一人称指用户）："
                 text = excerpt.replace("\n", "\n  ")

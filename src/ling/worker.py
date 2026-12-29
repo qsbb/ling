@@ -744,6 +744,7 @@ async def handle_memory_extract(payload: dict) -> None:
         from ling.contracts.v1 import MemoryProposal
         from ling.domains.identity import organizer
         from ling.domains.memory.entities import EntityService
+        from ling.domains.memory.evidence import bounded_excerpt
         from ling.domains.memory.extract import (
             MAX_CANDIDATES,
             Candidate,
@@ -1010,7 +1011,7 @@ async def handle_memory_extract(payload: dict) -> None:
             episode_id = await service.record_episode(
                 subject_id=subject_id,
                 window_id=window_id,
-                summary=f"用户：{source_text.strip()[:500]}",
+                summary=f"用户：{bounded_excerpt(source_text.strip(), 500)}",
                 source_event_ids=source_ids,
                 source_message_id=source.id if source else None,
                 previous_message_id=previous.id if previous else None,
@@ -5849,7 +5850,7 @@ async def handle_window_summary(payload: dict) -> None:
                 WindowContext.updated_at == ctx.updated_at,
                 _summary_revision() == revision,
                 context_sources_available(WindowContext),
-            ).values(summary=rewritten[:8000], updated_at=utcnow()).returning(_summary_revision())
+            ).values(summary=rewritten, updated_at=utcnow()).returning(_summary_revision())
         )
         if saved is None:
             return
@@ -5877,7 +5878,7 @@ async def _rewrite_summary(router: object, effective: object, original: str) -> 
     只用这一个职责，**不做跨职责回退**——用 dialogue 模型顺手重写摘要，
     会让对话预算被摘要任务吃掉，而且摘要质量与对话质量是两回事。
     """
-    return await stream_memory_extract(router, effective, SUMMARY_PROMPT, original[:6000])
+    return await stream_memory_extract(router, effective, SUMMARY_PROMPT, original)
 
 
 async def recover_dangling_turns() -> int:

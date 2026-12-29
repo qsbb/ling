@@ -224,6 +224,22 @@ def _memory_evidence(
     window_id: str, budget: int, max_items: int, history_roles: dict[str, set[str]],
     evidence_notes: dict[str, str], tone_only_ids: set[str], source_links: bool = True,
 ) -> tuple[list[MemoryHit], str, dict[str, MemoryHit]]:
+    def render(items: list[MemoryHit], links: dict[str, str], expanded: set[str]) -> str:
+        mentionable = [item for item in items if item.memory_id not in tone_only_ids]
+        tone_only = [item for item in items if item.memory_id in tone_only_ids]
+        parts: list[str] = []
+        if mentionable:
+            parts.append(render_evidence(mentionable, refs=links, notes=evidence_notes, expanded=expanded))
+        if tone_only:
+            tone_lines = []
+            for item in tone_only:
+                line = item.text if item.memory_id in expanded else evidence_excerpt(item.kind, item.text)
+                tone_lines.append("- " + line.replace("\n", "\n  "))
+            parts.append("仅作语气参考（不要直接提及）：\n" + "\n".join(tone_lines))
+        candidate = "\n\n".join(parts)
+        return candidate if len(candidate) <= budget * 2 and estimate_tokens(candidate) <= budget else ""
+
+    expanded: set[str] = set()
     selected: list[MemoryHit] = []
     refs: dict[str, str] = {}
     sources: dict[str, MemoryHit] = {}
@@ -250,26 +266,21 @@ def _memory_evidence(
             and f"turn:{hit.turn_id}" in hit.source_event_ids
         ):
             candidate_refs[hit.memory_id] = f"m{len(selected) + 1}"
-        candidate_hits = [*selected, hit]
-        mentionable_hits = [item for item in candidate_hits if item.memory_id not in tone_only_ids]
-        tone_only_hits = [item for item in candidate_hits if item.memory_id in tone_only_ids]
-        parts: list[str] = []
-        if mentionable_hits:
-            parts.append(render_evidence(mentionable_hits, refs=candidate_refs, notes=evidence_notes))
-        if tone_only_hits:
-            tone_lines = [
-                "- " + evidence_excerpt(item.kind, item.text).replace("\n", "\n  ")
-                for item in tone_only_hits
-            ]
-            parts.append("仅作语气参考（不要直接提及）：\n" + "\n".join(tone_lines))
-        candidate = "\n\n".join(parts)
-        if estimate_tokens(candidate) > budget or len(candidate) > budget * 2:
+        candidate = render([*selected, hit], candidate_refs, expanded)
+        if not candidate:
             continue
         selected.append(hit)
         refs = candidate_refs
         if hit.memory_id in refs:
             sources[refs[hit.memory_id]] = hit
         text = candidate
+    # 先选齐能共存的材料，再用余量恢复全文，不能用一条长记录挤掉另一条。
+    for hit in selected:
+        if len(hit.text) > budget * 2 or evidence_excerpt(hit.kind, hit.text) == hit.text:
+            continue
+        if candidate := render(selected, refs, expanded | {hit.memory_id}):
+            expanded.add(hit.memory_id)
+            text = candidate
     return selected, text, sources
 
 

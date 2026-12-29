@@ -2783,7 +2783,7 @@ class ConversationService:
         assert row is not None
         if expected_through is not None and int(row.summary_through_sequence or 0) != expected_through:
             return None
-        row.summary = summary[:8000]
+        row.summary = summary
         row.summary_through_sequence = max(0, through_sequence)
         row.summary_message_count = max(0, message_count)
         row.context_sources = list(context_sources) or None

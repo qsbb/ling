@@ -50,7 +50,27 @@ def test_never_split_a_final_condition_to_fit_the_evidence_lane(kind: str, lane:
     assert short == [] and rendered == ""
 
 
-def test_general_record_excerpt_stays_bounded() -> None:
-    long = hit("episode", "这是一条很长的历史材料。" * 40)
+def test_general_record_excerpt_stays_bounded_and_marks_omitted_context() -> None:
+    long = hit("episode", "之前约在周六。" + "这是一条很长的历史材料。" * 40 + "后来改到周日。")
     excerpt = render_evidence([long])
-    assert long.text not in excerpt and long.text[:239] + "…" in excerpt
+    assert long.text not in excerpt and "中间省略" in excerpt
+    assert "之前约在周六" in excerpt and "后来改到周日" in excerpt
+
+
+def test_use_spare_evidence_budget_without_losing_other_records() -> None:
+    from dataclasses import replace
+
+    long = hit("episode", "先前约在周六。" + "几句闲话。" * 90 + "后来改到周日。")
+    short = replace(hit("assertion", "我喜欢冬天喝热茶。"), memory_id="tea")
+
+    def compile_with_budget(budget):
+        return _memory_evidence(
+            [long, short], window_id="one", budget=budget, max_items=2, history_roles={},
+            evidence_notes={}, tone_only_ids=set(),
+        )
+
+    selected, full, _ = compile_with_budget(1024)
+    assert selected == [long, short] and long.text in full and short.text in full
+    selected, limited, _ = compile_with_budget(420)
+    assert selected == [long, short] and "中间省略" in limited
+    assert "后来改到周日" in limited and short.text in limited and estimate_tokens(limited) <= 420

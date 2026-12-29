@@ -38,6 +38,7 @@ from ling.domains.memory import recall as recall_engine
 from ling.domains.memory.compaction import COMPACTION_PREFIX, dissolve_compactions, restore_members
 from ling.domains.memory.evidence import (
     HISTORY_QUERY_MARKERS,
+    bounded_excerpt,
     classify_usage,
     render_evidence,
     wants_history,
@@ -619,7 +620,7 @@ class MemoryService:
             id=new_id("ep"),
             subject_id=subject_id,
             window_id=window_id,
-            summary=summary.strip()[:4000],
+            summary=bounded_excerpt(summary.strip(), 4000),
             origin=origin.value,
             visibility=visibility.value,
             source_event_ids=list(source_event_ids),
