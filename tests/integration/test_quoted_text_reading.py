@@ -37,7 +37,8 @@ def _model_choice(env, monkeypatch, *, action="read", payload=None, metadata=Non
             seen.append(request["request"])
             if metadata is not None:
                 metadata.append(request["quoted_attachment_metadata"])
-            output = json.dumps({"action": action}) if payload is None else payload
+            choice = action(request["request"]) if callable(action) else action
+            output = json.dumps({"action": choice}) if payload is None else payload
             split = len(output) // 2
             yield ModelChunk(delta=output[:split]), StreamOutcome()
             yield ModelChunk(delta=output[split:]), StreamOutcome()
@@ -199,6 +200,16 @@ async def test_failures_are_honest_and_not_retried_each_message(
         ("能麻烦看一下附件吗", "read", '{"action":"r', True, "not_requested"),
         ("那三条重点你说一下", "respond", None, True, "not_requested"),
         ("请概括附件", "read", None, False, "consent_required"),
+        pytest.param(
+            "请概括附件。" + "我先补充一些背景。" * 120 + "改主意了，请先别打开文件。",
+            lambda text: "respond" if text.endswith("请先别打开文件。") else "read",
+            None, True, "not_requested", id="withdraw-at-end",
+        ),
+        pytest.param(
+            "不急着看文件。" + "这里还有一些背景。" * 120 + "现在请读一下附件。",
+            lambda text: "read" if text.endswith("现在请读一下附件。") else "respond",
+            None, True, "readable", id="invite-at-end",
+        ),
     ],
 )
 async def test_quote_and_mention_do_not_automatically_open_files(
@@ -237,8 +248,8 @@ async def test_quote_and_mention_do_not_automatically_open_files(
         {"type": "text", "data": {"text": instruction}},
     ])
     prompt = await _prompt_for(answer)
-    assert decisions == ([instruction] if allowed else [])
     assert len(downloads) == int(expected == "readable")
+    assert decisions == ([instruction] if allowed else [])
     assert prompt["context"]["reply_attachments"] == [{"kind": "file", "read_state": expected}]
 
 

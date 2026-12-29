@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -1250,7 +1251,7 @@ async def test_private_reply_is_split_and_reassembles(
 
 
 async def _quote_asr_fixture(
-    env: TestEnv, monkeypatch, *, fail_first: bool = False, choose_listen: bool = True,
+    env: TestEnv, monkeypatch, *, fail_first: bool = False, choose_listen: bool | Callable[[str], bool] = True,
 ) -> tuple[list[str], dict[str, str]]:
     from ling.application.asr_runtime import stop_worker
     from ling.kernel.voice_quotes import VOICE_DECISION_PROMPT
@@ -1300,7 +1301,8 @@ async def _quote_asr_fixture(
 
     async def stream(config, *, messages, **kwargs):
         if messages[0].content == VOICE_DECISION_PROMPT:
-            result = json.dumps({"action": "listen" if choose_listen else "respond"})
+            listen = choose_listen(messages[1].content) if callable(choose_listen) else choose_listen
+            result = json.dumps({"action": "listen" if listen else "respond"})
             yield ModelChunk(delta=result), StreamOutcome()
             yield ModelChunk(done=True), StreamOutcome(text=result)
         else:
@@ -1377,6 +1379,36 @@ async def test_private_quote_transcribes_the_selected_old_voice_and_reuses_it(
     assert request_text in quote["content"] and transcripts[older_ref] not in quote["content"]
     async with session_scope() as session:
         assert list(await session.scalars(select(AsrJob.id))) == [job_id]
+
+
+@pytest.mark.parametrize("listen", [True, False])
+async def test_private_quote_hears_a_change_of_mind_at_the_end(
+    logged_in: TestEnv, monkeypatch, listen: bool,
+) -> None:
+    _install(logged_in, FakeOneBot())
+    await _bind(logged_in)
+    await _grant_inbound(logged_in)
+    assert (await _post(logged_in, _old_record(816, "old"))).json()["media_evidence_ids"]
+    request = (
+        ("这条语音不用听。" if listen else "听听这条语音。") + "有些细节我写在这里。" * 120
+        + ("还是听一下吧。" if listen else "算了，先别听了。")
+    )
+    seen = []
+
+    def decide(words: str) -> bool:
+        seen.append(words)
+        return listen if words == request else not listen
+
+    reads, _ = await _quote_asr_fixture(logged_in, monkeypatch, choose_listen=decide)
+    response = (await _post(logged_in, _event_body(
+        message_id=817, message=f"[CQ:reply,id=816]{request}",
+    ))).json()
+    async with session_scope() as session:
+        queued = await session.scalar(select(AsrJob.id)) is not None
+    assert queued is listen
+    assert seen == [request]
+    assert (response["decision"] == "deferred_attention") is listen
+    assert not reads
 
 
 async def test_private_quote_respects_the_models_choice_to_leave_audio_unread(

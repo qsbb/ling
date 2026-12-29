@@ -69,7 +69,7 @@ async def choose_to_listen(router: ModelRouter | None, config: EffectiveConfig, 
     asr = config.resolve_profile("speech.asr")
     if not asr.usable or not asr.enabled:
         return False
-    result = await _quoted_choice_response(router, config, text[:1000], prompt=VOICE_DECISION_PROMPT)
+    result = await _quoted_choice_response(router, config, text, prompt=VOICE_DECISION_PROMPT)
     return result == {"action": "listen"}
 
 
@@ -82,7 +82,7 @@ async def choose_quoted_files(
         return frozenset()
     ordinals = {item.number for item in candidates}
     content = json.dumps({
-        "request": text[:1000],
+        "request": text,
         "quoted_attachment_metadata": [
             {
                 "number": item.number,
