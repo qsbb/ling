@@ -250,9 +250,7 @@ def check_change(state: ScheduleState, change: Adjustment, now: datetime) -> Non
         matched = [
             item for item in state.day(original)
             if change.applies(original, item.slot_id)
-            and (not change.occurrence_id or (
-                change.occurrence_id.partition(":p")[0] == item.source_id.partition(":p")[0]
-            ))
+            and (not change.occurrence_id or change.occurrence_id == item.source_id)
         ]
         if not matched:
             if change.action == "skip" and not change.occurrence_id:

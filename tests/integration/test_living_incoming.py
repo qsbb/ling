@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -101,3 +102,25 @@ async def test_file_ack_lost_and_worker_ack_lost_do_not_replay_increments(logged
         job = await check.get(OutboxEvent, key)
         assert job.state == "done" and job.payload["applied"]
     assert before == {path: path.read_bytes() for path in before}
+
+
+@pytest.mark.parametrize("zone,hour", [("Asia/Shanghai", 2), ("Asia/Kathmandu", 10), ("UTC", 23)])
+async def test_relative_followup_uses_local_message_time_across_delayed_projection(logged_in, zone, hour):
+    env = logged_in
+    wid = await _window(env)
+    local = ZoneInfo(zone)
+    spoken = datetime.now(local).replace(hour=hour, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    response = await env.client.put("/v1/settings/preferences", json={"timezone": zone})
+    assert response.is_success
+    async with db.session_scope() as session:
+        session.add(Message(
+            id="before", window_id=wid, sender_subject_id=env.subject_id, role="user",
+            text="我明天下午3点要面试。", sequence=1, created_at=spoken,
+        ))
+        await session.flush()
+        key = await queue_incoming(session, window_id=wid, subject_id=env.subject_id, message_id="before")
+    # The owner can change time zone before a queued event runs.
+    assert (await env.client.put("/v1/settings/preferences", json={"timezone": "Europe/Paris"})).is_success
+    await flush_effects(key, data_dir=env.settings.data_dir)
+    loop, = OpenLoopStore(env.settings.data_dir / OPEN_LOOPS_FILENAME).list_loops()
+    assert loop.expected_at.astimezone(local) == (spoken + timedelta(days=1)).replace(hour=15)

@@ -387,7 +387,7 @@ class ScheduleState:
             # A general holiday withdraws the regular template only. A specific
             # cancellation at the same level also closes a moved or extra shift.
             cancelled = max(
-                (PRIORITY[c.scope] for c in edits if c.action == "skip"
+                (PRIORITY[c.scope] for c in edits if (c.action == "skip" and not c.occurrence_id)
                  or (c.action == "holiday" and priority == -1)),
                 default=-2,
             )
@@ -398,7 +398,15 @@ class ScheduleState:
                     occurrence = _override(occurrence, edit)
                     priority = PRIORITY[edit.scope]
             if max(replaced, cancelled) < priority and occurrence.start_at < occurrence.end_at:
-                yield from self._subtract_leave(occurrence)
+                # An occurrence id can refer to just one surviving piece. Slot
+                # cancellations applied above still address the entire shift.
+                skipped = {
+                    c.occurrence_id for c in edits
+                    if c.action == "skip" and c.occurrence_id and PRIORITY[c.scope] >= priority
+                }
+                for part in self._subtract_leave(occurrence):
+                    if part.source_id not in skipped:
+                        yield part
 
     def _subtract_leave(self, item: Occurrence) -> Iterator[Occurrence]:
         """Only an actual leave interval can cut the tail of yesterday's night shift."""

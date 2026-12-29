@@ -758,3 +758,23 @@ async def test_move_names_actual_target_date_in_preview_and_calendar_without_rew
     assert on(result, SUN)[0]["explanation"] == f"从 {MON} 调至 {SUN}"
     assert result["day_notes"][SUN.isoformat()] == [f"兼职 · 由 {MON} 调至 {SUN}，{notice}"]
     assert result["adjustments"][0]["source"] == notice
+
+
+@pytest.mark.parametrize("part,with_slot", [(0, False), (1, False), (1, True), (None, True)])
+async def test_skip_respects_the_piece_selected_after_leave(logged_in, part, with_slot):
+    client = logged_in.client
+    current = await apply(client, save(slot("day", 540, 1020)))
+    current = await apply(client, adjust(current, "leave", start_minute=720, end_minute=780, scope="personal"))
+    pieces = sorted(on(await month(client)), key=lambda item: item["start_at"])
+    assert len(pieces) == 2
+    target = {"slot_id": "day"} if with_slot else {}
+    if part is not None:
+        target["occurrence_id"] = pieces[part]["id"]
+    change = adjust(current, "skip", **target)
+    view = await preview(client, change)
+    remaining = {pieces[1 - part]["id"]} if part is not None else set()
+    assert len(view["days"][0]["after"]) == len(remaining)
+    receipt = await apply(client, change, view)
+    assert {entry["id"] for entry in on(await month(client))} == remaining
+    await apply(client, command(receipt, "restore", adjustment_id=receipt["adjustment_id"]))
+    assert {entry["id"] for entry in on(await month(client))} == {item["id"] for item in pieces}

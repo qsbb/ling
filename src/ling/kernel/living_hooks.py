@@ -450,7 +450,10 @@ async def run_post_turn_metabolism(
                 and (not effect or effect.visible(loop.visibility, loop.source_event_ids, is_group=is_group))
             ]
 
-            extracted, closed = user_loop_changes(user_text, now=current)
+            # Relative dates belong to the original local utterance. Delivery
+            # retries still use the processing clock for expiry and bookkeeping.
+            spoken = effect.spoken_at if effect and effect.spoken_at else now
+            extracted, closed = user_loop_changes(user_text, now=spoken or current)
             resolved_ids: set[str] = set()
             for resolution in closed:
                 # Never close another date's appointment just because its title matches.
