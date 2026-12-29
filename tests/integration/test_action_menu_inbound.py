@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from ling.capabilities.action_menu import Action, Selection, recent_people, targets_still_visible
 from ling.infra.db import session_scope
-from ling.infra.models import ActorAccount, Message
+from ling.infra.models import ActorAccount, MemoryRow, Message, OutboxEvent
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_deferred_reply_intent import (
@@ -88,6 +88,27 @@ async def test_web_delivery_matches_persisted_reply(
         assert not stream and texts == [final] == [generated.split("\n", 1)[1]]
     else:
         assert stream == final == generated and texts == [generated]
+
+
+@pytest.mark.parametrize("user_text, pet", [("请记住这个词：蓝鲸。", None), ("我养了一只蓝猫。", "蓝猫")])
+async def test_invented_memory_marker_cannot_supply_a_fact_about_the_speaker(
+    logged_in, monkeypatch, user_text, pet,
+):
+    from ling.worker import handle_memory_extract
+
+    sid = await _new_window(logged_in.client)
+    output = _script(logged_in, monkeypatch, '<<记住 slot=has_pet value="蓝鲸">>\n好。')
+    events = await _send(logged_in.client, sid, user_text)
+    assert output and events[-1][0] == "turn.completed"
+    async with session_scope() as db:
+        payload = (await db.scalars(select(OutboxEvent.payload).where(OutboxEvent.topic == "memory.extract"))).one()
+    await handle_memory_extract(payload)
+    async with session_scope() as db:
+        pets = (await db.scalars(select(MemoryRow.text).where(MemoryRow.slot == "has_pet"))).all()
+    if pet:
+        assert len(pets) == 1 and pet in pets[0] and "蓝鲸" not in pets[0]
+    else:
+        assert not pets
 
 
 @pytest.mark.parametrize(
