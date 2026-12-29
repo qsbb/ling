@@ -137,6 +137,32 @@ async def test_same_recipient_same_time_two_needs_and_revision_stable(logged_in,
         assert row_a.not_before == START + timedelta(hours=1) and row_b.not_before == START
 
 
+@pytest.mark.parametrize("word", ["message", "facts", "漆器", "漆针"])
+async def test_topic_boundary_applies_to_the_contact_not_serialized_identifiers(logged_in, monkeypatch, word):
+    from ling.domains.relationship.preferences import save_preference
+
+    settings, _ = await _request_env(logged_in, monkeypatch)
+    async with session_scope() as db:
+        oid = await _register(db, settings)
+        await save_preference(
+            db, actor_id=ACTOR, subject_id="friend", scope="private", kind="boundary",
+            text=word, state="active", proactive_only=True,
+        )
+        row = await db.get_one(ProactiveOpportunity, oid)
+        if word.isascii():
+            assert word in row.reason and word not in OFFER
+    router = ContactRouter()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    if word == "漆器":
+        assert not router.requests and not await _sent()
+    elif word == "漆针":
+        assert router.requests and not await _sent()
+    else:
+        assert len(router.requests) == 2 and await _sent() == [("b", "想问问你用漆针时会注意什么。")]
+
+
 async def test_contact_uses_the_whole_offered_topic_through_both_model_calls(logged_in, monkeypatch):
     offer = OFFER + "，" + "旧工具留在工作室。" * 34 + "最后说一下，只聊漆针，不聊价格。"
     monkeypatch.setitem(globals(), "OFFER", offer)

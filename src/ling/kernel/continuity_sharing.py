@@ -550,8 +550,9 @@ async def share_decision(
         RelationshipState.actor_id == row.actor_id, RelationshipState.subject_id == row.subject_id,
     )):
         boundaries += [label for label in legacy if isinstance(label, str)]
-    reason = await followup_topic(session, row) if boundaries else row.reason
-    topic = f"{reason or ''} {row.draft_text or ''}"
+    # A participant restricts a subject of conversation. Storage keys,
+    # identifiers and unrelated pieces joined at a field boundary are not topics.
+    topics: list[object] = [row.draft_text]
     expected = None
     if row.reason_code == REASON_SCHEDULE_CONTACT:
         from ling.domains.agenda.observation_sources import agenda_contact_paused
@@ -572,23 +573,28 @@ async def share_decision(
                 return ShareDecision("原私聊有未读来信，暂缓联系")
             return ShareDecision("私聊计划或授权已失效", True)
         expected = current.references
-        topic += f" {current.context.get('topic') or current.context.get('当时想聊', '')}"
+        if current.decision_context is None:
+            topics.extend((row.reason, current.context.get("当时想聊"), current.context.get("当时想谈的事情")))
+        else:
+            topics.append(current.context.get("topic"))
+            if not current.context.get("topic_kind"):
+                topics.append(current.decision_context.get("purpose"))
     elif row.reason_code == REASON_ACTIVITY_DONE:
         item = evidence or await share_evidence(session, row, now=now)
         if item is None:
             if not await contact_grant_current(session, row, now):
                 return ShareDecision("主动联系授权已失效", True)
             return ShareDecision("共同经历已不可用", True)
-        topic += f" {item.place.name} {item.boundary_text}"
+        topics.extend((item.place.name, item.boundary_text))
         if row.draft_text and not in_conversation:
             binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
             persona = (binding.snapshot or {}).get("persona_id") if binding else None
             expected = (await _share_context_now(session, row, item, now=now, persona=persona)).references
-    else:
-        return ShareDecision("用户已设定话题边界", True) if blocks_topic(topic, boundaries) else None
-    if blocks_topic(topic, boundaries):
+    elif boundaries:
+        topics.append(await followup_topic(session, row))
+    if boundaries and any(blocks_topic(text, boundaries) for text in topics if isinstance(text, str)):
         return ShareDecision("用户已设定话题边界", True)
-    if in_conversation:
+    if in_conversation or row.reason_code not in {REASON_SCHEDULE_CONTACT, REASON_ACTIVITY_DONE}:
         return None
     if row.draft_text:
         binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
