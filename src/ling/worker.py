@@ -181,27 +181,22 @@ async def init_memory_router() -> bool:
             # （DB 偏好 > LING_USER_TIMEZONE > Asia/Shanghai）。继续写死
             # `settings.user_timezone` 的话，用户在设置页填的时区对额度日界
             # 无效——"今天已用"会在本地凌晨前的某个时刻被清零。
-            from ling.settings.user_preferences import (
-                effective_user_timezone,
-                owner_subject_id,
-            )
+            from ling.infra.db import get_session_factory
+            from ling.models.quota import TokenQuotaStore
+            from ling.settings.user_preferences import owner_timezone
 
-            quota_timezone = await effective_user_timezone(
-                session,
-                subject_id=await owner_subject_id(session),
-                env=settings.user_timezone,
-            )
-        # 记忆提炼走的是同一家供应商，也就该记同一份额度——否则 worker
-        # 这边用的 token 不计数，用户在设置页看到的"今日已用"会偏小，
-        # 而额度判断却在 api 进程里按那个偏小的数放行。
-        from ling.infra.db import get_session_factory
-        from ling.models.quota import TokenQuotaStore
-
+            quota = _MEMORY_ROUTER.quota if isinstance(_MEMORY_ROUTER, ModelRouter) else None
+            if quota is None:
+                quota = TokenQuotaStore(
+                    get_session_factory(),
+                    timezone_loader=partial(owner_timezone, env=settings.user_timezone),
+                )
+            await quota.current_day(session)
         _SECRET_CACHE.clear()
         _SECRET_CACHE.update(staged)
         _MEMORY_ROUTER = ModelRouter(
             ProviderRegistry(lambda pid: _SECRET_CACHE.get(pid)),
-            TokenQuotaStore(get_session_factory(), timezone=quota_timezone),
+            quota,
         )
         _SECRET_CACHE_REVISION = revision
         logger.info(
@@ -6171,6 +6166,9 @@ async def refresh_memory_router_if_stale() -> None:
 
                 async with session_scope() as session:
                     latest = await current_revision(session)
+                    quota = getattr(_MEMORY_ROUTER, "quota", None)
+                    if quota is not None:
+                        await quota.current_day(session)
                 if latest == _SECRET_CACHE_REVISION:
                     return
             except Exception as exc:  # noqa: BLE001

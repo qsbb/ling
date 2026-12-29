@@ -671,6 +671,7 @@ async def get_preferences(
 
 @router.put("/settings/preferences")
 async def put_preferences(
+    request: Request,
     body: PreferenceBody,
     auth: CurrentAuth,
     session: DbSession,
@@ -689,6 +690,7 @@ async def put_preferences(
         clear_video_mode,
         normalize_timezone,
         normalize_video_mode,
+        owner_subject_id,
         save_user_timezone,
         save_video_mode,
     )
@@ -731,9 +733,13 @@ async def put_preferences(
                 session, subject_id=auth.user.subject_id, raw=mode
             )
 
-    return await _preference_view(
+    view = await _preference_view(
         session, subject_id=auth.user.subject_id, env=settings.user_timezone
     )
+    if body.timezone is not None and await owner_subject_id(session) == auth.user.subject_id:
+        await session.commit()
+        request.app.state.quota.set_timezone(str(view["timezone"]))
+    return view
 
 
 async def _connector_field_views(
@@ -2380,7 +2386,7 @@ async def model_health(
 
 @router.get("/settings/usage")
 async def provider_usage(
-    request: Request, auth: CurrentAuth, config: ConfigDep
+    request: Request, auth: CurrentAuth, config: ConfigDep, session: DbSession
 ) -> dict[str, object]:
     """今天各供应商和职责的调用次数、token 用量和缓存命中率。
 
@@ -2395,9 +2401,10 @@ async def provider_usage(
     if store is None:
         return {"day": None, "usage": {}, "profile_usage": None}
     effective = await config.effective()
-    snapshot, profile_usage = await store.usage_today(list(effective.providers))
+    day = await store.current_day(session)
+    snapshot, profile_usage = await store.usage_today(list(effective.providers), day=day)
     return {
-        "day": store.today().isoformat(),
+        "day": day.isoformat(),
         "usage": snapshot,
         "profile_usage": profile_usage,
         "limits": {

@@ -199,22 +199,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 走**唯一解析出口**（DB 偏好 > LING_USER_TIMEZONE > Asia/Shanghai）：
     # 只读环境变量的话，用户在设置页填的时区对"今天已用"的日界无效，
     # 额度会在本地凌晨前的某个时刻被清零。
+    from functools import partial
+
     from ling.infra.db import get_session_factory
     from ling.models.quota import TokenQuotaStore
-    from ling.settings.user_preferences import (
-        effective_user_timezone,
-        owner_subject_id,
-    )
+    from ling.settings.user_preferences import owner_timezone
 
-    async with session_scope() as session:
-        quota_timezone = await effective_user_timezone(
-            session,
-            subject_id=await owner_subject_id(session),
-            env=settings.user_timezone,
-        )
     app.state.quota = TokenQuotaStore(
-        get_session_factory(), timezone=quota_timezone
+        get_session_factory(), timezone_loader=partial(owner_timezone, env=settings.user_timezone)
     )
+    async with session_scope() as session:
+        await app.state.quota.current_day(session)
     app.state.router = ModelRouter(app.state.registry, app.state.quota)
     app.state.voice_calls = {}
 

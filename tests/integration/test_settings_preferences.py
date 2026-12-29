@@ -226,3 +226,80 @@ async def test_timezone_by_subject_skips_bad_and_empty(logged_in: TestEnv) -> No
     assert mapping.get("subj_good") == "Asia/Tokyo"
     assert "subj_bad" not in mapping
     assert "subj_empty" not in mapping
+
+
+async def test_live_quota_uses_owner_timezone_and_preserves_pending_days(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+    from functools import partial
+
+    from sqlalchemy import select
+
+    from ling.infra.db import get_session_factory
+    from ling.infra.models import ProviderTokenUsage
+    from ling.models import quota
+    from ling.ports.config import ProviderConfig
+    from ling.settings.user_preferences import owner_timezone
+
+    now = datetime(2026, 7, 12, 6, 59, tzinfo=UTC)
+    monkeypatch.setattr(quota, "utcnow", lambda: now)
+    api = logged_in.app.state.quota
+    other = quota.TokenQuotaStore(
+        get_session_factory(), timezone_loader=partial(owner_timezone, env=None)
+    )
+    assert str(await other.current_day()) == "2026-07-12"
+    with monkeypatch.context() as patch:
+        def offline():
+            raise OSError("unavailable")
+        patch.setattr(api, "_session_factory", offline)
+        patch.setattr(api, "_ensure_flusher", lambda: None)
+        assert await api.record("example", 12) == 12
+
+    url = "/v1/settings/preferences"
+    zone = {"timezone": "America/Los_Angeles"}
+    failed = await logged_in.client.put(url, json={**zone, "video_mode": "invalid"})
+    assert failed.status_code == 400
+    assert str(api.today()) == str(await other.current_day()) == "2026-07-12"
+
+    assert (await logged_in.client.put(url, json=zone)).status_code == 200
+    assert str(api.today()) == "2026-07-11"
+    assert await other.record("example", 5) == 5
+    cfg = ProviderConfig(provider_id="example", kind="fake", daily_token_limit=10)
+    assert not await logged_in.app.state.router._quota_block(cfg)
+    assert (await logged_in.client.get("/v1/settings/usage")).json()["day"] == "2026-07-11"
+    # 夏令时下的洛杉矶 00:00。先前的增量补回 12 日，11 日的账不搬家。
+    now = datetime(2026, 7, 12, 7, 0, tzinfo=UTC)
+    assert await logged_in.app.state.router._quota_block(cfg)
+    assert await other.used("example") == 12
+    now = datetime(2026, 12, 12, 7, 30, tzinfo=UTC)
+    assert str(await other.current_day()) == "2026-12-11"
+    assert (await logged_in.client.put(url, json={"timezone": ""})).status_code == 200
+    assert str(api.today()) == str(await other.current_day()) == "2026-12-12"
+    async with session_scope() as session:
+        rows = (await session.scalars(select(ProviderTokenUsage).where(
+            ProviderTokenUsage.provider_id == "example"
+        ))).all()
+    assert {str(row.day): row.tokens for row in rows} == {"2026-07-11": 5, "2026-07-12": 12}
+
+
+async def test_member_timezone_does_not_change_shared_quota(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from sqlalchemy import update
+
+    from ling.infra.models import User
+    from ling.models import quota
+
+    monkeypatch.setattr(quota, "utcnow", lambda: datetime(2026, 12, 29, 2, tzinfo=UTC))
+    async with session_scope() as session:
+        await session.execute(update(User).where(User.subject_id == logged_in.subject_id).values(role="member"))
+    changed = await logged_in.client.put(
+        "/v1/settings/preferences", json={"timezone": "America/Los_Angeles"}
+    )
+    assert changed.status_code == 200
+    assert changed.json()["timezone"] == "America/Los_Angeles"
+    store = logged_in.app.state.quota
+    assert str(store.today()) == str(await store.current_day()) == "2026-12-29"

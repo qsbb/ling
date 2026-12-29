@@ -57,6 +57,7 @@ __all__ = [
     "load_user_timezone",
     "normalize_timezone",
     "owner_subject_id",
+    "owner_timezone",
     "resolve_timezone",
     "save_user_timezone",
     "save_video_mode",
@@ -200,6 +201,18 @@ async def clear_user_timezone(
     await session.flush()
 
 
+def _first_owner():
+    return select(User.subject_id).where(User.role == "owner").order_by(User.created_at, User.id).limit(1)
+
+
+async def owner_timezone(session: AsyncSession, *, env: str | None) -> str:
+    """共享额度跟随部署所有者的日界。单次查询也覆盖尚未保存偏好的情况。"""
+    stored = await session.scalar(select(UserPreferenceRow.timezone).where(
+        UserPreferenceRow.subject_id == _first_owner().scalar_subquery()
+    ))
+    return resolve_timezone(stored, env)[0]
+
+
 async def owner_subject_id(session: AsyncSession) -> str | None:
     """部署所有者的 subject（第一个 ``role=owner`` 的账号）。
 
@@ -207,15 +220,7 @@ async def owner_subject_id(session: AsyncSession) -> str | None:
     兜底。个人部署里这就是唯一那个人；多用户部署里它只是"实例主人"的时区，
     每个 subject 自己的偏好仍然优先（见 ``timezone_by_subject``）。
     """
-    row = (
-        await session.execute(
-            select(User.subject_id)
-            .where(User.role == "owner")
-            .order_by(User.created_at)
-            .limit(1)
-        )
-    ).first()
-    return str(row[0]) if row is not None else None
+    return await session.scalar(_first_owner())
 
 
 async def timezone_by_subject(session: AsyncSession) -> dict[str, str]:

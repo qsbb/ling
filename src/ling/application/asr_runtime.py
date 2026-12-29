@@ -245,7 +245,7 @@ async def _process_audio(
         await lock_scope(session, f"asr:budget:{binding.provider_id}")
         provider = config.providers[binding.provider_id]
         daily_limit = float(provider.extra.get("asr_daily_seconds") or 0)
-        day = app.state.quota.today()
+        day = await app.state.quota.current_day(session)
         total = await session.scalar(select(func.sum(AsrCallReservation.seconds)).where(
             AsrCallReservation.provider_id == binding.provider_id, AsrCallReservation.day == day
         )) or 0

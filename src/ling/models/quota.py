@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, TypedDict
@@ -169,9 +169,11 @@ class TokenQuotaStore:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         timezone: str | None = None,
+        timezone_loader: Callable[[AsyncSession], Awaitable[str]] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._timezone = timezone
+        self._timezone_loader = timezone_loader
         # 还没成功写进库的增量，按 (供应商, 日) 累计。
         #
         # 保留未落库增量，使额度判断立即包含本轮用量，并允许后续调用重试写入。
@@ -179,11 +181,29 @@ class TokenQuotaStore:
         self._locks: dict[str, asyncio.Lock] = {}
         self._flusher: asyncio.Task[None] | None = None
 
+    def set_timezone(self, timezone: str) -> None:
+        # 已写入和待补写的账仍归原日，切换时保留锁、增量和补写任务。
+        self._timezone = timezone
+
     def today(self) -> date:
         return local_day(timezone=self._timezone)
 
+    async def current_day(self, session: AsyncSession | None = None) -> date:
+        """跨副本按最新偏好确定本次操作的日期。偏好修改不会发布模型配置。"""
+        if self._timezone_loader is not None:
+            if session is not None:
+                self.set_timezone(await self._timezone_loader(session))
+            else:
+                try:
+                    async with self._session_factory() as db:
+                        self.set_timezone(await self._timezone_loader(db))
+                except Exception as exc:  # noqa: BLE001
+                    # 即使准备暂存未写入增量时数据库不可用，也保留这笔账。
+                    logger.warning("暂用上次额度时区：%s", type(exc).__name__)
+        return self.today()
+
     async def used(self, provider_id: str) -> int:
-        day = self.today()
+        day = await self.current_day()
         async with self._locks.setdefault(provider_id, asyncio.Lock()):
             return await self._total_locked(provider_id, day)
 
@@ -225,7 +245,7 @@ class TokenQuotaStore:
         """
         if tokens < 0 or (not tokens and not profile):
             return await self.used(provider_id)
-        day = self.today()
+        day = await self.current_day()
         async with self._locks.setdefault(provider_id, asyncio.Lock()):
             delta = self._pending.setdefault((provider_id, day), _Pending())
             delta.tokens += tokens
@@ -337,10 +357,10 @@ class TokenQuotaStore:
         return profiles
 
     async def usage_today(
-        self, provider_ids: Sequence[str] | None = None
+        self, provider_ids: Sequence[str] | None = None, *, day: date | None = None
     ) -> tuple[dict[str, dict[str, object]], list[dict] | None]:
         """一次查询得到同一时刻的两种统计。下线供应商的用量仍计入职责。"""
-        day = self.today()
+        day = day or await self.current_day()
         totals: dict[str, _Counts] = {}
         by_provider: dict[str, _Counts] = {}
         # 只等已有待写增量的供应商。若提交发生在读库与合并内存之间，同一笔会重复。
