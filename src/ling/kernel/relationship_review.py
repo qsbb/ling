@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin
 from ling.domains.awareness.service import IsolationMode, PolicyView
+from ling.domains.conversation.context_sources import context_sources_available
 from ling.domains.persona.current import dialogue_persona
 from ling.domains.relationship.concepts import REFLECTION_FORMAT
 from ling.domains.relationship.concepts import Revision as Revision
@@ -437,7 +438,9 @@ async def choice_notes(
     if not group:
         from ling.domains.relationship.continuity import latest_understanding_event
 
-        clarification = await latest_understanding_event(db, subject_id=subject_id, window=window)
+        clarification = await latest_understanding_event(
+            db, subject_id=subject_id, window=window, source_available=context_sources_available,
+        )
         if clarification and clarification.kind == "clarification" and clarification.note:
             if observed is not None:
                 observed.append(_choice_source(Reflection(
@@ -510,7 +513,9 @@ async def choice_sources_current(
         if row.kind == "clarification":
             from ling.domains.relationship.continuity import latest_understanding_event
 
-            last = await latest_understanding_event(db, subject_id=subject_id, window=window)
+            last = await latest_understanding_event(
+                db, subject_id=subject_id, window=window, source_available=context_sources_available,
+            )
             if not last or last.id != row.id:
                 return False
         elif row.kind in ("subjective_view", "personal_reappraisal"):

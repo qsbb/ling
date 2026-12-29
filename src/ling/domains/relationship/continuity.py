@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
-from sqlalchemy import literal, select
+from sqlalchemy import ColumnElement, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin
@@ -66,6 +67,7 @@ async def latest_understanding(
 
 async def latest_understanding_event(
     session: AsyncSession, *, subject_id: str, window: Window,
+    source_available: Callable[[type[Message]], ColumnElement[bool]] | None = None,
 ) -> RelationshipEvent | None:
     if window.visibility != "subject_private" or window.subject_id != subject_id:
         return None
@@ -83,11 +85,11 @@ async def latest_understanding_event(
     if dependencies:
         # An interpretation based on a borrowed reply may not become independent
         # evidence through the local conversation after its sources disappear.
-        from ling.domains.conversation.context_sources import context_sources_available
-
+        if source_available is None:
+            return None
         mid = event.source_event_ids[0].removeprefix("message:")
         if not await session.scalar(select(Message.id).where(
-            Message.id == mid, Message.window_id == window.id, context_sources_available(Message),
+            Message.id == mid, Message.window_id == window.id, source_available(Message),
         )):
             return None
     return event

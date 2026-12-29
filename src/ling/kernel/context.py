@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from ling.config import get_settings
 from ling.contracts.v1 import CapabilityDescriptor, ContextContribution, Origin, Visibility
 from ling.domains.consent.service import ConsentService
-from ling.domains.conversation.context_sources import other_persona_reply
+from ling.domains.conversation.context_sources import context_sources_available, other_persona_reply
 from ling.domains.conversation.service import (
     MAX_QUOTE_ATTACHMENTS_SHOWN,
     PLATFORM_MESSAGE_ID_SCOPE,
@@ -1935,7 +1935,7 @@ class ContextCompiler:
                     text += "对方不希望被催着赶快做事或交代进度。请按对方实际说的话理解这项要求。"
             if snapshot.allows_long_term_memory() and not is_group and (not snapshot.private or snapshot.private.actor):
                 understanding = await latest_understanding_event(
-                    self._session, subject_id=subject_id, window=window_row,
+                    self._session, subject_id=subject_id, window=window_row, source_available=context_sources_available,
                 )
                 if understanding and (not has_view or understanding.kind == "clarification"):
                     kind, note = understanding.kind, understanding.note

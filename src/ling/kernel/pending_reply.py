@@ -145,7 +145,9 @@ async def projections_current(
         }):
             return False
         if local_views:
-            latest = await latest_understanding_event(session, subject_id=subject_id, window=dest)
+            latest = await latest_understanding_event(
+                session, subject_id=subject_id, window=dest, source_available=context_sources_available,
+            )
             if not latest or local_views != {understanding_ref(dest, latest, local_access.endpoint_stamp)}:
                 return False
     private_refs = {ref for ref in sources if ref.startswith("private_scope:")}
