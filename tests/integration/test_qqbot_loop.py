@@ -318,6 +318,74 @@ async def test_private_message_gets_a_passive_reply(logged_in: TestEnv) -> None:
 
 
 @pytest.mark.usefixtures("enabled_group_replies")
+@pytest.mark.parametrize("case", ["resume", "retry", "withdraw", "expired", "account", "lost", "occupied"])
+async def test_passive_pending_reply_uses_only_the_original_inbound(logged_in: TestEnv, case: str) -> None:
+    from dataclasses import replace
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+
+    from ling.capabilities.delivery import DeliveryService
+    from ling.domains.goals.delivery_reconcile import reconcile_deliveries
+    from ling.infra.models import Operation, Turn
+    from ling.infra.security import SecretBox
+    from ling.kernel.bridge import InboundBridge, ReplyReceiptTarget
+
+    box = SecretBox(logged_in.settings)
+    sender, platform = _bare_connector()
+    incoming = sender.normalize_inbound(json.loads(_c2c_event(msg_id="original")))
+    actor, subject = logged_in.settings.actor_id, logged_in.subject_id
+    async with session_scope() as db:
+        db.add(Window(
+            id="original-window", actor_id=actor, persona_id=logged_in.settings.persona_id,
+            subject_id=subject, title=incoming.window_ref, channel="qqbot", visibility="subject_private",
+        ))
+        await db.flush()
+        db.add(Turn(id="original-turn", window_id="original-window", client_turn_id="client", state="completed"))
+        await db.flush()
+        for seq, role in enumerate(("user", "actor"), 1):
+            db.add(Message(
+                id=f"row-{role}", window_id="original-window", turn_id="original-turn", role=role,
+                text="你好" if seq == 1 else "我看过了", state="completed", sequence=seq,
+                origin="user_statement" if seq == 1 else "model_inference",
+                retracted_at=datetime.now(UTC) if seq == 1 and case == "withdraw" else None,
+            ))
+        await db.flush()
+        bridge = InboundBridge(db, coordinator=None, connector=sender, secret_box=box, actor_id=actor)
+        marker_id = await bridge._record_pending_delivery(
+            envelope=incoming, turn_id="original-turn", subject_id=subject, text_len_readable=0,
+            receipt=ReplyReceiptTarget("original-window", "original-turn", 1, None), addressed=True,
+        )
+        marker = await db.get_one(Operation, marker_id)
+        assert "original" not in marker.payload["passive_reply"]
+        if case == "lost":
+            marker.payload = {**marker.payload, "passive_reply": "invalid"}
+    if case == "retry":
+        platform._errors.append(httpx.Response(429, json={"code": 429}))
+    if case == "occupied":
+        async with session_scope() as db:
+            await DeliveryService(db).deliver(
+                connector=sender, actor_id=actor, subject_id=subject,
+                message=OutboundMessage(operation_id="other", window_ref=incoming.window_ref, text="先回这一条"),
+            )
+
+    config = replace(CFG, app_id="102999999") if case == "account" else CFG
+    now = datetime.now(UTC) + timedelta(hours=2 if case == "expired" else 0)
+    for _ in range(3):
+        rebuilt, _ = _bare_connector(config, fake=platform)
+        latest = rebuilt.normalize_inbound(json.loads(_c2c_event(msg_id="later")))
+        await reconcile_deliveries(
+            connector_for=lambda _, current=rebuilt: current, reply_box=box, now=now, phase="pending", pause=AsyncMock(),
+        )
+        assert rebuilt.remaining_private_replies(latest.window_ref) == config.passive_max_replies_private
+    success = case in {"resume", "occupied", "retry"}
+    async with session_scope() as db:
+        assert (await db.get_one(Operation, marker_id)).state == ("succeeded" if success else "failed")
+    assert [(s["body"]["msg_id"], s["body"]["msg_seq"]) for s in platform.sends] == (
+        [("original", 1), ("original", 2)] if case in {"occupied", "retry"} else
+        [("original", 1)] if success else []
+    )
+
+
 async def test_group_reply_uses_group_endpoint(logged_in: TestEnv) -> None:
     _connector, fake = _install(logged_in)
     await _bind(logged_in)

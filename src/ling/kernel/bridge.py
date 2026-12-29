@@ -2055,6 +2055,7 @@ class InboundBridge:
                     self._session, target=receipt, actor_id=self._actor_id, subject_id=subject_id,
                     window=window, source_id=user_row.message_id, addressed=addressed,
                     resume_text=pilot_dispatch.get() is None and not ticket,
+                    passive_reply=self._passive_reply(envelope, receipt),
                 )
                 await self._session.commit()
             if turn_result.state == "receipts":
@@ -3040,6 +3041,18 @@ class InboundBridge:
         """让超时的这一轮优雅停下（把已生成的部分落库）。"""
         self._coordinator_call("request_stop", turn_id)
 
+    def _passive_reply(self, envelope: InteractionEnvelope, target: ReplyReceiptTarget) -> str | None:
+        """Bind the platform reference to this specific turn before handing it to the worker."""
+        import json
+
+        snapshot = getattr(self._connector, "pending_reply", None)
+        box = cast("SecretBox | None", self._secret_box)
+        if not callable(snapshot) or not box or not (saved := snapshot(envelope)):
+            return None
+        return box.encrypt(json.dumps({
+            "window": target.window_id, "turn": target.turn_id, "attempt": target.attempt, "passive": saved,
+        }))
+
     async def _record_pending_delivery(
         self,
         *,
@@ -3075,6 +3088,8 @@ class InboundBridge:
             **operation.payload, "reply_attempt": receipt.attempt, "reply_window_id": receipt.window_id,
             **({"reply_message_id": receipt.message_id} if receipt.message_id else {}),
         }
+        if passive := self._passive_reply(envelope, receipt):
+            operation.payload = {**operation.payload, "passive_reply": passive}
         if is_group_window_ref(envelope.window_ref):
             operation.payload = {**operation.payload, "group_addressed": addressed}
         return operation.id

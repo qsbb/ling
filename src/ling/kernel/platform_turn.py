@@ -210,7 +210,7 @@ async def _previous_delivery(
 async def remember_check(
     session: AsyncSession, *, target: ReplyReceiptTarget, actor_id: str, subject_id: str,
     window: Window, source_id: str | None, poll_id: str | None = None,
-    resume_text: bool = False, addressed: bool = False,
+    resume_text: bool = False, addressed: bool = False, passive_reply: str | None = None,
 ) -> str | None:
     """Keep identifiers only. A checking marker never authorizes an external operation."""
     from ling.kernel.visibility import is_group_visibility
@@ -228,6 +228,7 @@ async def remember_check(
             "channel": window.channel, "window_ref": window.platform_reference,
             "is_group": is_group_visibility(window.visibility), "group_addressed": addressed,
             "source_id": source_id, "poll_id": poll_id, "resume_text": resume_text,
+            **({"passive_reply": passive_reply} if resume_text and passive_reply else {}),
             "instance": list(window.trusted_instance_key or ()),
         },
     )

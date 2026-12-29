@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -479,8 +480,21 @@ class DeliveryService:
                 with diag.scope(owner_only=manual_send):
                     receipt = await deliver(connector, outbound, actor_id, subject_id, payload)
             else:
-                with diag.scope(owner_only=manual_send):
-                    receipt = await connector.send(outbound)
+                send_reserved = getattr(connector, "send_with_reservation", None)
+                if connector.connector_id == "qqbot" and callable(send_reserved):
+                    async def reserve_slot(key: str) -> bool:
+                        reserved = await self._session.scalar(
+                            insert(IdempotencyKey).values(
+                                id=new_id("idem"), scope="qqbot.passive", key=key, result_ref=operation.id,
+                            ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id)
+                        )
+                        return reserved is not None
+
+                    with diag.scope(owner_only=manual_send):
+                        receipt = await send_reserved(outbound, reserve_slot)
+                else:
+                    with diag.scope(owner_only=manual_send):
+                        receipt = await connector.send(outbound)
         except ChannelError as exc:
             state = (
                 OperationState.uncertain

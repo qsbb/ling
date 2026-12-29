@@ -33,12 +33,14 @@ QQ 开放平台（QQ Bot）HTTP API v2（**未核实**：本仓库没有真实�
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from copy import copy
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -193,6 +195,11 @@ class QQBotConnector(ChannelConnector):
     # ------------------------------------------------------------ 出站
 
     async def send(self, message: OutboundMessage) -> DeliveryReceipt:
+        return await self.send_with_reservation(message, None)
+
+    async def send_with_reservation(
+        self, message: OutboundMessage, reserve: Callable[[str], Awaitable[bool]] | None,
+    ) -> DeliveryReceipt:
         """发送一条消息。**没有窗口又没主动权限时必须失败，不能假装送达。**"""
         authority = target(message.window_ref, self.instance_id)
         if authority.surface.startswith("guild_"):
@@ -200,7 +207,7 @@ class QQBotConnector(ChannelConnector):
                 raise ChannelError(ChannelErrorKind.unsupported, "本实例未开通对应频道产品")
             if message.media_refs or message.attachments or not 0 < len(message.text.strip()) <= self.config.max_text_length:
                 raise ChannelError(ChannelErrorKind.unsupported, "频道回复仅支持有效纯文本")
-            passive = self._take_passive(message.window_ref, message.reply_to)
+            passive = await self._claim_passive(message.window_ref, message.reply_to, reserve)
             if not passive:
                 raise self._reply_problem(message, ChannelErrorKind.rejected)
             result = await self._post(authority.path + "/messages", {"content": message.text, "msg_id": passive[0]})
@@ -242,7 +249,7 @@ class QQBotConnector(ChannelConnector):
         known = self._passive.get(message.window_ref)
         if upload is not None and message.reply_to and (not known or known.msg_id != message.reply_to):
             raise ChannelError(ChannelErrorKind.rejected, "富媒体被动回复凭据不属于此目标的当前窗口")
-        passive = self._take_passive(message.window_ref, message.reply_to)
+        passive = await self._claim_passive(message.window_ref, message.reply_to, reserve)
         if passive is None and self._config.supports_proactive:
             from .evidence import push_allowed
 
@@ -416,6 +423,66 @@ class QQBotConnector(ChannelConnector):
         return (response.status_code,data) if with_status else data
 
     # ---------------------------------------------------- 被动回复窗口
+
+    def pending_reply(self, envelope: InteractionEnvelope) -> dict | None:
+        """Carry the original passive window across a pending turn, never a newer inbound."""
+        ref = envelope.window_ref
+        current = self._passive.get(ref)
+        if not current or envelope.connector_instance != self.instance_id:
+            return None
+        guild = ref if target(ref, self.instance_id).surface.startswith("guild_") else None
+        if self._event_key(current.msg_id, guild) != envelope.external_event_id:
+            return None
+        ttl, count = self.config.passive_quota(is_group=current.is_group)
+        age = self._now() - current.opened_at
+        if not 0 <= age <= ttl or current.used >= count:
+            return None
+        opened = datetime.now(UTC).timestamp() - age
+        if envelope.received_at and envelope.received_at.tzinfo:
+            opened = min(opened, envelope.received_at.timestamp())
+        return {
+            "ref": ref, "account": self.configured_account_id, "instance": self.instance_id,
+            "msg": current.msg_id, "group": current.is_group, "opened": opened, "used": current.used,
+            "expires": opened + ttl, "maximum": count,
+        }
+
+    def resume_reply(self, ref: str, group: bool, saved: dict) -> tuple[QQBotConnector, str] | None:
+        """Scope this copy to one verified reply. Never replace a live connector's latest window."""
+        if (saved.get("ref") != ref or saved.get("group") is not group
+                or saved.get("instance") != self.instance_id or saved.get("account") != self.configured_account_id):
+            return None
+        ttl, count = self.config.passive_quota(is_group=group)
+        age = datetime.now(UTC).timestamp() - saved["opened"]
+        if not 0 <= age <= min(ttl, saved["expires"] - saved["opened"]):
+            return None
+        used = saved["used"]
+        current = self._passive.get(ref)
+        if current and current.msg_id == saved["msg"]:
+            used = max(current.used, used)
+        if not 0 <= used < min(count, saved["maximum"]):
+            return None
+        scoped = copy(self)
+        suffix = "group" if group else "private"
+        scoped._config = replace(self.config, **{
+            f"passive_max_replies_{suffix}": min(count, saved["maximum"]),
+            f"passive_window_seconds_{suffix}": min(ttl, saved["expires"] - saved["opened"]),
+        })
+        scoped._passive = {ref: _PassiveWindow(saved["msg"], self._now() - age, used, group)}
+        return scoped, saved["msg"]
+
+    async def _claim_passive(
+        self, ref: str, reply_to: str | None, reserve: Callable[[str], Awaitable[bool]] | None,
+    ) -> tuple[str, int] | None:
+        """Disjoint sequence numbers for the API and a worker resuming the same inbound."""
+        while taken := self._take_passive(ref, reply_to):
+            if not reserve:
+                return taken
+            mid, seq = taken
+            label = json.dumps([self.configured_account_id, self.instance_id, ref, mid, seq])
+            if await reserve(hashlib.sha256(label.encode()).hexdigest()):
+                return taken
+            reply_to = mid
+        return None
 
     def can_reply_private(self, window_ref: str) -> bool:
         """只读检查本私聊尚未用完的被动回复凭据，发送时再实际扣减。"""

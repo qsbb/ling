@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -202,6 +203,7 @@ class _PendingReply:
     group: bool
     instance: tuple[str, str] | None
     account: str | None = field(repr=False)
+    passive: str | None = field(repr=False)
 
 
 class _ChangedReply(Exception):
@@ -277,7 +279,26 @@ async def _actor_reply(
     return _PendingReply(
         window.id, row.id, row.attempt, body, window.group_reply_max_parts,
         tuple(row.context_sources or ()), group, window.trusted_instance_key, window.platform_account_ref,
+        op.payload.get("passive_reply"),
     )
+
+
+def _resume_passive(
+    connector: ChannelConnector, reply: _PendingReply, turn_id: str, window_ref: str, box: SecretBox | None,
+    now: datetime | None,
+) -> tuple[ChannelConnector, str] | None:
+    resume = getattr(connector, "resume_reply", None)
+    if not box or not reply.passive or not callable(resume):
+        return None
+    try:
+        saved = json.loads(box.decrypt(reply.passive))
+        if (saved["window"] != reply.window_id or saved["turn"] != turn_id
+                or saved["attempt"] != reply.attempt or (now and now.timestamp() > saved["passive"]["expires"])):
+            return None
+        return resume(window_ref, reply.group, saved["passive"])
+    except Exception:
+        # A rotated key or damaged receipt cannot authorize a fresh push.
+        return None
 
 
 async def _still_authorized(
@@ -564,6 +585,13 @@ async def reconcile_deliveries(
             continue
         if connector is None:
             continue
+        reply_to = None
+        if channel == "qqbot":
+            resumed = _resume_passive(connector, reply, turn_id, window_ref, reply_box, now)
+            if not resumed:
+                await _settle_pending(operation_id, ok=False, detail="原消息的被动回复窗口不可用，不再续发")
+                continue
+            connector, reply_to = resumed
         is_group = reply.group
         caps = getattr(connector, "capabilities", None)
         part_limit = None
@@ -575,11 +603,11 @@ async def reconcile_deliveries(
         saved_budget = None
         private_budget = None
         async with session_scope() as session:
-            plan = DeliveryService(session)
+            planner = DeliveryService(session)
             if is_group:
-                legacy_group_plan, saved_budget = await plan.original_group_plan(plan_id)
+                legacy_group_plan, saved_budget = await planner.original_group_plan(plan_id)
             else:
-                private_budget = await plan.private_reply_budget(connector, window_ref, plan_id)
+                private_budget = await planner.private_reply_budget(connector, window_ref, plan_id)
         budget = saved_budget or group_reply_budget(connector, window_ref, group_max_parts)
         parts = plan_parts(
             text, is_group=is_group, max_part_chars=part_limit, max_group_parts=budget,
@@ -624,6 +652,7 @@ async def reconcile_deliveries(
                         connector=connector,
                         message=OutboundMessage(
                             operation_id=f"op_resume_{index}",
+                            reply_to=reply_to,
                             window_ref=window_ref,
                             text=part,
                             is_group=is_group,
@@ -645,7 +674,9 @@ async def reconcile_deliveries(
                         plan_id=plan_id,
                         part_ordinal=index,
                     )
-                    refused = await service.final_refusal(outcome)
+                    refused = await service.final_refusal(outcome) or (
+                        channel == "qqbot" and outcome.reason_code in {"reply_missing", "reply_expired", "reply_exhausted"}
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "续发失败：op=%s 第 %d 段 %s", operation_id, index, type(exc).__name__
