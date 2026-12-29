@@ -161,3 +161,31 @@ async def test_candidate_list_rotates_after_a_real_choice(logged_in):
     again = await decide(e, now, action="write", text="选题零的次稿")
     assert again["目标"] == "选题0"
     assert set(ids[6:]) <= {x["id"] for x in again["其他可做的事"]}
+
+
+@pytest.mark.parametrize("change", ["log", "pause", "forget", "persona"])
+async def test_keep_current_work_when_only_unrelated_settings_or_availability_change(logged_in, change):
+    from tests.integration.test_log_denials_toggle import _publish
+
+    e = logged_in
+    await configure(e, budget=1)
+    await _publish(e, {"log_access_denials": True})
+    now, (first, _, third) = await three(e)
+
+    async def compose():
+        if change == "log":
+            await _publish(e, {"log_access_denials": False})
+        elif change == "persona":
+            await activate(e, "换了一个人")
+        else:
+            await command(e, third, change)
+        return {"action": "write", "text": "末班车到站了。"}
+
+    model = Model(compose)
+    assert await advance(e.settings, model, clock=lambda: now)
+    item = await get(e, first)
+    assert item["spent"] == len(model.inputs) == 1
+    if change in ("forget", "persona"):
+        assert not item["latest"]
+    else:
+        assert (await get(e, first, "/artifacts/" + str(item["latest"])))["body"] == "末班车到站了。"

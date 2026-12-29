@@ -755,7 +755,7 @@ async def advance(settings, router, *, clock=utcnow):
                 or w.progress.get("draft_request") != view.get("动笔决定")
                 or not await private_draft_current(db, w, view)
                 or await autonomous_life_epoch(db, settings.actor_id) != a.package["life_epoch"]
-                or (await config(db, settings)).revision != cfg.revision
+                or not boundaries.same_work_settings(cfg, await config(db, settings))
                 or boundaries.permit(settings, w) != a.package["permit"]
                 or (await policy(db, w.actor_id))[0] != a.package["policy"]
                 or await MaterialReader(db, scope).commission(w, settings=settings, now=now)
@@ -814,7 +814,7 @@ async def advance(settings, router, *, clock=utcnow):
             or life_epoch != a.package.get("life_epoch")
             or rev != a.package["policy"]
             or a.expires_at <= now
-            or (await config(db, settings)).revision != cfg.revision
+            or not boundaries.same_work_settings(cfg, await config(db, settings))
             or boundaries.permit(settings, w) != a.package["permit"]
             or (await boundaries.persona_view(db, cfg))[1] != a.package["persona"]
             or await boundaries.attention(db, w.actor_id, now) != a.package["focus"]
@@ -823,7 +823,9 @@ async def advance(settings, router, *, clock=utcnow):
             or w.progress.get("draft_request") != view.get("动笔决定")
             or (scope.inspiration and not await private_draft_current(db, w, view))
             or commission != Commission(view["授权材料"], view["方向"])
-            or await plan.choices(db, w, a.created_at, lock=True) != view["其他可做的事"]
+            or not await plan.choices_current(
+                db, w, a.created_at, view["其他可做的事"], writing=choice.get("action") == "write",
+            )
             or digest(await children.capabilities(db, w)) != a.package.get("assistants")
             or await calls.menu(db, w, settings) != view["可用工具"]
             or await calls.observation(db, w, settings) != view["上一步观察"]

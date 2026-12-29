@@ -361,6 +361,25 @@ async def choices(db, w, now, *, lock=False):
     return result
 
 
+async def choices_current(db, w, now, shown, *, writing):
+    if not writing:
+        return await choices(db, w, now, lock=True) == shown
+    # A draft does not depend on the order or availability of other work.
+    # Recheck everything the model actually saw, including source withdrawals.
+    from ling.domains.work.service import current
+
+    for item in shown:
+        row = await db.get(WorkRow, item["id"], with_for_update={"read": True}, populate_existing=True)
+        if (
+            not row or row.actor_id != w.actor_id or row.window_id != w.window_id
+            or row.subject_id != w.subject_id or row.state == "forgotten"
+            or row.objective != item["objective"] or row.source["kind"] != item["source"]
+            or not await current(db, row)
+        ):
+            return False
+    return True
+
+
 async def rotate(db, w, choices):
     if len(choices) == CANDIDATES:
         last = await db.get(WorkRow, choices[-1]["id"])

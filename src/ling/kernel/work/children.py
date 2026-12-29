@@ -496,7 +496,7 @@ async def advance(settings, router, *, clock=utcnow):
         if (
             a.state != "active"
             or not await valid(db, w, a, settings, now)
-            or (await config(db, settings)).revision != cfg.revision
+            or not boundaries.same_work_settings(cfg, await config(db, settings))
         ):
             if a.state in {"active", "stopping"}:
                 a.state = "discarded"

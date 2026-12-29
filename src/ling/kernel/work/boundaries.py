@@ -1,5 +1,6 @@
 """Small version fences around a single foreground decision, without reading chat text."""
 
+from dataclasses import replace
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -10,6 +11,15 @@ from ling.infra.coordination import DANGLING_TURN_MINUTES
 from ling.infra.models import ActivityForeground, Turn, Window
 from ling.kernel.independent_activity import _life_persona
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+
+
+def same_work_settings(started, current) -> bool:
+    """Publishing log verbosity alone does not change a model input or permission."""
+    if started.revision == current.revision:
+        return True
+    return started == replace(
+        current, revision=started.revision, log_access_denials=started.log_access_denials,
+    )
 
 
 def permit(settings, w=None):
