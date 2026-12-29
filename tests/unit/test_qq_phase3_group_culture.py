@@ -229,7 +229,10 @@ async def test_learning_is_incremental_private_and_retry_safe(logged_in, monkeyp
         calls.append(profile)
         assert profile == "memory.extract" and not allow_fallback
         assert "小鹤打钟" in messages[1].content
-        yield SimpleNamespace(delta=json.dumps(output)), SimpleNamespace(error=None)
+        from ling.models.router import StreamOutcome
+        from ling.ports.model import ModelChunk
+
+        yield ModelChunk(delta=json.dumps(output), done=True, finish_reason="end_turn"), StreamOutcome()
 
     effective = SimpleNamespace(resolve_profile=lambda _profile: SimpleNamespace(usable=True))
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=stream))
