@@ -39,6 +39,9 @@ async def record_attachments(
     for i, spec in enumerate(envelope.attachments):
         ref = spec.model_dump(exclude_none=True, exclude={"kind", "display_name", "size_bytes"})
         ref.update(instance=envelope.connector_instance, receiver=envelope.receiver_account_ref)
+        bound = by_ref.get((spec.media_ref, spec.kind)) if spec.media_ref else None
+        if bound:
+            ref["evidence_bound"] = True
         values.append(
             dict(
                 id=new_id("att"),
@@ -50,7 +53,7 @@ async def record_attachments(
                 display_name=spec.display_name,
                 size_bytes=spec.size_bytes,
                 platform_ref=ref,
-                evidence_id=by_ref.get((spec.media_ref, spec.kind)) if spec.media_ref else None,
+                evidence_id=bound,
             )
         )
     await session.execute(

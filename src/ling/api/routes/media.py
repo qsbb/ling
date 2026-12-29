@@ -75,6 +75,7 @@ from ling.domains.media.playback import (
 )
 from ling.domains.media.storage import GeneratedMediaStorage, MediaStorageError
 from ling.infra.security import load_signing_root_key
+from ling.ports.channel import ChannelError, MediaFetchError
 
 logger = logging.getLogger("ling.api.media")
 
@@ -577,83 +578,144 @@ async def get_media_preview(
 __all__ = ["router", "parse_range", "WEB_URL_TTL_SECONDS"]
 
 
+def _preview_failure(attachment_id: str, version: str, reason: str) -> Response:
+    # A diagnostic is only emitted after validating both the viewer and the visible
+    # original. Aggregate on this pair, never a file path, a locator or a provider error.
+    logger.info("附件预览未完成 attachment=%s version=%s reason=%s", attachment_id, version, reason)
+    return Response(status_code=404, headers={
+        "Cache-Control": "private, no-store", "X-Ling-Preview": reason,
+    })
+
+
+def _download_outcome(exc: ChannelError) -> str:
+    if isinstance(exc, MediaFetchError):
+        if exc.http_status == 410:
+            return "expired"
+        if exc.http_status in (401, 403):
+            return "denied"
+        if exc.http_status == 404:
+            return "missing"
+        if exc.code == "media_oversize":
+            return "oversize"
+        if exc.code in ("media_port_denied", "media_host_denied", "media_address_missing"):
+            return "unsupported"
+    return "network" if exc.retriable else "denied"
+
+
 @router.get("/sessions/{session_id}/messages/{message_id}/attachments/{attachment_id}/preview")
 async def get_message_attachment_preview(
     session_id: str, message_id: str, attachment_id: str, request: Request,
     auth: CurrentAuth, session: DbSession, settings: SettingsDep,
 ) -> Response:
-    """Display the already received image without viewing it on Ling's behalf."""
-    from sqlalchemy import select
-
+    """Display an authorized original without observing the message on Ling's behalf."""
+    from ling.api.deps import AuthContext, connection_auth
     from ling.api.routes.sessions import _window_connector
+    from ling.domains.conversation import attachment_previews
     from ling.domains.conversation.service import ConversationService
-    from ling.domains.media.service import MediaEvidenceService
-    from ling.infra.models import Message, MessageAttachment, utcnow
-    from ling.ports.channel import ChannelError
+    from ling.infra.models import Message, MessageAttachment, Window
+    from ling.infra.platform_window import split_window_ref
+    from ling.kernel.qq_verification import configured_receiver, receiver_for
 
     conversation = ConversationService(session, actor_id=settings.actor_id)
-    try:
-        window = await conversation.get_window(
-            session_id, subject_id=auth.user.subject_id, recovery_owner=auth.user.role == "owner",
-        )
-    except LingError:
-        raise not_found(_MEDIA_MISSING) from None
-    row = await session.scalar(
-        select(MessageAttachment)
-        .join(Message, Message.id == MessageAttachment.message_id)
-        .where(
-            MessageAttachment.id == attachment_id, MessageAttachment.actor_id == settings.actor_id,
-            MessageAttachment.window_id == session_id, MessageAttachment.message_id == message_id,
-            Message.window_id == session_id, Message.retracted_at.is_(None),
-            Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
-            MessageAttachment.kind.in_(("image", "emoji")),
-        )
-    )
-    if (row is None or window.actor_id != settings.actor_id
-            or (row.expires_at is not None and row.expires_at <= utcnow())):
-        raise not_found(_MEDIA_MISSING)
-    ref = row.platform_ref or {}
-    evidence = None
-    if row.evidence_id:
-        evidence = await MediaEvidenceService(session, actor_id=settings.actor_id).get(
-            row.evidence_id, window_id=window.id,
-        )
-        if evidence is None:
-            raise not_found(_MEDIA_MISSING)
-    loaded = _read_local_preview_image(
-        evidence.media_ref, media_root=settings.data_dir / "media",
-    ) if evidence is not None else None
-    if loaded is None:
-        receiver = ref.get("receiver")
-        connector = _window_connector(request, window)
-        route = window
-        if connector is None and window.historical_parent_id:
-            from ling.infra.models import Window
 
-            current = await session.get(Window, window.historical_parent_id)
-            if (current is not None and current.actor_id == window.actor_id
-                    and current.subject_id == window.subject_id and current.channel == window.channel):
-                route = current
-                connector = _window_connector(request, current)
-        url = (evidence.media_ref if evidence is not None else None) or ref.get("media_ref") or ref.get("url")
-        if (
-            window.channel != "onebot" or connector is None
-            or (ref.get("instance") != connector.instance_id and route.platform_account_ref != receiver)
-            or not receiver or receiver != getattr(connector, "configured_account_id", None)
-            or not isinstance(url, str) or not url.startswith(("http://", "https://"))
-        ):
-            raise not_found(_MEDIA_MISSING)
+    async def resolve(viewer: AuthContext):
         try:
-            # Reuse the connector's existing media transport/limits, not a browser
-            # URL or a new caller-selected proxy.
-            data, _ = await connector.fetch_media(url)
-        except ChannelError:
+            origin = await conversation.get_window(
+                session_id, subject_id=viewer.user.subject_id, recovery_owner=viewer.user.role == "owner",
+            )
+        except LingError:
             raise not_found(_MEDIA_MISSING) from None
-        mime = _sniff_image_mime(data)
-        if mime is None or len(data) > _MAX_PREVIEW_IMAGE_BYTES:
+        pair = (await session.execute(
+            attachment_previews.attachments(settings.actor_id, session_id)
+            .join(Message, Message.id == MessageAttachment.message_id)
+            .where(
+                MessageAttachment.id == attachment_id, MessageAttachment.message_id == message_id,
+                Message.window_id == session_id, Message.retracted_at.is_(None),
+                Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+                MessageAttachment.kind.in_(("image", "emoji")),
+            )
+        )).first()
+        if pair is None or origin.actor_id != settings.actor_id:
             raise not_found(_MEDIA_MISSING)
-    else:
+        row, evidence, hidden = pair
+        return origin, row.platform_ref or {}, attachment_previews.preview(row, evidence, hidden)
+
+    async def route_for(origin: Window, ref: dict):
+        receiver = ref.get("receiver")
+        namespace = ref.get("instance")
+        if (origin.channel != "onebot" or not receiver or not namespace
+                or origin.platform_account_ref != receiver or origin.origin_manually_bound):
+            return "wrong_route"
+        route = origin
+        if origin.historical_parent_id:
+            current = await session.get(Window, origin.historical_parent_id)
+            if (not current or current.actor_id != origin.actor_id or current.subject_id != origin.subject_id
+                    or current.channel != origin.channel or current.platform_account_ref != receiver
+                    or current.origin_manually_bound or current.trusted_instance_key != origin.trusted_instance_key
+                    or current.platform_reference != origin.platform_reference):
+                return "wrong_route"
+            route = current
+        parts = split_window_ref(route.platform_reference)
+        if not parts or parts[0] != namespace:
+            return "wrong_route"
+        connector = _window_connector(request, route)
+        if connector is None or route.contact_unavailable:
+            return "offline"
+        key = route.trusted_instance_key or getattr(connector, "_ling_instance_key", None)
+        instance = key[1] if key else namespace
+        receipt = configured_receiver(request.app, connector, instance)
+        if receipt is None:
+            return "offline"
+        if receipt.account != receiver or connector.instance_id != namespace:
+            return "wrong_route"
+        return connector, receipt
+
+    window, ref, preview = await resolve(auth)
+    def fail(reason: str) -> Response:
+        return _preview_failure(attachment_id, preview.version, reason)
+
+    if preview.reason:
+        return fail(preview.reason)
+    loaded = _read_local_preview_image(
+        preview.local, media_root=settings.data_dir / "media",
+    ) if preview.local else None
+    if loaded is not None:
         data, mime = loaded
+    else:
+        if not preview.remote:
+            return fail("missing")
+        route = await route_for(window, ref)
+        if isinstance(route, str):
+            return fail(route)
+        connector, receipt = route
+        verify = getattr(connector, "verified_recovery_receiver", None)
+        # Never keep a read transaction open during the login probe or download.
+        await session.commit()
+        if (not callable(verify) or await verify(refresh=True) != receipt.account
+                or receiver_for(request.app, connector, receipt.instance) != receipt):
+            failure = "unverified"
+        else:
+            failure = None
+            try:
+                data, _ = await connector.fetch_media(preview.remote)
+            except ChannelError as exc:
+                failure = _download_outcome(exc)
+        session.expire_all()
+        current, current_ref, fresh = await resolve(await connection_auth(request, session))
+        if fresh.reason:
+            return fail(fresh.reason)
+        if fresh.version != preview.version or await route_for(current, current_ref) != route:
+            return fail("source_changed")
+        if failure:
+            return fail(failure)
+        if receiver_for(request.app, connector, receipt.instance) != receipt:
+            return fail("unverified")
+        image_mime = _sniff_image_mime(data)
+        if len(data) > _MAX_PREVIEW_IMAGE_BYTES:
+            return fail("oversize")
+        if not image_mime or image_mime not in _ALLOWED_PREVIEW_IMAGE_MIMES:
+            return fail("format")
+        mime = image_mime
     return Response(content=data, media_type=mime, headers={
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
     })

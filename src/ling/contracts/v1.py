@@ -945,6 +945,10 @@ class MessageAttachment(StrictModel):
     """消息内的结构化附件展示项（图片/表情包/语音/视频/文件）。"""
 
     kind: Literal["image", "sticker", "voice", "video", "file", "face"]
+    attachment_id: str | None = None
+    preview_version: str | None = None
+    preview_status: Literal["expired", "missing", "evidence_lost"] | None = None
+    preview_expires_at: datetime | None = None
     face_id: str | None = None
     segment_type: str | None = None
     evidence_id: str | None = None

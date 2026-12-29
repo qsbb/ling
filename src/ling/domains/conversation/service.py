@@ -1966,14 +1966,13 @@ class ConversationService:
         stored: dict[str, list[dict[str, Any]]] = {}
         platform_kinds = {"image": "image", "emoji": "sticker", "audio": "voice",
                           "video": "video", "file": "file", "onlinefile": "file"}
-        records = await self._session.scalars(
-            select(AttachmentRow).where(
-                AttachmentRow.actor_id == self._actor_id,
-                AttachmentRow.window_id == window_id,
-                AttachmentRow.message_id.in_(source_ids),
-            ).order_by(AttachmentRow.ordinal)
+        from ling.domains.conversation import attachment_previews
+
+        records = await self._session.execute(
+            attachment_previews.attachments(self._actor_id, window_id)
+            .where(AttachmentRow.message_id.in_(source_ids)).order_by(AttachmentRow.ordinal)
         )
-        for record in records:
+        for record, evidence, hidden in records:
             kind = platform_kinds.get(record.kind)
             if kind is None:
                 continue
@@ -1982,12 +1981,14 @@ class ConversationService:
             item: dict[str, Any] = {"kind": "face" if face_id else kind, "evidence_id": record.evidence_id,
                                     "face_id": face_id, "label": record.display_name,
                                     "platform": True, "segment_type": ref.get("segment_type")}
-            if kind in ("image", "sticker") and not face_id and (
-                ref.get("media_ref") or ref.get("url") or record.evidence_id
-            ):
-                item["preview_url"] = (
-                    f"/v1/sessions/{window_id}/messages/{record.message_id}/attachments/{record.id}/preview"
-                )
+            if kind in ("image", "sticker") and not face_id:
+                preview = attachment_previews.preview(record, evidence, hidden)
+                item.update(attachment_id=record.id, preview_version=preview.version,
+                            preview_status=preview.reason, preview_expires_at=preview.expires)
+                if preview.reason is None:
+                    item["preview_url"] = (
+                        f"/v1/sessions/{window_id}/messages/{record.message_id}/attachments/{record.id}/preview"
+                    )
             stored.setdefault(record.message_id, []).append(item)
         raw_by_msg = {}
         evidence_ids: set[str] = set()
@@ -2073,6 +2074,10 @@ class ConversationService:
                             Literal["image", "sticker", "voice", "video", "file", "face"], kind
                         ),
                         evidence_id=evidence_id,
+                        attachment_id=item.get("attachment_id"),
+                        preview_version=item.get("preview_version"),
+                        preview_status=item.get("preview_status"),
+                        preview_expires_at=item.get("preview_expires_at"),
                         face_id=item.get("face_id"),
                         segment_type=item.get("segment_type"),
                         sticker_id=sticker_id,

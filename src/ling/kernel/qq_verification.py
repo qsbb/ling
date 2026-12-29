@@ -8,10 +8,16 @@ from ling.domains.identity import qq_claim
 
 
 def receiver_for(app: Any, connector: Any, instance: str) -> qq_claim.Receiver | None:
+    if getattr(connector, "login_account_mismatch", False):
+        return None
+    return configured_receiver(app, connector, instance)
+
+
+def configured_receiver(app: Any, connector: Any, instance: str) -> qq_claim.Receiver | None:
+    """Expected identity for a fresh login probe. Not proof of a matching login."""
     account = getattr(connector, "configured_account_id", None)
     if (not account or not account.isascii() or not account.isdecimal()
             or getattr(connector, "_ling_runtime_active", True) is False
-            or getattr(connector, "login_account_mismatch", False)
             or getattr(connector, "_ling_instance_key", ("onebot", instance)) != ("onebot", instance)):
         return None
     return qq_claim.Receiver(
