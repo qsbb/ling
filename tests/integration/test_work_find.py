@@ -193,3 +193,35 @@ async def test_status_returns_an_intact_receipt_when_answer_needed(logged_in, en
         assert "question" in data["shortened"]
     else:
         assert data["question"] == question
+
+
+@pytest.mark.parametrize("position", [20, 798, 801, 3798, 3801, 799])
+async def test_search_and_parameter_evidence_span_one_verified_chat_message(logged_in, endpoint, position):
+    from sqlalchemy import select
+
+    from ling.domains.work.service import Conflict
+    from ling.infra.models import Message, utcnow
+    from ling.kernel.work import chat, remote_tools
+
+    await wiring._bind_model(logged_in, enabled=True, kind="local")
+    win = await open_window(logged_in)
+    query = "樱 花车站" if position == 799 else "樱花车站"
+    body = ("按原始素材写一份游记。" + "沿着河走" * 1000)[:position - 1] + query + "是终点。"
+    await turn(logged_in, endpoint, win, body, call(1, "start"))
+    async with session_scope() as db:
+        w = (await db.scalars(select(WorkRow).where(WorkRow.window_id == win))).one()
+        item = {"id": "fixture", "kind": "mcp", "schema": {"properties": {"name": {}, "note": {}}}}
+        args = {"name": query, "note": "原始素材"}
+        assert await remote_tools.propose(db, w, item, args)
+        entries = {}
+        result = json.loads(await chat.find(db, w.actor_id, w.subject_id, win, query, entries))
+        match, = result["matches"]
+        assert match["id"] == w.id and query in str(match)
+        w.progress = {**w.progress, "answer": "后来补充"}
+        assert not remote_tools.from_request(w, {**args, "note": "后来补充"}, item["schema"])
+        source = await db.get_one(Message, next(iter(w.source["messages"])))
+        source.retracted_at = utcnow()
+        await db.flush()
+        assert not json.loads(await chat.find(db, w.actor_id, w.subject_id, win, query, {}))["matches"]
+        with pytest.raises(Conflict):
+            await remote_tools.propose(db, w, item, args)

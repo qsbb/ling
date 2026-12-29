@@ -15,7 +15,15 @@ from ling.capabilities.mcp_client import (
 )
 from ling.capabilities.tool_plugins import ToolPlugin, load_tool_plugins, register_tool_plugin
 from ling.capabilities.tools import ToolOutcome, ToolRegistry
-from ling.domains.work.service import UNKNOWN, attempts, digest, ensure, policy
+from ling.domains.work.service import (
+    UNKNOWN,
+    attempts,
+    digest,
+    ensure,
+    origin_current,
+    policy,
+    request_sources,
+)
 from ling.infra.models import Window, WorkAttempt, utcnow
 from ling.kernel import mcp_execution, tool_discovery
 from ling.kernel.work import external
@@ -174,13 +182,7 @@ def _page(cards, identity, goal, saved, open_tool):
 
 def from_request(w, args, schema):
     return len(json.dumps(args)) <= 4096 and any(
-        text and mcp_execution.from_source(args, text, schema)
-        for text in (
-            w.objective,
-            w.requirements,
-            w.progress.get("material"),
-            w.progress.get("answer"),
-        )
+        mcp_execution.from_source(args, text, schema) for text in request_sources(w)
     )
 
 
@@ -204,6 +206,7 @@ def signature(a):
 
 
 async def propose(db, w, item, args):
+    ensure(await origin_current(db, w), "委托人原文已不可用")
     ensure(from_request(w, args, item["schema"]), "参数只能取自委托人提供的原文")
     key = digest([item["kind"], item["id"], args])
     for other in await attempts(db, w):
@@ -215,7 +218,7 @@ async def propose(db, w, item, args):
 
 async def binding(db, w, a, settings):
     p = a.package
-    if not p.get("effect") or p.get("request") != signature(a):
+    if not p.get("effect") or p.get("request") != signature(a) or not await origin_current(db, w):
         return None
     # History rereads validate this exact definition. Avoid rebuilding every
     # unrelated schema for every receipt in the same history.

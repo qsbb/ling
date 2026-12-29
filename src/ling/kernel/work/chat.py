@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from ling.capabilities.tools import ToolRisk, ToolSpec
@@ -98,7 +98,13 @@ async def visible(db, actor, subject, source, *, cross_device=False, query=None)
     if not cross_device or query:
         q = q.where(WorkRow.window_id == source)
     if query:
-        q = q.where(WorkRow.objective.icontains(query, autoescape=True))
+        # SQL narrows the page. Only a verified, single source can match a
+        # phrase crossing a storage boundary.
+        body = WorkRow.objective + WorkRow.requirements + func.coalesce(WorkRow.progress["material"].astext, "")
+        q = q.where(
+            WorkRow.objective.icontains(query, autoescape=True)
+            | ((WorkRow.source["kind"].astext == "chat") & body.icontains(query, autoescape=True))
+        )
     q = q.order_by(
         (WorkRow.window_id != source).asc(),
         WorkRow.state.in_(service.TERMINAL).asc(),
@@ -111,7 +117,18 @@ async def visible(db, actor, subject, source, *, cross_device=False, query=None)
         async for w in rows:
             if not await service.current(db, w):
                 continue
-            results.append(await brief(db, w, same=w.window_id == source))
+            record = await brief(db, w, same=w.window_id == source)
+            if query:
+                texts = service.request_sources(w) if w.source.get("kind") == "chat" else (w.objective,)
+                for text in texts:
+                    start = text.lower().find(query.lower())
+                    if start >= 0:
+                        if query.lower() not in w.objective[:72].lower():
+                            record["match"] = text[max(0, start - 24):start + len(query) + 24]
+                        break
+                else:
+                    continue
+            results.append(record)
             if len(results) >= PAGE + int(bool(query)):
                 break
     finally:
@@ -127,6 +144,8 @@ async def find(db, actor, subject, source, query, candidates):
     for row in rows[:PAGE]:
         hit = {k: row[k] for k in ("id", "version", "latest", "state")}
         hit["objective"] = row["objective"][:72]
+        if "match" in row:
+            hit["match"] = row["match"]
         # Keep the complete JSON envelope within the model's tool result limit.
         if len(json.dumps([*matches, hit], ensure_ascii=False)) > RECEIPT_LIMIT - 100:
             break

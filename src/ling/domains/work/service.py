@@ -186,6 +186,19 @@ async def current(db, w):
     return await origin_current(db, w) and await sources_current(db, w)
 
 
+def request_sources(w: WorkRow) -> tuple[str, ...]:
+    """Return complete, distinct sources of the current edition after current()."""
+    fields = (w.objective, w.requirements, w.progress.get("material") or "")
+    if w.source.get("kind") == "chat" and "material" in w.progress:
+        # Chat storage divides a single message across fields. Never join
+        # a later answer, a revision or separately authored console fields.
+        whole = "".join(fields)
+        fingerprints = w.source.get("messages", {}).values()
+        if digest(whole) in fingerprints or digest(whole) == w.source.get("trimmed_request"):
+            fields = (whole,)
+    return tuple(value for value in (*fields, w.progress.get("answer")) if value)
+
+
 def work_excerpt(item):
     result = {"id": item.item_id, "title": item.topic[:120], "excerpt": item.claim[:500]}
     if item.editable:
@@ -386,6 +399,15 @@ async def create(
             job = await jobs.read(db, actor, subject, req.window_id, req.job)
             ensure(job, "作业不可用")
             source.update(job=req.job, grant=job[0])
+    objective = req.objective
+    if message:
+        body = message.text.strip()
+        if (objective, req.requirements, req.material) == (body[:800].strip(), body[800:3800], body[3800:]):
+            # The objective field normalizes leading/trailing spaces. A space
+            # at its internal storage boundary belongs to the source text.
+            objective = body[:800]
+            if body != message.text:
+                source["trimmed_request"] = digest(body)
     w = WorkRow(
         id=new_id("work"),
         actor_id=actor,
@@ -394,7 +416,7 @@ async def create(
         request_key=scope,
         fingerprint=fp,
         source=source,
-        objective=req.objective,
+        objective=objective,
         requirements=req.requirements,
         wake_at=req.due or now,
         deadline=req.deadline,
