@@ -252,3 +252,31 @@ async def test_no_subject_sees_only_public(logged_in: TestEnv) -> None:
     async with session_scope() as session:
         found = await KnowledgeService(session).search("秘密偏好")
     assert all("下雨天" not in v.claim for v in found)
+
+
+async def test_import_stores_all_batches_and_rolls_back_on_late_error(logged_in: TestEnv, monkeypatch) -> None:
+    api = logged_in.client
+    before = "# 开篇\n蓝铜铃\n\n" + "\n\n".join(f"第{i}封" for i in range(39))
+    doc = before + "\n\n## 附录\n" + "海" * 801 + "\n\n盐湖档案"
+    body = {"content": doc, "filename": "旅行.md"}
+    # A failure after the first batch must not leave a partial import behind.
+    original = KnowledgeService._item
+
+    def fail_on_tail(**kw):
+        if kw["claim"] == "盐湖档案":
+            raise ValueError("最后一段不可用")
+        return original(**kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(KnowledgeService, "_item", staticmethod(fail_on_tail))
+        failed = await api.post("/v1/knowledge/import", json=body)
+        assert failed.status_code == 422
+    assert not (await api.get("/v1/knowledge", params={"q": "蓝铜铃"})).json()["items"]
+    response = await api.post("/v1/knowledge/import", json=body)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["imported"] == len(data["items"]) == 43
+    assert [row["claim"] for row in data["items"][-3:]] == ["海" * 800, "海", "盐湖档案"]
+    for key in ["蓝铜铃", "盐湖档案"]:
+        hits = (await api.get("/v1/knowledge", params={"q": key})).json()["items"]
+        assert [row["claim"] for row in hits] == [key]

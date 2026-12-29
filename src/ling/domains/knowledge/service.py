@@ -171,10 +171,10 @@ def split_document_chunks(
     content: str,
     *,
     max_chunk_chars: int = 800,
-    max_chunks: int = 40,
+    max_chunks: int | None = None,
 ) -> list[tuple[str, str]]:
     """确定性按 Markdown 标题（# / ## / ###）和空行段落切分 .md / .txt 文本。"""
-    if not content or not content.strip() or max_chunks <= 0:
+    if not content or not content.strip() or (max_chunks is not None and max_chunks <= 0):
         return []
 
     chunk_limit = max(1, max_chunk_chars)
@@ -215,7 +215,7 @@ def split_document_chunks(
         for para in re.split(r"\n\s*\n+", body):
             for piece in _split_long_paragraph(para, max_chunk_chars=chunk_limit):
                 out.append((topic, piece))
-                if len(out) >= max_chunks:
+                if max_chunks is not None and len(out) >= max_chunks:
                     return out
     return out
 
@@ -237,6 +237,19 @@ class KnowledgeService:
         visibility: str = "subject_private",
         allow_work: bool = False,
     ) -> KnowledgeView:
+        row = self._item(
+            topic=topic, claim=claim, source_url=source_url, source_kind=source_kind, confidence=confidence,
+            ttl_hours=ttl_hours, owner_subject_id=owner_subject_id, visibility=visibility, allow_work=allow_work,
+        )
+        self._session.add(row)
+        await self._session.flush()
+        return self._view(row, row.observed_at)
+
+    @staticmethod
+    def _item(
+        *, topic: str, claim: str, source_url: str | None, source_kind: str, confidence: float,
+        ttl_hours: int | None, owner_subject_id: str | None, visibility: str, allow_work: bool,
+    ) -> KnowledgeItem:
         if source_kind not in {"verified_source", "external_observation", "user_statement"}:
             raise ValueError("知识来源必须是已核验来源、外部观察或用户陈述")
         if source_url:
@@ -259,7 +272,7 @@ class KnowledgeService:
         )
         if allow_work and (not owner_subject_id or visibility != "public"):
             raise ValueError("只有本人选择私聊和持续事项时可以授权")
-        row = KnowledgeItem(
+        return KnowledgeItem(
             id=new_id("kn"),
             topic=topic_clean[:200],
             claim=claim_clean[:4000],
@@ -272,9 +285,6 @@ class KnowledgeService:
             visibility=visibility,
             work_granted_at=now if allow_work else None,
         )
-        self._session.add(row)
-        await self._session.flush()
-        return self._view(row, now)
 
     async def lookup(self, topic: str, *, limit: int = 5) -> list[KnowledgeView]:
         """按主题查未过期的知识。过期的排除，避免把旧信息当现状。"""
@@ -529,18 +539,21 @@ class KnowledgeService:
         """按文档结构切分并批量写入 user_statement 知识条目。"""
         chunks = split_document_chunks(filename, content)
         views: list[KnowledgeView] = []
-        for topic, claim in chunks:
-            view = await self.add(
-                topic=topic,
-                claim=claim,
-                source_url=None,
-                source_kind="user_statement",
-                ttl_hours=ttl_hours,
-                owner_subject_id=owner_subject_id,
-                visibility=visibility,
-                allow_work=allow_work,
-            )
-            views.append(view)
+        # A flush limits the size of each insert, not the document. The request
+        # owns the transaction, so a failed later batch rolls back earlier ones.
+        batch_size = 40
+        for start in range(0, len(chunks), batch_size):
+            rows = [
+                self._item(
+                    topic=topic, claim=claim, source_url=None, source_kind="user_statement", confidence=0.6,
+                    ttl_hours=ttl_hours, owner_subject_id=owner_subject_id, visibility=visibility, allow_work=allow_work,
+                )
+                for topic, claim in chunks[start:start + batch_size]
+            ]
+            for row in rows:
+                self._session.add(row)
+            await self._session.flush()
+            views.extend(self._view(row, row.observed_at) for row in rows)
         return views
 
     @staticmethod
