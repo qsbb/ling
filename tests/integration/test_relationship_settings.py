@@ -159,9 +159,11 @@ async def test_verified_cross_device_and_group_are_separate(logged_in, monkeypat
         _event_body,
         _install,
         _post,
+        _simulate_send_intervals,
     )
 
     env = logged_in
+    _simulate_send_intervals(monkeypatch)
     _install(env, FakeOneBot())
     await _bind(env)
     prompts = capture_prompts(env, monkeypatch)

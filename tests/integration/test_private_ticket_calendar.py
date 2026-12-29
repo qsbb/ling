@@ -20,9 +20,10 @@ from tests.integration import test_onebot_loop as ob
     ("legacy_ticket", True), ("absent", False),
 ])
 async def test_ticket_keeps_internal_cadence_but_only_describes_witnessed_scene(
-    logged_in, source, cleared,
+    logged_in, source, cleared, monkeypatch,
 ) -> None:
     env = logged_in
+    ob._simulate_send_intervals(monkeypatch)
     await tickets._setup(env)
     now = utcnow()
     actor = env.settings.actor_id
