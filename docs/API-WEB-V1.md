@@ -42,7 +42,7 @@
 | GET | `/v1/sessions/{id}` | `SessionRecord` |
 | PATCH | `/v1/sessions/{id}` | `{title?, archived?}` → `SessionRecord` |
 | DELETE | `/v1/sessions/{id}` | 归档（软删除） |
-| GET | `/v1/sessions/{id}/messages?limit=50&before_sequence=N` | `{messages: ChatMessage[], active_turn: TurnView \| null}` |
+| GET | `/v1/sessions/{id}/messages?limit=50&before_sequence=N` | `{messages: HistoryMessage[], active_turn: TurnView \| null, recalls: RecallMark[]}` |
 | GET | `/v1/messages/{message_id}/prompt` | 「查看本次提示词」：这条回复当时真正发给模型的上下文（只读、owner 限定，见 §12） |
 | POST | `/v1/sessions/{conversation_id}/messages/{message_id}/recall` | Owner 手动撤回她的发言（见 §3A.2） |
 | GET | `/v1/sessions/{id}/recall-proposals` | 查询历史待确认提议（见 §3A.3） |
@@ -55,6 +55,8 @@ OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对�
 无可靠账号、匿名或她自己的消息不提供该头像。浏览器可独立加载图片，失败时保留首字头像。
 
 聊天历史中，本人提交的 Web 用户消息可带 `client_turn_id`。首帧前断线时，客户端可在同一会话用它核对尚未收到 `turn_id` 的发送。旧服务端可能省略该字段。文字相同不能证明是同一次发送。平台会话、他人消息和设备内部请求不返回请求号。
+
+已加载一段历史的客户端轮询新消息时，可用 `after_sequence` 指定已知的最后序号，同时传 `recall_from_sequence` 指定页面上最早的序号。响应的 `recalls` 包含这个闭区间内的撤回标记，以及这些消息直接引用的同窗原件的撤回标记。每项带 `message_id`、`retracted_at` 和 `recalled_at`。合并时同步更新引文，旧页面的迟到响应不能清除已经看到的撤回标记。
 
 `ChatMessage` 来自 `contracts/v1`。`TurnView`：
 
@@ -616,6 +618,14 @@ activated_at, error_code, error_safe, ack_count, expected_count}`：
 > 响应里**没有** `video_mode_source` / `stored_video_mode`：视频方式只有"显式设过"
 > 与"回退默认"两态，界面用 `video_mode === video_mode_default` 即可表达。将来若要
 > 区分"选过 `frames`"和"从没选过"，需要另加字段（属接口变更，不是文档遗漏）。
+
+### 4.4 话题边界与表达习惯
+
+`GET /v1/relationship/preferences` 返回当前用户的主动分享暂停状态和偏好列表。话题的 `scope` 为 `private` 或来源群聊的窗口 ID。不同受众各自生效。已撤回或已遗忘的消息不再提供对应设置。
+
+- 用 `POST /v1/relationship/preferences/boundary` 提交私聊话题 `text` 和布尔值 `proactive_only`。同一话题可重复提交以更新范围。
+- `proactive_only=true` 表示不主动提起，对方主动谈到时仍可回应。网页新增默认选择这一项。旧客户端新增时省略该字段，沿用 `false`，即始终避开。
+- 用 `PATCH /v1/relationship/preferences/{id}` 传入 `state`（`active` 或 `disabled`），可同时改名或更改话题范围。省略范围会保留原值。重命名与同一受众的另一条话题冲突时返回 409。表达习惯不使用这个字段。
 
 ## 5. 角色与时间线
 
