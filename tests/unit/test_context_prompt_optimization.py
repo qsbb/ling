@@ -482,7 +482,9 @@ async def test_ph_c3_light_turn_skips_knowledge_and_query_fences_results(
     light_static, _ = _system_texts(light)
     query_static, query_dynamic = _system_texts(query)
     assert light_static == query_static
-    assert query_static.count("<external_data>") == 1
+    assert "<external_data>" not in light_static and "<external_data>" not in query_static
+    assert query_dynamic.count("<external_data>") == 1
+    assert query_dynamic.index("<external_data>") < query_dynamic.index(KNOWLEDGE_OPEN)
     block = re.search(re.escape(KNOWLEDGE_OPEN) + r"\n(.*?)\n</external_data>", query_dynamic, re.S)
     assert block is not None and KNOWLEDGE_CLAIM in block[1]
     assert query_dynamic.count(KNOWLEDGE_CLAIM) == 1
@@ -517,17 +519,24 @@ async def test_ph_c3_keeps_knowledge_for_explicit_intent_or_reply(inputs, monkey
         )
 
 
-async def test_ph_c3_external_data_rule_requires_persona_or_external_data(inputs, monkeypatch):
-    inputs.persona = None
-    inputs.core = ""
-    no_external = await inputs.compile("嗯")
+@pytest.mark.parametrize("has_persona", [True, False])
+@pytest.mark.parametrize("coalesced", [True, False])
+async def test_external_data_rule_follows_the_material_not_the_persona(
+    inputs, monkeypatch, has_persona, coalesced,
+):
+    if not has_persona:
+        inputs.persona = None
+        inputs.core = ""
+    no_external = await inputs.compile("嗯", coalesce_system=coalesced)
     assert not any("<external_data>" in content for content in _system_texts(no_external))
 
     _knowledge(monkeypatch)
-    has_external = await inputs.compile(QUERY)
-    static, dynamic = _system_texts(has_external)
-    assert static.count("<external_data>") == 1
-    assert KNOWLEDGE_OPEN in dynamic and KNOWLEDGE_CLAIM in dynamic
+    has_external = await inputs.compile(QUERY, coalesce_system=coalesced)
+    full = "\n".join(_system_texts(has_external))
+    assert full.count("<external_data>") == 1
+    assert full.index("<external_data>") < full.index(KNOWLEDGE_OPEN) < full.index(KNOWLEDGE_CLAIM)
+    if coalesced:
+        assert has_external.meta["static_prefix_hash"] == no_external.meta["static_prefix_hash"]
 
 
 async def test_ph_c3_external_data_cannot_close_its_own_fence(inputs, monkeypatch):

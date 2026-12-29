@@ -1266,20 +1266,21 @@ class ContextCompiler:
                         token_budget=DEFAULT_BUDGETS["persona"],
                     )
                 )
-            constraints = [_EXTERNAL_DATA_RULE]
+            constraints = []
             if persona.display_name:
                 constraints.append(f"角色名：{persona.display_name}")
             if persona.boundaries:
                 constraints.append(f"叙事边界：{'；'.join(persona.boundaries)}")
-            contributions.append(
-                ContextContribution(
-                    lane="constraints",
-                    text="\n".join(constraints),
-                    origin=Origin.user_statement,
-                    visibility=Visibility.subject_private,
-                    token_budget=DEFAULT_BUDGETS["constraints"],
+            if constraints:
+                contributions.append(
+                    ContextContribution(
+                        lane="constraints",
+                        text="\n".join(constraints),
+                        origin=Origin.user_statement,
+                        visibility=Visibility.subject_private,
+                        token_budget=DEFAULT_BUDGETS["constraints"],
+                    )
                 )
-            )
 
             # 三个独立对话层开关。每条只对应一个开关、含义独立，
             # 群聊只在决定开口后约束表达，避免暗示必须回应。权限、工具授权和外部数据隔离
@@ -3073,7 +3074,7 @@ class ContextCompiler:
         # 而"快照说他看到的"与"实际发出去的"不一致，正好是这功能最不该犯的错。
         annotated: list[CompiledMessage] = []
         external_data_present = any(
-            c.text.startswith("<external_data kind=") and _EXTERNAL_DATA_END in c.text
+            '<external_data kind="' in c.text and "</external_data>" in c.text
             for c in contributions
         )
 
@@ -3596,9 +3597,11 @@ class ContextCompiler:
                         ref for ref in message.context_sources if ref.startswith((ORIGIN_PREFIX, "message:"))
                     )
         context_sources.update(inherited)
-        if persona_empty and external_data_present:
+        # The wrapper describes material on this turn. Keep it with the dynamic
+        # context so a lookup never changes the cached persona prefix.
+        if external_data_present:
             contributions.insert(0, ContextContribution(
-                lane="constraints", text=_EXTERNAL_DATA_RULE,
+                lane="constraints", text=_EXTERNAL_DATA_RULE, cache_tier="dynamic",
                 origin=Origin.verified_source, visibility=Visibility.actor_private,
                 token_budget=DEFAULT_BUDGETS["constraints"],
             ))
