@@ -774,3 +774,48 @@ async def test_unknown_energy_still_allows_a_share_decision(logged_in, monkeypat
     assert json.loads(model.prompts[0])["当前精力"] == "状态未知"
     row, = await _candidates()
     assert row.draft_text
+
+
+@pytest.mark.parametrize("choice", ["chat", "share"])
+async def test_other_places_never_hide_a_relevant_outing(logged_in, monkeypatch, choice):
+    from ling.kernel.continuity_sharing import acknowledge_share, share_context
+
+    transport, target = await _base(logged_in, monkeypatch, fact="我喜欢青桐街和房间。")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", _SharingModel(choice))
+    await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    first, = await _candidates()
+    assert first.state == ("sent" if choice == "share" else "candidate")
+    before = len(transport.sent)
+    for _ in range(9):
+        await _activity(logged_in, place_id="qa-room", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+    await worker.handle_proactive_collect({})
+    rows = await _candidates()
+    assert len(rows) == len({row.source_event_id for row in rows}) == 10
+    assert len({row.related_memory_id for row in rows}) == 1
+
+    async with session_scope() as db:
+        window = await db.get_one(Window, target)
+        related = await share_context(db, window=window, subject_id=first.subject_id, text="青桐街呢？")
+        assert "青桐街" in related and "房间" not in related
+        assert not await share_context(db, window=window, subject_id=first.subject_id, text="今天吃了什么？")
+    if choice == "share":
+        await _completed_prompt(await _qq(logged_in, 686003, "我看到了。"))
+        source = await _row("我看到了。")
+        async with session_scope() as db:
+            window = await db.get_one(Window, target)
+            row = await db.get_one(ProactiveOpportunity, first.id)
+            receipt = await db.scalar(select(DeliveryReceiptRow).where(
+                DeliveryReceiptRow.operation_id == first.delivery_operation_id,
+            ))
+            assert receipt and receipt.platform_message_id
+            for ref in ("other-message", receipt.platform_message_id):
+                await acknowledge_share(db, window=window, subject_id=first.subject_id, source=source,
+                                        quoted_platform_id=ref)
+                await db.refresh(row)
+                assert row.acknowledged_message_id == (None if ref == "other-message" else source.id)
+    else:
+        assert len(transport.sent) == before

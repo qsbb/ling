@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import String, case, cast, func, literal, or_, select, update
+from sqlalchemy import Select, String, case, cast, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import TurnState
@@ -617,44 +617,66 @@ async def share_decision(
     return None
 
 
+def _share_receipts(window: Window, subject_id: str) -> Select[tuple[DeliveryReceiptRow]]:
+    return select(DeliveryReceiptRow).join(
+        Operation, Operation.id == DeliveryReceiptRow.operation_id,
+    ).where(
+        Operation.kind == "delivery",
+        Operation.actor_id == window.actor_id, Operation.subject_id == subject_id,
+        Operation.payload["source"].as_string() == "proactive",
+        Operation.payload["target_window_id"].as_string() == window.id,
+        DeliveryReceiptRow.channel == window.channel, DeliveryReceiptRow.state.in_(("sent", "delivered")),
+    )
+
+
 async def _receipt(
     session: AsyncSession, row: ProactiveOpportunity, *, window: Window, platform_id: str | None = None,
 ) -> DeliveryReceiptRow | None:
     if row.state != "sent" or not row.delivery_operation_id:
         return None
-    return await session.scalar(select(DeliveryReceiptRow).join(
-        Operation, Operation.id == DeliveryReceiptRow.operation_id,
-    ).where(
+    query = _share_receipts(window, row.subject_id).where(
+        Operation.payload["opportunity_id"].as_string() == row.id,
         or_(Operation.id == row.delivery_operation_id,
             Operation.payload["contact_turn"].as_string().is_not(None) & (Operation.state == "succeeded")),
-        *([DeliveryReceiptRow.platform_message_id == platform_id] if platform_id is not None else []),
-        Operation.kind == "delivery",
-        Operation.actor_id == row.actor_id, Operation.subject_id == row.subject_id,
-        Operation.payload["source"].as_string() == "proactive",
-        Operation.payload["opportunity_id"].as_string() == row.id,
-        Operation.payload["target_window_id"].as_string() == window.id,
-        DeliveryReceiptRow.channel == window.channel, DeliveryReceiptRow.state.in_(("sent", "delivered")),
-    ).order_by(DeliveryReceiptRow.observed_at.desc()).limit(1))
+    )
+    if platform_id is not None:
+        query = query.where(DeliveryReceiptRow.platform_message_id == platform_id)
+    return await session.scalar(query.order_by(DeliveryReceiptRow.observed_at.desc()).limit(1))
 
 
 async def _matching_shares(
     session: AsyncSession, *, window: Window, subject_id: str, text: str, now: datetime,
-    allow_quote: bool = False,
-) -> list[tuple[ProactiveOpportunity, ShareEvidence]]:
+    quoted_platform_id: str | None = None,
+) -> AsyncIterator[tuple[ProactiveOpportunity, ShareEvidence]]:
     if window.visibility != "subject_private" or window.subject_id != subject_id or window.archived:
-        return []
-    rows = await session.scalars(select(ProactiveOpportunity).where(
+        return
+    query = select(ProactiveOpportunity).where(
         ProactiveOpportunity.actor_id == window.actor_id, ProactiveOpportunity.subject_id == subject_id,
         ProactiveOpportunity.target_window_id == window.id,
         ProactiveOpportunity.reason_code == REASON_ACTIVITY_DONE,
-        ProactiveOpportunity.created_at >= now - timedelta(days=14),
-    ).order_by(ProactiveOpportunity.created_at.desc(), ProactiveOpportunity.id).limit(8))
-    result = []
+    )
+    if quoted_platform_id is not None:
+        # A quote identifies a particular delivery, regardless of intervening
+        # outings. Recheck the source and the exact operation before crediting it.
+        receipts = _share_receipts(window, subject_id).where(
+            DeliveryReceiptRow.platform_message_id == quoted_platform_id,
+        ).with_only_columns(Operation.payload["opportunity_id"].as_string())
+        query = query.where(ProactiveOpportunity.state == "sent", ProactiveOpportunity.id.in_(receipts))
+    else:
+        # Resolve the named place first. Unrelated activities consume neither
+        # the matching window nor a memory lookup.
+        query = query.join(
+            ActivityRow, ProactiveOpportunity.source_event_id == literal("activity:") + ActivityRow.id,
+        ).join(WorldPlace, WorldPlace.id == ActivityRow.place_id).where(
+            ActivityRow.actor_id == window.actor_id, WorldPlace.actor_id == window.actor_id,
+            func.strpos(text, WorldPlace.name) > 0,
+            ProactiveOpportunity.created_at >= now - timedelta(days=14),
+        )
+    rows = await session.scalars(query.order_by(ProactiveOpportunity.created_at.desc(), ProactiveOpportunity.id))
     for row in rows:
         item = await share_evidence(session, row, now=now)
-        if item is not None and (allow_quote or item.place.name in text):
-            result.append((row, item))
-    return result
+        if item is not None and (quoted_platform_id is not None or item.place.name in text):
+            yield row, item
 
 
 async def share_context(
@@ -662,8 +684,7 @@ async def share_context(
     dependencies: list[str] | None = None,
 ) -> str:
     now = utcnow()
-    matches = await _matching_shares(session, window=window, subject_id=subject_id, text=text, now=now)
-    for row, item in matches:
+    async for row, item in _matching_shares(session, window=window, subject_id=subject_id, text=text, now=now):
         if await share_decision(session, row, now=now, in_conversation=True) is not None:
             continue
         def linked(text: str, reference: str | None = item.experience) -> str:
@@ -711,12 +732,10 @@ async def acknowledge_share(
     if "我" not in raw:
         return
     now = utcnow()
-    matches = await _matching_shares(
-        session, window=window, subject_id=subject_id, text=raw, now=now,
-        allow_quote=quoted_platform_id is not None,
-    )
-    confirmed = []
-    for row, item in matches:
+    confirmed: tuple[str, str] | None = None
+    async for row, item in _matching_shares(
+        session, window=window, subject_id=subject_id, text=raw, now=now, quoted_platform_id=quoted_platform_id,
+    ):
         if row.state != "sent" or not row.sent_at or source.created_at < row.sent_at:
             continue
         receipt = await _receipt(session, row, window=window, platform_id=quoted_platform_id)
@@ -725,9 +744,11 @@ async def acknowledge_share(
                 continue
         elif receipt is None and not (window.channel == "web" and row.rejected_reason == "web"):
             continue
-        confirmed.append((row.id, item.place.name))
-    if len(confirmed) == 1:
-        share_id, place = confirmed[0]
+        if confirmed:
+            return  # A response to two possible shares cannot identify either.
+        confirmed = row.id, item.place.name
+    if confirmed:
+        share_id, place = confirmed
         level = _share_feedback(raw, place)
         if level is None:
             return
@@ -747,7 +768,7 @@ async def note_natural_continuation(
     if not latest:
         return
     now = utcnow()
-    for row, item in await _matching_shares(
+    async for row, item in _matching_shares(
         session, window=window, subject_id=subject_id, text=latest, now=now,
     ):
         if row.state not in {"candidate", "drafting", "bound_candidate"} or row.expires_at <= now or item.place.name not in reply:

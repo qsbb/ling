@@ -359,20 +359,11 @@ class ProactivityService:
                 skipped_not_due += 1
                 continue
             if candidate.related_memory_id:
+                # Serialize collectors for this recipient. Two outings can
+                # recall the same conversation. Only the same event repeats.
                 await self._session.execute(select(Subject.id).where(
                     Subject.id == candidate.subject_id,
                 ).with_for_update())
-                queued = await self._session.scalar(select(ProactiveOpportunity.id).where(
-                    ProactiveOpportunity.actor_id == self._actor_id,
-                    ProactiveOpportunity.subject_id == candidate.subject_id,
-                    ProactiveOpportunity.related_memory_id == candidate.related_memory_id,
-                    ProactiveOpportunity.target_window_id == candidate.target_window_id,
-                    ProactiveOpportunity.state.in_(("candidate", "drafting", "bound_candidate", "dispatching")),
-                    ProactiveOpportunity.expires_at > now,
-                ).limit(1))
-                if queued is not None:
-                    skipped_duplicate += 1
-                    continue
             row = await self.propose(
                 subject_id=candidate.subject_id,
                 kind=candidate.reason_code,
