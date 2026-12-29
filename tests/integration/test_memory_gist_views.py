@@ -95,3 +95,26 @@ async def test_date_and_query_cursor_is_stable_across_mutation(logged_in, monkey
     assert [r["id"] for r in third["items"]] == ["gist_C"] and not third["has_more"]
     assert third["next_cursor"] is None
     assert not (await client.get(BASE, params={**query, "to": (start + timedelta(days=1)).isoformat()})).json()["items"]
+
+
+async def test_star_index_uses_same_browsing_cutoff_and_current_revisions(logged_in, monkeypatch):
+    await consolidate(logged_in, monkeypatch)
+    client = logged_in.client
+    initial = (await client.get(GRAPH, params={"part": "events"})).json()
+    event, = initial["events"]
+    async with session_scope() as db:
+        base = (await db.scalars(select(MemoryGist))).one()
+        db.add(MemoryGist(
+            id="gist_later", batch_id=base.batch_id, title="新补记的行程", gist="去了河边。",
+            mentioned_at=base.mentioned_at - timedelta(days=1), evidence=base.evidence,
+        ))
+    params = {"part": "themes", "atlas": True}
+    view = await client.get(GRAPH, params={**params, "snapshot": initial["snapshot"]})
+    assert "no-store" in view.headers["cache-control"] and GIST not in view.text and RAW not in view.text
+    assert view.json()["points"] == [[event["id"], event["occurred_start"], event["summary"]]]
+    assert len((await client.get(GRAPH, params=params)).json()["points"]) == 2
+    data = (await client.get(f"{GRAPH}/events/{event['id']}")).json()["experience"]
+    response = await client.post(f"{BASE}/{data['id']}", json={"action": "mute", "revision": data["revision"]})
+    assert response.status_code == 200
+    old = await client.get(GRAPH, params={**params, "snapshot": initial["snapshot"]})
+    assert event["id"] not in old.text

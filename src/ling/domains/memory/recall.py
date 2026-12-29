@@ -901,7 +901,7 @@ async def _gist_hits(
 
         if not asks_for_originals(query):
             seen = {entry.memory_id for entry in result}
-            for link in await related(session, audience.subject_id, retention_days, focus):
+            for link in await related(session, audience.subject_id, retention_days, focus, for_recall=True):
                 event, batch, label = link.event, link.batch, link.label
                 if event.id in seen:
                     continue

@@ -44,14 +44,11 @@ async def themes(
     if not links:
         return results
     zone = await library.display_zone(db, subject)
-    already_grouped = {frozenset(item["event_ids"]) for item in results}
     for link in links:
         ref = link.key()
         if key and ref != key:
             continue
         events = [node(library.brief(e, b, zone)) for e, b in link.members]
-        if frozenset(item["id"] for item in events) in already_grouped:
-            continue
         theme = {
             "id": ref, "node_type": "theme", "summary": link.label,
             "summary_origin": "shared_" + link.reason, "source_visibility": "subject_private",
@@ -135,13 +132,24 @@ async def _periods(
 async def graph_page(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int,
     start: datetime | None, end: datetime | None, part: str | None, through: library.ListingCutoff | None = None,
+    atlas: bool = False,
 ) -> dict:
     state = "purging" if await has_open_purge(db, subject_id=subject) else "ready"
-    grouped = [] if part == "events" else await themes(
+    grouped = [] if part == "events" or state == "purging" else await themes(
         db, subject, policy, start=start, end=end, through=through,
     )
     if part == "themes":
-        return {"part": part, "state": state, "themes": grouped, "total_themes": len(grouped)}
+        result = {"part": part, "state": state, "themes": grouped, "total_themes": len(grouped)}
+        if atlas and state == "ready" and policy.gist_mode == "active":
+            zone = await library.display_zone(db, subject)
+            stmt = library.listing(
+                subject, policy, start=start, end=end, through=through, graph_events=True,
+            ).with_only_columns(Gist.id, Batch.version, Gist.mentioned_at, Gist.title)
+            result["points"] = [
+                (f"{gid}-r{revision}", at.astimezone(zone).date().isoformat(), title)
+                for gid, revision, at, title in await db.execute(stmt.order_by(Gist.mentioned_at.desc(), Gist.id))
+            ]
+        return result
     data = await library.page(
         db, subject, policy, limit=limit, offset=offset, start=start, end=end, graph_events=True, through=through,
     )

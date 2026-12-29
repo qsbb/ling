@@ -66,13 +66,15 @@ async def graph(
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     part: GraphPart | None = Query(default=None),
+    atlas: bool = Query(default=False),
     snapshot: str | None = Query(default=None, max_length=4096),
 ) -> dict:
     """Return period themes and independent event nodes for the star map.
 
     Omit part for the full response. With part=events, page and exact total
     omit all clustering fields. With part=themes, return the complete set
-    for the requested date range independently of event pagination.
+    for the requested date range independently of event pagination. Add atlas
+    to include [event id, date, title] for each visible node in that range.
 
     The response intentionally keeps sources one level deeper. The event and
     theme detail routes re-check the source visibility at read time, so a source
@@ -94,7 +96,7 @@ async def graph(
             )
         data = await gist_graph.graph_page(
             session, auth.user.subject_id, policy, limit=limit, offset=offset,
-            start=from_at, end=to_at, part=part, through=page.through if page else None,
+            start=from_at, end=to_at, part=part, atlas=atlas, through=page.through if page else None,
         )
         if page and part != "themes" and data["state"] == "ready":
             data["snapshot"] = snapshot or page.snapshot()
@@ -106,7 +108,7 @@ async def graph(
         to_at=to_at,
         limit=limit,
         offset=offset,
-        part=part,
+        part=part, atlas=atlas,
     )
 
 
@@ -135,6 +137,7 @@ async def theme(
     response: Response,
     auth: CurrentAuth,
     session: DbSession,
+    include_sources: bool = Query(default=True),
     from_at: datetime | None = Query(default=None),
     to_at: datetime | None = Query(default=None),
 ) -> dict:
@@ -151,6 +154,7 @@ async def theme(
         return grouped[0]
     result = await read_theme(
         session, subject_id=auth.user.subject_id, theme_id=theme_id, from_at=from_at, to_at=to_at,
+        include_sources=include_sources,
     )
     if result is None:
         raise LingError(ErrorCode.not_found, "这段时期概括暂时不可用", status_code=404)

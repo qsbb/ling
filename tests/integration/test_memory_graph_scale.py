@@ -160,6 +160,16 @@ async def test_graph_first_page_with_global_themes(logged_in: TestEnv, monkeypat
                 result = await conn.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT TEXT) " + sql, params)
                 print("GRAPH-PLAN", key, *(row[0] for row in result), sep="\n")
 
+    start = perf_counter()
+    atlas = await logged_in.client.get("/v1/memory/graph", params={"part": "themes", "atlas": True})
+    elapsed = (perf_counter() - start) * 1000
+    assert atlas.status_code == 200
+    points = atlas.json()["points"]
+    assert len(points) == len({point[0] for point in points}) == body["total_events"]
+    assert all(len(point) == 3 and "stale" not in point[2] for point in points)
+    assert atlas.json()["themes"] == body["themes"]
+    print("GRAPH-ATLAS", round(elapsed, 1), len(points), len(atlas.content))
+
     # A negative control: the account-pair optimization cannot remove thousands
     # of account lookups from a graph that has neither imports nor themes.
     async with session_scope() as session:

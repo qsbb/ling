@@ -72,10 +72,20 @@ export function useGraphPage(
             ...page, state: 'purging', events: [], total_events: 0, has_more: false, generated_at: null,
           } });
         } else {
-          const members = new Set(result.themes.flatMap(theme => theme.event_ids));
+          // Reconcile the first page against the newer visibility check. A
+          // withdrawn title or a partial group must not survive in the map.
+          const visible = result.points && new Map(result.points.map(([id, date, title]) => [id, { date, title }]));
+          const events = visible ? page.events.filter(event => {
+            const live = visible.get(event.id);
+            return live && live.date === event.occurred_start && live.title === event.summary;
+          }) : page.events;
+          const themes = visible ? result.themes.filter(theme =>
+            theme.event_ids.every(id => visible.has(id))) : result.themes;
+          const members = new Set(themes.flatMap(theme => theme.event_ids));
           setGraph({ status: 'ok', error: null, data: {
-            ...page, themes: result.themes, total_themes: result.total_themes,
-            unclustered_event_ids: page.events.map(event => event.id).filter(id => !members.has(id)),
+            ...page, events, themes, total_themes: themes.length,
+            ...(result.points ? { points: result.points, total_events: result.points.length } : {}),
+            unclustered_event_ids: events.map(event => event.id).filter(id => !members.has(id)),
           } });
         }
         setPhase('ready');
