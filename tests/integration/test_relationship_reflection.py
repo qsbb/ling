@@ -125,6 +125,32 @@ async def test_ending_tonights_activity_keeps_independent_facts_and_the_roles_im
         assert view and json.loads(view.note)["view"] == "我喜欢对方直接说出自己的想法。"
 
 
+async def test_incomplete_action_preserves_the_speakers_conditions_and_an_independent_view(
+    logged_in: TestEnv, extractor: Router,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={})).json()["session_id"]
+    packet = await _packet(env, window, "以后不要牵我的手。替我点餐之前要先问我。我平时喜欢听爵士乐。")
+    extractor.answer = json.dumps([
+        {"slot": "boundary", "value": "以后牵我的手", "attribution": "user"},
+        {"slot": "boundary", "value": "替我点餐", "attribution": "user"},
+        {"slot": "likes", "value": "爵士乐", "attribution": "user"},
+        {"relationship": "我欣赏对方坦率地说出想法。"},
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    async with session_scope() as db:
+        facts = await db.scalars(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        ))
+        assert sorted((row.slot, row.value) for row in facts) == [
+            ("boundary", "以后不要牵我的手，替我点餐之前要先问我"), ("likes", "爵士乐"),
+        ]
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and json.loads(view.note)["view"] == "我欣赏对方坦率地说出想法。"
+
+
 @pytest.mark.parametrize(("text", "proposal"), [
     ("戏里叫我阿宁。私下可以叫我阿宁，当众别叫我阿宁。", "叫我阿宁"),
     ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以叫我“阿宁”；当众别叫我“阿宁”。"),

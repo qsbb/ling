@@ -307,6 +307,74 @@ def test_boundary_keeps_the_speakers_meaning(value: str, statement: str, expecte
     assert not gate([proposal], user_text=statement, is_group=True).accepted
 
 
+@pytest.mark.parametrize(("source", "summary"), [
+    ("以后不要牵我的手", "以后牵我的手"),
+    ("当众不要搂我的肩膀", "当众搂我的肩膀"),
+    ("我平时不想让你催我", "催我"),
+    ("每次先问过我再拥抱", "拥抱"),
+    ("替我点餐之前要先问我", "替我点餐"),
+    ("当众不要替我点菜", "当众替我点菜"),
+    ("平时你不可以拿我的花", "平时你可以拿我的花"),
+    ("平时只有我点头才可以拍照", "平时可以拍照"),
+    ("以后请先提醒我再出发", "出发"),
+    ("牵手时务必先征求我的同意", "牵手"),
+    ("上班期间禁止替我接电话", "替我接电话"),
+    ("等我点头再牵手", "牵手"),
+    ("牵手前记得问我", "牵手"),
+    ("每次问过我再出发", "出发"),
+])
+def test_a_shorter_action_cannot_lose_its_condition(source: str, summary: str) -> None:
+    proposal = Candidate("boundary", summary)
+    other = Candidate("likes", "海岛")
+    text = f"台词是「先坐下来」。{source}。我喜欢海岛。"
+    result = gate([proposal, other], user_text=text)
+    assert result.accepted == [Candidate("boundary", source), other]
+    assert gate([proposal, other], user_text=text, is_group=True).accepted == [other]
+
+
+@pytest.mark.parametrize(("source", "summary"), [
+    ("平时愿意牵我的手", "平时不愿意牵我的手"),
+    ("当众不要搂我的肩膀", "当众可以搂我的肩膀"),
+    ("以后请提醒我交稿", "以后不要提醒我交稿"),
+    ("请先问我再帮我点菜", "请帮我点菜，不用先问我"),
+    ("私下可以拍照，当众不要拍照", "私下不要拍照，当众可以拍照"),
+    ("以后别替我点餐，今晚不用叫醒我", "以后别替我点餐，不用叫醒我"),
+    ("平时不要替我点餐，今天别拍照", "平时不要替我点餐，别拍照"),
+    ("平时不要替我点餐", "平时不要替我点餐，可以牵手"),
+    ("平时可以帮我选菜单", "平时可以帮我选菜单，可以牵手"),
+    ("平时不要替我点餐", "平时不要替我点餐，牵手"),
+    ("我平时不喜欢被别人催，喊我周宁吧", "不喜欢被别人催，希望称呼用小宁"),
+])
+def test_word_overlap_cannot_establish_a_different_request(source: str, summary: str) -> None:
+    other = Candidate("likes", "海岛")
+    result = gate([Candidate("boundary", summary), other], user_text=f"{source}。我喜欢海岛。")
+    assert result.accepted == [other]
+
+
+def test_a_request_only_in_the_script_cannot_override_the_speakers_condition() -> None:
+    source = "帮我改一句台词「以后牵我的手」。以后不要牵我的手。"
+    result = gate([Candidate("boundary", "以后牵我的手"), Candidate("boundary", "牵我的手")], user_text=source)
+    assert result.accepted == [Candidate("boundary", "以后不要牵我的手")]
+
+
+@pytest.mark.parametrize(("source", "claim"), [
+    ("平时不要替我点菜", "平时别替我点菜"),
+    ("我平时不喜欢被别人催，聊天时也别拿我的前任打趣", "不喜欢被别人催，聊天时也别拿自己的前任打趣"),
+    ("以后别替我点餐", "以后不要替我点餐"),
+    ("每次想牵我的手都先问一下", "每次想牵我的手都先问一下"),
+    ("我喜欢周先生写的书，寄件请写我的全名", "寄件请写我的全名"),
+    ("我平时不喜欢被别人催，喊我周宁吧", "不喜欢被别人催，希望称呼用周宁"),
+    ("希望称呼用周宁。", "希望称呼用周宁"),
+    ("过马路前请先停一下。", "过马路前请先停一下"),
+    ("平时想牵我的手，先问问我好不好？我点头再牵。别替我答应。",
+     "平时想牵手，要先问过自己，点头再牵；不要替自己答应。"),
+])
+def test_supported_summary_does_not_require_literal_wording(source: str, claim: str) -> None:
+    proposal = Candidate("boundary", claim)
+    result = gate([proposal], user_text=source)
+    assert result.accepted == [proposal]
+
+
 @pytest.mark.parametrize(("text", "action", "expected"), [
     ("今晚叫我宝贝，平时别叫我宝贝。", "叫我宝贝", "平时别叫我宝贝"),
     ("以后私下叫我阿宁。今天不要叫我阿宁。", "叫我阿宁", "以后私下叫我阿宁"),
@@ -450,6 +518,11 @@ def test_quoted_name_extraction_needs_independent_support_for_every_clause(sourc
     ("请你今天不要叫我的小名。", "今天不要叫我的小名"),
     ("先别在今天聊这事。", "先别在今天聊这事"),
     ("今晚别讨论以后怎么办。", "别讨论以后怎么办"),
+    ("今天有点困，先别抱我了。", "抱我"),
+    ("先停下吧。剩下的事明天再说。", "先停下"),
+    ("先停一下。咱们说点别的。", "先停"),
+    ("先停，咱们换个话题。", "先停"),
+    ("我先不吃饭了，忙完再说。", "不吃饭"),
 ])
 def test_one_time_limit_does_not_become_a_standing_boundary(text: str, value: str) -> None:
     limit = Candidate("boundary", value)

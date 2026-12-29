@@ -353,11 +353,10 @@ def parse_candidates(
     return out
 
 
-# A model may return just the object of a request ("提我前任"). Restore only
-# a directly attached qualifier, never unrelated detail from the message.
-_BOUNDARY_PREFIX = re.compile(
-    r"(?:我|请你?|麻烦你)?(?:别|不要|不许|不想|不希望|不喜欢|不愿意|只想|只希望|可以)(?:你)?(?:再|当众|在我面前)?$"
-)
+# An abbreviated request can lose its negation, scope or prerequisite even
+# in the middle of a clause. Only use the speaker's own clause to restore it.
+_REQUEST_TERMS = re.compile(r"不要|不|别(?!人|的|名|处)|勿|禁止|只(?:能|许|有|想|希望)|可以|必须|先(?!生)|私下|当众")
+_CURRENT_PAUSE = re.compile(r"(?:[我你]们?|请你?)?先(?:停(?:一下|下来?|一会儿?)?|(?:别|不).+了)(?:吧|啊|呀)?")
 _LIMITED_CHOICE = re.compile(
     r"^(?:[我你]们?|请你?)?(?:(?:先)?(?:别|不要)在?|只限?|仅限?|就)?"
     r"(?:今天|今晚|这一?次|这回|现在|这会儿|暂时|待会儿?|这几天|刚才|刚刚|等一下)(?!起|开始|以后|更喜欢)"
@@ -414,21 +413,59 @@ def _literal_evidence(cand: Candidate, text: str, masked: str, *, address: str =
     return "".join(pieces) + masked[offset:]
 
 
+def _request_terms(text: str) -> list[str]:
+    # The tag question in “先问问我好不好” does not negate the request.
+    terms = _REQUEST_TERMS.findall(text.removesuffix("好不好"))
+    return ["不要" if word == "别" else word for word in terms]
+
+
+def _request_sources(part: str, statement: str) -> list[str]:
+    # A model can paraphrase the speaker in the third person. Verify the
+    # name literally instead of relying on overlap with the form of address.
+    if part not in statement and (label := re.fullmatch(r"(?:希望|想要)?称呼用(.+)", part)):
+        action = re.compile(_ADDRESS_ME.pattern + re.escape(label[1]) + r"(?:吧|就好)?$")
+        return [source for clause, source in _fact_clauses(statement) if action.search(clause)]
+    sources = _personal_fact_sources(part, statement)
+    if not sources and "自己" in part:
+        return _personal_fact_sources(part.replace("自己", "我"), statement)
+    return sources
+
+
 def _boundary_clauses(cand: Candidate, statement: str) -> list[str] | None:
     # The same action can occur in a line of dialogue, a one-off exception
     # and a standing request. Only the speaker's durable clauses can qualify it.
-    qualified: list[str] = []
-    for clause in _personal_fact_sources(cand.value, statement):
-        if not _fact_source_gate(cand, clause)[0]:
-            continue
-        prefix, matched, tail = clause.rpartition(cand.value)
-        if matched and tail in {"", "吧", "啊", "呀"} and (
-            _BOUNDARY_PREFIX.search(prefix) or _TERM_INTRO["boundary"].match(matched)
-        ):
-            if "□" in prefix or any(marker in prefix for marker in _OTHERS_MARKERS):
+    parts = [s.strip() for s in _CLAUSE_SPLIT.split(cand.value) if s.strip()]
+    values: list[str] = []
+    for part in parts:
+        eligible = [s for s in _request_sources(part, statement) if _fact_source_gate(cand, s)[0]]
+        if not eligible:
+            return None
+        qualified: list[str] = []
+        for clause in eligible:
+            prefix, matched, tail = clause.rpartition(part)
+            if matched:
+                # “等我点头再牵手” and “牵手前问我” put the same
+                # condition on different sides of the action.
+                if tail in {"", "吧", "啊", "呀", "就好"}:
+                    if not (
+                        _REQUEST_TERMS.search(prefix) or prefix.endswith(("再", "才"))
+                        or (prefix and _TERM_INTRO["boundary"].match(matched))
+                    ):
+                        continue
+                    clause = prefix + matched
+            else:
+                if _request_terms(part) == _request_terms(clause):
+                    continue
+                # Word overlap alone also accepts reversed instructions. Only
+                # a pure omission can be recovered without guessing a change.
+                chars = iter(clause)
+                if not all(ch in chars for ch in part):
+                    return None
+            if "□" in clause or any(marker in clause for marker in _OTHERS_MARKERS):
                 return None
-            qualified.append(prefix + matched)
-    return qualified or [cand.value]
+            qualified.append(clause)
+        values.extend(qualified or [part])
+    return values if values != parts else [cand.value]
 
 
 def _address_intro(part: str, masked: str) -> re.Match[str] | None:
@@ -499,7 +536,7 @@ def _checked_candidate(cand: Candidate, text: str, masked: str, is_group: bool) 
             return part
         grounded = _boundary_clauses(part, statement)
         if grounded is None:
-            return "不能省略限定语来缩短边界"
+            return "相处要求或适用条件缺少原话依据"
         values.extend(grounded)
     # Keep both sides of “私下可以叫我宝贝，当众别叫我宝贝” together.
     combined = "，".join(dict.fromkeys(values))
@@ -645,6 +682,8 @@ def _fact_source_gate(cand: Candidate, source: str) -> tuple[bool, str]:
     if not decision[0]:
         return decision
     if cand.slot in {"boundary", "likes", "dislikes", "habit"} and _one_time_choice(source):
+        return False, "temporary_state"
+    if cand.slot == "boundary" and _CURRENT_PAUSE.fullmatch(source.strip()):
         return False, "temporary_state"
     if cand.slot in {"likes", "dislikes"}:
         # “今晚我不吃辣，平时我喜欢辣” names the same object twice. An
