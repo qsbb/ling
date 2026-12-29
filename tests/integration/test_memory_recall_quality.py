@@ -325,6 +325,48 @@ async def test_legacy_corrections_keep_the_fact_slot_across_two_edits(logged_in:
         assert await _recall_slot(session, logged_in, window_id, "works_at") == [last_id]
 
 
+async def test_form_of_address_question_uses_ordinary_scoped_memory_without_recent_messages(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = await _window(logged_in, visibility=Visibility.window_private)
+    other = await _window(logged_in, visibility=Visibility.window_private)
+    value = "私下可以叫我阿宁，当众别叫我阿宁"
+    async with session_scope() as session:
+        for key, slot, target, detail in [
+            ("address", "boundary", window, value),
+            ("other", "boundary", other, "平时喊我青舟"),
+            ("unrelated", "boundary", window, "不要替我答应"),
+            ("project", "ongoing_project", window, "协助排练《叫我船长》"),
+        ]:
+            session.add(_fact(
+                logged_in, key, "用户的记录：" + detail, visibility="window_private",
+                slot=slot, value=detail, source_window_id=target,
+            ))
+
+    question = "早啊。今天有同事在花店，平时私下和当着同事的面，你会分别怎么称呼我？"
+    async with session_scope() as session:
+        for query, limit, expected in [
+            (question, 0, False), ("同事会怎么称呼我朋友？", 8, False),
+            ("帮我润色台词「你会怎么称呼我？」", 8, False),
+            ("在剧本里，你会怎么称呼我？", 8, False), ("你会怎么叫我起床？", 8, False),
+            (question, 8, True), ("平时你怎么喊我？", 1, True),
+        ]:
+            compiler = ContextCompiler(session, memory_policy=MemoryPolicy(max_injected_memories=limit))
+            compiled = await compiler.compile(subject_id=logged_in.subject_id, window_id=window, user_text=query)
+            system = "\n".join(m.content for m in compiled.messages if m.role == "system")
+            assert set(compiled.memory_ids) == ({"address"} if expected else set()), query
+            assert (value in system) is expected
+            assert "青舟" not in system and "替我答应" not in system
+            assert ("user", query) in [(m.role, m.content) for m in compiled.messages]
+        monkeypatch.setattr("ling.kernel.context.read_mention_policies", lambda path: {
+            logged_in.subject_id: {"address": "avoid_unless_asked"},
+        })
+        compiled = await ContextCompiler(session).compile(
+            subject_id=logged_in.subject_id, window_id=window, user_text=question,
+        )
+        assert "address" not in compiled.memory_ids
+
+
 async def test_injection_budget_does_not_change_the_recall_shortlist(logged_in: TestEnv) -> None:
     window_id = await _window(logged_in)
     query = "纸艺课"

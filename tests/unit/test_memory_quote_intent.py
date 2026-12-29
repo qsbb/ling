@@ -12,6 +12,27 @@ from ling.domains.memory.experience import (
     requests_wording,
     wording_request,
 )
+from ling.domains.memory.recall_query import asks_how_to_address_speaker
+
+
+@pytest.mark.parametrize("text", [
+    "早啊。今天有同事在花店，平时私下和当着同事的面，你会分别怎么称呼我？",
+    "今天不用排戏了。你还记得我说过私下怎么叫我、别怎么叫吗？",
+    "我希望你怎么称呼我来着？",
+    "你平时会喊我什么？",
+    "台词是「欢迎回来」。你平常怎么叫我呢？",
+])
+def test_asking_about_ones_own_form_of_address(text: str) -> None:
+    assert asks_how_to_address_speaker(text)
+
+
+@pytest.mark.parametrize("text", [
+    "台词是「你会怎么叫我？」", "能改一下“你会怎么称呼我”这句话吗？",
+    "她说，你会怎么叫我？", "在剧本里，你会怎么称呼我？", "同事会怎么叫我？",
+    "我该怎么称呼你？", "你该怎么叫我姐姐？", "你会怎么叫我起床？", "叫我来修灯吧。",
+])
+def test_someone_elses_name_or_a_line_in_a_script_is_not_an_address_request(text: str) -> None:
+    assert not asks_how_to_address_speaker(text)
 
 
 @pytest.mark.parametrize("text", [

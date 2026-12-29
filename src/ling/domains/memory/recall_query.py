@@ -5,6 +5,8 @@ from collections.abc import Collection
 from typing import NamedTuple
 from unicodedata import normalize
 
+from ling.domains.personal_facts import describes_scene, reported_speech
+
 _GREETINGS = frozenset({
     "你好", "您好", "嗨", "哈喽", "早", "早呀", "早安", "早上好", "上午好",
     "中午好", "下午好", "晚上好", "晚安",
@@ -192,6 +194,23 @@ _PERSONAL = {
 def question_body(text: str) -> str:
     """Drop conversational framing for lexical matching only."""
     return _PRELUDE.sub("", _plain(text)).rstrip("呀啊呢嘛吗吧 ").removesuffix("来着")
+
+
+_ADDRESS_QUESTION = re.compile(
+    r"(?:我(?:说过|提过|希望))?"
+    r"(?:你|平时|平常|一般|通常|当众|私下|以后|现在|会|应该|该|要|可以|分别|都)*"
+    r"(?:(?:怎么|如何|怎样)(?:叫|喊|称呼)我|(?:叫|喊)我(?:什么|啥)(?:名字|昵称|小名)?)"
+)
+
+
+def asks_how_to_address_speaker(text: str) -> bool:
+    """Identify a question about addressing this speaker, outside dialogue or reported speech."""
+    for sentence in re.split(r"[。.！!？?；;\n]", speaker_request(text)):
+        if describes_scene(sentence.strip()) or reported_speech(sentence):
+            continue
+        if any(_ADDRESS_QUESTION.fullmatch(question_body(c)) for c in re.split("[，,、]", sentence)):
+            return True
+    return False
 
 
 class PersonalFact(NamedTuple):

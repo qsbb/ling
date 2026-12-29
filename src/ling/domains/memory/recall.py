@@ -17,6 +17,7 @@ from ling.contracts.v1 import Origin, Visibility
 from ling.domains.memory.entities import EntityService, query_names
 from ling.domains.memory.evidence import _jaccard, _query_like_tokens, _tokens, wants_history
 from ling.domains.memory.recall_query import (
+    asks_how_to_address_speaker,
     has_progress_topic,
     has_question_cue,
     is_progress_update,
@@ -150,6 +151,7 @@ _PROCEDURE_QUERY = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_RECALL = re.compile(r"记得|提过|说过|原文|原话|上次|那家公司|名字是什么|叫什么名字")
+_ADDRESS_TERMS = ("叫我", "喊我", "称呼我", "被叫", "被喊", "被称呼")
 _QUERY_CLAUSES = re.compile(r"[^\n，,。.!！;；?？]+[?？]?")
 
 
@@ -1041,8 +1043,14 @@ async def recall(
     entity_ids = [entity.id for entity in entities]
     names = {name for e in entities if e.kind == "person" for name in query_names(e)}
     other = other_person_anchor(query, known_people=names) if audience else None
+    # “怎么称呼我” and “私下可以叫我…” share no useful bigram. Expand the
+    # assertion search only, keeping the original question and other topics.
+    address = not other and asks_how_to_address_speaker(query)
+    terms = set().union(*topics)
+    if address:
+        terms.update(_ADDRESS_TERMS)
     rows = await _assertion_candidates(
-        service, subjects, now, allowed, audience, include_history, set().union(*topics),
+        service, subjects, now, allowed, audience, include_history, terms,
         entity_ids, diag.assertion_paths,
     )
     # A person can be mentioned under a different, previously linked alias.
@@ -1103,6 +1111,12 @@ async def recall(
 
     procedures = await _procedure_matches(session, query, candidates, subjects)
     admitted: set[str] = set()
+    if address:
+        admitted.update(
+            row.id for row in candidates
+            if row.kind == "assertion" and row.slot in {"boundary", "likes", "dislikes"}
+            and any(term in (row.value or row.text) for term in _ADDRESS_TERMS)
+        )
     scored: list[MemoryHit] = []
     # Both pools already passed the audience and retention checks. This
     # request has one query, one embedder and one shared lazy-fill allowance.
