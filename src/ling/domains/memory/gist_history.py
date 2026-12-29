@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory import archive_gists
 from ling.domains.memory.gist_decisions import blocked_for_rebuild
-from ling.domains.memory.gist_store import MAX_SOURCE_LENGTH, TOPIC, schedule_history_page
+from ling.domains.memory.gist_store import TOPIC, schedule_history_page
 from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.infra.gist_privacy import PRIVATE
 from ling.infra.memory_privacy import active_message
@@ -57,7 +57,7 @@ async def _candidates(db: AsyncSession, subject: str, policy: MemoryPolicy, thro
     reason = case(
         (or_(Message.origin != "user_statement", func.cardinality(Message.context_sources) > 0), "indirect"),
         (and_(Window.channel == "onebot", Message.text.contains("[合并转发记录"), forward), "forward"),
-        (or_(func.length(Message.text) > MAX_SOURCE_LENGTH, func.btrim(Message.text) == ""), "length"),
+        (func.btrim(Message.text) == "", "length"),
         (~indexed, "no_index"),
         else_="eligible",
     )

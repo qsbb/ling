@@ -73,6 +73,17 @@ async def start(env: TestEnv, mode: str = "active") -> str:
     return window
 
 
+async def test_long_source_reaches_refresh_with_its_correction(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch):
+    await _publish(logged_in, {"memory": {"gist_mode": "active"}})
+    window = await _new_session(logged_in)
+    original = "甲" * 2000 + "更正一下，" + RAW
+    await submit(logged_in, window, original)
+    router = Router()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    await worker.handle_memory_gist(await latest())
+    assert router.calls[0]["messages"][0]["text"] == original
+
+
 async def test_refresh_idempotence(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     await start(logged_in)
     payload = await latest()

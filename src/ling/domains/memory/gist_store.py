@@ -6,7 +6,7 @@ import hashlib
 from collections.abc import Collection, Iterable
 from datetime import timedelta
 
-from sqlalchemy import ColumnElement, case, delete, select, update
+from sqlalchemy import ColumnElement, case, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_proposal import Proposal
@@ -19,7 +19,9 @@ from ling.ports.config import MemoryPolicy
 
 TOPIC = "memory.gist.refresh"
 MAX_MESSAGES = 16
-MAX_SOURCE_LENGTH = 2000
+MAX_SOURCE_LENGTH = 2000  # 导入摘要的每段长度
+# 沿用原有批次总容量。长对话按完整轮次分批，单轮可独占一批。
+_BATCH_CHARS = MAX_MESSAGES * MAX_SOURCE_LENGTH
 RECENT_TTL = timedelta(hours=12)
 
 
@@ -134,7 +136,7 @@ async def _append(
         not policy.can_consolidate or window.archived or window.recovery_owner_subject_id
         or source.window_id != window.id or source.role != "user" or source.origin != "user_statement"
         or source.sender_subject_id not in (None, subject_id) or source.context_sources
-        or source.recovery_record_only or not source.text.strip() or len(source.text) > MAX_SOURCE_LENGTH
+        or source.recovery_record_only or not source.text.strip()
     ):
         return None
     access = await session.get(SessionPolicyRow, subject_id, populate_existing=True)
@@ -164,7 +166,7 @@ async def _append(
         # receipt. Pinning its digest would retire the entire user batch.
         and reply.pending_group_delivery is None
         and ((window.channel == "web" and reply.output_modality == "text") or reply.delivery_confirmed_at is not None)
-        and reply.text.strip() and len(reply.text) <= MAX_SOURCE_LENGTH
+        and reply.text.strip()
     ):
         rows.append(reply)
     kind = "history" if historical else "live"
@@ -174,6 +176,12 @@ async def _append(
         ))
         .order_by(Batch.last_sequence.desc(), Batch.id.desc()).limit(1).with_for_update()
     )
+    if batch and not batch.sealed:
+        existing = await session.scalar(select(func.sum(func.length(Message.text))).where(
+            Message.id.in_(batch.message_ids), Message.window_id == window.id,
+        ))
+        if (existing or 0) + sum(len(r.text) for r in rows) > _BATCH_CHARS:
+            batch = None
     if (
         not batch or batch.sealed or (batch.basis or {}).get("binding", {}) != proof
         or len(batch.message_ids) + len(rows) > MAX_MESSAGES

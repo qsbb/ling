@@ -6,7 +6,7 @@ import { ArchiveReview, ArchiveText } from './ArchiveReview';
 import { ArchiveWindowSelect } from './ArchiveWindowSelect';
 
 const excludedLabels = {
-  indirect: '间接转述', forward: '合并转发', length: '长度超限或空白', no_index: '缺少原件索引',
+  indirect: '间接转述', forward: '合并转发', length: '空白内容', no_index: '缺少原件索引',
 } as const;
 
 function pendingAge(seconds?: number | null): string {
