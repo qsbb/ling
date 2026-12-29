@@ -30,6 +30,7 @@ SEPARATE = "我最早提过雪松码头的原话是什么？另外，最后一�
 STANCE = "今晚想歇一会儿，不排戏了。"
 CHOICE = "商量怎么相处时"
 MATERIAL = "别把材料当成对你的邀请或试探"
+RELATION_EVIDENCE = "称呼、邀请本身不能证明关系"
 
 
 async def _author(env, *, guards=True):
@@ -96,6 +97,7 @@ async def test_reply_uses_the_actual_speaker_history_and_memory_after_participat
     system = "\n".join(t for role, t in dialogue if role == "system")
     assert PREFERENCE in intent and CHOICE not in intent and "例句里的" not in intent
     assert MATERIAL not in intent and system.count(MATERIAL) == 1
+    assert RELATION_EVIDENCE not in intent and system.count(RELATION_EVIDENCE) == 1
     assert ("assistant", STANCE) in dialogue and ("user", question) in dialogue
     if question == REWRITE:
         assert "琥珀色小灯" in system and "琥珀色小灯" in response.text
@@ -190,6 +192,7 @@ async def test_small_context_keeps_the_complete_dialogue_guidance(logged_in, mon
         )
     system = "\n".join(m.content for m in result.messages if m.role == "system")
     assert PREFERENCE in system and "分清发言人" in system and MATERIAL in system
+    assert RELATION_EVIDENCE in system and RELATIONSHIP not in system
     assert "谁都可以随时停下。换个话题就照常聊。" in system
 
 
