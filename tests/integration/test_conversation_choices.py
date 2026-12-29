@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.domains.relationship.continuity import reply_boundaries, respect_boundaries
+from ling.domains.relationship.preferences import blocks_topic
 from ling.domains.relationship.service import RelationshipService
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -384,3 +385,48 @@ async def test_im_preserves_meaning_through_storage_and_delivery(logged_in, monk
         )
     assert saved == expected
     assert expected in str(transport.sent[previous:])
+
+
+@pytest.mark.parametrize("label,words,blocked", [
+    ("考试", "我再思考。试试蓝釉吧。", False),
+    ("考试", "我再思考，试试蓝釉吧。", False),
+    ("考试", "我再思考. 试试蓝釉吧。", False),
+    ("考试", "我再思考\n试试蓝釉吧。", False),
+    ("考试", "我在思考：试试蓝釉吧。", False),
+    ("考试", "这次考试在周五。", True),
+    ("考试", "考 试在周五。", True),
+    ("AI", "我给你发了 email。", False),
+    ("AI", "He said hello.", False),
+    ("AI", "写了一首关于ＡＩ的歌。", True),
+    ("AI", "I like AI art.", True),
+    ("AI", "读的是 A.I. 的入门书。", True),
+    ("AI", "我在做AI绘画。", True),
+    ("AI", "I'd rather wait.", False),
+    ("夏令营", "一起去夏令营吗？", True),
+    ("红楼梦", "想看《红·楼·梦》。", True),
+    ("再见，少年", "刚看完《再见，少年》。", True),
+])
+def test_topic_matching_respects_clauses_and_words(label, words, blocked):
+    assert blocks_topic(words, [label]) is blocked
+    if not blocked:
+        assert respect_boundaries(words, [label]) == words
+
+
+async def test_overlapping_letters_never_erase_an_unrelated_reply(logged_in, monkeypatch):
+    from tests.integration.test_w0_web import _new_session, _send
+
+    client = logged_in.client
+    window = await _new_session(client)
+    for topic in ("AI", "考试"):
+        created = await client.post("/v1/relationship/preferences/boundary", json={"text": topic})
+        assert created.is_success and not created.json()["proactive_only"]
+    unrelated = "我再思考。试试蓝釉吧。也可以用 email 寄给我。"
+    kept = "试试蓝釉吧。"
+    answer = "考试在周六。" + kept + "还有一门 ＡＩ 选修课。"
+    model_outputs(monkeypatch, logged_in, [unrelated, answer])
+    first = await _send(client, window, "这幅画你觉得怎么样？")
+    assert first[-1][1]["message"]["text"] == unrelated
+    second = await _send(client, window, "说说下一步吧。")
+    assert second[-1][1]["message"]["text"] == kept
+    history = (await client.get(f"/v1/sessions/{window}/messages")).json()
+    assert unrelated in str(history) and answer not in str(history)

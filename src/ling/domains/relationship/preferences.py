@@ -75,9 +75,29 @@ def boundary_from_message(text: str) -> str | None:
     return request.topic if request else None
 
 
+# Allow spacing and decorative separators inside a topic, including A.I.,
+# but never join neighbouring clauses just because their storage keys touch.
+_TOPIC_GAP = r"(?:[^\w.,:;!?\r\n。、]|_|(?<=[a-z0-9])\.(?=[a-z0-9]))*"
+
+
 def blocks_topic(topic: str, boundaries: list[str]) -> bool:
-    text = normalize_key(topic)
-    return any(len(key) >= 2 and key in text for label in boundaries if (key := normalize_key(label)))
+    if not boundaries:
+        return False
+    text = normalize("NFKC", topic).casefold()
+    joined = normalize_key(text)
+    for label in boundaries:
+        key = normalize_key(label)
+        if len(key) < 2 or key not in joined:
+            continue
+        # English abbreviations can adjoin Chinese text, but AI inside email
+        # is unrelated. Preserve punctuation explicitly present in the title.
+        start = r"(?<![a-z0-9])" if key[0].isascii() else ""
+        end = r"(?![a-z0-9])" if key[-1].isascii() else ""
+        literal = re.escape(normalize("NFKC", label).casefold())
+        phrase = _TOPIC_GAP.join(map(re.escape, key))
+        if re.search(f"{start}(?:{literal}|{phrase}){end}", text):
+            return True
+    return False
 
 
 def preference_scope(window: Window) -> str:
