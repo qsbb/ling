@@ -850,6 +850,16 @@ def _repair_model_messages(
         return list(messages)
 
 
+def _incomplete_reason(finish: str | None) -> str | None:
+    if finish in OUTPUT_LIMIT_REASONS:
+        return "达到模型输出上限，回复未说完"
+    if finish == "content_filter":
+        return "模型服务过滤了后续内容，回复未说完"
+    if finish in INCOMPLETE_REASONS:
+        return "模型生成中断，回复未说完"
+    return None
+
+
 def _visible_prose(pending: str) -> tuple[str, str]:
     """Keep protocol examples in prose, but never stream private or context-only data."""
     from ling.domains.conversation.recall import stream_safe_recall, strip_recall_markers
@@ -3069,6 +3079,14 @@ class TurnCoordinator:
                         async def express(initiative: Initiative) -> StagedReply | None:
                             from ling.kernel.context import initiative_prompt
 
+                            # The contact has its own finish reason, independent of
+                            # the inbound turn and its pressure review.
+                            incomplete: str | None = None
+
+                            def observe_contact(outcome: StreamOutcome) -> None:
+                                nonlocal incomplete
+                                incomplete = _incomplete_reason(outcome.finish_reason)
+
                             private = initiative.scoped
                             voice = getattr(persona_id, "view", None)
                             context = messages if not private else [
@@ -3078,6 +3096,7 @@ class TurnCoordinator:
                                 messages=context, candidate=stream_state.candidate,
                                 instruction=initiative_prompt(initiative.wish, initiative.material),
                                 self_initiated=True, request_guard=partial(protect_recall, initiative=initiative),
+                                observe=observe_contact,
                                 note_request=note_request,
                                 config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
                                 attempt=attempt, held_by_me=False,
@@ -3088,6 +3107,7 @@ class TurnCoordinator:
                                 text=text, attempt=attempt, model_label=target_label,
                                 origin=Origin.model_inference, chose_voice=False,
                                 context_sources=() if private else tuple(sorted(compiled.context_sources)),
+                                incomplete=incomplete,
                             )
 
                         await self._contact_continuation(
@@ -4304,14 +4324,7 @@ class TurnCoordinator:
                 model_label=target_label,
                 attempt=attempt,
             )
-        incomplete = None
-        if delivered and state is TurnState.completed and generation_finish in INCOMPLETE_REASONS:
-            if generation_finish in OUTPUT_LIMIT_REASONS:
-                incomplete = "达到模型输出上限，回复未说完"
-            elif generation_finish == "content_filter":
-                incomplete = "模型服务过滤了后续内容，回复未说完"
-            else:
-                incomplete = "模型生成中断，回复未说完"
+        incomplete = _incomplete_reason(generation_finish) if delivered and state is TurnState.completed else None
         stage_delivery = self._stage_reply_for_delivery or (self._stage_group_text and not chose_voice)
         if delivered and not stage_delivery:
             # 仍然**存一条**消息（含换行）。

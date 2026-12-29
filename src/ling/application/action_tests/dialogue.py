@@ -181,6 +181,8 @@ async def contact(app, settings, config, run):
         run.show("模型", staged.model_label)
     if invalid := tool_result(run, initiative):
         return invalid
+    if staged and staged.incomplete:
+        return run.result("failed", f"{staged.incomplete}，未投递")
     if not staged or not staged.text.strip():
         return run.result("missed", "对话没有产生可投递的回复")
     await bind_immediate_contact(

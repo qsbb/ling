@@ -240,7 +240,7 @@ async def release_preparing(session: AsyncSession, *, claim: DraftClaim) -> None
 
 async def finish_generation(
     session: AsyncSession, *, claim: DraftClaim, text: str | None, modality: str = "text",
-    rejected: bool = False, now: datetime | None = None,
+    failure_reason: str | None = None, now: datetime | None = None,
     reconsider_at: datetime | None = None, defer_reason: str | None = None, decline_reason: str | None = None,
     turn_metadata: dict[str, Any] | None = None,
 ) -> str:
@@ -252,7 +252,7 @@ async def finish_generation(
     binding = await session.get(ProactiveDraftBinding, claim.opportunity_id, populate_existing=True)
     if binding is None or binding.claim_token != claim.token or binding.state != "generating":
         return "lost"
-    if (text is None and reconsider_at is None and not (decline_reason or rejected)
+    if (text is None and reconsider_at is None and not (decline_reason or failure_reason)
             and (binding.snapshot or {}).get("choosing") is True):
         # A graceful worker shutdown can interrupt the same tool-free step
         # as a crash. No outgoing turn was allowed to begin.
@@ -291,10 +291,10 @@ async def finish_generation(
         binding.state = "cancelled"
         opportunity.state = "rejected"
         opportunity.rejected_reason = decline_reason
-    elif rejected:
+    elif failure_reason:
         binding.state = "cancelled"
         opportunity.state = "failed"
-        opportunity.rejected_reason = "草稿表达控制无效"
+        opportunity.rejected_reason = failure_reason
     elif text is None or not text.strip() or modality not in {"text", "voice"}:
         binding.state = "uncertain"
     else:

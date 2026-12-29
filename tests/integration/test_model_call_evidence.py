@@ -130,6 +130,53 @@ async def test_only_received_memory_counts_once_per_turn(logged_in, endpoint, ca
         assert ("窗口限制移除了记忆线索" in (snapshot.json()["note"] or "")) == (case == "trimmed")
 
 
+@pytest.mark.parametrize("reason", ["length", "content_filter", "stop"])
+async def test_unsent_initiative_needs_a_complete_draft(logged_in, monkeypatch, endpoint, reason):
+    from ling import worker
+    from ling.kernel import bridge
+    from tests.integration.test_independent_activity import _activity, _base, _candidates
+    from tests.integration.test_proactive_dispatch_policy import _publish_dialogue
+
+    monkeypatch.setattr(bridge, "_part_interval_base", lambda: 0)
+    transport, window = await _base(logged_in, monkeypatch)
+    history = select(Message.text).where(
+        Message.window_id == window, Message.role == "actor",
+    ).order_by(Message.sequence)
+    async with session_scope() as db:
+        previous = list(await db.scalars(history))
+    await _bind_model(logged_in, enabled=False)
+    await _publish_dialogue(logged_in, {"quiet_start_minute": 0, "quiet_end_minute": 0})
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", logged_in.app.state.router)
+    await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+    before = len(transport.sent)
+    # Neither punctuation nor length determines completion.
+    text = "今天想跟你聊青桐街的"
+    if reason == "stop":
+        text = "我一路画了" + "、".join(f"第{i}棵" for i in range(1, 65)) + "。最后想画的还是青桐街的梧桐"
+    endpoint.requests.clear()
+    endpoint.script = [({"content": '{"action":"share"}'}, "stop"), ({"content": text}, reason)]
+    for _ in range(2):
+        await worker.handle_proactive_draft({})
+        await worker.handle_proactive_dispatch({})
+    row, = await _candidates()
+    assert len(endpoint.requests) == 2, row.rejected_reason
+    assert any("此刻自己的意愿" in m["content"] for m in endpoint.requests[1]["messages"])
+    async with session_scope() as db:
+        records = list(await db.scalars(history))
+    if reason == "stop":
+        parts = [
+            part["data"]["text"] for call in transport.sent[before:]
+            for part in call["body"]["message"] if part["type"] == "text"
+        ]
+        assert row.sent_at and "".join(parts) == text
+        assert records == [*previous, "\n".join(parts)]
+    else:
+        assert len(transport.sent) == before and records == previous
+        assert not row.sent_at and not row.draft_text and row.state == "failed"
+        assert "未说完" in row.rejected_reason
+
+
 @pytest.mark.parametrize("reason", ["stop", "length", "content_filter"])
 async def test_visible_fragment_keeps_its_finish_reason_in_following_context(logged_in, endpoint, reason):
     from ling.domains.conversation.service import ConversationService

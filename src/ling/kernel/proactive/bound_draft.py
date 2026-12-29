@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _CONTACT_RECONSIDER_DELAY = timedelta(minutes=10)
 _TEMPORARY_HOLD = timedelta(minutes=1)
+_INVALID_EXPRESSION = "草稿表达控制无效"
 
 
 async def _target(
@@ -368,11 +369,12 @@ async def _generate(
             window=window, snapshot=snapshot, connector=connector, current=current,
             wish=wish, material=material, scoped=scoped, recheck_authorization=guard,
         )
-        if reply and reply.chose_voice and invitation:
-            voice_allowed = False
-        elif reply and reply.chose_voice:
-            audio_supported = connector is None or connector.capabilities().media_supported(Modality.audio)
-            _, voice_allowed = await voice_help_for(window, snapshot, audio_supported)
+        if reply and reply.chose_voice and not reply.incomplete:
+            if invitation:
+                voice_allowed = False
+            else:
+                audio_supported = connector is None or connector.capabilities().media_supported(Modality.audio)
+                _, voice_allowed = await voice_help_for(window, snapshot, audio_supported)
         block = await blocked(check_activity=True)
 
     async with session_scope() as session:
@@ -382,12 +384,16 @@ async def _generate(
                 reconsider_at=None if block.terminal else utcnow() + _TEMPORARY_HOLD,
                 defer_reason=block.reason,
             )
+        elif terminal == "turn.completed" and reply is not None and reply.incomplete:
+            # Nothing has left this draft. Keep the actual failure separate
+            # from a choice to stay silent or a delivery with an unknown outcome.
+            result = await finish_generation(session, claim=claim, text=None, failure_reason=reply.incomplete)
         elif terminal == "turn.completed" and reply is not None and reply.text.strip():
             from ling.kernel.initiative import reply_binding
 
             result = await finish_generation(
                 session, claim=claim, text=reply.text, modality="voice" if reply.chose_voice else "text",
-                rejected=not voice_allowed,
+                failure_reason=None if voice_allowed else _INVALID_EXPRESSION,
                 turn_metadata={
                     **reply_binding(window, turn_id, watermark, reply),
                     **({"reader_revision": reader.revision} if reader else {}),
@@ -551,7 +557,9 @@ async def draft_bound_pending(
                 async with session_scope() as session:
                     result = await finish_generation(
                         session, claim=claim, text=content, modality=modality,
-                        rejected=rejected or (modality == "voice" and not voice_allowed),
+                        failure_reason=(
+                            _INVALID_EXPRESSION if rejected or (modality == "voice" and not voice_allowed) else None
+                        ),
                     )
                 drafted += result == "ready"
                 failed += result != "ready"

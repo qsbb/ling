@@ -202,6 +202,25 @@ async def test_writing_real_step_and_readback(logged_in, monkeypatch):
     assert (await env.client.get("/v1/world/creative")).json()["drafts"][0]["caption"] == "风"
 
 
+async def test_contact_test_explains_an_incomplete_generation_without_delivery(logged_in, monkeypatch, endpoint):
+    from tests.integration.test_independent_activity import _base
+    from tests.integration.test_proactive_dispatch_policy import _publish_dialogue
+    from tests.integration.test_tools_turn_wiring import _bind_model
+
+    transport, wid = await _base(logged_in, monkeypatch)
+    await _bind_model(logged_in, enabled=False)
+    await _publish_dialogue(logged_in, {"quiet_start_minute": 0, "quiet_end_minute": 0})
+    before = len(transport.sent)
+    endpoint.requests.clear()
+    endpoint.script = [({"content": "我刚刚在想"}, "length")]
+    items = (await logged_in.client.get(URL)).json()["items"]
+    target = next(t for t in items[0]["choices"] if t["platform"] == "QQ" and wid[-8:] in t["label"])
+    for _ in range(2):
+        response = await run(logged_in, "contact", target=target["id"])
+        assert response["status"] == "failed" and "未说完" in response["summary"], response
+    assert len(endpoint.requests) == 1 and len(transport.sent) == before
+
+
 async def test_contact_turn_delivery(logged_in, monkeypatch):
     from tests.integration.test_independent_activity import _base
     from tests.integration.test_independent_onebot import _consent

@@ -31,7 +31,7 @@ from tests.integration.test_tools_turn_wiring import _draft, _model_response, _p
 pytestmark = pytest.mark.w0_web
 
 
-@pytest.mark.parametrize("scenario", ["select", "no_callback", "no_consent", "ordinary"])
+@pytest.mark.parametrize("scenario", ["select", "partial", "no_callback", "no_consent", "ordinary"])
 async def test_web_turn_selects_the_live_menu_action_without_text_guessing(
     logged_in, monkeypatch, scenario,
 ):
@@ -75,6 +75,7 @@ async def test_web_turn_selects_the_live_menu_action_without_text_guessing(
         if scenario == "no_consent":
             await ConsentService(db).revoke(subject_id=logged_in.subject_id, scope="proactive_contact")
 
+    selected = scenario in {"select", "partial"}
     received = []
     callback_live = []
     replies = []
@@ -104,8 +105,9 @@ async def test_web_turn_selects_the_live_menu_action_without_text_guessing(
         )
         offered = "续接事项 c1" in menu
         observed.append((offered, menu))
-        answer = "<<动作 {code} 续接事项 c1>>" if offered and scenario == "select" else ordinary
-        return _model_response(with_action_code({"content": answer}, body), "stop")
+        answer = "<<动作 {code} 续接事项 c1>>" if offered and selected else ordinary
+        finish = "length" if not offered and scenario == "partial" else "stop"
+        return _model_response(with_action_code({"content": answer}, body), finish)
 
     client = partial(httpx.AsyncClient, transport=httpx.MockTransport(fake_response))
     monkeypatch.setattr(openai_compatible, "httpx", SimpleNamespace(**(vars(httpx) | {"AsyncClient": client})))
@@ -116,14 +118,14 @@ async def test_web_turn_selects_the_live_menu_action_without_text_guessing(
     assert request.status_code == 200, request.text
     events = await read_sse(request)
     assert observed
-    assert any(offered for offered, _ in observed) == (scenario in {"select", "ordinary"})
+    assert any(offered for offered, _ in observed) == (selected or scenario == "ordinary")
     assert all(str(action) not in menu and "不可进入普通聊天的内部理由" not in menu for _, menu in observed)
     async with session_scope() as db:
         from sqlalchemy import select
 
         turn = await db.scalar(select(Turn).where(Turn.window_id == "a", Turn.client_turn_id == "real-contact-turn"))
         assert turn is not None
-    if scenario == "select":
+    if selected:
         (choice,) = received
         assert isinstance(choice, ContactContinuation)
         assert (choice.action_id, choice.turn_id, choice.window_id, choice.subject_id) == (
@@ -132,6 +134,7 @@ async def test_web_turn_selects_the_live_menu_action_without_text_guessing(
         assert callable(choice.express)
         (reply,) = replies
         assert reply is not None and reply.text == ordinary
+        assert bool(reply.incomplete) == (scenario == "partial")
         assert [offered for offered, _ in observed] == [True, False]
         assert callback_live == [True]
         assert "续接事项" not in request.text
