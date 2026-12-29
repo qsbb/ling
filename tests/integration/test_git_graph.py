@@ -50,7 +50,7 @@ def test_reviewed_paths_match_actual_alembic_execution():
 
 
 @pytest.mark.parametrize(
-    ("prefix", "count"), [("0171", 16), ("0173", 14), ("0175", 12), ("0185", 3), ("0186", 1)]
+    ("prefix", "count"), [("0171", 25), ("0173", 23), ("0175", 21), ("0185", 12), ("0186", 10), ("0187", 9)]
 )
 def test_both_branches_reach_clean_schema_without_replaying(prefix, count):
     start = next(rev for rev in PROFILE["paths"] if rev.startswith(prefix))

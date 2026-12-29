@@ -134,7 +134,8 @@ def test_source_build_cannot_overwrite_a_newer_web_release(site, tmp_path, monke
 
 @pytest.mark.parametrize(
     "start,n",
-    [("0173_intention_window", 14), ("0175_voice_calls", 12), ("0185_video_review", 3), ("0186_merge_voice_video", 1)],
+    [("0173_intention_window", 23), ("0175_voice_calls", 21), ("0185_video_review", 12),
+     ("0186_merge_voice_video", 10), ("0187_topic_scope", 9), ("0195_onebot_connections", 1)],
 )
 def test_image_migrations_use_installed_graph_and_branch_steps(tmp_path, start, n):
     data = json.loads(git_chain.PROFILE.read_bytes())
@@ -147,15 +148,18 @@ def test_image_migrations_use_installed_graph_and_branch_steps(tmp_path, start, 
         program.migration_plan(start, {**target, "steps": target["steps"][1:]}, tmp_path, versions)
 
 
-def test_previous_release_keeps_its_reviewed_source_and_image_upgrades(tmp_path):
+@pytest.mark.parametrize("head", ["0186_merge_voice_video", "0187_topic_scope"])
+def test_previous_release_keeps_its_reviewed_source_and_image_upgrades(tmp_path, head):
     from shutil import copyfile
 
-    current, previous = git_chain.reviewed_profiles()
+    current, *earlier = git_chain.reviewed_profiles()
+    previous = next(p for p in earlier if p["head"] == head)
+    later = set(current["paths"][head])
     start = "0185_video_review"
     versions = tmp_path / "versions"
     versions.mkdir()
     for path in (portable.ROOT / "migrations/versions").glob("*.py"):
-        if path.stem != current["head"]:
+        if path.stem not in later:
             copyfile(path, versions / path.name)
     target = dict(steps=previous["paths"][start], migration=previous["head"])
     chain, profile = program.migration_plan(start, target, tmp_path, versions)

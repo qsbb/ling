@@ -14,13 +14,14 @@ from .git_source import GitSource, Refused
 
 # Installed with the independently verified tool. A candidate cannot supply
 # its own authorization to import Python modules in the migration process.
-PROFILE = Path(__file__).with_name("upgrade-0187.json")
-# A host with the latest tools can still target the previous release.
-PREVIOUS_PROFILE = Path(__file__).with_name("upgrade-0186.json")
+PROFILE = Path(__file__).with_name("upgrade-0196.json")
+# Retain the two older reviewed upgrade routes, including installations before the topic migration.
+PREVIOUS_PROFILE = Path(__file__).with_name("upgrade-0187.json")
+MERGE_PROFILE = Path(__file__).with_name("upgrade-0186.json")
 
 
 def reviewed_profiles() -> list[dict[str, Any]]:
-    return [json.loads(path.read_bytes()) for path in (PROFILE, PREVIOUS_PROFILE)]
+    return [json.loads(path.read_bytes()) for path in (PROFILE, PREVIOUS_PROFILE, MERGE_PROFILE)]
 
 
 def reviewed_graph(
