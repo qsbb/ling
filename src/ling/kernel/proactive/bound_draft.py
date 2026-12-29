@@ -208,7 +208,7 @@ def _initiative(
             **({"author_background": material["author_background"]} if "author_background" in material else {}),
         }
     elif "模拟活动" in material:
-        wish = "想把自己在模拟生活中的这段经历说给对方听"
+        wish = "我在模拟生活里有了新的见闻，想和对方分享"
         story: dict[str, object] = {"以前聊过": material["当时聊过"]}
         if remark := material.get("最近的话题"):
             story["对方在这段私聊里说过"] = {"当时": material.get("最近交谈时间"), "原话": remark}
