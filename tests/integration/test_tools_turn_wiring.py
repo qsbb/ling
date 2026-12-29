@@ -199,6 +199,7 @@ async def _bind_model(
     native_tools: bool | None = True,
     kind: str = "openai_compatible",
     video_profile: bool = False,
+    context_window: int | None = None,
     search_sources: tuple[str, ...] | None = (),
 ) -> None:
     body: dict = {
@@ -220,6 +221,10 @@ async def _bind_model(
             }
         ],
     }
+    if context_window:
+        body["providers"][0]["models"][0].update(
+            context_window_tokens=context_window, max_output_tokens=min(context_window - 64, 768),
+        )
     if video_profile:
         body["profiles"].append(
             {

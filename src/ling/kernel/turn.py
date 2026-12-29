@@ -342,7 +342,7 @@ def build_prompt_snapshot_payload(
             captured_at.isoformat() if captured_at is not None else utcnow().isoformat()
         ),
         "model": model or {},
-        # 这是**这一轮实际发出去**的总量（含后面因超限没存进快照的条目），
+        # 这是本轮编译稿的估算总量（含后面因超限没存进快照的条目），
         # 所以它不等于 sections 里 tokens 的加总——两者刻意不同，别互相校对。
         "token_total": token_total,
         "truncated": False,
@@ -2912,6 +2912,7 @@ class TurnCoordinator:
                             expression_env=expression_env,
                             raw_chars=raw_chars,
                             handled_as="deferred",
+                            recalled_keys=compiled.memory_ids if stream_state.evidence_received else (),
                             source_generation=source_generation,
                         )
                         # 提前退出，事务确认后统一发布已准备的终态。
@@ -3156,7 +3157,7 @@ class TurnCoordinator:
                     channel_capabilities=channel_capabilities,
                     raw_chars=raw_chars,
                     context_sources=sorted(compiled.context_sources), group_history=group_history,
-                    recalled_keys=compiled.memory_ids,
+                    recalled_keys=compiled.memory_ids if stream_state.evidence_received else (),
                     speech_text=speech_text,
                     source_generation=source_generation,
                 )
@@ -3331,7 +3332,7 @@ class TurnCoordinator:
                     prompt_tokens=sum(item.prompt_tokens or 0 for item in usage),
                     completion_tokens=sum(item.completion_tokens or 0 for item in usage),
                     cached_tokens=sum(item.cached_tokens or 0 for item in usage),
-                    memory_hits=len(compiled.memory_ids) if compiled is not None else 0,
+                    memory_hits=len(compiled.memory_ids) if compiled is not None and stream_state.evidence_received else 0,
                     static_prefix_hash=str(meta.get("static_prefix_hash") or ""),
                     light_turn=meta.get("light_turn") is True,
                     budget_overruns=bool(meta.get("budget_overruns")),
@@ -3361,7 +3362,7 @@ class TurnCoordinator:
         不是对话事实。它失败时读接口会如实报 ``unavailable``——"没存下来"
         与"存了但过期"是两件事，不能混。
 
-        折叠前的车道供快照按原有分组展示，实际发送的 system 块供复核。
+        折叠前的车道供快照按原有分组展示，具体模型的裁剪由调用记录另行说明。
         标注长度对不上时直接从实际消息生成快照。
         """
         try:
@@ -4784,6 +4785,15 @@ class TurnCoordinator:
                 origin=Origin.model_inference,
                 context_sources=tuple(context_sources), chose_voice=chose_voice,
             )
+        if recalled_keys and (forget_generation is None or source_generation in (None, forget_generation)):
+            # Count the union once for the whole turn, even with a fallback or multiple tool rounds.
+            from ling.domains.memory.service import MemoryService
+
+            try:
+                async with conversation.session.begin_nested():
+                    await MemoryService(conversation.session).reinforce(list(recalled_keys))
+            except SQLAlchemyError as exc:
+                logger.warning("记忆使用记录写入失败 type=%s", type(exc).__name__)
         saved_event = await sequencer.commit_event(
             type=f"turn.{state.value}",
             payload={
@@ -6494,6 +6504,10 @@ class _StreamState:
     # 轮次最后落成 `completed`（实测：`turn.stopped` 后面还跟着一条
     # `turn.completed`，且新一轮重试拿不到停止信号）。
     stopped: bool = False
+
+    @property
+    def evidence_received(self) -> bool:
+        return any(outcome.evidence_received for outcome in self.outcomes)
 
     def observe(self, outcome: StreamOutcome) -> None:
         if not self.outcomes or self.outcomes[-1] is not outcome:

@@ -49,7 +49,7 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.group_audience import GROUP_CHANNELS, UNVERIFIED_GROUP_BINDING, speech_binding
 from ling.infra.db import independent_session_scope
-from ling.infra.models import Message, PromptSnapshot, Window
+from ling.infra.models import Message, ModelCallEvidence, PromptSnapshot, Window
 from ling.kernel.context import KEY_LABELS, KEY_ORDER, estimate_tokens
 from ling.ports.channel import ChannelConnector, OutboundMessage
 
@@ -951,13 +951,38 @@ def _snapshot_tool_results(payload: dict) -> list[PromptToolResult]:
     return results
 
 
+def _prompt_attempts(records: list[dict]) -> tuple[str, bool | None]:
+    """Summarize only counts and known lane labels for the owner, never provider payloads."""
+    labels = {"goals": "打算与牵挂", "evidence": "记忆线索", "knowledge": "外部资料", "core_memory": "核心记忆"}
+    steps = [a for record in records for a in record.get("attempts", ()) if isinstance(a, dict)]
+    notes = []
+    received = []
+    for i, step in enumerate(steps, 1):
+        cuts = [labels[key] for key in step.get("dropped_lanes", ()) if key in labels]
+        history = step.get("dropped_history_messages", 0)
+        if history:
+            cuts.append(f"{history} 条历史消息")
+        if not step.get("called"):
+            state = "未调用模型"
+        elif step.get("response_received") or step.get("result") == "returned":
+            state = "收到响应"
+            if "evidence_included" in step:
+                received.append(step["evidence_included"])
+        else:
+            state = "未确认收到模型响应"
+        if len(steps) > 1 or cuts or state != "收到响应":
+            detail = "，窗口限制移除了" + "、".join(cuts) if cuts else ""
+            notes.append(f"第 {i} 次尝试{state}{detail}。")
+    return "".join(notes), any(received) if received else None
+
+
 @router.get("/messages/{message_id}/prompt", response_model=PromptSnapshotOut)
 async def get_message_prompt(
     message_id: str,
     auth: _PromptOwner,
     session: DbSession,
 ) -> PromptSnapshotOut:
-    """`GET /v1/messages/{message_id}/prompt` —— 这条回复当时看到的上下文。
+    """`GET /v1/messages/{message_id}/prompt` —— 这条回复的上下文编译稿及各次调用的裁剪情况。
 
     只读、owner 限定。**非 owner 与不存在返回同一个 404**：两者的响应体
     完全一致，不泄露"这条消息存在但你没权限"。
@@ -1060,16 +1085,25 @@ async def get_message_prompt(
     if isinstance(raw_context, dict):
         from ling.contracts.v1 import MemoryRecallDiagnostic
 
+        records = list(await session.scalars(select(ModelCallEvidence.data).where(
+            ModelCallEvidence.reference == row.turn_id, ModelCallEvidence.attempt == message.attempt,
+            ModelCallEvidence.kind.in_(("reply", "combined", "group_reply")),
+        ).order_by(ModelCallEvidence.created_at, ModelCallEvidence.id)))
+        details, received = _prompt_attempts(records)
+        note = details or None
         recall_state = raw_context.get("experience_recall")
+        omitted = received is False and recall_state == "injected"
+        if omitted:
+            recall_state = "not_injected"
         if recall_state in {"not_extracted", "not_visible", "no_match", "not_injected", "injected", "used_source"}:
-            sources = raw_context.get("experience_source_ids", [])
+            sources = [] if omitted else raw_context.get("experience_source_ids", [])
             memory_recall = MemoryRecallDiagnostic.model_validate({
                 "state": recall_state,
                 "source_message_ids": [
                     source.removeprefix("message:") for source in sources
                     if isinstance(source, str) and source.startswith("message:")
                 ] if isinstance(sources, list) else [],
-                "expression": raw_context.get("experience_expression"),
+                "expression": None if omitted else raw_context.get("experience_expression"),
             })
         if raw_context.get("experience_direct_reply") is True:
             note = "这条回复来自记忆回查，本轮没有调用生成模型。"

@@ -6,12 +6,13 @@ import pytest
 from sqlalchemy import select
 
 from ling.infra.db import session_scope
-from ling.infra.models import InboundDiagnostic, Message, utcnow
+from ling.infra.models import InboundDiagnostic, MemoryRow, Message, utcnow
 from ling.models.call_evidence import record_delivery, track_calls
 from ling.ports.model import ChatMessageIn, ModelChunk, ModelError
 from tests.integration.test_logs_api import _login_as_member
+from tests.integration.test_memory_context_recall import _memory
 from tests.integration.test_speech_routes import read, save
-from tests.integration.test_tools_turn_wiring import _web_turn
+from tests.integration.test_tools_turn_wiring import _bind_model, _web_turn
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 from tests.test_economical_interaction import _configure
 from tests.unit.test_chain_model_routing import _config, _primary, _router
@@ -99,3 +100,31 @@ async def test_group_batch_selects_only_exact_sources(logged_in):
     for key in ("a", "b", "c"):
         data = (await logged_in.client.get(URL, params={"entry_id": "in_" + key * 40})).json()
         assert [r["revision"] for r in data["items"]] == ([5] if key in "ab" else [])
+
+
+@pytest.mark.parametrize("case", ["normal", "tools", "trimmed", "overflow", "unavailable"])
+async def test_only_received_memory_counts_once_per_turn(logged_in, endpoint, case):
+    await _bind_model(
+        logged_in, enabled=case == "tools", context_window={"trimmed": 1024, "overflow": 128}.get(case),
+    )
+    text = "面试改期到下周一，地点在科技馆"
+    async with session_scope() as db:
+        db.add(_memory(logged_in, "mem_interview", text))
+    if case == "unavailable":
+        endpoint.fail_request = 1
+    events = await _web_turn(logged_in, text="面试")
+    sent = [any(text in m["content"] for m in req["messages"]) for req in endpoint.requests]
+    assert sent == {
+        "normal": [True], "tools": [True, True], "trimmed": [False], "overflow": [], "unavailable": [True],
+    }[case]
+    success = case in {"normal", "tools"}
+    async with session_scope() as db:
+        row = await db.get(MemoryRow, "mem_interview")
+        assert row.access_count == int(success) and bool(row.last_injected_at) == success
+        if case in {"overflow", "unavailable"}:
+            assert events[-1][0] == "turn.failed"
+            return
+        actor = await db.scalar(select(Message).where(Message.role == "actor"))
+        snapshot = await logged_in.client.get(f"/v1/messages/{actor.id}/prompt")
+        assert snapshot.is_success and text in snapshot.text
+        assert ("窗口限制移除了记忆线索" in (snapshot.json()["note"] or "")) == (case == "trimmed")

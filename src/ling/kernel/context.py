@@ -405,7 +405,7 @@ def _system_layout(content: str, sections: list[tuple[str, str]]) -> SystemLayou
     start = 0
     for lane, text in sections:
         end = start + len(text)
-        spans.append(SystemSection(start, end, _OPTIONAL_SYSTEM_PRIORITY.get(lane)))
+        spans.append(SystemSection(start, end, _OPTIONAL_SYSTEM_PRIORITY.get(lane), lane))
         start = end + len("\n\n")
     return SystemLayout(hashlib.sha256(content.encode("utf-8")).hexdigest(), tuple(spans))
 
@@ -2518,7 +2518,7 @@ class ContextCompiler:
         if wants_earlier and (budget_full or cap_hit or check_previous):
             # 最近页填满后从已处理进度向前读取，不能拿最近页的起点推测已处理范围。
             # 旧版的 through 有时跨过整页。只有当前确实能读到更多原件时才重建。
-            async def oldest(after: int, before: int, limit: int) -> list[MessageView]:
+            async def first_visible_page(after: int, before: int, limit: int) -> list[MessageView]:
                 rows = await self._conversation.messages_for_prompt(
                     window_id, limit=limit, oldest_first=True, after_sequence=after, before_sequence=before,
                     group_sources=group_memory_sources, confirmed_replies=records_on_request or is_group,
@@ -2530,11 +2530,11 @@ class ContextCompiler:
                 )]
 
             if check_previous:
-                previous_page = await oldest(0, through + 1, min(covered + 1, HISTORY_FETCH_CAP + 1))
+                previous_page = await first_visible_page(0, through + 1, min(covered + 1, HISTORY_FETCH_CAP + 1))
                 repair = len(previous_page) > covered
             if budget_full or cap_hit or repair:
                 boundary = usable[0].sequence if usable else max((m.sequence for m in fetched), default=through) + 1
-                batch = await oldest(0 if repair else through, boundary, HISTORY_FETCH_CAP + 1)
+                batch = await first_visible_page(0 if repair else through, boundary, HISTORY_FETCH_CAP + 1)
                 if batch and usable and usable[0].turn_id and batch[-1].turn_id == usable[0].turn_id:
                     # 原文读取上限也可能落在同一轮中，归入摘要时恢复原文。
                     split = usable[0].turn_id
@@ -2544,9 +2544,9 @@ class ContextCompiler:
                         used_tokens -= estimate_tokens(msg.text)
                         batch.append(originals.get(msg.message_id, msg))
                 if len(batch) > HISTORY_FETCH_CAP:
-                    split = batch[HISTORY_FETCH_CAP].turn_id
+                    partial_turn = batch[HISTORY_FETCH_CAP].turn_id
                     batch = batch[:HISTORY_FETCH_CAP]
-                    while batch and split and batch[-1].turn_id == split:
+                    while batch and partial_turn and batch[-1].turn_id == partial_turn:
                         batch.pop()
                     compiled_meta["history_cap_hit"] = True
 
@@ -2786,7 +2786,9 @@ class ContextCompiler:
                     update={"text": _render_knowledge(knowledge_items, represented)}
                 )
         if recall.strategy == "fact_conflict":
-            evidence_text = "现有的本人陈述互相冲突。请询问对方哪一条目前有效。"
+            selected = []
+            memory_sources = {}
+            evidence_text = "现有的本人陈述互相冲突，暂时无法确认哪一条有效。"
         if recall.hits:
             with contextlib.suppress(Exception):
                 await self._memory.mark_recalled([h.memory_id for h in recall.hits])
@@ -3039,9 +3041,6 @@ class ContextCompiler:
         if recall.hits:
             compiled_meta["evidence_selected"] = len(selected_ids)
             compiled_meta["evidence_dropped"] = len(recall.hits) - len(selected_ids)
-        if selected_ids:
-            with contextlib.suppress(Exception):
-                await self._memory.reinforce(selected_ids)
 
         # A focused fact lookup already checked when the statement was valid.
         # Keep old turns (including any verbatim reply) out of this focused answer.

@@ -107,6 +107,8 @@ class StreamOutcome:
     provider_wait_ms: float | None = None
     consumer_ms: float = 0.0
     accounting_ms: float | None = None
+    # Server-side provenance only. A rejected request does not constitute recall.
+    evidence_received: bool = False
 
     @property
     def no_output_reason(self) -> Literal["output_limit", "empty", "missing_finish"] | None:
@@ -481,6 +483,14 @@ class ModelRouter:
                            called=False, **fields)
                     last_error = exc
                     continue
+            # Budgeting can repack or remove a whole block. Use compiler provenance
+            # and this candidate's cuts, never a substring search over user text.
+            has_evidence = any(
+                section.lane == "evidence"
+                for message in messages if message.role == "system" and message.system_layout
+                for section in message.system_layout.sections
+            ) and "evidence" not in step.get("dropped_lanes", ())
+            step["evidence_included"] = has_evidence
             outcome = StreamOutcome(target=target, fallback_used=index > 0)
             tool_tokens = 0
             started = time.monotonic()
@@ -511,6 +521,9 @@ class ModelRouter:
                         # 只对组装完成的工具调用估一次，不重复计算分片，也不保存参数。
                         call = chunk.tool_call
                         tool_tokens += estimate_tokens_for((), call.name + call.arguments)
+                    if chunk.delta or chunk.done or outcome.tool_call_proposed:
+                        step["response_received"] = True
+                        outcome.evidence_received = has_evidence
                     if chunk.done:
                         outcome.finish_reason = chunk.finish_reason
                         evidence["result"] = step["result"] = outcome.no_output_reason or "returned"

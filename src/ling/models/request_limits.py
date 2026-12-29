@@ -153,7 +153,7 @@ def _turn_starts(messages: list[ChatMessageIn]) -> Iterator[int]:
             awaiting_input = False
 
 
-def _system_cuts(messages: list[ChatMessageIn]) -> Iterator[tuple[int, ChatMessageIn | None, int]]:
+def _system_cuts(messages: list[ChatMessageIn]) -> Iterator[tuple[int, ChatMessageIn | None, list[str]]]:
     """Yield progressively smaller blocks, using only the compiler's explicit boundaries."""
     cuts: set[tuple[int, int]] = set()
     for i, message in enumerate(messages):
@@ -173,7 +173,7 @@ def _system_cuts(messages: list[ChatMessageIn]) -> Iterator[tuple[int, ChatMessa
             if s.priority is None or s.priority > priority
         ]
         block = replace(message, content="\n\n".join(kept), system_layout=None) if kept else None
-        yield i, block, sum(s.priority == priority for s in layout.sections)
+        yield i, block, [s.lane for s in layout.sections if s.priority == priority]
 
 
 def limit_request(
@@ -194,13 +194,13 @@ def limit_request(
     # reserve a quarter of the window for generation, allowing all free space
     # after fitting history. This is a packing preference, not an output cap.
     changed: dict[int, ChatMessageIn | None] = {}
-    dropped_sections = 0
+    dropped: list[str] = []
     if size + reserve > window:
-        for i, block, count in _system_cuts(messages):
+        for i, block, lanes in _system_cuts(messages):
             cost = _message_tokens(block) if block else 0
             size += cost - costs[i]
             costs[i] = cost
-            dropped_sections += count
+            dropped.extend(lanes)
             changed[i] = block
             if size + reserve <= window:
                 break
@@ -221,8 +221,10 @@ def limit_request(
     if evidence is not None:
         evidence.update(
             context_window_tokens=window, estimated_input_tokens=size,
-            dropped_history_messages=dropped_history, dropped_system_sections=dropped_sections,
+            dropped_history_messages=dropped_history, dropped_system_sections=len(dropped),
         )
+        if dropped:
+            evidence["dropped_lanes"] = sorted(set(filter(None, dropped)))
     remaining = window - size
     if remaining <= 0:
         raise ContextWindowExceeded(

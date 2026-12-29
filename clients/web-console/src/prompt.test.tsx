@@ -346,7 +346,7 @@ describe('三态：各有各的话，绝不空白', () => {
         snapshot={snapshotFixture({ sections: undefined as unknown as PromptSection[] })}
       />,
     );
-    expect(noSections).toContain('这次没有注入任何内容');
+    expect(noSections).toContain('这次没有可展示的上下文');
 
     const noItems = renderToStaticMarkup(
       <PromptSnapshotBody
@@ -393,7 +393,7 @@ describe('内容：顺序、人话标题、token、未知 key 原样', () => {
     const markup = renderToStaticMarkup(<PromptSnapshotBody snapshot={snapshotFixture()} />);
     expect(markup).toContain('sample/hy3');
     expect(markup).toContain('chat');
-    expect(markup).toContain('总 token');
+    expect(markup).toContain('编译稿总 token');
     expect(markup).toContain(`约 ${formatTokenCount(12345)} tokens`);
     expect(markup).toContain('创建于');
     expect(formatTokenCount(12345)).toBe('12,345');

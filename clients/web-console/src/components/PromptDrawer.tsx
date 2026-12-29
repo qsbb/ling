@@ -228,7 +228,7 @@ function PromptSummary({ snapshot }: { snapshot: PromptSnapshotOut }) {
     <dl className="prompt-drawer__summary" data-testid="prompt-summary">
       {modelLabel ? (
         <div className="prompt-drawer__summary-item">
-          <dt>模型</dt>
+          <dt>配置模型</dt>
           <dd className="prompt-drawer__summary-model" title={modelLabel}>
             {modelLabel}
           </dd>
@@ -242,7 +242,7 @@ function PromptSummary({ snapshot }: { snapshot: PromptSnapshotOut }) {
       ) : null}
       {typeof snapshot.token_total === 'number' && Number.isFinite(snapshot.token_total) ? (
         <div className="prompt-drawer__summary-item">
-          <dt>总 token</dt>
+          <dt>编译稿总 token</dt>
           <dd data-testid="prompt-token-total">约 {formatTokenCount(snapshot.token_total)} tokens</dd>
         </div>
       ) : null}
@@ -384,7 +384,7 @@ export function PromptSnapshotBody({
         </p>
       ) : null}
       {!Array.isArray(snapshot.sections) || snapshot.sections.length === 0 ? (
-        <p className="prompt-drawer__empty-section">{snapshot.note ?? '这次没有注入任何内容'}</p>
+        <p className="prompt-drawer__empty-section">{snapshot.note ?? '这次没有可展示的上下文'}</p>
       ) : (
         snapshot.sections.map((section, index) => {
           const key = promptSectionKey(index, section);
@@ -523,7 +523,7 @@ export function PromptDrawer({ open, messageId, onClose }: PromptDrawerProps) {
             <h2 className="prompt-drawer__title" id={PROMPT_DRAWER_TITLE_ID}>
               {PROMPT_DRAWER_TITLE}
             </h2>
-            <p className="prompt-drawer__sub">这一轮注入给她的完整内容与上下文</p>
+            <p className="prompt-drawer__sub">生成前的上下文编译稿。隐私内容已隐藏，模型窗口可能进一步裁剪。</p>
           </div>
           <button
             type="button"

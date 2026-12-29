@@ -439,6 +439,7 @@ class SystemSection:
     start: int
     end: int
     priority: int | None
+    lane: str = ""
 
 
 @dataclass(frozen=True)

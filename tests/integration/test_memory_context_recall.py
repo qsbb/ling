@@ -187,7 +187,7 @@ async def test_question_keeps_its_topic_when_followed_by_background(
         assert result.memory_ids == []
 
 
-async def test_prompt_keeps_three_distinct_memories_and_counts_only_injection(
+async def test_compilation_selects_three_distinct_memories_without_counting_injection(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(providers, "build_embedding", lambda *_a, **_kw: None)
@@ -223,7 +223,7 @@ async def test_prompt_keeps_three_distinct_memories_and_counts_only_injection(
         assert estimate_tokens(evidence) <= 420
         assert len(result.memory_ids) == 3 and result.meta["evidence_dropped"] == 3
         rows = list(await session.scalars(select(MemoryRow)))
-        assert {row.id for row in rows if row.access_count} == set(result.memory_ids)
+        assert all(not row.access_count and row.last_injected_at is None for row in rows)
 
 
 async def test_short_followup_uses_recent_topic_without_reinjecting_the_conversation(

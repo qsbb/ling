@@ -1725,7 +1725,7 @@ class MemoryRecallDiagnostic(StrictModel):
 class PromptSnapshotOut(StrictModel):
     """`GET /v1/messages/{message_id}/prompt` 的响应。
 
-    ``token_total`` 是**这一轮实际发出去**的估算总量；截断时它仍包含没存进
+    ``token_total`` 是上下文编译稿的估算总量；截断时它仍包含没存进
     `sections` 的部分，所以**不必等于** `sum(section.tokens)`。
     """
 
@@ -1740,7 +1740,7 @@ class PromptSnapshotOut(StrictModel):
     token_total: int = Field(
         default=0,
         ge=0,
-        description="这一轮实际发出去的 token 估算总量（含因超限未存进 sections 的部分）",
+        description="模型窗口裁剪前的 token 估算总量（含因快照超限未存进 sections 的部分）",
     )
     truncated: bool = False
     dropped_items: int = Field(default=0, ge=0)

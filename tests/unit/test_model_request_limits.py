@@ -287,6 +287,9 @@ async def test_coalesced_optional_sections_are_trimmed_per_target_only(sent, mix
         ]
     steps = calls.rows[0][1]["attempts"]
     assert [s["dropped_system_sections"] for s in steps] == [1, 0]
+    assert [s["evidence_included"] for s in steps] == [False, True]
+    assert [bool(s.get("response_received")) for s in steps] == [False, True]
+    assert steps[0]["dropped_lanes"] == ["evidence"]
     assert [s["dropped_history_messages"] for s in steps] == [0, 0]
     assert optional.text not in str(calls.rows)
 
