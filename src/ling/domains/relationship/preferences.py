@@ -243,3 +243,31 @@ async def preferences(
 
 def preference_record(row: PreferenceView | RelationshipPreference) -> dict[str, str | bool | None]:
     return asdict(row if isinstance(row, PreferenceView) else preference_view(row))
+
+
+async def previous_group_preferences(
+    session: AsyncSession, *, actor_id: str, subject_id: str,
+    origins: tuple[tuple[str, frozenset[str]], ...],
+) -> list[tuple[PreferenceView, str]]:
+    """A group member's own, still effective requests with current original-message grants."""
+    import hashlib
+
+    if not origins:
+        return []
+    allowed = {mid: wid for wid, mids in origins for mid in mids}
+    rows = await session.execute(select(RelationshipPreference, Message.text).join(
+        Message, Message.id == RelationshipPreference.source_message_id,
+    ).where(
+        RelationshipPreference.actor_id == actor_id, RelationshipPreference.subject_id == subject_id,
+        RelationshipPreference.state == "active", RelationshipPreference.scope == Message.window_id,
+        Message.id.in_(allowed.keys()), Message.role == "user", Message.sender_subject_id == subject_id,
+        Message.recovery_record_only.is_(False), Message.retracted_at.is_(None), Message.recalled_at.is_(None),
+        Message.memory_hidden_at.is_(None),
+    ).order_by(RelationshipPreference.id).execution_options(populate_existing=True))
+    result = []
+    for row, text in rows:
+        view = preference_view(row, text)
+        if view.state == "active" and view.source_message_id and allowed[view.source_message_id] == view.scope:
+            stamp = hashlib.sha256(f"{view.id}:{view.source_message_id}:{row.updated_at}".encode()).hexdigest()
+            result.append((view, "group_rule:" + stamp))
+    return result

@@ -134,3 +134,33 @@ async def test_show_earlier_group_perspective_only_while_complete_and_not_cleare
         await db.flush()
         assert not await valid()
         assert "交换画稿" not in (await _compile(db, env, b, mid, second))[0]
+
+
+async def test_previous_member_request_needs_the_actual_sender_and_stays_revocable(logged_in):
+    from ling.domains.relationship.preferences import save_preference
+    from ling.infra.models import Subject
+
+    env = logged_in
+    _, a, b, mid, second, _ = await _prepare(env)
+    async with session_scope() as db:
+        db.add(Subject(id="other-author"))
+        await db.flush()
+        (await db.get_one(Message, second)).sender_subject_id = "other-author"
+        await db.flush()
+        for text, source in (("青石巷口", mid), ("不应带入的花园", second)):
+            await save_preference(
+                db, actor_id=env.settings.actor_id, subject_id=env.subject_id, scope=a, kind="boundary",
+                text=text, state="active", source_message_id=source, proactive_only=False,
+            )
+        assert "青石巷口" not in (await _compile(db, env, b))[0]
+        prompt, refs = await _compile(db, env, b, mid, second)
+        assert "青石巷口" in prompt and "不应带入的花园" not in prompt
+        assert "shared:" + mid in refs and any(r.startswith("group_rule:") for r in refs)
+        await save_preference(
+            db, actor_id=env.settings.actor_id, subject_id=env.subject_id, scope=a, kind="boundary",
+            text="青石巷口", state="disabled", source_message_id=mid, proactive_only=False,
+        )
+        assert not await projections_current(
+            db, sources=refs, subject_id=env.subject_id, window_id=b, group_sources=frozenset((mid, second)),
+        )
+        assert "青石巷口" not in (await _compile(db, env, b, mid, second))[0]

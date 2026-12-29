@@ -33,7 +33,7 @@ from ling.settings.service import published_memory_policy
 
 def uses_projection(sources: Collection[str]) -> bool:
     return uses_gist(sources) or any(
-        ref.startswith(("group_view:", "group_word:", "group_advice:", "shared:", "archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
+        ref.startswith(("group_rule:", "group_view:", "group_word:", "group_advice:", "shared:", "archive:", "private_scope:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
                         PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
         for ref in sources
     )
@@ -68,6 +68,18 @@ async def projections_current(
         )
         group_sources = snapshot.whole_group_source_ids if snapshot.allows_long_term_memory() else frozenset()
         if required and not required.issubset(group_sources):
+            return False
+    rules = {ref for ref in sources if ref.startswith("group_rule:")}
+    if rules:
+        from ling.domains.relationship.preferences import previous_group_preferences
+
+        current_window = await session.get(Window, window_id, populate_existing=True)
+        if not group_sources or not current_window:
+            return False
+        current_rules = await previous_group_preferences(
+            session, actor_id=current_window.actor_id, subject_id=subject_id, origins=snapshot.group_origins,
+        )
+        if not rules.issubset({key for _, key in current_rules}):
             return False
     perspectives = {ref for ref in sources if ref.startswith("group_view:")}
     if perspectives:

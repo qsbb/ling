@@ -1890,6 +1890,16 @@ class ContextCompiler:
                 self._session, actor_id=self._actor_id, subject_id=subject_id,
                 scope=preference_scope(window_row), active_only=True,
             )
+            if (is_group and snapshot.group_origins and snapshot.allows_long_term_memory()
+                    and self._memory_policy.shared_events == "enabled"):
+                from ling.domains.relationship.preferences import previous_group_preferences
+
+                prior_rules = await previous_group_preferences(
+                    self._session, actor_id=self._actor_id, subject_id=subject_id, origins=snapshot.group_origins,
+                )
+                for rule, receipt in prior_rules:
+                    rules.append(rule)
+                    learned_dependencies.update((receipt, f"shared:{rule.source_message_id}"))
             topic_boundaries += [
                 rule.text for rule in rules if rule.kind == "boundary" and (initiative or not rule.proactive_only)
             ]
