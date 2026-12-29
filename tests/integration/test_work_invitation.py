@@ -585,15 +585,40 @@ async def test_the_authors_persona_shapes_the_decision_separately_from_wording(a
     {"decision": "later", "review_at": None},
     {"decision": "draft", "ref": "c1", "based_on": [], "reason": "a different contract"},
 ])
-async def test_incomplete_or_ambiguous_decision_has_no_side_effects(logged_in, edition, monkeypatch, decision):
-    model = Choices(decision)
+async def test_incomplete_or_ambiguous_decision_has_no_side_effects(logged_in, edition, route, monkeypatch, decision):
+    model = Choices(decision, "pass")
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await allow(logged_in, edition)
     await worker.handle_scheduled_contact({})
     await worker.handle_scheduled_contact({})
     assert len(model.calls) == 1 and not await _sent()
     assert not await listings(logged_in)
-    assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "interrupted"
+    # Only a tool-free choice ran. This is neither a decline nor an invitation
+    # with an uncertain delivery. Do not treat a retry as her own "later".
+    [row] = await _rows()
+    assert row.state == "candidate" and row.draft_text is None
+    assert route.now < row.not_before < row.expires_at
+    assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "candidate"
+    route.now = row.not_before
+    _clock(monkeypatch, route.now)
+    await worker.handle_scheduled_contact({})
+    await worker.handle_scheduled_contact({})
+    assert len(model.calls) == 2 and "我上次对这份邀请的决定" not in model.calls[1]
+    assert not await _sent() and not await listings(logged_in)
+    assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "passed"
+
+
+async def test_withdrawal_before_reconsidering_an_incomplete_invitation(logged_in, edition, route, monkeypatch):
+    model = Choices({"decision": "invite", "recipient": "elsewhere"}, "draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    grant = await allow(logged_in, edition)
+    await worker.handle_scheduled_contact({})
+    [row] = await _rows()
+    assert (await _revoke(logged_in, edition, grant)).status_code == 200
+    route.now = row.not_before
+    _clock(monkeypatch, route.now)
+    await worker.handle_scheduled_contact({})
+    assert len(model.calls) == 1 and not await _sent() and not await listings(logged_in)
 
 
 @pytest.mark.parametrize("gate", ["off", "zero_limit", "paused"])
