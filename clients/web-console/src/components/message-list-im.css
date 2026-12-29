@@ -730,3 +730,25 @@
     transition: none;
   }
 }
+
+
+.message__media-retry {
+  background: transparent;
+  border: 0;
+  padding: 6px;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.message__media .message__media-hint {
+  line-height: 1.4;
+  font-size: 12px;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.message__media-label { overflow-wrap: anywhere; }

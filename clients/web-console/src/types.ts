@@ -76,6 +76,10 @@ export interface ReplyPreview {
 }
 
 export interface MessageAttachment {
+  attachment_id?: string | null;
+  preview_version?: string | null;
+  preview_status?: 'expired' | 'missing' | 'evidence_lost' | null;
+  preview_expires_at?: string | null;
   kind: 'image' | 'sticker' | 'voice' | 'video' | 'file' | 'face';
   face_id?: string | null;
   segment_type?: string | null;

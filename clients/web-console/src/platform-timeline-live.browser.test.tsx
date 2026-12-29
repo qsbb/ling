@@ -591,3 +591,94 @@ it.each([[375, true], [375, false], [1280, true], [1280, false]] as const)(
       expect(errors).toEqual([]);
     } finally { await context.close(); }
   }, 30000);
+
+
+it.each([[375, true], [1280, false]] as const)('原图按附件重试、重排和撤销预览 %i %s', async (width, dark) => {
+  const page = await browser.newPage({ viewport: { width, height: 820 } });
+  page.setDefaultTimeout(5500);
+  const calls: string[] = [];
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const source = { window_id: 'here', receiver: '100001', instance: 'default', id: 's0',
+    generation: 2, evidence: 'native', start: 0, end: null, can_participate: true, enabled: true,
+    send_unavailable_reason: null, imports: 0, excluded: false };
+  const record = { session_id: 'here', window_id: 'here', channel: 'onebot', title: 'qq:group:95556',
+    display_name: '周末种植小组', archived: false, created_at: DATE, updated_at: DATE,
+    message_count: 1, group_id: 'orchard', group_revision: 1, latest_sequence: 1, group_source_count: 2 };
+  const attachment = (id: string, label: string) => ({ attachment_id: id, label, preview_version: 'v1',
+    kind: 'image', segment_type: 'image', preview_url: '/v1/sessions/here/messages/m1/attachments/' + id + '/preview' });
+  const photos = [attachment('balcony', '阳台'), attachment('garden', '花圃'), attachment('path', '小径')];
+  let received = 0;
+  try {
+    await page.clock.install();
+    if (dark) await page.addInitScript(() => localStorage.setItem('ling.theme', 'dark'));
+    const expires = new Date(await page.evaluate(() => Date.now()) + 60000).toISOString();
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      const key = url.pathname;
+      const respond = (json: unknown) => route.fulfill({ json });
+      if (key === '/v1/auth/me') return respond({ user: {
+        id: 'owner', username: 'fixture', role: 'owner', subject_id: 'self',
+      }, config_revision: 1, csrf_token: 'fixture', test_mode: false });
+      if (key === '/v1/sessions') return respond({ sessions: [record] });
+      if (key === '/v1/groups/orchard') return respond({ id: 'orchard', external_id: '95556', namespace: 'qq',
+        primary: 'here', revision: 1, preferred: '', paused: false,
+        sources: [source, { ...source, id: 's1', window_id: 'other', receiver: '100002' }] });
+      if (key === '/v1/groups/orchard/messages') {
+        received++;
+        return respond({ revision: 1, next_before: null, messages: [{
+          ...msg(1, 'user', '春天[图片]夏天[图片]秋天[图片]'), ...source, source_id: 's0',
+          attachments: photos.map(p => p.attachment_id === 'balcony' ? { ...p, preview_expires_at: expires } : p),
+          sender_name: '橘子', received_at: DATE, occurred_at: DATE, record_only: false,
+        }] });
+      }
+      if (key.includes('/attachments/')) {
+        const id = key.split('/').at(-2)!;
+        calls.push(id);
+        if (id === 'path' && photos.find(p => p.attachment_id === id)!.preview_version === 'v1')
+          return route.fulfill({ status: 404, headers: { 'X-Ling-Preview': 'expired' } });
+        if (id === 'balcony' && calls.filter(value => value === id).length === 1)
+          return route.fulfill({ status: 404, headers: { 'X-Ling-Preview': 'network' } });
+        return route.fulfill({ contentType: 'image/gif',
+          body: Buffer.from('R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==', 'base64') });
+      }
+      if (key === '/v1/sessions/here') return respond(record);
+      if (key.startsWith('/v1/')) return respond({ messages: [], unread_count: 0, voices: [], proposals: [] });
+      return route.continue();
+    });
+    await page.goto(origin + '/');
+    const retry = page.getByRole('button', { name: '重试加载阳台' });
+    await retry.waitFor();
+    await page.getByText('原图已过期').waitFor();
+    await page.getByRole('button', { name: '预览图片：花圃' }).waitFor();
+    expect(await page.getByRole('button', { name: /^重试加载/ }).count()).toBe(1);
+    const refresh = async () => {
+      const before = received;
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await expect.poll(() => received).toBeGreaterThan(before);
+    };
+    photos.reverse();
+    await refresh();
+    await expect.poll(() => page.getByTestId('message-attachment-fallback').first().textContent()).toContain('小径');
+    expect([...calls].sort()).toEqual(['balcony', 'garden', 'path']);
+    if (process.env.LING_WEB_SCREENSHOTS) await page.screenshot({
+      path: process.env.LING_WEB_SCREENSHOTS + '/preview-' + width + '-' + dark + '.png', animations: 'disabled',
+    });
+    await retry.focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: '预览图片：阳台' }).click();
+    const modal = page.getByRole('dialog', { name: '预览图片：阳台' });
+    await modal.waitFor();
+    expect(calls.slice(3)).toEqual(['balcony']);
+    await page.clock.fastForward(61000);
+    await modal.waitFor({ state: 'hidden' });
+    await expect.poll(() => page.getByText('原图已过期').count()).toBe(2);
+    photos[0]!.preview_version = 'v2';
+    await refresh();
+    await page.getByRole('button', { name: '预览图片：小径' }).waitFor();
+    expect(calls.slice(3)).toEqual(['balcony', 'path']);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 30000);

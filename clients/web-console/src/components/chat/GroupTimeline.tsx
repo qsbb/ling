@@ -11,7 +11,7 @@ import './group-timeline.css';
 type Props = {
   id: string; session: SessionRecord; owner: boolean; operator: boolean;
   onRefresh: () => void; density: 'comfortable' | 'compact'; openSettings: () => void;
-  preview: (src: string, alt?: string) => void;
+  preview: (src: string, alt?: string, signal?: AbortSignal) => void;
 };
 
 export function GroupTimeline({ id, session, owner, operator, onRefresh, density, preview, openSettings }: Props) {

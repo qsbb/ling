@@ -5,6 +5,7 @@ import './image-lightbox.css';
 export interface LightboxImage {
   src: string;
   alt?: string;
+  signal?: AbortSignal;
 }
 
 const MIN_SCALE = 0.5;
@@ -36,6 +37,14 @@ export function ImageLightbox({
     setScale(1);
     setFitMode('fit');
   }, [image?.src]);
+
+  useEffect(() => {
+    const signal = image?.signal;
+    if (!signal) return;
+    if (signal.aborted) { onClose(); return; }
+    signal.addEventListener('abort', onClose, { once: true });
+    return () => signal.removeEventListener('abort', onClose);
+  }, [image?.signal, onClose]);
 
   const zoomIn = useCallback(() => {
     setFitMode('actual');

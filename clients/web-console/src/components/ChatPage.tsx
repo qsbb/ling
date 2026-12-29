@@ -796,7 +796,7 @@ export function ChatPage({
           {summary && groupId ? (
             <GroupTimeline key={groupId} id={groupId} session={summary} operator={operator} owner={user.role === 'owner'}
               density={density} onRefresh={chat.reloadSessions} openSettings={onOpenSettings}
-              preview={(src, alt) => setLightboxImage({ src, alt })} />
+              preview={(src, alt, signal?: AbortSignal) => setLightboxImage({ src, alt, signal })} />
           ) : <>
           {!groupId && session?.group_id && (
             <div className="group-line__info">
@@ -937,7 +937,7 @@ export function ChatPage({
                     : undefined
                 }
                 onJumpToMessage={jumpToMessage}
-                onPreviewImage={(src, alt) => setLightboxImage({ src, alt })}
+                onPreviewImage={(src, alt, signal?: AbortSignal) => setLightboxImage({ src, alt, signal })}
                 onToggleReaction={
                   session && !session.archived && !session.receive_only
                     ? (messageId, emoji) => {
@@ -999,7 +999,7 @@ export function ChatPage({
               quoteTarget={quoteTarget}
               onCancelQuote={() => setQuoteTarget(null)}
               onRestoreQuote={setQuoteTarget}
-              onPreviewImage={(src, alt) => setLightboxImage({ src, alt })}
+              onPreviewImage={(src, alt, signal?: AbortSignal) => setLightboxImage({ src, alt, signal })}
               archived={Boolean(session?.archived)}
               onUnarchive={
                 session

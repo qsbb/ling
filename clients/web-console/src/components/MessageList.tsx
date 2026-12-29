@@ -11,6 +11,7 @@ import { ChatContextMenu, type ChatContextMenuProps, type ContextMenuItem } from
 import { QuoteBlock, parseQuotedMessageText, type QuoteReference } from './chat/QuoteBlock';
 import { AlertIcon, CheckIcon, PinIcon, RefreshIcon, StopIcon } from './Icons';
 import { PROMPT_DRAWER_ID, PROMPT_ENTRY_LABEL } from './PromptDrawer';
+import { AttachmentPreview, previewKey, type OpenPreview } from './chat/AttachmentPreview';
 import { PlatformAvatar } from './PlatformAvatar';
 import { RecallCard, RecallUnavailableCard } from './RecallCard';
 import { VoicePlayer, type VoiceMessageView } from './VoicePlayer';
@@ -152,7 +153,7 @@ export interface MessageListProps {
   /** 点击气泡内引用块跳转原消息。 */
   onJumpToMessage?: (messageId: string) => void;
   /** 点击可预览图片时打开灯箱（预留给图片消息/缩略图预览）。 */
-  onPreviewImage?: (src: string, alt?: string) => void;
+  onPreviewImage?: OpenPreview;
   /** 是否处于多选模式。 */
   selectionMode?: boolean;
   /** 当前已选中的消息 key 集合。 */
@@ -775,9 +776,8 @@ function MessageAttachments({
 }: {
   attachments: MessageAttachment[];
   own: boolean;
-  onPreviewImage?: (src: string, alt?: string) => void;
+  onPreviewImage?: OpenPreview;
 }) {
-  const [broken, setBroken] = useState<Record<number, boolean>>({});
   if (attachments.length === 0) return null;
 
   const imageCount = attachments.filter((att) => att.kind === 'image' && Boolean(att.preview_url)).length;
@@ -791,66 +791,20 @@ function MessageAttachments({
   return (
     <div className={containerClass} data-testid="message-attachments">
       {attachments.map((att, index) => {
-        const key = `${att.evidence_id ?? att.sticker_id ?? att.face_id ?? att.kind}-${index}`;
-        const url = cleanText(att.preview_url);
+        const key = previewKey(att, index);
         const label = cleanText(att.label) ?? MEDIA_LABELS[att.kind] ?? '附件';
         if (att.kind === 'face') return <QQNativeFace key={key} id={att.face_id} />;
-        const isBroken = Boolean(broken[index]);
-
-        if (att.kind === 'image' && url && !isBroken) {
-          return (
-            <button
-              key={key}
-              type="button"
-              className="message__attachment-image-btn"
-              aria-label={`预览图片：${label}`}
-              onClick={() => onPreviewImage?.(url, label)}
-            >
-              <img
-                src={url}
-                alt={label}
-                loading="lazy"
-                className="message__attachment-image"
-                data-testid="message-attachment-image"
-                onError={() => setBroken((prev) => ({ ...prev, [index]: true }))}
-              />
-            </button>
-          );
+        if (att.kind === 'image' || att.kind === 'sticker') {
+          return <AttachmentPreview key={key} att={att} label={label} own={own}
+            icon={<MediaKindIcon kind={att.kind} />} open={onPreviewImage} />;
         }
-
-        if (att.kind === 'sticker' && url && !isBroken) {
-          return (
-            <button
-              key={key}
-              type="button"
-              className="message__attachment-sticker-btn"
-              aria-label={`查看表情包：${label}`}
-              onClick={() => onPreviewImage?.(url, label)}
-            >
-              <img
-                src={url}
-                alt={label}
-                loading="lazy"
-                className="message__attachment-sticker"
-                data-testid="message-attachment-sticker"
-                onError={() => setBroken((prev) => ({ ...prev, [index]: true }))}
-              />
-            </button>
-          );
-        }
-
-        const fallbackHint = isBroken || (!url && (att.kind === 'image' || att.kind === 'sticker'))
-          ? att.kind === 'sticker'
-            ? '表情包暂不可预览'
-            : '图片暂不可预览'
-          : cleanText(att.description);
-
+        const fallbackHint = cleanText(att.description);
         return (
           <span
             key={key}
             className="message__media"
             data-kind={att.kind}
-            data-testid={isBroken || (!url && (att.kind === 'image' || att.kind === 'sticker')) ? 'message-attachment-fallback' : 'message-media'}
+            data-testid="message-media"
             data-own={own ? 'true' : undefined}
           >
             <span className="message__media-icon" aria-hidden="true">
@@ -1716,7 +1670,7 @@ export function MessageList({
                           <QuoteBlock quote={quote} own={row.own} onJump={onJumpToMessage} />
                         ) : null}
                         {interleaved ? interleaved.map((part, index) => (
-                          <Fragment key={index}>
+                          <Fragment key={attachments[index] ? previewKey(attachments[index]!, index) : 'trailing'}>
                             {part ? <span className="message__text"><MediaTokens text={part} own={row.own} /></span> : null}
                             {attachments[index]?.kind === 'face' ? (
                               <QQNativeFace key={attachments[index]?.face_id} id={attachments[index]?.face_id} />
