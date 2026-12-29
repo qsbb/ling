@@ -103,3 +103,26 @@ async def test_preview_separates_choice_expression_and_ambiguous_replacements(lo
     response = await client.post(url + "/preview", json={**params, "model_ref": model["model_ref"], "message": "来吗"})
     assert response.status_code == 200, response.text
     assert response.json()["waiting"] and response.json()["reply"] == ""
+
+
+async def test_replacement_stays_whole_across_entry_and_purpose_limits(logged_in):
+    client = logged_in.client
+    old = "每周去买邮票。"
+    new = "改去图书馆整理素描本。"
+    base = await client.post("/v1/personas", json={"display_name": "新雨", "system_prompt": old})
+    url, draft = await _draft(client, persona_id=base.json()["persona_id"])
+    saved = await _save(client, url, draft, [
+        dict(id="long", text="雨" * 12_000),
+        dict(id="change", text=new, condition="除非闭馆", replaces=old),
+        dict(id="last", text="喜静"),
+        dict(id="hidden", text="本人保留", audience="owner"),
+    ])
+    for purpose in ("dialogue", "media"):
+        params = dict(expected_revision=saved["revision"], purpose=purpose, audience="private")
+        response = await client.post(url + "/preview", json=params)
+        assert response.is_success and "本人保留" not in response.text
+        data = response.json()
+        assert data["omitted_entry_ids"] == (["long"] if purpose == "media" else [])
+        for text in (data["profile_text"], *data["decision_text"].values()):
+            assert (("雨" * 12_000) in text) == (purpose == "dialogue")
+            assert new in text and "除非闭馆" in text and old not in text and "喜静" in text

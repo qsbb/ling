@@ -109,18 +109,21 @@ def visible_entries(
     )
 
 
-def render_entries(entries: Iterable[ProfileEntry], *, limit: int = 12_000) -> str:
+def render_entries(entries: Iterable[ProfileEntry], *, limit: int | None = None) -> str:
     return fit_entries(entries, limit=limit)[0]
 
 
 def fit_entries(
-    entries: Iterable[ProfileEntry], *, limit: int = 12_000,
+    entries: Iterable[ProfileEntry], *, limit: int | None = None,
 ) -> tuple[str, tuple[ProfileEntry, ...]]:
     """Keep a statement, its scope and exceptions together. Try later independent entries too."""
-    parts: list[str] = []
-    included: list[ProfileEntry] = []
+    # The per-entry input limit is not a limit on the whole profile.
+    # For a bounded purpose reserve complete replacements first, but preserve
+    # the author's order in the rendered material.
+    lines: list[tuple[int, ProfileEntry, str]] = []
     remaining = limit
-    for entry in entries:
+    ordered = sorted(enumerate(entries), key=lambda pair: not pair[1].replaces)
+    for index, entry in ordered:
         label = SECTION_LABELS[entry.section] if entry.section else "角色叙事"
         if entry.kind == "example":
             label += " · 行为或例句，仅作示例"
@@ -130,12 +133,13 @@ def fit_entries(
         if entry.topic and entry.kind != "example":
             label = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}[entry.topic.preference]
             line += f"（{label}：{entry.topic.name}）"
-        if len(line) > remaining:
-            continue
-        parts.append(line)
-        included.append(entry)
-        remaining -= len(line) + 1
-    return "\n".join(parts), tuple(included)
+        if remaining is not None:
+            if len(line) > remaining:
+                continue
+            remaining -= len(line) + 1
+        lines.append((index, entry, line))
+    lines.sort(key=lambda item: item[0])
+    return "\n".join(line for _, _, line in lines), tuple(entry for _, entry, _ in lines)
 
 
 def fit_lines(text: str, limit: int) -> str:

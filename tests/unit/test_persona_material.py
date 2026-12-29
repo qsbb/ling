@@ -50,7 +50,10 @@ def test_whole_entry_or_nothing_and_keep_looking():
     assert render_entries([entry], limit=len(whole)) == whole
     assert render_entries([entry, short], limit=len(whole) - 1) == render_entries([short])
     role = replace(empty_persona_view(), system_prompt="总是分享\n保留", profile=PersonaProfile(entries=(entry, short)))
-    assert role.decision_context(limit=2 * (len(whole) - 1)) == "保留\n" + render_entries([short])
+    full = role.decision_context(limit=2 * (len(whole) - 1))
+    assert whole in full and full.startswith("保留") and len(full) <= 2 * (len(whole) - 1)
+    assert render_entries([short, entry], limit=len(whole)) == whole
+    assert render_entries([short, entry]) == render_entries([short]) + "\n" + whole
 
 
 def test_examples_are_visible_as_examples_but_never_add_votes():

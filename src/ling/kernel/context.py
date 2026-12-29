@@ -1189,18 +1189,25 @@ class ContextCompiler:
             persona.profile, purpose="dialogue", audience="group" if is_group else "private",
         )
         behavior_entries = tuple(entry for entry in dialogue_entries if not entry.expression_only)
+        persona_limit = max(80, DEFAULT_BUDGETS["persona"] * 2)
         if choosing_group:
             # The same model request may listen or speak. Give it the shared voice,
             # without supplying an example utterance to copy as a decision.
-            profile_text = render_entries(entry for entry in dialogue_entries if entry.kind != "example")
+            applicable = tuple(entry for entry in dialogue_entries if entry.kind != "example")
         else:
-            profile_text = render_entries(behavior_entries if choose_in_reply else dialogue_entries)
+            applicable = behavior_entries if choose_in_reply else dialogue_entries
+        profile_text = render_entries(applicable, limit=persona_limit)
         trait_text = format_traits(persona.traits_for(dialogue_entries))
-        persona_text = "\n\n".join(
-            part for part in (
-                legacy_narrative(persona.system_prompt, dialogue_entries), trait_text, profile_text,
-            ) if part
-        )
+        legacy = "\n\n".join(part for part in (
+            legacy_narrative(persona.system_prompt, dialogue_entries), trait_text,
+        ) if part)
+        if profile_text and len(legacy) + 2 + len(profile_text) > persona_limit:
+            # A long legacy prompt must not sever a new entry from its conditions.
+            room = persona_limit - len(profile_text) - 2
+            marker = "…（已截断）"
+            legacy = legacy[:room - len(marker)] + marker if room >= len(marker) else ""
+            compiled_meta["budget_overruns"] = True
+        persona_text = "\n\n".join(part for part in (legacy, profile_text) if part)
         if dialogue_entries:
             compiled_meta["persona_profile_revision"] = persona.revision
 

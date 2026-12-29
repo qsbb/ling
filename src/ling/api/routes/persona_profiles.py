@@ -224,7 +224,7 @@ async def preview(
     if body.purpose == "media":
         text, entries = media_material(profile, view.traits.get("interests"), audience=body.audience)
     else:
-        text, entries = fit_entries(eligible, limit=12_000)
+        text, entries = fit_entries(eligible)
     scenario = body.audience if body.purpose == "dialogue" and body.audience in {"private", "group"} else None
     profile_text = view.decision_context(
         scenario, purpose=body.purpose, audience=body.audience, decision=False,
@@ -248,6 +248,7 @@ async def preview(
     response = {
         "revision": row.revision,
         "entries": entries,
+        "omitted_entry_ids": [entry.id for entry in eligible if entry not in entries],
         "profile_text": profile_text,
         "decision_text": comparison,
         "counts": counts,

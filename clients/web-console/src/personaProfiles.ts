@@ -81,6 +81,7 @@ export interface RoleVersion {
 
 export interface RolePreview {
   entries: RoleEntry[];
+  omitted_entry_ids?: string[];
   profile_text: string;
   decision_text?: Partial<Record<'private' | 'group_unaddressed' | 'group_mentioned', string>>;
   counts?: { filtered: number; omitted: number; expression_only: number; unmatched: number };

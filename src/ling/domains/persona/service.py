@@ -141,8 +141,9 @@ class PersonaView:
         if scenario and (hint := render(self.scenario_prompts, scenario)):
             parts.append(f"这一场的处理方式：{hint}")
         text = "\n".join(part for part in parts if part).strip()
-        # 有长度上限时给新档案预留至多一半，避免长篇旧叙述挤掉整份档案。
-        profile = render_entries(entries, limit=limit // 2 if limit is not None else 12_000)
+        # A short legacy narrative need not strand half of the available space.
+        available = None if limit is None else max(limit // 2, limit - len(text) - bool(text))
+        profile = render_entries(entries, limit=available)
         if not profile:
             return text if limit is None else fit_lines(text, limit)
         if limit is not None:
