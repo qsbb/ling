@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, type RelationshipGroup } from '../../api';
 import { explainError } from '../../errors';
+import { SharedContext } from './SharedContext';
 import { NotesEditor } from './RelationshipSettings';
 
 interface Props {
@@ -32,9 +33,19 @@ export function GroupsPanel({ active, open, expand, initialId, onSelect }: Props
     return () => controller.abort();
   }, [active, initialId, attempt]);
 
-  const matches = (groups ?? []).filter(g =>
-    [g.name, g.number, g.channel, g.account, g.instance].join(' ').toLowerCase().includes(term.toLowerCase()));
-  const current = selected ? matches.find(g => g.id === selected) : matches[0];
+  const identity = (g: RelationshipGroup) => g.group_id ? 'g:' + g.group_id : 'w:' + g.id;
+  const byGroup = new Map<string, RelationshipGroup[]>();
+  const results = new Map<string, RelationshipGroup>();
+  for (const group of groups ?? []) {
+    const key = identity(group);
+    if (!byGroup.has(key)) byGroup.set(key, []);
+    byGroup.get(key)!.push(group);
+    if (!results.has(key) && [group.name, group.number, group.channel, group.account, group.receiver, group.instance]
+      .join(' ').toLowerCase().includes(term.toLowerCase())) results.set(key, group);
+  }
+  const matches = [...results.values()];
+  const current = selected ? groups?.find(g => g.id === selected && results.has(identity(g))) : matches[0];
+  const sources = current ? byGroup.get(identity(current))! : [];
   useEffect(() => { if (active) onSelect(current?.id ?? null); }, [active, current, onSelect]);
   if (!active) return null;
   if (error) return <div role="alert" className="banner banner--error">{error}
@@ -60,13 +71,14 @@ export function GroupsPanel({ active, open, expand, initialId, onSelect }: Props
         {matches.length === 0 ? <p className="page__hint">{term ? '没有匹配的群聊。' : '暂无可设置的群聊。'}</p> :
           <div className="identity-list id-roster__list">
             {matches.map(g => (
-              <div className={'id-person-row' + (g === current ? ' id-person-row--selected' : '')} key={g.id}>
-                <button className="id-person-row__trigger" aria-pressed={g === current} data-group={g.id}
+              <div className={'id-person-row' + (!!current && identity(g) === identity(current) ? ' id-person-row--selected' : '')} key={g.id}>
+                <button className="id-person-row__trigger" aria-pressed={!!current && identity(g) === identity(current)} data-group={g.id}
                   type="button" onClick={() => { select(g.id); expand(true); }}>
                   <span className="id-avatar" aria-hidden="true">{Array.from(g.name)[0]}</span>
                   <span className="id-person-row__body"><strong className="id-person-row__name">{g.name}</strong>
                     <span className="id-person-row__meta">
-                      <span className="platform-chip">{g.channel}</span> {g.account} · {g.number}
+                      <span className="platform-chip">{g.channel}</span> {g.number} · {byGroup.get(identity(g))!.length > 1
+                        ? byGroup.get(identity(g))!.length + ' 个接收账号' : g.account}
                     </span>
                   </span>
                 </button>
@@ -89,6 +101,8 @@ export function GroupsPanel({ active, open, expand, initialId, onSelect }: Props
             </div>
           </header>
           <div className="id-dossier__body">
+            {current.group_id && <SharedContext key={'shared:' + current.id} groupId={current.group_id} current={current}
+              sources={sources} select={select} />}
             <NotesEditor kind="group" id={current.id} key={current.id} name={current.name + ' · ' + current.account} />
           </div>
         </article>}

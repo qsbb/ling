@@ -796,6 +796,8 @@ function readGraph<T>(query: MemoryGraphQuery, signal?: AbortSignal, part?: 'eve
 export type RelationshipKind = 'person' | 'group';
 export interface RelationshipGroup {
   id: string;
+  group_id?: string | null;
+  receiver?: string | null;
   name: string;
   channel: string;
   number: string;

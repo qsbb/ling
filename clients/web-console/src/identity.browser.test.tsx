@@ -1665,3 +1665,73 @@ it('选择慢响应的人物后换人，返回时只在离开关系页前确认'
   await page.waitForURL('**/memory?**');
   expect(dialogs).toHaveLength(2);
 }, TEST_TIMEOUT);
+
+
+describe('已核实群的共享设定', () => {
+  beforeEach(() => resetStore());
+  for (const width of [375, 1280]) for (const dark of [false, true]) {
+    it(`同群对照、冲突和独立编辑 ${width} / ${dark}`, async ctx => {
+      if (skip(ctx)) return;
+      const { page } = await openRelations({ width, height: 860 });
+      page.setDefaultTimeout(5000);
+      const items = ['北门', '南门'].map((account, i) => ({
+        id: 'room' + i, name: '山风画室', channel: 'onebot', account, number: '100200300', instance: 'bot' + i,
+        receiver: '10001' + i, group_id: 'g1',
+      }));
+      let shared = { relationship: null, impression: null, advice: null };
+      let stale = true;
+      const changes: unknown[] = [];
+      await page.route('**/v1/relationship/groups*', route => route.fulfill(json({ items, next: null })));
+      await page.route('**/v1/groups/g1/context/*', async route => {
+        if (route.request().method() === 'PUT') {
+          const { revision, ...values } = route.request().postDataJSON();
+          changes.push({ revision, ...values });
+          if (stale) { stale = false; return route.fulfill(json({ code: 'conflict' }, 409)); }
+          shared = values;
+        }
+        return route.fulfill(json({
+          group: 'g1', window: route.request().url().split('/').pop(), persona: '小岚', shared,
+          revision: stale ? 'one' : 'two', accounts: items.map((row, i) => ({
+            window: row.id, instance: row.instance, receiver: row.receiver,
+            relationship: i ? '同学' : '棋友', impression: i ? '热闹' : '安静', advice: i ? '' : '周末下棋',
+          })),
+        }));
+      });
+      await page.addInitScript(value => localStorage.setItem('ling.theme', value), dark ? 'dark' : 'light');
+      await page.goto(baseUrl + '/relationships?tab=groups&group=room1');
+      const account = page.getByLabel('编辑接收账号');
+      await account.waitFor();
+      expect(await account.inputValue()).toBe('room1');
+      expect(await page.locator('[data-group]').count()).toBe(1);
+      await account.selectOption('room0');
+      await page.getByRole('button', { name: '对照各号设定' }).click();
+      const modal = page.getByRole('dialog');
+      const copy = modal.getByRole('button', { name: '采用 100011 的关系背景' });
+      await copy.focus();
+      await page.keyboard.press('Enter');
+      expect(await modal.getByLabel('共享关系背景', { exact: true }).inputValue()).toBe('同学');
+      await assertNoHorizontalOverflow(page, '同群对照');
+      expect(await modal.evaluate(e => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(1);
+      if (process.env.LING_WEB_SCREENSHOTS) await page.screenshot({
+        path: `${process.env.LING_WEB_SCREENSHOTS}/context-${width}-${dark}.png`,
+      });
+      const preview = modal.getByRole('button', { name: '核对改动' });
+      const submit = modal.getByRole('button', { name: '保存共享设定' });
+      await preview.click();
+      await submit.click();
+      await modal.getByText(/人设或设定已变化/).waitFor();
+      await modal.getByRole('button', { name: /重新读取/ }).click();
+      await copy.click();
+      const field = modal.getByRole('radiogroup', { name: '群聊背景适用范围' });
+      await field.getByRole('radio', { name: '全群共享' }).check();
+      await preview.click();
+      await modal.getByText(/全部清空/).waitFor();
+      await submit.click();
+      await page.getByText(/关系背景、群聊背景已共享/).waitFor();
+      expect(changes).toEqual([
+        { revision: 'one', relationship: '同学', impression: null, advice: null },
+        { revision: 'two', relationship: '同学', impression: null, advice: '' },
+      ]);
+    }, 30000);
+  }
+});

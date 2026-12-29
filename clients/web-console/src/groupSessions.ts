@@ -48,7 +48,27 @@ export type Timeline = { revision: number; messages: Received[]; next_before: st
 const path = (id: string) => '/v1/groups/' + encodeURIComponent(id);
 export const groupPath = (sessionId: string, id: string) => routePath({ name: 'chat', sessionId }) + '?group=' + encodeURIComponent(id);
 
+export type GroupField = 'relationship' | 'impression' | 'advice';
+export type GroupFields = Record<GroupField, string | null>;
+export interface AuthorContext {
+  group: string;
+  window: string;
+  persona: string;
+  accounts: ({ window: string; receiver: string; instance: string } & Record<GroupField, string>)[];
+  shared: GroupFields;
+  revision: string;
+}
+
+const authorPath = (group: string, windowId: string) => path(group) + '/context/' + encodeURIComponent(windowId);
+
 export const groupSessions = {
+  context(group: string, windowId: string, signal: AbortSignal) {
+    return request<AuthorContext>(authorPath(group, windowId), { signal });
+  },
+  saveContext(context: AuthorContext, fields: GroupFields) {
+    return request<AuthorContext>(authorPath(context.group, context.window),
+      jsonInit('PUT', { revision: context.revision, ...fields }));
+  },
   get(id: string, signal?: AbortSignal) {
     return request<Group>(path(id), { signal });
   },
