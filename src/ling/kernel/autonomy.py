@@ -40,7 +40,6 @@ from enum import StrEnum
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import parse_model_json, unwrap_json_fence
-from ling.domains.attention import DECISION_TEXT_LIMIT
 from ling.domains.intent import followup_fields
 from ling.kernel.decision import (
     DecisionContext,
@@ -602,7 +601,7 @@ def _describe(
             "引用本身不能说明对方是否读过、想不想下次再聊。"
             "你可以只接眼前这句话，另一次联系需要有具体打算，不要凭空编造共同经历。"
         )
-    parts.append(f"消息内容：{ctx.group_page or text[:DECISION_TEXT_LIMIT]}")
+    parts.append(f"消息内容：{ctx.group_page or text}")
     return "\n".join(parts)
 
 

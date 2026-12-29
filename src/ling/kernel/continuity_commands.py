@@ -149,9 +149,9 @@ async def execute_command(
                 Window.connector_window_ref == f"{namespace}:group:{target_id}",
             ).limit(2)))
             target = matches[0] if len(matches) == 1 else None
-        if not target_id or not public_text:
-            return "请发送「/续接群 群号 要公开的短句」。"
-        if target is not None and 2 <= len(public_text.strip()) <= 180 and await HandoffService(
+        if not target_id or not public_text.strip():
+            return "请发送「/续接群 群号 要公开的内容」。"
+        if target is not None and await HandoffService(
             session, actor_id=window.actor_id,
         ).capture(
             subject_id=subject_id, source_window=window, message=source,

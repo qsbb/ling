@@ -40,7 +40,6 @@ from ling.contracts.v1 import (
     LightInteractionAction,
     ReplyTarget,
 )
-from ling.domains.attention import DECISION_TEXT_LIMIT
 from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ID_SCOPE,
     PLATFORM_MESSAGE_ORIGIN_SCOPE,
@@ -1004,7 +1003,7 @@ class InboundBridge:
         command = read_command(text) if window.channel in {"onebot", "qqbot"} else None
         decision_ids: set[str] | None = None
         if ticket is not None:
-            # 票据续跑：决策只看合并正文的前缀，生成用完整正文。
+            # 决策与生成使用同一批仍可见的完整原文。
             # 落库那一行保留它自己的原文（`display_text`），不被合并文本覆盖。
             # 进票据的消息本来就不是控制命令（见 `_should_ticket`）。
             command = None
@@ -3672,7 +3671,7 @@ class InboundBridge:
         *,
         fallback: str,
     ) -> tuple[str, str, set[str]]:
-        """返回合并正文、当前原文和决策前缀覆盖的消息。只取仍可见的用户消息。"""
+        """返回合并正文、当前原文和决策实际覆盖的消息。只取仍可见的用户消息。"""
         from ling.domains.conversation.service import visible_to_model
 
         rows = (
@@ -3689,15 +3688,12 @@ class InboundBridge:
         ).all()
         parts = []
         decision_ids: set[str] = set()
-        offset = 0
         for row in rows:
             part = str(row.text or "").strip()
             if not part:
                 continue
-            if offset < DECISION_TEXT_LIMIT:
-                decision_ids.add(row.id)
+            decision_ids.add(row.id)
             parts.append(part)
-            offset += len(part) + 1  # 相邻消息之间的换行
         merged = "\n".join(parts) or fallback
         own = next((str(row.text or "") for row in rows if row.id == resume_message_id), "")
         return merged.strip(), (own or fallback).strip(), decision_ids

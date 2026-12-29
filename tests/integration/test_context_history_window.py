@@ -91,6 +91,27 @@ def _history_texts(compiled) -> list[str]:  # noqa: ANN001
 # ------------------------------------------------------- ① 长会话不许有缺口
 
 
+@pytest.mark.parametrize("question", ["就这个。", "就选这个。", "换个话题，还记得之前聊过哪条街吗？"])
+async def test_referents_can_span_the_last_two_exchanges(logged_in: TestEnv, question: str) -> None:
+    window = await _window(logged_in)
+    async with session_scope() as db:
+        conv = ConversationService(db)
+        for i, (ask, answer) in enumerate([
+            ("先看看明天的天气", "明天阴天。"),
+            ("东街和青桐街你选哪个", "我选青桐街，你呢？"),
+            ("我也这么想", "咱俩想的是同一个地方。"),
+        ]):
+            turn = await conv.create_turn(window, client_turn_id=f"topic-{i}", config_revision=0)
+            turn.state = "completed"
+            await conv.add_message(window, role="user", text=ask, turn_id=turn.id, sender_subject_id=logged_in.subject_id)
+            await conv.add_message(window, role="actor", text=answer, turn_id=turn.id)
+    history = "\n".join(_history_texts(await _compile(logged_in, window, text=question)))
+    assert "我选青桐街，你呢？" in history
+    if question == "就这个。":
+        assert "明天阴天。" not in history
+    assert "青桐街" not in "\n".join(_history_texts(await _compile(logged_in, window, text="换个话题。")))
+
+
 async def test_history_beyond_one_page_is_complete(logged_in: TestEnv) -> None:
     """一次查询的上限**不是**上下文的边界：31 条要一条不少地进来。
 

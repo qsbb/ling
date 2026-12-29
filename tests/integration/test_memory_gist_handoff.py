@@ -101,14 +101,15 @@ async def test_only_a_deliberate_group_excerpt_can_travel(
     await _completed_prompt(group)
     target, _ = await source_id(group)
     await _completed_prompt(await _qq(env, 681704, "我的个人行李寄在了雀羽便利店。"))
-    result = await _qq(env, 681705, f"/续接群 {target} 青桐街会有一辆灯笼花车。")
+    excerpt = "换个话题，" + "说说青桐街的花车。" * 24 + "灯笼花车只在周日巡游。"
+    result = await _qq(env, 681705, f"/续接群 {target} {excerpt}")
     assert result.get("delivered") is True
     if not allowed:
         await _consent(env, "public_publish", granted=False)
     followup = await _completed_prompt(await _qq(env, 681706, "[CQ:at,qq=10001] 接着聊", group=True))
     text = str(followup["messages"])
     assert "雀羽便利店" not in text
-    assert ("灯笼花车" in text) is allowed
+    assert (excerpt in text) is allowed
     again = await _completed_prompt(await _qq(env, 681709, "[CQ:at,qq=10001] 接着聊", group=True))
     assert "灯笼花车" not in str(again["messages"])
 

@@ -135,7 +135,7 @@ class HandoffService:
         if access and access.mode == "sealed":
             return False
         text = (public_text if target_window is not None else message.text) or ""
-        if should_skip_automatic_recall(text) or opens_new_topic(text):
+        if target_window is None and (should_skip_automatic_recall(text) or opens_new_topic(text)):
             return False
         publish_revision = None
         if target_window is not None:
@@ -160,7 +160,8 @@ class HandoffService:
         await self._session.execute(insert(HandoffCapsuleRow).values(
             id=f"cap_{message.id}", subject_id=subject_id, source_window_id=source_window.id,
             source_message_id=message.id, target_window_id=target_window.id if target_window else None,
-            recent_topic=text.strip()[:180], open_questions=[], visibility="group_scope" if target_window else "subject_private",
+            recent_topic=text.strip() if target_window else text.strip()[:180],
+            open_questions=[], visibility="group_scope" if target_window else "subject_private",
             consent_revision=grant.revision, publish_consent_revision=publish_revision,
             created_at=message.created_at,
             expires_at=min(

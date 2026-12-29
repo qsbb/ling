@@ -1125,10 +1125,10 @@ class ContextCompiler:
         compiled_meta["light_turn"] = light_turn
         if reply_reference is not None:
             history_scope = "nearby"
-        elif not initiative and opens_new_topic(user_text):
-            history_scope = "greeting" if low_information else "opening"
         elif earlier_conversation and not records_on_request:
             history_scope = "earlier"
+        elif not initiative and opens_new_topic(user_text):
+            history_scope = "greeting" if low_information else "opening"
         elif low_information:
             history_scope = "nearby"
         else:
@@ -2476,7 +2476,7 @@ class ContextCompiler:
                     not wants_earlier and msg.role == "user" and msg.retracted_at is None
                     and (not is_group or msg.sender_subject_id == subject_id)
                     and (
-                        (nearby and msg.turn_id is not None)
+                        ((history_scope == "greeting" or reply_reference is not None) and msg.turn_id is not None)
                         or opens_new_topic(msg.text)
                     )
                 ):
