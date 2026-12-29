@@ -28,6 +28,7 @@ export interface Group {
   namespace: string;
   primary: string | null;
   preferred: string | null;
+  ended_at?: string | null;
   revision: number;
   paused: boolean;
   sources: GroupSource[];
@@ -61,7 +62,19 @@ export interface AuthorContext {
 
 const authorPath = (group: string, windowId: string) => path(group) + '/context/' + encodeURIComponent(windowId);
 
+export type GroupForgetPreview = {
+  group_id: string; revision: number; token: string; receivers: string[];
+  messages: number; memories: number; episodes: number; partial: boolean;
+};
+
 export const groupSessions = {
+  previewForget(id: string) {
+    return request<GroupForgetPreview>(path(id) + '/forget');
+  },
+  forget(preview: GroupForgetPreview, number: string) {
+    return request<{ revision: number; forgotten_at: string }>(path(preview.group_id) + '/forget',
+      jsonInit('POST', { token: preview.token, revision: preview.revision, confirm_group: number }));
+  },
   context(group: string, windowId: string, signal: AbortSignal) {
     return request<AuthorContext>(authorPath(group, windowId), { signal });
   },

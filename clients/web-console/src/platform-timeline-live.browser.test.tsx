@@ -502,6 +502,16 @@ it.each([[375, true], [375, false], [1280, true], [1280, false]] as const)(
           group.revision++; group.paused = body.paused; group.primary = body.primary || 'here'; group.preferred = body.primary;
           return respond(group);
         }
+        if (key === paths + '/forget') {
+          if (route.request().method() === 'GET') return respond({
+            group_id: group.id, revision: group.revision, token: 'preview-only', receivers: ['100001', '100002'],
+            partial: true, messages: 3, memories: 24, episodes: 2,
+          });
+          const body = route.request().postDataJSON();
+          actions.push([body.confirm_group, body.revision, body.token].join('-'));
+          events.splice(0); group.revision++;
+          return respond({ revision: group.revision, forgotten_at: DATE });
+        }
         if (key === paths + '/sources/s0') {
           const body = route.request().postDataJSON();
           actions.push(body.start + '-' + body.end);
@@ -561,6 +571,23 @@ it.each([[375, true], [375, false], [1280, true], [1280, false]] as const)(
       await page.getByTestId('message-scroll').getByText('桥边碰头！').waitFor();
       expect(new URL(page.url()).searchParams.get('message')).toBe('m3');
       expect(actions).toEqual([paths + '/participation', '1-2']);
+      await page.getByText('查看全群记录与来源').click();
+      await page.getByRole('button', { name: '群来源与参与' }).click();
+      await modal.getByText('预览遗忘范围').click();
+      const confirm = modal.getByRole('button', { name: '确认遗忘本群' });
+      await modal.getByText(/已排除的原件将保留/).waitFor();
+      await modal.getByLabel('再次输入群号').fill('95555');
+      expect(await confirm.isDisabled()).toBe(true);
+      await screenshot('group-forget');
+      await modal.getByRole('button', { name: '取消' }).click();
+      await modal.getByText('预览遗忘范围').click();
+      expect(await modal.getByLabel('再次输入群号').inputValue()).toBe('');
+      await modal.getByLabel('再次输入群号').fill('95556');
+      await confirm.click();
+      await line.getByText(/已处理本群遗忘/).waitFor();
+      await line.getByText(/暂无可查看/).waitFor();
+      expect(await line.getByText('桥边碰头！').count()).toBe(0);
+      expect(actions).toEqual([paths + '/participation', '1-2', '95556-3-preview-only']);
       expect(errors).toEqual([]);
     } finally { await context.close(); }
   }, 30000);

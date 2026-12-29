@@ -51,3 +51,9 @@
   .group-line__info span:nth-child(2) { order: 3; width: 100%; }
   .group-line__footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
 }
+
+
+.group-source--forget { margin-top: 14px; padding-bottom: 4px; }
+.group-source--forget .field { display: grid; gap: 6px; min-width: 0; }
+.group-source--forget small { line-height: 1.6; }
+.group-source--forget .group-source__actions { justify-content: flex-end; }

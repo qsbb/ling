@@ -21,6 +21,7 @@ export function GroupTimeline({ id, session, owner, operator, onRefresh, density
   const [term, setTerm] = useState('');
   const [search, setSearch] = useState('');
   const [expanded, setExpanded] = useState(false);
+  const [forgotten, setForgotten] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
@@ -131,6 +132,7 @@ export function GroupTimeline({ id, session, owner, operator, onRefresh, density
       <button type="button" className="ghost-button" disabled={busy} onClick={() => setReload(n => n + 1)}>刷新</button>
     </div>
     <div className="messages group-line__messages" ref={scroller} aria-label="群汇总记录">
+      {forgotten && <p className="card__hint" role="status">已处理本群遗忘。原回执与手填设定保留。</p>}
       {error ? <p role="alert" className="field__error">{error}</p> : page && !items.length ?
         <div className="messages__empty"><p>{search ? '未找到匹配消息' : '暂无可查看的聊天原件'}</p>
           <p className="card__hint">导入的摘要可在群来源中核对数量。</p></div> :
@@ -151,6 +153,11 @@ export function GroupTimeline({ id, session, owner, operator, onRefresh, density
         onClick={() => selected && openOriginal(selected.window_id)}>前往发言</button>}
     </div>}
     {expanded && group && <GroupSources group={group} owner={owner} close={() => setExpanded(false)}
+      onForget={() => {
+        controller.current?.abort(); loaded.current = undefined;
+        setPage(undefined); setSender(''); setSearch(''); setTerm(''); setSource('');
+        setForgotten(true); setExpanded(false); setReload(n => n + 1); onRefresh();
+      }}
       onRefresh={result => { setGroup(result); setSender(''); setSource(''); setReload(n => n + 1); onRefresh(); }} />}
   </>;
 }

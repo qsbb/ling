@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { explainError } from '../../errors';
-import { groupSessions, type Group, type GroupSource } from '../../groupSessions';
+import { groupSessions, type Group, type GroupForgetPreview, type GroupSource } from '../../groupSessions';
 import { navigate, routePath } from '../../route';
 import { BinaryChoice, SwitchRow } from '../EditorControls';
 
@@ -47,14 +47,39 @@ function EditRange({ source, submit, busy }: {
   </form>;
 }
 
-export function GroupSources({ group, owner, onRefresh, close }: {
-  group: Group; owner: boolean; onRefresh: (result: Group) => void; close: () => void;
+export function GroupSources({ group, owner, onRefresh, close, onForget }: {
+  group: Group; owner: boolean; onRefresh: (result: Group) => void; close: () => void; onForget: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
   const [selected, setSelected] = useState(group.preferred ?? '');
   const [edit, setEdit] = useState('');
+  const [preview, review] = useState<GroupForgetPreview>();
+  const [number, typeNumber] = useState('');
+  const [forgetError, showForgetError] = useState('');
+  const forgetForm = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    review(undefined); typeNumber(''); showForgetError('');
+  }, [group.revision]);
+  useEffect(() => { if (preview) forgetForm.current?.scrollIntoView({ block: 'nearest' }); }, [preview]);
+  async function forget() {
+    showForgetError(''); setBusy(true); setStatus(''); setError(''); setEdit('');
+    try {
+      if (!preview) {
+        const data = await groupSessions.previewForget(group.id);
+        if (data.revision !== group.revision || data.group_id !== group.id) {
+          setError('来源已变化，请重新读取。');
+        } else review(data);
+      } else if (number === group.external_id) {
+        await groupSessions.forget(preview, number);
+        onForget();
+      }
+    } catch (e) {
+      showForgetError(explainError(e).reason + ' 请重新预览范围。');
+      review(undefined); typeNumber('');
+    } finally { setBusy(false); }
+  }
   const dialog = useRef<HTMLDialogElement>(null);
   const available = routes(group).filter(s => s.can_participate);
   const primary = available.find(s => s.window_id === group.primary);
@@ -124,6 +149,28 @@ export function GroupSources({ group, owner, onRefresh, close }: {
         {edit === s.id && <EditRange source={s} busy={busy}
           submit={(start, end) => void change(() => groupSessions.amend(group, s, start, end), '来源已更新。原件和回执仍在原窗口。')} />}
       </section>)}
+      {owner && !group.ended_at && <form className="group-source group-source--forget" ref={forgetForm}
+        aria-label="遗忘本群" onSubmit={e => { e.preventDefault(); void forget(); }}>
+        <strong>遗忘本群</strong>
+        {preview ? <>
+          <div>接收账号 {preview.receivers.join('、')}</div>
+          <div>{preview.messages} 条收件与发言 · {preview.memories} 条记忆 · {preview.episodes} 条情节</div>
+          {preview.partial && <strong>部分窗口只处理已关联的消息区间。已排除的原件将保留。</strong>}
+          <small>清除这些来源的经历、看法、自动词条和待办。旧消息不再出现在群汇总中，图片预览也会失效。
+            原记录与回执仍保留。手填设定、其他群和成员私聊不变。</small>
+          <label className="field"><span className="field__label">此操作无法撤销。请输入群号 {group.external_id} 确认</span>
+            <input className="input" autoComplete="off" aria-label="再次输入群号" maxLength={128}
+              value={number} onChange={e => typeNumber(e.target.value.trim())} disabled={busy} /></label>
+        </> : <small>先核对各接收账号的处理范围。</small>}
+        {forgetError && <p role="alert" className="field__error">{forgetError}</p>}
+        <div className="group-source__actions">
+          {preview && <button type="button" className="ghost-button" disabled={busy}
+            onClick={() => { review(undefined); typeNumber(''); }}>取消</button>}
+          <button type="submit" className="btn btn--danger" disabled={busy || Boolean(preview && number !== group.external_id)}>
+            {preview ? '确认遗忘本群' : '预览遗忘范围'}
+          </button>
+        </div>
+      </form>}
     </div>
   </dialog>;
 }
