@@ -16,7 +16,7 @@ from ling.api.deps import (
     authorize_message_view,
 )
 from ling.api.errors import LingError, not_found
-from ling.api.guards import OwnerWrite
+from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.api.routes.group_context import router as context_router
 from ling.audit import audit_event
 from ling.contracts.v1 import ErrorCode, IdStr
@@ -24,7 +24,8 @@ from ling.domains.conversation.group_directory import directory, timeline
 from ling.infra import group_identity as groups
 from ling.infra.group_routing import assignment
 from ling.infra.memory_privacy import verified_archive
-from ling.infra.models import MemoryRow
+from ling.infra.models import MemoryRow, Window
+from ling.kernel import group_forget
 
 router = APIRouter(prefix="/groups", tags=["groups"])
 router.include_router(context_router)
@@ -145,3 +146,46 @@ async def participate(
                     attributes={"primary": body.primary, "paused": body.paused, "revision": group.revision})
     selected = groups.primary(group, entries)
     return {"primary": selected.window.id if selected else None, "paused": group.paused, "revision": group.revision}
+
+
+class ForgetConfirmation(Change):
+    token: str = Field(min_length=64, max_length=64)
+    confirm_group: str = Field(min_length=1, max_length=128)
+
+
+@router.get("/{group_id}/forget")
+async def preview_forget(
+    group_id: str, auth: OwnerAuth, session: DbSession, settings: SettingsDep, response: Response,
+) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    subject = auth.user.subject_id
+    group, entries = await directory(session, subject=subject, actor=settings.actor_id, group_id=group_id)
+    scope = group_forget.scope_for(entries, subject)
+    if not scope.windows or group.ended_at:
+        raise not_found("没有可处理的本群来源")
+    return await group_forget.review(session, group, entries, scope)
+
+
+@router.post("/{group_id}/forget")
+async def forget(
+    group_id: str, body: ForgetConfirmation, auth: OwnerWrite, session: DbSession, settings: SettingsDep,
+) -> dict:
+    subject = auth.user.subject_id
+    group, entries = await directory(session, subject=subject, actor=settings.actor_id, group_id=group_id, edit=True)
+    scope = group_forget.scope_for(entries, subject)
+    if (not scope.windows or group.ended_at or group.revision != body.revision
+            or body.confirm_group != group.external_id):
+        raise changed()
+    # Never wait in reverse lock order for a window currently recording a receipt.
+    held = set(await session.scalars(select(Window.id).where(
+        Window.id.in_(scope.windows), Window.subject_id == subject, Window.archived.is_(False),
+    ).order_by(Window.id).with_for_update(skip_locked=True)))
+    if held != scope.windows:
+        raise changed()
+    review = await group_forget.review(session, group, entries, scope)
+    if body.token != review["token"]:
+        raise changed()
+    result = await group_forget.erase(session, group, scope)
+    audit_event("group_memory_forgotten", actor=auth.user.id, target_type="group", target_id=group.id,
+                attributes={"generation": result["generation"], "windows": len(scope.windows)})
+    return result

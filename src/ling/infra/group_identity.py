@@ -16,6 +16,7 @@ from ling.infra.models import (
     GroupArrival,
     GroupIdentity,
     GroupSource,
+    MemoryPurgeTombstone,
     MemorySourceForgetMarker,
     Message,
     Window,
@@ -56,10 +57,14 @@ def retained_original():
     forgotten = select(MemorySourceForgetMarker.message_id).where(
         MemorySourceForgetMarker.message_id == Message.id,
     ).correlate(Message).exists()
+    purged = select(MemoryPurgeTombstone.id).where(
+        MemoryPurgeTombstone.subject_id == Message.sender_subject_id,
+        MemoryPurgeTombstone.requested_at >= Message.created_at,
+    ).correlate(Message).exists()
     return and_(
         Message.recovery_record_only.is_(False), Message.state == "completed",
         Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None), Message.recalled_at.is_(None),
-        ~excluded, ~withdrawn, ~forgotten,
+        ~excluded, ~withdrawn, ~forgotten, ~purged,
     )
 
 
@@ -266,3 +271,37 @@ async def correct(
     group.revision += 1
     await db.flush()
     return True
+
+
+def forget_before(group: GroupIdentity, owner: str) -> datetime | None:
+    marker = (group.settings or {}).get("forgotten", {}).get(owner)
+    return datetime.fromisoformat(marker["before"]) if marker else None
+
+
+def forget_through(group: GroupIdentity, owner: str, before: datetime) -> int:
+    """The per-holder cutoff survives source correction, new accounts and window deletion."""
+    settings = dict(group.settings or {})
+    markers = dict(settings.get("forgotten") or {})
+    generation = (markers.get(owner) or {}).get("generation", 0) + 1
+    markers[owner] = {"before": before.isoformat(), "generation": generation}
+    group.settings = {**settings, "forgotten": markers}
+    group.revision += 1
+    return generation
+
+
+async def archive_cutoffs(
+    db: AsyncSession, actor_id: str, owner: str, peers: set[str] | None = None, *, final: bool = False,
+) -> dict[str, datetime]:
+    """Read once per file. Serialize the last check only with the affected groups."""
+    query = select(GroupIdentity).where(
+        GroupIdentity.actor_id == actor_id, GroupIdentity.namespace == "qq", GroupIdentity.ended_at.is_(None),
+    )
+    if peers is not None:
+        query = query.where(GroupIdentity.external_id.in_(peers))
+    if final:
+        query = query.order_by(GroupIdentity.id).with_for_update(read=True)
+    else:
+        query = query.where(GroupIdentity.settings["forgotten"][owner].is_not(None))
+    return {group.external_id: before
+            for group in await db.scalars(query.execution_options(populate_existing=True))
+            if (before := forget_before(group, owner)) is not None}

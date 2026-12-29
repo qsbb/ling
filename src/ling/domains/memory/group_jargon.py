@@ -369,3 +369,24 @@ async def extract_group_jargon(
             session, group_id=group_id, slice_id=slice_id, terms=terms, now=utcnow(),
             evidence={"group": group_key, "window": window_id, "messages": sorted(source_ids)},
         )
+
+
+async def erase_learned_words(
+    session: AsyncSession, *, speaker: str | None = None, message_id: str | None = None,
+    message_ids: Select[tuple[str]] | None = None,
+) -> None:
+    """Do not attribute all the group's vocabulary to the owner of a shared window."""
+    if sum(item is not None for item in (speaker, message_id, message_ids)) != 1:
+        raise ValueError("缺少唯一的遗忘来源")
+    sources = func.jsonb_array_elements_text(GroupJargon.evidence["messages"]).table_valued(
+        "mid",
+    ).render_derived()
+    if message_id:
+        match = sources.c.mid == message_id
+    elif message_ids is not None:
+        match = sources.c.mid.in_(message_ids)
+    else:
+        match = sources.c.mid.in_(select(Message.id).where(Message.sender_subject_id == speaker))
+    await session.execute(delete(GroupJargon).where(
+        GroupJargon.source == "auto", select(sources.c.mid).where(match).correlate(GroupJargon).exists(),
+    ).execution_options(synchronize_session=False))

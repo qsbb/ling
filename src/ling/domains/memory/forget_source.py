@@ -158,6 +158,9 @@ async def collect_records(
 async def erase_records(
     session: AsyncSession, *, subject_id: str, message_id: str, turn_id: str, records: SourceRecords,
 ) -> None:
+    from ling.domains.memory.group_jargon import erase_learned_words
+
+    await erase_learned_words(session, message_id=message_id)
     assertion_ids, episode_ids = records.assertions, records.episodes
     affected = (
         MemoryGistBatch.subject_id == subject_id,

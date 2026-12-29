@@ -621,6 +621,11 @@ async def process_archive(
             await lineage.withdraw(session, target)
         else:
             await session.execute(CreateTable(_PREVIEW_IDS))
+    from ling.infra.group_identity import archive_cutoffs
+
+    owner = target.destination.subject_id
+    cutoffs = await archive_cutoffs(session, target.actor_id, owner) if target.include_group else {}
+    touched_groups: set[str] = set()
     replaced = await lineage.earlier_replacements(session, target.destination.subject_id)
     with timing.stage("timeline"):
         has_speakers = await _stage_speaker_sources(session, archive, target)
@@ -641,8 +646,15 @@ async def process_archive(
                 reason = "invalid_record" if record is None else record.skip_reason(
                     archive.source, now=now, reviewed_at=review_time, retention_cutoff=cutoff,
                 )
-                if reason is None and record is not None and record.is_group and not target.include_group:
-                    reason = "group_not_selected"
+                if reason is None and record is not None and record.is_group:
+                    if not target.include_group:
+                        reason = "group_not_selected"
+                    elif (before := cutoffs.get(record.group_id)) and (
+                        record.occurred_at is None or min(record.created_at, record.occurred_at) <= before
+                    ):
+                        reason = "forgotten"
+                    else:
+                        touched_groups.add(record.group_id)
                 if reason is None and record is not None and archive.inventory:
                     reason = archive.inventory.check(record)
                 if reason is not None:
@@ -749,6 +761,10 @@ async def process_archive(
                     sample.append(_sample(record))
                     if len(sample) == PREVIEW_LIMIT:
                         break
+    if write and touched_groups:
+        current = await archive_cutoffs(session, target.actor_id, owner, touched_groups, final=True)
+        if any(current.get(gid) != cutoffs.get(gid) for gid in touched_groups):
+            raise ArchiveError("导入期间群遗忘范围有变化，请重新预览")
     return ImportResult(
         counts=ImportCounts(
             total=total,

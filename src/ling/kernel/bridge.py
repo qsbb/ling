@@ -3392,6 +3392,8 @@ class InboundBridge:
             )
             row = await self._session.get_one(Message, record.message_id)
             row.recovery_record_only = True
+            if arrival.reason == "forgotten":
+                row.memory_hidden_at = arrival.received_at
             await self._remember_platform_message_id(row.id, envelope)
             await self._session.flush()
         return BridgeResult(

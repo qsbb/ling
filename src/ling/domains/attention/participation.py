@@ -142,6 +142,17 @@ _EMPTY = dict(binding=None, persona_id=None, scope=None, note=None, created_at=N
               source_proof=None, source_ids=None, decision_id=None)
 
 
+async def clear_group_intentions(session: AsyncSession, windows: set[str]) -> None:
+    # Version zero may already have been handed to a model before the forget.
+    if windows:
+        await session.execute(insert(GroupIntentionRow).values(
+            [{"window_id": wid, "version": 1, **_EMPTY} for wid in sorted(windows)]
+        ).on_conflict_do_update(
+            index_elements=[GroupIntentionRow.window_id],
+            set_={**_EMPTY, "version": GroupIntentionRow.version + 1},
+        ))
+
+
 async def expire_intentions(session: AsyncSession, *, now: datetime | None = None) -> None:
     """Remove expired material even when no one ever reopens this group."""
     await session.execute(update(GroupIntentionRow).where(

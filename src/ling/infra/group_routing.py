@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from ling.contracts.v1 import InteractionEnvelope
-from ling.infra.group_identity import Route, current_group, interval, primary, routes
+from ling.infra.group_identity import Route, current_group, forget_before, interval, primary, routes
 from ling.infra.models import (
     GroupArrival,
     GroupAssignment,
@@ -42,7 +42,10 @@ def _state(group: GroupIdentity, entries: list[Route]) -> tuple[str, str | None,
                       "enabled": r.usable, "generation": r.generation}
         for r in entries if r.source.evidence == "native"
     }
-    return _key(chosen, participants, group.paused), chosen, participants
+    stamp = _key(chosen, participants, group.paused)
+    if cutoff := (group.settings or {}).get("forgotten"):
+        stamp = _key(stamp, cutoff)
+    return stamp, chosen, participants
 
 
 async def assignment(
@@ -157,6 +160,9 @@ async def arrive(
         withdrawn = next((r.recalled_at for r in priors if r.recalled_at is not None), None)
         if any(r.admitted or r.recalled_at or r.assignment_id != active.id for r in priors):
             chosen, reason = None, "already_handled"
+    before = forget_before(group, window.subject_id)
+    if before and (not envelope.occurred_at or envelope.occurred_at.tzinfo is None or envelope.occurred_at <= before):
+        chosen, reason = None, "forgotten"
     item = GroupArrival(
         id=key, group_id=group.id, assignment_id=active.id, window_id=window.id,
         receiver=own.source.receiver, generation=own.generation, event_key=event,
@@ -211,7 +217,7 @@ def eligible():
     blocked = select(GroupSource.id).join(GroupIdentity, GroupIdentity.id == GroupSource.group_id).where(
         interval(), or_(GroupIdentity.paused.is_(True), GroupIdentity.ended_at.is_not(None), GroupSource.excluded.is_(True)),
     ).correlate(Message).exists()
-    return and_(Message.recovery_record_only.is_(False), ~invalid, ~blocked)
+    return and_(Message.recovery_record_only.is_(False), Message.memory_hidden_at.is_(None), ~invalid, ~blocked)
 
 
 async def permitted(
@@ -260,6 +266,7 @@ def explanation(reason: str) -> str:
         "secondary": "已收件，由同群另一接入负责处理",
         "associated_sender": "关联账号的群发言已保留，不触发自动回复",
         "before_switch": "发生在接管前或无法确认边界，仅保留原件",
+        "forgotten": "无法证实发生在本群遗忘后，不再使用",
         "paused": "本群暂停自动参与，仅保留原件",
         "ambiguous": "原生点名不完整，仅保留原件",
         "unavailable_target": "被点名的账号不可用，其他账号不代答",

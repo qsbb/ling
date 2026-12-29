@@ -401,6 +401,9 @@ async def purge_subject(
             session, subject_id,
         )
 
+        from ling.domains.memory.group_jargon import erase_learned_words
+
+        await erase_learned_words(session, speaker=subject_id)
         # 1) 记忆行与它们的向量/实体关联。
         #
         #    - `memories`：提炼后的断言正文，就是"你记住的关于我的事"本身；
