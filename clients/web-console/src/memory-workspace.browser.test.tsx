@@ -692,6 +692,28 @@ describe('记忆工作区：独立浏览器验收', () => {
     await hidden(row(page, OUTSIDE_BATCH));
   }, CASE_TIMEOUT);
 
+  it.each([false, true])('核心记忆区分单轮预算和保存长度，窄屏 %s', async (mobile) => {
+    const { page } = await openWorkspace({ mobile });
+    await goToTab(page, '核心记忆');
+    await visible(coreText(page));
+    const section = page.getByTestId('mem-core');
+    await section.getByRole('button', { name: '添加条目' }).click();
+    const form = section.getByTestId('mem-core-form');
+    await form.locator('input[type=text]').fill('甲');
+    const text = form.locator('textarea');
+    const save = form.getByRole('button', { name: '保存核心记忆' });
+    await text.fill('🌟'.repeat(794));
+    await hidden(form.getByText(/含标签和格式已超过/));
+    await text.fill('🌟'.repeat(795));
+    await visible(form.getByText(/含标签和格式已超过/));
+    expect(await save.isEnabled()).toBe(true);
+    await notWiderThanViewport(page, mobile ? 375 : 1366);
+    await text.fill('🌟'.repeat(2001));
+    await visible(form.getByText(/请缩短后保存/));
+    expect(await save.isEnabled()).toBe(false);
+    expect(await text.inputValue()).toBe('🌟'.repeat(2001));
+  }, CASE_TIMEOUT);
+
   it('四个分区是可导航的独立目的地，核心只在进入该分区后读取', async () => {
     const { page, reads } = await openWorkspace();
     await visible(row(page, FAVORITE));

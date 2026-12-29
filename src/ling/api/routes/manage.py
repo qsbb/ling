@@ -2100,7 +2100,7 @@ def _core_memory_dict(view: CoreMemoryView) -> dict:
 @router.get("/core-memory")
 async def list_core_memory(auth: CurrentAuth, session: DbSession, config: ConfigDep) -> dict:
     """列出当前主体的全部有效核心记忆，按优先级和标签排序。"""
-    from ling.domains.memory.core import CoreMemoryService
+    from ling.domains.memory.core import DEFAULT_CHAR_BUDGET, CoreMemoryService
 
     items = await CoreMemoryService(session, policy=(await config.effective()).memory).list_active(
         auth.user.subject_id
@@ -2108,7 +2108,8 @@ async def list_core_memory(auth: CurrentAuth, session: DbSession, config: Config
     return {
         "items": [_core_memory_dict(item) for item in items],
         "limit": None,
-        "note": "每轮按作用域和优先级选取，超出上下文容量的条目仍会保留。",
+        "char_budget": DEFAULT_CHAR_BUDGET,
+        "note": "每轮按作用域和优先级选取，放不下的条目会跳过，原文仍保留。",
     }
 
 

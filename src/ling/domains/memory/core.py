@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -72,7 +74,9 @@ class CoreMemoryService:
         这正是 某同类实现 强调的"单值属性改口接修订关系"的简化版——
         核心记忆数量少、由人管理，直接覆盖并能看到最新值即可。
         """
-        label = label.strip()[:64]
+        label = label.strip()
+        if len(label) > 64:
+            raise ValueError("核心记忆标签最多 64 字")
         text = text.strip()
         if not label or not text:
             raise ValueError("核心记忆的 label 与 text 都不能为空")
@@ -93,7 +97,7 @@ class CoreMemoryService:
                 id=new_id("core"),
                 subject_id=subject_id,
                 label=label,
-                text=text[:2000],
+                text=text,
                 priority=priority,
                 origin_kind=origin_kind,
                 scope=scope,
@@ -103,7 +107,7 @@ class CoreMemoryService:
         else:
             if row.source_memory_id is not None:
                 raise ValueError("请在原记忆中纠正这条固定记忆")
-            row.text = text[:2000]
+            row.text = text
             row.priority = priority
             row.scope = scope
             row.active = True
@@ -181,8 +185,13 @@ class CoreMemoryService:
         用户在后台点了"删除"之后，下一轮回复里还会照常出现"她怕黑"——
         那比检索命中更难解释。
         """
+        return [item async for item in self._active(subject_id, limit=limit, is_group=is_group)]
+
+    async def _active(
+        self, subject_id: str, *, limit: int | None = None, is_group: bool = False,
+    ) -> AsyncGenerator[CoreMemoryView]:
         if await has_open_purge(self._session, subject_id=subject_id):
-            return []
+            return
         now = utcnow()
         stmt = (
             select(CoreMemoryRow, MemoryRow)
@@ -203,8 +212,14 @@ class CoreMemoryService:
             stmt = stmt.where(CoreMemoryRow.scope.in_(("group", "global")))
         if limit is not None:
             stmt = stmt.limit(limit)
-        rows = (await self._session.execute(stmt)).all()
-        return [self._view(row, source) for row, source in rows]
+        # Stream candidates in priority order. A page of long entries must not
+        # hide the first short one, nor require materializing every pinned text.
+        rows = await self._session.stream(stmt)
+        try:
+            async for row, source in rows:
+                yield self._view(row, source)
+        finally:
+            await rows.close()
 
     async def render(
         self, *, subject_id: str, is_group: bool = False, budget: int = DEFAULT_CHAR_BUDGET
@@ -214,19 +229,15 @@ class CoreMemoryService:
         群聊里 ``scope=private`` 的核心记忆**不注入**：群里不该出现
         "用户怕黑""用户在吃抗抑郁药"这类私聊才该说的内容。
         """
-        # Even an empty label and body require the "- [] " wrapper per entry.
-        items = await self.list_active(subject_id, is_group=is_group, limit=max(0, budget) // len("- [] "))
-        if not items:
-            return ""
         lines: list[str] = []
-        used = 0
-        for item in items:
-            line = f"- [{item.label}] {item.text}"
-            if used + len(line) > budget:
-                # 预算不够时按 priority 截断（列表已按 priority 排序）
-                break
-            lines.append(line)
-            used += len(line)
+        async with aclosing(self._active(subject_id, is_group=is_group)) as items:
+            async for item in items:
+                if budget < len("- [] "):
+                    break
+                line = f"- [{item.label}] {item.text}"
+                if len(line) <= budget:
+                    lines.append(line)
+                    budget -= len(line)
         if not lines:
             return ""
         return (

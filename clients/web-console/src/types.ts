@@ -990,6 +990,7 @@ export interface CoreMemoryItem {
 
 export interface CoreMemoryListResponse {
   items: CoreMemoryItem[];
+  char_budget?: number;
   /** 旧服务端可返回条数上限，新建条目默认不限。 */
   limit: number | null;
   note?: string;

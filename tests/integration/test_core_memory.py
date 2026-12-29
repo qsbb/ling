@@ -362,3 +362,18 @@ async def test_recall_pool_is_bounded(web_env, monkeypatch) -> None:
 
     assert statements, "没抓到召回查询"
     assert any("LIMIT" in s.upper() for s in statements), "召回查询没有上界"
+
+
+async def test_oversized_entries_do_not_hide_later_whole_memories(logged_in: TestEnv) -> None:
+    subject = logged_in.subject_id
+    async with session_scope() as session:
+        core = CoreMemoryService(session)
+        for i in range(6):
+            await core.upsert(subject_id=subject, label=f"长{i}", text="约定" * 15, priority=i + 1)
+        await core.upsert(subject_id=subject, label="甲", text="红色围巾", priority=50)
+        await core.upsert(subject_id=subject, label="乙", text="群里", scope="group", priority=60)
+        assert (await core.render(subject_id=subject, budget=10)).endswith("- [甲] 红色围巾")
+        assert (await core.render(subject_id=subject, budget=9)).endswith("- [乙] 群里")
+        assert (await core.render(subject_id=subject, budget=10, is_group=True)).endswith("- [乙] 群里")
+        assert not await core.render(subject_id=subject, budget=7)
+    assert (await logged_in.client.get("/v1/core-memory")).json()["char_budget"] == 800

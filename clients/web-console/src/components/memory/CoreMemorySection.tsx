@@ -26,6 +26,9 @@ export function CoreMemorySection({
 }: CoreMemorySectionProps): React.ReactElement {
   const items = state.data?.items ?? [];
   const limit = state.data?.limit;
+  const budget = state.data?.char_budget ?? 800;
+  const tooLarge = (label: string, text: string) =>
+    Array.from(label).length + Array.from(text).length + '- [] '.length > budget;
   const [form, setForm] = useState<{
     label: string;
     text: string;
@@ -50,8 +53,9 @@ export function CoreMemorySection({
   );
   const atLimit = limit != null && limit > 0 && items.length >= limit;
   const blockedByLimit = atLimit && !conflict;
+  const invalidSize = Array.from(trimmedLabel).length > 64 || Array.from(form.text.trim()).length > 2000;
   const canSubmit =
-    trimmedLabel.length > 0 &&
+    !invalidSize && trimmedLabel.length > 0 &&
     form.text.trim().length > 0 &&
     !pending &&
     !blockedByLimit &&
@@ -83,7 +87,7 @@ export function CoreMemorySection({
       const parsed = Number(form.priority);
       const priority = Number.isFinite(parsed) ? Math.min(999, Math.max(1, Math.round(parsed))) : 100;
       await handlers.saveCore(
-        { label: trimmedLabel, text: form.text, priority, scope: form.scope },
+        { label: trimmedLabel, text: form.text.trim(), priority, scope: form.scope },
         { overwrote: conflict !== null },
       );
       resetForm();
@@ -150,7 +154,7 @@ export function CoreMemorySection({
         <summary>什么时候会用到这些条目？</summary>
         <p>
           核心记忆无需检索，但不保证全部注入。群聊里只注入作用域为「群聊 / 全局」的条目；
-          完全隔离模式不注入。单轮 800 字符预算，超出时按优先级截断。
+          完全隔离模式不注入。单轮 {budget} 字符预算，按优先级逐条选取。放不下的条目会整条跳过，继续看后面的条目。
         </p>
         <p>保存同名标签会覆盖原条目。删除是软删除：停用后原文仍保留，页面没有恢复入口。</p>
       </details>
@@ -186,7 +190,6 @@ export function CoreMemorySection({
                 ref={editorRef}
                 type="text"
                 value={form.label}
-                maxLength={64}
                 placeholder="例如 称呼 / 边界 / 重要约定"
                 onChange={(event) => setForm((current) => ({ ...current, label: event.target.value }))}
               />
@@ -230,12 +233,18 @@ export function CoreMemorySection({
             <textarea
               value={form.text}
               rows={3}
-              maxLength={2000}
               placeholder="一句她每轮都该记得的话"
               onChange={(event) => setForm((current) => ({ ...current, text: event.target.value }))}
             />
           </label>
 
+          {invalidSize ? (
+            <p className="mem-note mem-note--warn" role="status">标签最多 64 字，内容最多 2000 字。请缩短后保存。</p>
+          ) : tooLarge(trimmedLabel, form.text.trim()) ? (
+            <p className="mem-note mem-note--warn" role="status">
+              含标签和格式已超过 {budget} 字符。可以保存，整条无法放进每轮的核心记忆。
+            </p>
+          ) : null}
           {conflict ? (
             <p className="mem-note mem-note--warn" role="status" data-testid="mem-core-overwrite-warning">
               同名标签「{conflict.label}」已存在：保存会<strong>覆盖</strong>它的内容
@@ -278,6 +287,9 @@ export function CoreMemorySection({
                 </span>
               </div>
               <p className="mem-core-item__text">{item.text}</p>
+              {tooLarge(item.label, item.text) && (
+                <p className="mem-note mem-note--warn">这条已超过 {budget} 字符的单轮预算，无法作为核心记忆带入。</p>
+              )}
               <p className="mem-core-item__time">
                 创建 <time dateTime={item.created_at ?? undefined}>{formatAbsoluteTime(item.created_at)}</time>
                 {' · '}更新{' '}

@@ -472,7 +472,7 @@ describe('核心记忆分段', () => {
     expect(html).toContain('不保证全部注入');
     expect(html).toContain('群聊里只注入作用域为「群聊 / 全局」的条目');
     expect(html).toContain('800 字符');
-    expect(html).toContain('按优先级截断');
+    expect(html).toContain('按优先级逐条选取');
     expect(html).toContain('完全隔离');
     // 旧的绝对化口径不能再出现（实际群聊会过滤、超预算会截断）
     expect(html).not.toContain('每一轮对话都会注入');
