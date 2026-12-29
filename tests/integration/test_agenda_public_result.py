@@ -272,6 +272,42 @@ async def test_live_public_source_clean_model_selects_nonrecent_recipient_and_ne
         assert not candidates and not await _sent() and len(model.calls) == 1
 
 
+async def test_public_contact_can_distinguish_recipients_with_the_same_name_prefix(logged_in, monkeypatch):
+    due = await _public_broadcast(logged_in, monkeypatch, multiple=True)
+    await _public_persona(logged_in)
+    prefix = "青桐街青年社区联合展览项目第二期公共文化工作坊联络人"
+    assert len(prefix) > 24
+    async with session_scope() as db:
+        (await db.get_one(Subject, "friend")).display_name = prefix + "小雨"
+        (await db.get_one(Subject, "friend_newest")).display_name = prefix + "小雪"
+
+    class PickByName(_ResultRouter):
+        async def stream(self, config, *, messages, **kwargs):
+            body = contact_material(messages) or json.loads(messages[-1].content)
+            if body.get("mode") != "public_contact_choose":
+                async for item in super().stream(config, messages=messages, **kwargs):
+                    yield item
+                return
+            self.choices.append(body)
+            labels = {card["称呼"]: alias for alias, card in body["recipients"].items()}
+            if prefix + "小雨" in labels:
+                text = json.dumps({"decision": "draft", "recipient": labels[prefix + "小雨"]})
+            else:
+                text = json.dumps({"decision": "pass"})
+            yield ModelChunk(delta=text), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
+
+    router = PickByName()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    _clock(monkeypatch, due)
+    await worker.handle_scheduled_contact({})
+    body, = router.choices
+    assert {v["称呼"] for v in body["recipients"].values()} == {prefix + "小雨", prefix + "小雪"}
+    assert "另一人的私聊正文" not in str(body) and "公车改站" not in str(body)
+    assert await _sent() == [("b", OUT)]
+    assert prefix + "小雨" in str(router.calls) and prefix + "小雪" not in str(router.calls)
+
+
 async def test_interrupted_chooser_never_claims_again_or_becomes_a_role_pass(logged_in, monkeypatch):
     moment = await _public_broadcast(logged_in, monkeypatch, multiple=True)
     entered = asyncio.Event()

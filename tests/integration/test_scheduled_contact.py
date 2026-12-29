@@ -239,6 +239,32 @@ async def test_day_plan_chooses_by_need_then_reconsiders_in_only_that_private_wi
     assert second.state == "rejected" and not second.sent_at
 
 
+async def test_contact_keeps_the_qualification_at_the_end_of_a_public_plan(logged_in, monkeypatch):
+    router = await _prepare(logged_in, monkeypatch)
+    title = "和老同学打算参观青桐街的老工坊，" + "想看路边木雕和古董，" * 5 + "只在开放日入内。"
+    assert 64 < len(title) <= 120
+    async with session_scope() as db:
+        await IntentService(db, actor_id=ACTOR).create(
+            kind="travel", title=title, target_start_day=TOMORROW, target_end_day=TOMORROW,
+            state="planned", source_kind="actor", source_ref="thought:open", visibility="public", now=EVENING,
+        )
+
+    def choose(snapshot, people):
+        person = next(key for key, card in people.items() if card.get("称呼") == "小雨")
+        alias = next(key for key, topic in snapshot["life"]["topics"].items() if "老工坊" in topic)
+        block = _slot(START, "想聊老工坊", person, "未来打算")
+        block["contact"]["about"] = alias
+        return {"segments": [block]}
+
+    router.schedule = choose
+    await _plan()
+    _clock(monkeypatch, START)
+    router.actions = [{"action": "keep"}]
+    await worker.handle_scheduled_contact({})
+    assert title in str(router.drafts) and "个人行程不外传" not in str(router.drafts)
+    assert not router.expressions and not await _sent()
+
+
 async def test_refinement_considers_fresh_state_and_can_add_a_short_private_slot(logged_in, monkeypatch):
     router = await _prepare(logged_in, monkeypatch)
     # Explicit downgrade check; modern refine only reserves time in the existing parent.

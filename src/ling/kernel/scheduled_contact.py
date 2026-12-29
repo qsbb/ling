@@ -181,7 +181,7 @@ async def _contacts(
         card: dict[str, object] = {"时区": zone}
         if person.trust_level != "stranger":
             if name := normalize_display_name(person.display_name):
-                card["称呼"] = name[:24]
+                card["称呼"] = name
             if isinstance(view, dict):
                 if type(view.get("affinity")) is int:
                     card["用户设定的好感"] = view["affinity"]
@@ -221,7 +221,7 @@ async def _topics(db: AsyncSession, actor: str, day: date, now: datetime) -> dic
         if (plan.visibility == "public" and plan.source_kind == "actor"
                 and not plan.source_ref.startswith(f"{CALENDAR_SOURCE}:")):
             result[f"plan:{plan.intention_id}:{plan.revision}"] = (
-                f"打算（{plan.state}，{plan.target_start_day}）{plan.title[:64]}"
+                f"打算（{plan.state}，{plan.target_start_day}）{plan.title}"
             )
             if len(result) >= 3:
                 break
@@ -231,7 +231,7 @@ async def _topics(db: AsyncSession, actor: str, day: date, now: datetime) -> dic
     lineage = CalendarLineage(db, actor)
     for item, activity in recent:
         if item.occurred_at <= now and not await lineage.activity(activity):
-            result[f"experience:{item.id}"] = f"近况（{item.origin}）{item.summary[:80]}"
+            result[f"experience:{item.id}"] = f"近况（{item.origin}）{item.summary}"
     return result
 
 
@@ -302,7 +302,7 @@ async def _public_contact_options(
         seen.add(subject.id)
         card: dict[str, object] = {"近来在原私聊有过已见互动": bool(interacted)}
         if subject.trust_level != "stranger" and (name := normalize_display_name(subject.display_name)):
-            card["称呼"] = name[:24]
+            card["称呼"] = name
         options[f"p{len(options) + 1}"] = (_recipient(window, subject, revision, policy), card)
         if len(options) == 6:
             break
@@ -945,7 +945,7 @@ async def _invitation_input(
     edition = await authorized(db, settings, row, now, lock=True)
     if edition is None or row.not_before is None:
         return None
-    recipient = (normalize_display_name(person.display_name) or "")[:24] if person.trust_level != "stranger" else ""
+    recipient = (normalize_display_name(person.display_name) or "") if person.trust_level != "stranger" else ""
     excerpt = f"正文中的一小段原文是「{edition.excerpt}」。" if edition.excerpt else ""
     # A work is available for consideration. Only the later speaking turn
     # frames it as an announcement, without implying when it was finished.
@@ -1120,7 +1120,7 @@ async def _window_input(
     # Do not let a private selector supply text or a retrieval hint to the recipient stage.
     recipient = None if life else await observe("recipient", topic)
     recipient_context: dict[str, object] = {
-        "recipient": (normalize_display_name(person.display_name) or "")[:24] if person.trust_level != "stranger" else "",
+        "recipient": (normalize_display_name(person.display_name) or "") if person.trust_level != "stranger" else "",
         "topic": topic,
         "facts": recipient.model_facts() if recipient else [],
     }
