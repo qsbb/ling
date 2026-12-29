@@ -193,6 +193,10 @@ class ConnectorRuntime:
         if connector is not None:
             connector._ling_runtime_active = True
             connector._ling_instance_key = (scope, instance_id)
+            if scope == "onebot":
+                from ling.kernel.onebot_readiness import observe_link
+
+                connector._ling_link_observer = partial(observe_link, self._app, instance_id, connector)
         # 旧调用方通过这些属性访问默认实例。
         if instance_id == DEFAULT_INSTANCE_ID:
             names = {

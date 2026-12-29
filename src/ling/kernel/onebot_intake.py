@@ -15,9 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.config import Settings
 from ling.contracts.v1 import new_id
 from ling.infra.db import session_scope
+from ling.infra.models import ConnectorConfigHead, ConnectorInstance, utcnow
 from ling.infra.models import OneBotIntakeNode as Node
 from ling.infra.models import OneBotRecoveryReceiver as Receiver
-from ling.infra.models import utcnow
 
 logger = logging.getLogger(__name__)
 POLL = 3
@@ -62,7 +62,7 @@ class Sync:
 
 async def peers(db: AsyncSession, actor: str) -> list[Node]:
     return list(await db.scalars(select(Node).where(
-        Node.actor_id == actor, Node.seen_at >= utcnow() - LEASE,
+        Node.actor_id == actor, Node.seen_at >= utcnow() - LEASE, Node.role.in_(("api", "worker")),
     ).execution_options(populate_existing=True)))
 
 
@@ -142,7 +142,16 @@ async def _snapshot(settings: Settings, node_id: str, app: Any) -> None:
     active: dict[str, tuple[int, bool]] = {}
     async with session_scope() as db:
         rows = list(await db.scalars(select(Receiver).where(Receiver.actor_id == actor)))
-        if not rows:
+        # The worker resolves direct HTTP connectors from the active head at action time.
+        # This heartbeat proves version support, not a successful external action.
+        ordinary = {key: generation or 0 for key, generation in await db.execute(
+            select(ConnectorInstance.instance_id, ConnectorConfigHead.generation)
+            .outerjoin(ConnectorConfigHead, (ConnectorConfigHead.scope == ConnectorInstance.scope)
+                       & (ConnectorConfigHead.instance_id == ConnectorInstance.instance_id))
+            .where(ConnectorInstance.scope == "onebot", ConnectorInstance.enabled.is_(True),
+                   ConnectorInstance.deleted_at.is_(None), ConnectorConfigHead.candidate_revision_id.is_(None))
+        )}
+        if not rows and not ordinary:
             return
         now = utcnow()
         verified: dict[str, str] = {}
@@ -154,6 +163,7 @@ async def _snapshot(settings: Settings, node_id: str, app: Any) -> None:
                     verified[candidate.instance_id] = stamp
         snapshot = {
             "verified": verified,
+            "ordinary": ordinary,
             "legacy": sorted(settings.onebot_recovery_instances),
             "locked": sorted(settings.onebot_intake_locked),
             "version": {r.instance_id: [r.epoch, r.intake_revision] for r in rows},
@@ -197,9 +207,21 @@ async def _snapshot(settings: Settings, node_id: str, app: Any) -> None:
 
 async def run_sync(settings: Settings, app: Any = None) -> None:
     token = new_id("intake")
-    while True:
-        try:
-            await synchronize(app.state.settings if app is not None else settings, token, app)
-        except Exception as exc:
-            logger.warning("群消息接收设置同步失败 type=%s", type(exc).__name__)
-        await asyncio.sleep(POLL)
+    probe: asyncio.Task | None = None
+    try:
+        while True:
+            try:
+                await synchronize(app.state.settings if app is not None else settings, token, app)
+                if app is None and (probe is None or probe.done()):
+                    from ling.kernel.onebot_readiness import direct_check
+
+                    if probe and probe.exception():
+                        logger.warning("后台通路检查未完成")
+                    probe = asyncio.create_task(direct_check(settings), name="onebot-login-check")
+            except Exception as exc:
+                logger.warning("群消息接收设置同步失败 type=%s", type(exc).__name__)
+            await asyncio.sleep(POLL)
+    finally:
+        if probe:
+            probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)

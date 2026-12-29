@@ -4651,6 +4651,23 @@ class InboundDiagnostic(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class OneBotConnection(Base):
+    """One physical WS lifetime. Connection identifiers are never account proofs."""
+
+    __tablename__ = "onebot_connections"
+    __table_args__ = (Index("ix_onebot_connection_time", "actor_id", "instance_id", "opened_at"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    instance_id: Mapped[str] = mapped_column(String(16))
+    receiver: Mapped[str | None] = mapped_column(String(32))
+    generation: Mapped[int] = mapped_column(Integer)
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reason: Mapped[str | None] = mapped_column(String(40))
+    unprocessed: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class OneBotRecoveryReceiver(Base):
     """Current owner-confirmed receiver for an opted-in actor/instance."""
 

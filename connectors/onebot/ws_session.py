@@ -77,6 +77,10 @@ class Session:
         self.socket = socket
         self.asserted = asserted
         self.key = secrets.token_urlsafe(18)
+        self.opened_at = datetime.now(UTC)
+        self.verified_at: datetime | None = None
+        self.closed_at: datetime | None = None
+        self.unprocessed = 0
         self.closed = False
         self.verified = False
         self.last_probe = asyncio.get_running_loop().time()
@@ -89,6 +93,13 @@ class Session:
         if self.closed:
             return
         self.closed = True
+        self.closed_at = datetime.now(UTC)
+        # An unprocessed frame may be a heartbeat. Report a coverage warning,
+        # never count each frame as one lost chat message.
+        if not self.owner.legacy:
+            self.unprocessed += self.events.qsize()
+        elif self.events.full():
+            self.unprocessed += 1
         for call in self.pending.values():
             if not call.future.done():
                 call.future.set_exception(_failure(call.action, call.started))
@@ -283,6 +294,7 @@ class Session:
                 if body.get("post_type") == "message" and body.get("message_type") in ("private", "group"):
                     self.owner.inbound[f"last_{body['message_type']}_at"] = _now()
                 if self.events.full() or self.event_bytes + size > MAX_QUEUED_BYTES:
+                    self.unprocessed += 1
                     self.owner.reason = "event_queue_full"
                     self.owner.gaps += 1
                     break
@@ -370,6 +382,7 @@ class WsTransport:
         else:
             self.phase, self.identity = "ready", "matched"
             session.verified = True
+            session.verified_at = session.verified_at or datetime.now(UTC)
             self.connector._login_account_mismatch = False
             self.verified.set()
         return True
@@ -430,6 +443,7 @@ class WsTransport:
                     return
                 if session.verified:
                     monitor = asyncio.create_task(session.monitor(), name="onebot-account-check")
+            await self._observe(session)
             with diag.scope(fresh=True, connection_id=diag.digest_ref(session.key),
                             instance_id=getattr(self.connector, "instance_id", None)):
                 diag.record("platform", "connection", "succeeded", stage="connected")
@@ -450,6 +464,12 @@ class WsTransport:
             self.sessions.discard(session)
             if self.legacy and not self.sessions:
                 self.phase = "disconnected"
+            await self._observe(session)
+
+    async def _observe(self, session: Session) -> None:
+        observe = getattr(self.connector, "_ling_link_observer", None)
+        if callable(observe):
+            await observe(session, self.reason, self.stopped)
 
     async def stop(self) -> None:
         self.stopped = True
