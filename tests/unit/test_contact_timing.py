@@ -1,6 +1,7 @@
 """A model can preserve an interval instead of doing its own unit conversion."""
 
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -10,8 +11,10 @@ from ling.domains.proactive.draft import (
     ActivityDraftInput,
     WindowDecision,
     choose_contact,
+    decide_activity_contact,
     decide_window_contact,
 )
+from ling.domains.proactive.sources import REASON_ACTIVITY_DONE, REASON_SCHEDULE_CONTACT
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 
@@ -161,3 +164,27 @@ async def test_window_choice_needs_its_actual_references_but_no_written_justific
         opportunity=SimpleNamespace(id="test", expires_at=END), activity=activity,
         router=SimpleNamespace(stream=stream), config=None,
     ) == expected
+
+
+@pytest.mark.parametrize("reason", [REASON_ACTIVITY_DONE, REASON_SCHEDULE_CONTACT])
+@pytest.mark.parametrize("minutes", [2, 17, 53])
+async def test_reconsideration_uses_the_chosen_time_without_suggesting_a_default(reason, minutes):
+    requests = []
+    persona = "我散步回来会先给自己一点时间。"
+    context = {"地点": "桂花巷", "最近的话题": "朋友说下次带一张明信片来。"}
+
+    async def stream(*args, messages, **kwargs):
+        requests.extend(messages)
+        yield ModelChunk(delta=json.dumps({"action": "later", "after_minutes": minutes})), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+
+    choice = await decide_activity_contact(
+        opportunity=SimpleNamespace(id="walk", reason_code=reason, expires_at=END),
+        activity=ActivityDraftInput({}, context), persona=persona, now=NOW,
+        router=SimpleNamespace(stream=stream), config=None,
+    )
+    assert choice == WindowDecision("later", NOW + timedelta(minutes=minutes))
+    instruction, data = requests
+    assert persona in instruction.content and json.loads(data.content) == context
+    assert "after_minutes" in instruction.content
+    assert not re.search(r'"after_minutes"\s*:\s*[0-9]+', instruction.content)
