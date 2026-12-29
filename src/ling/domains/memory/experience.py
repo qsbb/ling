@@ -268,7 +268,7 @@ async def pin_message(
         return existing[0] if existing[1] else None
     origin = Origin.user_statement if message.role == "user" else Origin.external_observation
     scope = window.visibility
-    text = message.text[:4000]
+    text = message.text
     attachment_id = None
     occurred_at = message.created_at
     read = await read_for_source(

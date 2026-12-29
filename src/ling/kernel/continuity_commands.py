@@ -172,7 +172,7 @@ async def execute_command(
         )
         return f"已固定这条记忆（{memory_id}）。" if memory_id else "现在无法固定这条原话。"
     if kind == "forget":
-        if await forget_source(session, subject_id=subject_id, memory_id=command.argument[:64]):
+        if await forget_source(session, subject_id=subject_id, memory_id=command.argument):
             return "已经忘记这段来源及关联记忆。"
         return "没有找到可以忘记的来源。"
     memory_id, _, replacement = command.argument.partition(" ")
@@ -182,7 +182,7 @@ async def execute_command(
     if await has_open_purge(session, subject_id=subject_id):
         return "正在清理记忆，暂时无法更正。"
     updated = await MemoryService(session, policy=config.memory).supersede(
-        row.id, replacement.strip()[:4000], reason="用户在聊天中更正", subject_id=subject_id,
+        row.id, replacement.strip(), reason="用户在聊天中更正", subject_id=subject_id,
         correction_message_id=source.id if source.window_id == row.source_window_id else None,
     )
     return f"已更正这条记忆（{updated}）。" if updated else "现在无法更正这条记忆。"

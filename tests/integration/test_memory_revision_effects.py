@@ -30,6 +30,25 @@ async def _context(env: TestEnv, prompt: str) -> str:
         return "\n".join(m.content for m in compiled.messages if m.role == "system")
 
 
+async def test_long_chat_pin_and_correction_preserve_every_character_before_confirming(logged_in: TestEnv) -> None:
+    env = logged_in
+    await _install(env, FakeOneBot())
+    await _bind(env)
+    original = "记住：" + "甲" * 3997 + "周一除外"
+    assert (await _qq(env, 720011, original)).get("delivered")
+    async with session_scope() as db:
+        row = await db.scalar(select(MemoryRow).where(MemoryRow.slot == "pinned_message"))
+        assert row and row.text == original
+        mid = row.id
+    corrected = "乙" * 4000 + "改成周三除外"
+    assert (await _qq(env, 720012, f"/更正 {mid} {corrected}")).get("delivered")
+    async with session_scope() as db:
+        old = await db.get_one(MemoryRow, mid)
+        assert old.retracted and old.superseded_by
+        new = await db.get_one(MemoryRow, old.superseded_by)
+        assert new.supersedes == mid and new.text == corrected
+
+
 async def test_chat_correction_follows_an_existing_private_pin_and_event(logged_in: TestEnv) -> None:
     env = logged_in
     await _install(env, FakeOneBot())
