@@ -21,7 +21,7 @@ import asyncio
 import hashlib
 import hmac
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
@@ -593,8 +593,9 @@ async def test_timeout_keeps_body_and_never_claims_replied(
     assert pending[0].payload.get("reason") == "generation_timeout"
 
 
+@pytest.mark.parametrize("case", ["normal", "expired", "waiting_ahead"])
 async def test_pending_delivery_is_resumed_once(
-    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
     """超时留下的 pending 由周期任务续发，而且**只发一次**。"""
     from ling.worker import handle_delivery_reconcile
@@ -652,8 +653,28 @@ async def test_pending_delivery_is_resumed_once(
             detail="测试造出来的 pending",
         )
         pending_id = pending.id
+        if case == "expired":
+            pending.created_at -= timedelta(days=1)
+        if case == "waiting_ahead":
+            waiting = await DeliveryService(session).record_pending(
+                connector_id="onebot", actor_id=logged_in.settings.actor_id,
+                subject_id=logged_in.subject_id, window_ref=WINDOW_REF, is_group=False,
+                plan_id="plan_later", turn_id="later", reason="generation_timeout", detail="正文未就绪",
+            )
+            waiting.created_at = waiting.updated_at = datetime.now(UTC) - timedelta(minutes=1)
 
-    await handle_delivery_reconcile({})
+    if case == "waiting_ahead":
+        for _ in range(2):
+            await reconcile_module.reconcile_deliveries(
+                connector_for=lambda _: connector, phase="pending", limit=1,
+            )
+    else:
+        await handle_delivery_reconcile({})
+    if case == "expired":
+        async with session_scope() as session:
+            assert (await session.get_one(Operation, pending_id)).state == "failed"
+        assert not fake.texts()
+        return
     assert fake.texts() == ["这段是超时之后才落库的正文。"], fake.texts()
     async with session_scope() as session:
         row = await session.get(Operation, pending_id)

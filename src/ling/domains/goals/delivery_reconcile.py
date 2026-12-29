@@ -26,7 +26,7 @@ import contextlib
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
@@ -99,7 +99,7 @@ async def _pause(seconds: float) -> None:
         await asyncio.sleep(seconds)
 
 
-async def _due_uncertain() -> list[tuple[str, str, str, str | None, datetime]]:
+async def _due_uncertain(limit: int) -> list[tuple[str, str, str, str | None, datetime]]:
     """取出到期的投递及发送时的渠道定位。"""
     rows: list[tuple[str, str, str, str | None, datetime]] = []
     async with session_scope() as session:
@@ -128,19 +128,19 @@ async def _due_uncertain() -> list[tuple[str, str, str, str | None, datetime]]:
                     revision,
                 )
             )
-            if len(rows) >= RECONCILE_BATCH:
+            if len(rows) >= limit:
                 break
     return rows
 
 
-async def _due_pending() -> list[tuple[str, str, str, str, str, str | None]]:
+async def _due_pending(limit: int) -> list[tuple[str, str, str, str, str, str | None, datetime]]:
     """取出这一轮该续发的 pending 投递。
 
-    每项是 `(op_id, turn_id, window_ref, channel, actor_id, subject_id)`。
+    每项是 `(op_id, turn_id, window_ref, channel, actor_id, subject_id, deadline)`。
     """
     from ling.settings.service import published_group_reply_delivery_enabled
 
-    rows: list[tuple[str, str, str, str, str, str | None]] = []
+    rows: list[tuple[str, str, str, str, str, str | None, datetime]] = []
     group_enabled = None
     async with session_scope() as session:
         result = await session.execute(
@@ -153,10 +153,14 @@ async def _due_pending() -> list[tuple[str, str, str, str, str, str | None]]:
                 # A recovered send already crossed its one-time dispatch boundary.
                 (Operation.state != "running") | Operation.payload["reason"].as_string().is_distinct_from("turn_checking"),
             )
-            .order_by(Operation.created_at.asc())
-            .limit(RECONCILE_BATCH)
+            # Move scanned entries behind the ones still waiting, including
+            # disconnected targets and replies whose text is not ready yet.
+            .order_by(Operation.updated_at, Operation.created_at, Operation.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
         )
         for operation in result.scalars():
+            operation.updated_at = datetime.now(UTC)
             payload = operation.payload or {}
             turn_id = str(payload.get("turn_id") or "")
             window_ref = str(payload.get("window_ref") or "")
@@ -181,6 +185,7 @@ async def _due_pending() -> list[tuple[str, str, str, str, str, str | None]]:
                     str(payload.get("channel") or ""),
                     str(operation.actor_id),
                     operation.subject_id,
+                    operation.created_at + timedelta(seconds=PENDING_MAX_AGE_SECONDS),
                 )
             )
     return rows
@@ -278,7 +283,7 @@ async def _actor_reply(
 async def _still_authorized(
     session: AsyncSession, operation_id: str, turn_id: str, subject_id: str | None,
     reply: _PendingReply, connector: ChannelConnector, verify: PendingAuthorization | None,
-    box: SecretBox | None,
+    box: SecretBox | None, deadline: datetime, now: datetime | None,
 ) -> bool:
     if ((reply.instance and reply.instance != getattr(connector, "_ling_instance_key", None))
             or (reply.account and reply.account != getattr(connector, "configured_account_id", None))):
@@ -293,11 +298,14 @@ async def _still_authorized(
         (Message.retracted_at.is_not(None) | Message.recalled_at.is_not(None) | Message.memory_hidden_at.is_not(None)),
     ).limit(1)):
         return False
-    if not reply.sources:
-        return True
-    if verify is None or not subject_id:
+    if reply.sources and (
+        verify is None or not subject_id
+        or not await verify(session, reply.window_id, reply.message_id, subject_id, reply.sources, connector)
+    ):
         return False
-    return await verify(session, reply.window_id, reply.message_id, subject_id, reply.sources, connector)
+    # Resolving the connector, waiting for another segment or revalidating
+    # authorization may have consumed the rest of the delivery window.
+    return (now or datetime.now(UTC)) < deadline
 
 
 async def _pending_group_window(
@@ -362,8 +370,8 @@ async def _settle_pending(
     ``proposed``，下一轮继续（已发段由段级幂等跳过，不会重复）。
     """
     async with session_scope() as session:
-        operation = await session.get(Operation, operation_id)
-        if operation is None:
+        operation = await session.get(Operation, operation_id, with_for_update=True)
+        if not operation or operation.state not in ("proposed", "running"):
             return
         if operation.payload.get("reason") == "turn_checking":
             if retry:
@@ -429,11 +437,12 @@ async def reconcile_deliveries(
     from ling.ports.channel import OutboundMessage
 
     report = ReconcileReport()
+    if limit <= 0:
+        return report
     sleeper = pause or _pause
-    moment = now or datetime.now(UTC)
 
     # ---------------------------------------------------------------- 1) 对账
-    due = await _due_uncertain() if phase != "pending" else []
+    due = await _due_uncertain(limit) if phase != "pending" else []
     for operation_id, channel, window_ref, instance_id, revision in due:
         report.scanned += 1
         lookup_complete = False
@@ -530,8 +539,12 @@ async def reconcile_deliveries(
         channel,
         actor_id,
         subject_id,
-    ) in await _due_pending():
+        deadline,
+    ) in await _due_pending(limit):
         report.pending_scanned += 1
+        if (now or datetime.now(UTC)) >= deadline:
+            await _settle_pending(operation_id, ok=False, detail="已超过原回复的续发期限，不再投递")
+            continue
         try:
             async with session_scope() as session:
                 reply = await _actor_reply(session, operation_id, turn_id, reply_box)
@@ -539,20 +552,16 @@ async def reconcile_deliveries(
             await _settle_pending(operation_id, ok=False, detail="原回复或发送目标已变化，取消续发")
             continue
         if reply is None:
-            # 正文还没落库：给收尾一点时间；太久了就放弃（留痕）。
-            age = await _pending_age_seconds(operation_id, moment=moment)
-            if age >= PENDING_MAX_AGE_SECONDS:
-                await _settle_pending(
-                    operation_id,
-                    ok=False,
-                    detail="生成超时后一直没有等到正文落库，放弃续发（未投递）",
-                )
             continue
         text, group_max_parts = reply.text, reply.max_parts
-        if reply.instance and connector_for_target is not None:
-            connector = await connector_for_target(channel, window_ref, reply.instance[1])
-        else:
-            connector = await _resolve(connector_for, channel, connector_for_window, window_ref)
+        try:
+            if reply.instance and connector_for_target is not None:
+                connector = await connector_for_target(channel, window_ref, reply.instance[1])
+            else:
+                connector = await _resolve(connector_for, channel, connector_for_window, window_ref)
+        except Exception as exc:
+            logger.warning("续发连接暂不可用：op=%s %s", operation_id, type(exc).__name__)
+            continue
         if connector is None:
             continue
         is_group = reply.group
@@ -574,7 +583,7 @@ async def reconcile_deliveries(
         )
         async with session_scope() as session:
             marker = await session.get(Operation, operation_id, with_for_update=True)
-            if marker is None:
+            if not marker or marker.state not in ("proposed", "running"):
                 continue
             if marker.payload.get("reason") == "turn_checking":
                 if marker.state != "proposed":
@@ -592,7 +601,7 @@ async def reconcile_deliveries(
                 async with session_scope() as session:
                     guard = partial(
                         _still_authorized, session, operation_id, turn_id, subject_id,
-                        reply, connector, pending_authorized, reply_box,
+                        reply, connector, pending_authorized, reply_box, deadline, now,
                     )
                     if not await guard():
                         ok, cancelled = False, True
@@ -696,27 +705,15 @@ async def reconcile_deliveries(
         else:
             # 没发全：还年轻就再试一轮（已发段会被跳过）；太久了才放弃，
             # 否则这条 pending 会永远在扫、永远发不完。
-            age = await _pending_age_seconds(operation_id, moment=moment)
             await _settle_pending(
                 operation_id,
                 ok=False,
                 detail=f"续发未完成：{sent}/{len(parts)} 段",
-                retry=age < PENDING_MAX_AGE_SECONDS,
+                retry=(now or datetime.now(UTC)) < deadline,
             )
         await sleeper(RECONCILE_PAUSE_SECONDS)
 
     return report
-
-
-async def _pending_age_seconds(operation_id: str, *, moment: datetime) -> float:
-    async with session_scope() as session:
-        operation = await session.get(Operation, operation_id)
-        if operation is None or operation.created_at is None:
-            return 0.0
-        created = operation.created_at
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=UTC)
-    return (moment - created).total_seconds()
 
 
 async def _resolve(

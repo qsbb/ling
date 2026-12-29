@@ -558,11 +558,11 @@ class DeliveryService:
         if existing is not None:
             return existing, False
         row = IdempotencyKey(id=new_id("idem"), scope=PART_SCOPE, key=key)
-        self._session.add(row)
         try:
             # SAVEPOINT：并发下另一个 worker 可能刚好抢先插入了同一个键。
             # 唯一约束一炸就把这一次插入单独回滚，不能把外层事务整体标脏。
             async with self._session.begin_nested():
+                self._session.add(row)
                 await self._session.flush()
         except IntegrityError:
             existing = (
@@ -580,8 +580,22 @@ class DeliveryService:
     ) -> DeliveryOutcome[DeliveryReceiptRow] | None:
         """重投时看**上一段**发生了什么。返回 None 表示"可以再发"。"""
         operation: Operation | None = None
+        retry = False
         if claim is not None and claim.result_ref:
-            operation = await self._session.get(Operation, claim.result_ref)
+            previous = claim.result_ref
+            operation = await self._session.get(Operation, previous, populate_existing=True)
+            if operation is not None and operation.state == OperationState.failed.value:
+                # The owner of this failed attempt can change while we wait.
+                # Keep the lock through the replacement attempt and its receipt.
+                locked = await self._session.get(
+                    IdempotencyKey, claim.id, with_for_update=True, populate_existing=True,
+                )
+                retry = locked is not None and locked.result_ref == previous
+                if not retry:
+                    operation = (
+                        await self._session.get(Operation, locked.result_ref, populate_existing=True)
+                        if locked and locked.result_ref else None
+                    )
         if operation is None:
             # 抢占行存在、但找不到它对应的 operation：上一次在
             # "抢占成功、建 operation 之前"中断了。发没发出去无法确认，
@@ -597,15 +611,15 @@ class DeliveryService:
             state = OperationState(operation.state)
         except ValueError:  # pragma: no cover - 库里出现了未知状态
             state = OperationState.uncertain
-        if state is OperationState.failed:
+        if state is OperationState.failed and retry:
             # 明确失败 = 那一段确实没发出去（连接器只在"确定没发出"时给 failed）。
             # 允许再发；抢占行会改成指向新的 operation。
             return None
         last = await self._latest_receipt(operation.id)
-        if state is OperationState.cancelled:
+        if state in (OperationState.cancelled, OperationState.failed):
             return DeliveryOutcome(
-                operation_id=operation.id, state=state, receipt=None,
-                detail=operation.detail or "投递已取消", skipped=True,
+                operation_id=operation.id, state=state, receipt=last,
+                detail=operation.detail or "本段已有投递结果", skipped=True, reason_code=operation.error_code,
             )
         if state is OperationState.succeeded:
             if not last or last.state not in (DeliveryState.sent.value, DeliveryState.delivered.value):

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -204,6 +205,20 @@ async def test_transient_error_marks_failed(logged_in: TestEnv) -> None:
     outcome = await _deliver(connector, _msg())
     assert outcome.state is OperationState.failed
     assert outcome.state is OperationState.failed
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_concurrent_segment_claims_share_one_receipt(logged_in: TestEnv, retry: bool) -> None:
+    part = {"plan_id": "concurrent", "part_ordinal": 1}
+    if retry:
+        rejected = FakeConnector(raise_error=ChannelError(ChannelErrorKind.unreachable, "暂不可用"))
+        assert (await _deliver(rejected, _msg(), **part)).state is OperationState.failed
+    connector = FakeConnector()
+    first, second = await asyncio.gather(*(_deliver(connector, _msg(), **part) for _ in range(2)))
+    assert first.delivered and second.delivered
+    assert first.operation_id == second.operation_id
+    assert first.skipped != second.skipped
+    assert len(connector.sent) == 1
 
 
 # ------------------------------------------------------------------ 对账
