@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from datetime import datetime, timedelta
@@ -95,7 +94,7 @@ async def build_speech(
             return _pending(await check.get(LiveSessionRow, session_id), speech_id) is not None
 
     try:
-        async with asyncio.timeout(30), session_scope() as session:
+        async with session_scope() as session:
             run = await session.get(LiveSessionRow, session_id)
             pending = _pending(run, speech_id)
             if run is None or pending is None:

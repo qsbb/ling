@@ -425,7 +425,7 @@ async def _choose(
                 first_ms = int((monotonic() - start) * 1000)
 
         choice = await request_behavior(
-            router, effective, limit=160, require_stop=True, observe=observe,
+            router, effective, require_stop=True, observe=observe,
             allow_fallback=allows_model_fallback(effective, "life.action"), on_failure=failed.append,
             prompt=(
                 "手机上有一些 QQ 群通知，你还没打开。结合自己的习惯、精力和安排，决定现在要不要看。有打算表示上次留意过这里，你仍然可以放下手机。"

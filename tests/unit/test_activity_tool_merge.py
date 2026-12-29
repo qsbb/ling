@@ -1,10 +1,9 @@
 """An activity must accept an authorized proposal only from a complete native call."""
 
-import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 from ling.kernel import independent_activity as activity
 from ling.models.router import StreamOutcome
@@ -22,8 +21,7 @@ async def test_activity_requires_a_single_complete_native_proposal(monkeypatch):
         revision=1, persona_id="default", providers={"chosen": provider},
         profiles={"life.action": ProfileBinding("life.action", "chosen", "test")},
     )
-    deadline = Mock(wraps=asyncio.timeout)
-    monkeypatch.setattr(activity, "asyncio", SimpleNamespace(timeout=deadline))
+    snapshots = []
     monkeypatch.setattr(activity, "session_scope", session)
     monkeypatch.setattr(activity, "SecretBox", lambda _: None)
     monkeypatch.setattr(
@@ -36,6 +34,7 @@ async def test_activity_requires_a_single_complete_native_proposal(monkeypatch):
 
     async def choose(*frames):
         async def stream(*args, **kwargs):
+            snapshots.append(args[0].model_timeout(kwargs["profile"]))
             assert kwargs["profile"] == "life.action" and not kwargs["allow_fallback"]
             assert [tool.name for tool in kwargs.get("tools", ())] == (
                 ["qq_read", "activity_search"] if cfg.dialogue.tools_enabled else []
@@ -60,7 +59,7 @@ async def test_activity_requires_a_single_complete_native_proposal(monkeypatch):
         "name": "qq_read",
         "args": {},
     }
-    deadline.assert_called_once_with(60.0)
+    assert snapshots == [120]
     cfg = replace(cfg, providers={"chosen": replace(provider, timeout_seconds=90)})
     assert (
         await choose(ModelChunk(delta='{"action":"__qq_tool","name":"qq_read","args":{}}'), stop)
@@ -90,7 +89,7 @@ async def test_activity_requires_a_single_complete_native_proposal(monkeypatch):
         assert await choose(proposal(name, '{"query":"墨","query":"水彩"}'), end) == {}
         assert await choose(proposal(name, '{"value":NaN}'), end) == {}
 
-    deadline.assert_called_with(90)
+    assert snapshots[-1] == 90
     cfg = replace(cfg, dialogue=replace(cfg.dialogue, tools_enabled=False))
     assert await choose(complete, end) == {}
     assert await choose(ModelChunk(delta='{"action":"search","query":"雨"}'), stop) == {

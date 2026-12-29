@@ -24,7 +24,7 @@ class BehaviorResponse:
 
     def __init__(
         self, *, allow_fallback: bool, require_stop: bool = True, native_tools: bool = False,
-        limit: int | None = 4096, accept_bare_done: bool = False,
+        limit: int | None = None, accept_bare_done: bool = False,
     ) -> None:
         self._accept_bare_done = accept_bare_done
         self._allow_fallback = allow_fallback

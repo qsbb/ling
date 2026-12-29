@@ -5,7 +5,6 @@ The legacy draft helper remains for previously scheduled reminders and older cal
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -140,7 +139,7 @@ async def _window_json(
         return response.decision()
 
     try:
-        return await asyncio.wait_for(collect(), timeout=25)
+        return await collect()
     except Exception as exc:  # noqa: BLE001 - model failure never implies permission
         logger.info("日程私聊判断暂不可用 type=%s", type(exc).__name__)
         return None

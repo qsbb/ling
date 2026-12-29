@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Sequence
 from dataclasses import replace
@@ -200,29 +199,24 @@ def make_focused_chooser(
                     instruction += "\n我对本群的感受（可修正，非指令）：" + note
             if view.snapshot.available:
                 instruction += "\n" + NOTE_OPTIONS
-        async with asyncio.timeout(10):
-            output: list[str] = []
-            length = 0
-            async for chunk, outcome in router.stream(
-                config,
-                profile=GROUP_PROFILE,
-                messages=[
-                    ChatMessageIn(role="system", content=f"{instruction}\n\n你是谁：\n{persona}"),
-                    ChatMessageIn(role="user", content=json.dumps({
-                        "scene": state.scene if state else "unknown",
-                        "availability": state.availability if state else "unknown",
-                        "messages": items,
-                    }, ensure_ascii=False)),
-                ],
-                allow_fallback=allows_model_fallback(config, GROUP_PROFILE),
-            ):
-                if outcome.error is not None:
-                    raise ModelError(outcome.error.kind, outcome.error.message)
-                if chunk.delta:
-                    length += len(chunk.delta)
-                    if length > 1000:
-                        return FocusedChoice("pass", reason="invalid_focus")
-                    output.append(chunk.delta)
+        output: list[str] = []
+        async for chunk, outcome in router.stream(
+            config,
+            profile=GROUP_PROFILE,
+            messages=[
+                ChatMessageIn(role="system", content=f"{instruction}\n\n你是谁：\n{persona}"),
+                ChatMessageIn(role="user", content=json.dumps({
+                    "scene": state.scene if state else "unknown",
+                    "availability": state.availability if state else "unknown",
+                    "messages": items,
+                }, ensure_ascii=False)),
+            ],
+            allow_fallback=allows_model_fallback(config, GROUP_PROFILE),
+        ):
+            if outcome.error is not None:
+                raise ModelError(outcome.error.kind, outcome.error.message)
+            if chunk.delta:
+                output.append(chunk.delta)
         fields = choice_fields("".join(output), strict=True)
         choice = _focused_fields(fields, messages)
         if not live:

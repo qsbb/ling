@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from dataclasses import dataclass
@@ -401,15 +400,14 @@ async def compose(router, cfg: EffectiveConfig, observation: dict, recheck) -> d
         prompt += "上次没有收到完整稿件。可以适当精简，先写完想留住的部分，之后再续。"
     response = BehaviorResponse(allow_fallback=False, require_stop=True, limit=16000 - len(prefix))
     try:
-        async with asyncio.timeout(60):
-            async for chunk, outcome in router.stream(
-                cfg, profile="life.action", allow_fallback=False, recheck_authorization=recheck,
-                messages=[
-                    ChatMessageIn(role="system", content=prompt),
-                    ChatMessageIn(role="user", content=json.dumps(packet, ensure_ascii=False)),
-                ],
-            ):
-                response.feed(chunk, outcome)
+        async for chunk, outcome in router.stream(
+            cfg, profile="life.action", allow_fallback=False, recheck_authorization=recheck,
+            messages=[
+                ChatMessageIn(role="system", content=prompt),
+                ChatMessageIn(role="user", content=json.dumps(packet, ensure_ascii=False)),
+            ],
+        ):
+            response.feed(chunk, outcome)
         text = response.text()
     except (TimeoutError, ModelError, ValueError):
         return {}

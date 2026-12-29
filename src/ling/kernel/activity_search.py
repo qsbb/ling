@@ -155,7 +155,7 @@ async def _new_topic(settings, router, clock) -> tuple[str, list[str]]:
     if interests:
         context["公开兴趣"] = interests
     picked = await request_behavior(
-        router, cfg, profile="life.action", require_stop=True, timeout=12,
+        router, cfg, profile="life.action", require_stop=True,
         prompt='为自己挑一个感兴趣的公开知识主题。可以参考公开兴趣，也可以完全另选。'
                '返回 {"query":"简短关键词"}，不含个人信息、账号、地址或链接。可以返回 {} 放弃。',
         observation=context,

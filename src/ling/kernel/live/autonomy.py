@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from datetime import datetime, timedelta
@@ -157,25 +156,24 @@ async def consider_start(
     decision = "unavailable"
     key = (CUSTOM_SCOPE, instance_id)
     try:
-        async with asyncio.timeout(12):
-            async with session_scope() as session:
-                connector = await session.get(ConnectorInstance, key)
-                if connector is None or not _offered(connector, offer):
-                    return
-                ready = (
-                    _stage_ready(connector, device_id, offer)
-                    and not emergency_stopped(settings)
-                    and await active_session(session, settings.actor_id) is None
-                )
-                if ready and router is not None:
-                    effective = await ConfigService(
-                        session, SecretBox(settings), test_mode_default=settings.test_mode,
-                        persona_id=settings.persona_id,
-                    ).effective()
-                    public = await public_persona(session, effective.persona_id)
-                    topic = plan_from_config(connector.custom_config or {}).public_topic
+        async with session_scope() as session:
+            connector = await session.get(ConnectorInstance, key)
+            if connector is None or not _offered(connector, offer):
+                return
+            ready = (
+                _stage_ready(connector, device_id, offer)
+                and not emergency_stopped(settings)
+                and await active_session(session, settings.actor_id) is None
+            )
             if ready and router is not None:
-                decision = await _choose(router, effective, topic, public)
+                effective = await ConfigService(
+                    session, SecretBox(settings), test_mode_default=settings.test_mode,
+                    persona_id=settings.persona_id,
+                ).effective()
+                public = await public_persona(session, effective.persona_id)
+                topic = plan_from_config(connector.custom_config or {}).public_topic
+        if ready and router is not None:
+            decision = await _choose(router, effective, topic, public)
     except Exception as exc:
         logger.warning("自主开播决策失败，类型=%s", type(exc).__name__)
 

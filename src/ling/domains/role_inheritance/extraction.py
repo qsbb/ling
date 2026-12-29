@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable
@@ -307,19 +306,14 @@ async def extract(
         claims.extend(part_claims)
         seen_claims.update(part_keys)
 
-    deadline = asyncio.get_running_loop().time() + (180 if mixed else 95)
     last_error = "model_timeout"
     for index, chunk in enumerate(chunks, 1):
         status: Literal["ok", "budget", "timeout", "invalid", "unavailable", "truncated"] = "ok"
-        remaining = deadline - asyncio.get_running_loop().time()
         if mixed and index > MAX_PARTS:
             status = "budget"
-        elif mixed and remaining <= 0:
-            status = "timeout"
         else:
             try:
-                async with asyncio.timeout(remaining):
-                    await one(index, chunk)
+                await one(index, chunk)
             except (TimeoutError, InheritanceError) as exc:
                 last_error = exc.code if isinstance(exc, InheritanceError) else "model_timeout"
                 if not mixed:

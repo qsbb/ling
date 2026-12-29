@@ -33,7 +33,7 @@ async def generate(
     attempt.begin("propose")
     output = await behavior.request_behavior(
         router, cfg, profile="memory.extract", prompt=PROMPT, observation=observation,
-        require_stop=True, allow_fallback=False, limit=8192, timeout=60, recheck_authorization=recheck,
+        require_stop=True, allow_fallback=False, recheck_authorization=recheck,
         observe=attempt.observe, on_failure=attempt.failed,
     )
     try:
@@ -45,7 +45,7 @@ async def generate(
             fixed = await behavior.request_behavior(
                 router, cfg, profile="memory.extract", prompt=REPAIR,
                 observation={"messages": observation["messages"], "parts": [p.model_dump() for p in gap.parts]},
-                limit=4096, timeout=40, require_stop=True, allow_fallback=False,
+                require_stop=True, allow_fallback=False,
                 observe=attempt.observe, on_failure=attempt.failed, recheck_authorization=recheck,
             )
             proposal = gap.corrected(fixed, inputs, previous)
@@ -65,7 +65,7 @@ async def generate(
                     "draft": [event.title.text] if title else [part.text for part in event.gist],
                     "messages": [m for m in observation["messages"] if m["id"] in refs],
                 },
-                on_failure=failed.append, limit=4096, timeout=40, allow_fallback=False,
+                on_failure=failed.append, allow_fallback=False,
                 recheck_authorization=recheck, observe=attempt.observe,
             )
             if failed:

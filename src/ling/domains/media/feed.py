@@ -66,7 +66,7 @@ async def choose_video(*, ranked: list[RankedCandidate], persona: str, router, c
     if not allowed:
         return None
     fallback = allows_model_fallback(config, "life.action")
-    response = BehaviorResponse(allow_fallback=fallback, accept_bare_done=True, limit=64)
+    response = BehaviorResponse(allow_fallback=fallback, accept_bare_done=True)
     try:
         async for chunk, outcome in router.stream(
             config, profile="life.action", allow_fallback=fallback, tools=(),

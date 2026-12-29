@@ -65,7 +65,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
@@ -160,9 +159,7 @@ OUTLINE_ATTEMPTS_PER_JOB = 2
 OUTLINE_RESERVED_INPUT_TOKENS = 2500
 OUTLINE_RESERVED_OUTPUT_TOKENS = 1000
 
-# 模型超时 60 秒、lease 90 秒（设计 §3）。这里 lease 取 120 秒留余量：
-# lease 只管"别让两个 worker 同时烧钱"，不需要卡在超时边界上。
-OUTLINE_TIMEOUT_SECONDS = 60.0
+# 领取窗口和模型请求是两份独立的时限。
 OUTLINE_LEASE_SECONDS = 120.0
 
 # 目标 5–8 个大块；少一点也可以（"今天暂时没什么特别安排"是合法结果），
@@ -2718,19 +2715,16 @@ async def _call_outline_model(
         )
     messages = _planning_messages(prompt)
 
-    async def _collect() -> str:
-        response = BehaviorResponse(allow_fallback=allows_model_fallback(effective, OUTLINE_PROFILE), accept_bare_done=True, limit=None)
-        async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
-            effective,
-            profile=OUTLINE_PROFILE,
-            messages=messages,
-            # 仅在没有输出时尝试用户明确指定的备用，失败后仍走原规则。
-            allow_fallback=allows_model_fallback(effective, OUTLINE_PROFILE),
-        ):
-            response.feed(chunk, outcome)
-        return response.text()
-
-    return await asyncio.wait_for(_collect(), timeout=OUTLINE_TIMEOUT_SECONDS)
+    response = BehaviorResponse(allow_fallback=allows_model_fallback(effective, OUTLINE_PROFILE), accept_bare_done=True, limit=None)
+    async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
+        effective,
+        profile=OUTLINE_PROFILE,
+        messages=messages,
+        # 仅在没有输出时尝试用户明确指定的备用，失败后仍走原规则。
+        allow_fallback=allows_model_fallback(effective, OUTLINE_PROFILE),
+    ):
+        response.feed(chunk, outcome)
+    return response.text()
 
 
 async def _outline_model_ready(
@@ -4812,8 +4806,6 @@ REFINE_TRIGGER_MINUTES = 60
 REFINE_LOOKAHEAD_HOURS = 3
 REFINE_RESERVED_INPUT_TOKENS = 1000
 REFINE_RESERVED_OUTPUT_TOKENS = 800
-# 超时沿用 `OUTLINE_TIMEOUT_SECONDS`（60 秒）：同一个职责、同一个上限，
-# 不另设一个"细化超时"制造第二套口径；租约比它长，留出提交与回滚的时间。
 REFINE_LEASE_SECONDS = 120.0
 
 # 单个父段的硬上限：一次最多 4 个子段，每段至少 5 分钟（"5–15 分钟叶段"的下界），
@@ -6626,7 +6618,7 @@ def _estimate_tokens(prompt: str, reply: str) -> int:
 
 
 def _model_error_code(exc: BaseException) -> str:
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, TimeoutError) or isinstance(exc, ModelError) and exc.kind == ModelErrorKind.timeout:
         return "model_timeout"
     kind = getattr(getattr(exc, "kind", None), "value", None)
     if isinstance(kind, str) and kind:
@@ -6692,7 +6684,6 @@ __all__ = [
     "OUTLINE_MAX_BLOCKS",
     "OUTLINE_ATTEMPTS_PER_JOB",
     "OUTLINE_PROFILE",
-    "OUTLINE_TIMEOUT_SECONDS",
     "PERSONA_ESTIMATE_METHOD",
     "PERSONA_TOKEN_LIMIT",
     "PERSONA_UNKNOWN",

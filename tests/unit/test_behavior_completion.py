@@ -6,7 +6,7 @@ import pytest
 
 from ling.kernel import behavior
 from ling.kernel.behavior import request_behavior
-from ling.models.router import StreamOutcome
+from ling.models.router import ModelRouter, StreamOutcome
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
 from ling.ports.model import ModelChunk, ModelChunkKind, ModelError, ModelErrorKind
 
@@ -18,7 +18,8 @@ TEXT = ModelChunk(delta='{"action":"stop"}')
     (None, 59.9, None, True),
     (None, 60.0, None, False),
     (7, 7.5, None, False),
-    (90, 61, None, True),
+    (90, 61, None, False),
+    (90, 59, None, True),
     (90, 8, 5, False),
 ])
 async def test_model_timeout_and_explicit_action_deadlines(monkeypatch, seconds, elapsed, budget, accept):
@@ -32,17 +33,22 @@ async def test_model_timeout_and_explicit_action_deadlines(monkeypatch, seconds,
     now = 0
     monkeypatch.setattr(behavior, "time", SimpleNamespace(monotonic=lambda: now))
 
-    async def stream(config, **kwargs):
+    monkeypatch.setattr("ling.models.router.time", SimpleNamespace(monotonic=lambda: now))
+
+    async def stream(request):
         nonlocal now
         now += elapsed
-        yield TEXT, StreamOutcome()
-        yield STOP, StreamOutcome()
+        yield TEXT
+        yield STOP
 
+    router = ModelRouter(SimpleNamespace(provider_for=lambda *_: SimpleNamespace(stream=stream)))
+    failures = []
     result = await request_behavior(
-        SimpleNamespace(stream=stream), config, prompt="选一步", observation={}, require_stop=True,
+        router, config, prompt="选一步", observation={}, require_stop=True, on_failure=failures.append,
         **({"timeout": budget} if budget is not None else {}),
     )
     assert result == ({"action": "stop"} if accept else {})
+    assert failures == ([] if accept else ["timeout"])
 
 
 async def _ask(events, *, allow_fallback=False):
@@ -110,3 +116,12 @@ async def test_existing_strict_callers_do_not_need_to_opt_out_of_fallback():
     assert await request_behavior(
         SimpleNamespace(stream=stream), EffectiveConfig(revision=1), prompt="只选一步", observation={}, require_stop=True,
     ) == {}
+
+
+@pytest.mark.parametrize("suffix", ["", "\n", "  \n  "])
+async def test_complete_json_is_not_rejected_due_to_its_character_count(suffix):
+    body = "一" * 8200
+    chunks = [ModelChunk(delta='{"draft":"' + body[:4300]), ModelChunk(delta=body[4300:] + '"}' + suffix)]
+    answer = await _ask([(chunk, StreamOutcome()) for chunk in [*chunks, STOP]])
+    assert answer == {"draft": body}
+    assert not await _ask([(chunk, StreamOutcome()) for chunk in [*chunks, ModelChunk(done=True, finish_reason="length")]])

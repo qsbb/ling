@@ -246,7 +246,7 @@ async def test_group_model_decision_does_not_change_live_lane(logged_in):
     assert not any(row["action"] == "send_group_msg" for row in fake.sent)
 
 
-async def test_shadow_timeout_records_only_fixed_failure_label(logged_in, monkeypatch):
+async def test_shadow_timeout_records_only_fixed_failure_label(logged_in):
     env = logged_in
     await inbox._setup(env)
     await inbox._say(env, "普通私聊", 6500)
@@ -254,10 +254,11 @@ async def test_shadow_timeout_records_only_fixed_failure_label(logged_in, monkey
 
     class TimeoutRouter:
         async def stream(self, *args, **kwargs):
-            await asyncio.sleep(60)
+            from ling.ports.model import ModelError, ModelErrorKind
+
+            raise ModelError(ModelErrorKind.timeout, "内部诊断仅留在路由")
             yield None
 
-    monkeypatch.setattr(shadow, "CALL_TIMEOUT", 0.01)
     now = utcnow()
     assert await shadow.tick(settings, TimeoutRouter(), now=now) == "timeout"
     assert await shadow.tick(settings, TimeoutRouter(), now=now) is None

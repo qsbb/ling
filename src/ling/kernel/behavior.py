@@ -13,7 +13,7 @@ from ling.models.behavior import BehaviorResponse as BehaviorResponse
 from ling.models.behavior import parse_behavior_object as parse_behavior_object
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ports.config import EffectiveConfig
-from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelTarget
+from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelErrorKind, ModelTarget
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ class _StreamChecks(TypedDict, total=False):
 
 async def request_behavior(
     router: ModelRouter, config: EffectiveConfig, *, prompt: str, observation: dict,
-    profile: str = "life.action", timeout: float | None = None, limit: int = 4096, require_stop: bool = False,
+    profile: str = "life.action", timeout: float | None = None, limit: int | None = None, require_stop: bool = False,
     allow_fallback: bool = False, pinned_target: ModelTarget | None = None,
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
     images: tuple[ImagePart, ...] = (),
@@ -33,8 +33,7 @@ async def request_behavior(
     cancelled: Callable[[], bool] | None = None, observe: Callable[[StreamOutcome], None] | None = None,
 ) -> dict:
     """只收一个 JSON 对象。即时外部动作还必须有唯一的正常结束帧。"""
-    if timeout is None:
-        timeout = config.model_timeout(profile)
+    # 可选 timeout 只给独立的动作有效期。生成的首帧与总等待由路由控制。
     started = time.monotonic()
     status = "invalid"
     checks: _StreamChecks = {}
@@ -62,7 +61,7 @@ async def request_behavior(
                     status = "cancelled"
                     return {}
                 response.feed(chunk, outcome)
-        if time.monotonic() - started >= timeout:
+        if timeout is not None and time.monotonic() - started >= timeout:
             status = "timeout"
             return {}
         parsed = response.decision()
@@ -71,8 +70,8 @@ async def request_behavior(
     except TimeoutError:
         status = "timeout"
         return {}
-    except ModelError:
-        status = "error"
+    except ModelError as exc:
+        status = "timeout" if exc.kind == ModelErrorKind.timeout else "error"
         return {}
     except (ValueError, RecursionError):
         return {}

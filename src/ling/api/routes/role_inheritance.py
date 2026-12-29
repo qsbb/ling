@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from collections.abc import AsyncGenerator
@@ -55,7 +54,7 @@ from ling.infra.role_inheritance import RoleInheritanceBatch
 from ling.models.behavior import BehaviorResponse
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ports.config import EffectiveConfig
-from ling.ports.model import ChatMessageIn, ModelChunk, ModelError
+from ling.ports.model import ChatMessageIn, ModelChunk, ModelError, ModelErrorKind
 
 router = APIRouter(prefix="/role-inheritance", tags=["role-inheritance"])
 Id = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_:-]{1,64}$")]
@@ -205,7 +204,7 @@ def _consent(info: ModelInfo, fingerprint: str, *, allow_transfer: bool) -> None
 async def _complete(
     route: ModelRouter, config: EffectiveConfig, profile: str, system: str, message: str,
 ) -> str:
-    response = BehaviorResponse(allow_fallback=False, accept_bare_done=True, limit=36_000)
+    response = BehaviorResponse(allow_fallback=False, accept_bare_done=True)
     stream = cast(AsyncGenerator[tuple[ModelChunk, StreamOutcome], None], route.stream(
         config, profile=profile, messages=[
             ChatMessageIn(role="system", content=system),
@@ -214,7 +213,7 @@ async def _complete(
         allow_fallback=False, tools=(),
     ))
     try:
-        async with asyncio.timeout(45), aclosing(stream):
+        async with aclosing(stream):
             async for chunk, outcome in stream:
                 if chunk.done and chunk.finish_reason == "length":
                     raise InheritanceError("model_output_truncated")
@@ -224,8 +223,8 @@ async def _complete(
         raise
     except ValueError:
         raise InheritanceError("invalid_model_response") from None
-    except ModelError:
-        raise InheritanceError("model_unavailable") from None
+    except ModelError as exc:
+        raise InheritanceError("model_timeout" if exc.kind == ModelErrorKind.timeout else "model_unavailable") from None
     except TimeoutError:
         raise InheritanceError("model_timeout") from None
 

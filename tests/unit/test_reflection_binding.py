@@ -61,6 +61,7 @@ async def test_reflection_uses_timeout_of_the_chosen_provider(monkeypatch, expli
     cfg.providers["other"] = replace(cfg.providers["other"], timeout_seconds=5)
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(behavior, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr("ling.models.router.time", SimpleNamespace(monotonic=lambda: clock.now))
     calls = []
     observed = []
 

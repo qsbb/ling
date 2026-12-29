@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -409,34 +408,32 @@ async def decide(
     call_id = None
     try:
         await before_io()
-        timeout = cfg.providers[target.provider_id].timeout_seconds
-        async with asyncio.timeout(timeout):
-            async for chunk, outcome in router.stream(
-                cfg,
-                profile=profile,
-                messages=messages,
-                pinned_target=target,
-                recheck_authorization=before_io,
-                allow_fallback=False,
-                **action_choice.options(tools),
-            ):
-                if outcome.target != target:
+        async for chunk, outcome in router.stream(
+            cfg,
+            profile=profile,
+            messages=messages,
+            pinned_target=target,
+            recheck_authorization=before_io,
+            allow_fallback=False,
+            **action_choice.options(tools),
+        ):
+            if outcome.target != target:
+                return None
+            if response.feed(chunk, outcome):
+                event = chunk.tool_call
+                key = chunk.provider_call_id or (event.provider_call_id if event else "")
+                if (
+                    not key
+                    or call is not None
+                    or (call_id and call_id != key)
+                    or (event and event.provider_call_id != key)
+                ):
                     return None
-                if response.feed(chunk, outcome):
-                    event = chunk.tool_call
-                    key = chunk.provider_call_id or (event.provider_call_id if event else "")
-                    if (
-                        not key
-                        or call is not None
-                        or (call_id and call_id != key)
-                        or (event and event.provider_call_id != key)
-                    ):
+                call_id = key
+                if chunk.tool_call_complete:
+                    if not event or event.name not in {t.name for t in tools}:
                         return None
-                    call_id = key
-                    if chunk.tool_call_complete:
-                        if not event or event.name not in {t.name for t in tools}:
-                            return None
-                        call = event
+                    call = event
         if call:
             args = action_choice.arguments(call)
             if response.finish != "tool_calls" or "kind" in args:

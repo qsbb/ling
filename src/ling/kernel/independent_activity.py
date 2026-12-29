@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -384,34 +383,33 @@ async def _decision(
     call_id = None
     try:
         with collect_wire() as wire:
-            async with asyncio.timeout(cfg.model_timeout(profile)):
-                async for chunk, outcome in router.stream(
-                    cfg,
-                    profile=profile,
-                    allow_fallback=can_retry,
-                    # A single checkpoint can commit only one decision. Still
-                    # reject multiple proposals if the provider ignores the hint.
-                    parallel_tool_calls=False,
-                    **action_choice.options(definitions),
-                    **checks,
-                    messages=messages,
-                ):
-                    if pinned_target and outcome.target != pinned_target:
+            async for chunk, outcome in router.stream(
+                cfg,
+                profile=profile,
+                allow_fallback=can_retry,
+                # A single checkpoint can commit only one decision. Still
+                # reject multiple proposals if the provider ignores the hint.
+                parallel_tool_calls=False,
+                **action_choice.options(definitions),
+                **checks,
+                messages=messages,
+            ):
+                if pinned_target and outcome.target != pinned_target:
+                    return {}
+                if response.feed(chunk, outcome):
+                    event = chunk.tool_call
+                    key = chunk.provider_call_id or (event.provider_call_id if event else "")
+                    if call is not None or not isinstance(key, str) or not key.strip() or (call_id and call_id != key):
                         return {}
-                    if response.feed(chunk, outcome):
-                        event = chunk.tool_call
-                        key = chunk.provider_call_id or (event.provider_call_id if event else "")
-                        if call is not None or not isinstance(key, str) or not key.strip() or (call_id and call_id != key):
+                    call_id = key
+                    if event and event.provider_call_id != key:
+                        return {}
+                    if chunk.tool_call_complete:
+                        if not event or not isinstance(event.name, str) or event.name not in {
+                            spec.name for spec in definitions
+                        }:
                             return {}
-                        call_id = key
-                        if event and event.provider_call_id != key:
-                            return {}
-                        if chunk.tool_call_complete:
-                            if not event or not isinstance(event.name, str) or event.name not in {
-                                spec.name for spec in definitions
-                            }:
-                                return {}
-                            call = event
+                        call = event
         if wire_rows is not None:
             wire_rows.extend(wire)
         if response.finish == "tool_calls":

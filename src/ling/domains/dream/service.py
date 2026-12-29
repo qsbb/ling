@@ -38,7 +38,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -84,7 +83,7 @@ from ling.infra.models import (
 )
 from ling.infra.security import new_id
 from ling.models.behavior import BehaviorResponse
-from ling.ports.model import ChatMessageIn
+from ling.ports.model import ChatMessageIn, ModelError, ModelErrorKind
 
 logger = logging.getLogger("ling.domains.dream.service")
 
@@ -92,7 +91,6 @@ logger = logging.getLogger("ling.domains.dream.service")
 DREAM_PROFILE = "memory.extract"
 # `behavior_model_calls.kind` 的取值；预算预留留给接线那一轮（P7b）。
 DREAM_KIND = "dream"
-DREAM_TIMEOUT_SECONDS = 60.0
 
 # 设计 §3：梦每次输入/输出上限 2,000 / 700 token，每个计划日最多 1 次。
 DREAM_INPUT_TOKEN_ESTIMATE = 2000
@@ -1109,23 +1107,20 @@ async def _call_dream_model(
         raise ValueError("缺少梦境素材")
     messages = [ChatMessageIn("system", rules.rstrip()), ChatMessageIn("user", sep + material)]
 
-    async def _collect() -> str:
-        response = BehaviorResponse(allow_fallback=False, accept_bare_done=True, limit=None)
-        async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
-            effective,
-            profile=DREAM_PROFILE,
-            messages=messages,
-            # 梦失败就记 failed，不换模型偷偷重试（预算与可解释性都要留痕）。
-            allow_fallback=False,
-        ):
-            response.feed(chunk, outcome)
-        return response.text()
-
-    return await asyncio.wait_for(_collect(), timeout=DREAM_TIMEOUT_SECONDS)
+    response = BehaviorResponse(allow_fallback=False, accept_bare_done=True, limit=None)
+    async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
+        effective,
+        profile=DREAM_PROFILE,
+        messages=messages,
+        # 梦失败就记 failed，不换模型偷偷重试（预算与可解释性都要留痕）。
+        allow_fallback=False,
+    ):
+        response.feed(chunk, outcome)
+    return response.text()
 
 
 def _model_error_code(exc: BaseException) -> str:
-    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+    if isinstance(exc, TimeoutError) or isinstance(exc, ModelError) and exc.kind == ModelErrorKind.timeout:
         return REASON_MODEL_TIMEOUT
     kind = getattr(getattr(exc, "kind", None), "value", None)
     if isinstance(kind, str) and kind:
@@ -1247,7 +1242,6 @@ __all__ = [
     "DREAM_MISS_AFTER_WAKE_MINUTES",
     "DREAM_OUTPUT_TOKEN_ESTIMATE",
     "DREAM_PROFILE",
-    "DREAM_TIMEOUT_SECONDS",
     "DREAM_KIND",
     "DreamDraft",
     "DreamOutcome",

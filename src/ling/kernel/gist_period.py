@@ -222,7 +222,7 @@ async def run(
     proposal = await behavior.request_behavior(
         router, cfg, profile="memory.extract", prompt=ARCHIVE_PROMPT if review_id else PERIOD_PROMPT, observation={
             "persona": persona, "experiences": material,
-        }, require_stop=True, limit=4096, timeout=45, allow_fallback=False, recheck_authorization=recheck,
+        }, require_stop=True, allow_fallback=False, recheck_authorization=recheck,
         observe=attempt.observe, on_failure=attempt.failed,
     )
     try:

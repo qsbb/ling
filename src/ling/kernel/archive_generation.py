@@ -67,10 +67,10 @@ class Slice:
 
 
 _BOUNDARY = re.compile(r"(?:[。！？!?]+[」』”’）)]*|[.](?=\s)|\n+)\s*")
-_RESPONSE_LIMIT = 8192
+_BATCH_ESTIMATE = 8192
 _MAX_LABEL = 64
 # Leave room for each key and a complete label in a dense list of short sentences.
-_MAX_PARTS = _RESPONSE_LIMIT // (_MAX_LABEL + len(', "2000": ""'))
+_MAX_PARTS = _BATCH_ESTIMATE // (_MAX_LABEL + len(', "2000": ""'))
 
 
 def section(text: str, start: int) -> Slice:
@@ -169,7 +169,7 @@ async def generate(
     output = await behavior.request_behavior(
         router, cfg, profile="memory.extract", prompt=GROUP_PROMPT if parts else PROMPT,
         observation={"persona": persona, "summary": parts or chunk.text},
-        require_stop=True, allow_fallback=False, limit=_RESPONSE_LIMIT, timeout=60,
+        require_stop=True, allow_fallback=False,
         recheck_authorization=recheck, observe=attempt.observe, on_failure=attempt.failed,
     )
     try:

@@ -24,7 +24,7 @@ from ling.infra.security import SecretBox, new_id
 from ling.kernel.autonomy import GROUP_PROFILE, PRIVATE_PROFILE
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.visibility import GROUP_VISIBILITY
-from ling.ports.model import ChatMessageIn
+from ling.ports.model import ChatMessageIn, ModelError, ModelErrorKind
 from ling.settings.service import ConfigService, published_life_policy
 
 if TYPE_CHECKING:
@@ -41,8 +41,6 @@ PICKUP_FRESHNESS = timedelta(minutes=3)
 CANDIDATE_FRESHNESS = timedelta(minutes=2)
 RETAIN = timedelta(days=7)
 MAX_ITEMS = 4
-CALL_TIMEOUT = 5
-MAX_RESPONSE = 400
 
 PICKUP = (
     '你正在模拟参加者要不要拿起手机。只知道锁屏概况，不知道消息内容。'
@@ -271,20 +269,15 @@ async def _review_items(
 
 async def _ask(router: ModelRouter, config: EffectiveConfig, profile: str, system: str, facts: dict) -> str:
     chunks: list[str] = []
-    size = 0
-    async with asyncio.timeout(CALL_TIMEOUT):
-        async for chunk, outcome in router.stream(
-            config, profile=profile, allow_fallback=False,
-            messages=[ChatMessageIn(role="system", content=system),
-                      ChatMessageIn(role="user", content=json.dumps(facts, ensure_ascii=False))],
-        ):
-            if outcome.error is not None:
-                raise RuntimeError("model_failed")
-            if chunk.delta:
-                size += len(chunk.delta)
-                if size > MAX_RESPONSE:
-                    return ""
-                chunks.append(chunk.delta)
+    async for chunk, outcome in router.stream(
+        config, profile=profile, allow_fallback=False,
+        messages=[ChatMessageIn(role="system", content=system),
+                  ChatMessageIn(role="user", content=json.dumps(facts, ensure_ascii=False))],
+    ):
+        if outcome.error is not None:
+            raise RuntimeError("model_failed")
+        if chunk.delta:
+            chunks.append(chunk.delta)
     return "".join(chunks)
 
 
@@ -330,7 +323,8 @@ async def tick(settings: Settings, router: ModelRouter, *, now: datetime | None 
                     hand = "put_down" if reviewed.put_down else "hold"
                     verdict = f"take:{len(reviewed.read)}:{reviewed.action}:{hand}"
     except Exception as exc:  # noqa: BLE001 - no affect on live traffic; don't log external error text
-        verdict = "timeout" if isinstance(exc, TimeoutError) else "model_error"
+        timed_out = isinstance(exc, TimeoutError) or isinstance(exc, ModelError) and exc.kind == ModelErrorKind.timeout
+        verdict = "timeout" if timed_out else "model_error"
     async with session_scope() as session:
         row = await session.scalar(select(IdempotencyKey).where(
             IdempotencyKey.scope == scope, IdempotencyKey.key == event.key,

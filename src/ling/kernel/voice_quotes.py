@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import unicodedata
@@ -115,17 +114,16 @@ async def _quoted_choice_response(
     if router is None or not text.strip():
         return None
     fallback = allows_model_fallback(config, "life.action")
-    response = BehaviorResponse(allow_fallback=fallback, accept_bare_done=True, limit=512)
+    response = BehaviorResponse(allow_fallback=fallback, accept_bare_done=True)
     try:
-        async with asyncio.timeout(8):
-            async for chunk, outcome in router.stream(
-                config, profile="life.action", allow_fallback=fallback,
-                messages=[
-                    ChatMessageIn(role="system", content=prompt),
-                    ChatMessageIn(role="user", content=text),
-                ],
-            ):
-                response.feed(chunk, outcome)
+        async for chunk, outcome in router.stream(
+            config, profile="life.action", allow_fallback=fallback,
+            messages=[
+                ChatMessageIn(role="system", content=prompt),
+                ChatMessageIn(role="user", content=text),
+            ],
+        ):
+            response.feed(chunk, outcome)
         return response.decision()
     except (ModelError, TimeoutError, ValueError, RecursionError):
         return None

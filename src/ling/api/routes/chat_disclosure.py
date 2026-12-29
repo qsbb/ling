@@ -1,7 +1,6 @@
 """Owner-only isolated, one-response rehearsal. Never creates a channel delivery."""
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from collections.abc import AsyncGenerator
@@ -178,9 +177,9 @@ async def trial(window_id: str, body: TrialIn, response: Response, auth: OwnerWr
         stream = cast(AsyncGenerator[tuple[ModelChunk, StreamOutcome], None], models.stream(
             effective, profile=PROFILE, messages=messages, allow_fallback=False, tools=(),
         ))
-        async with asyncio.timeout(75), aclosing(stream):
+        async with aclosing(stream):
             async for chunk, _ in stream:
-                if chunk.is_tool_event() or len(answer) + len(chunk.delta) > 6000:
+                if chunk.is_tool_event():
                     raise _closed()
                 answer += chunk.delta
         # Discard cached ORM state; under PostgreSQL READ COMMITTED the next

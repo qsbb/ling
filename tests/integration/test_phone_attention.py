@@ -435,32 +435,29 @@ async def test_notification_wait_is_independent_and_resumes_only_its_own_choice(
     logged_in, monkeypatch, endpoint, outcome, caplog,
 ):
     from ling.infra.models import PhoneStateRow
-    from ling.models.router import ModelRouter
-    from ling.ports.config import EffectiveConfig
+    from ling.models.openai_compatible import OpenAICompatibleProvider
 
     env = logged_in
     await _prepare(env, monkeypatch)
+    seconds = 1 if outcome == "timeout" else 12
+    await _publish(env, await _draft(env, {
+        "request_policy": {"timeout_seconds": seconds, "first_response_seconds": seconds},
+    }))
     mid, wid = await _enqueue(env)
     entered, release = asyncio.Event(), asyncio.Event()
-    original_stream = ModelRouter.stream
-    original_timeout = EffectiveConfig.model_timeout
+    original_stream = OpenAICompatibleProvider.stream
 
-    async def delayed(self, config, **kwargs):
-        if kwargs["profile"] == "life.action":
+    async def delayed(self, request):
+        if request.profile == "life.action":
+            assert request.timeout_seconds == seconds
             entered.set()
             await release.wait()
             if outcome == "slow_success":
                 await asyncio.sleep(5.1)
-        async for item in original_stream(self, config, **kwargs):
+        async for item in original_stream(self, request):
             yield item
 
-    def configured(self, profile):
-        if profile == "life.action":
-            return 0.5 if outcome == "timeout" else 12
-        return original_timeout(self, profile)
-
-    monkeypatch.setattr(ModelRouter, "stream", delayed)
-    monkeypatch.setattr(EffectiveConfig, "model_timeout", configured)
+    monkeypatch.setattr(OpenAICompatibleProvider, "stream", delayed)
     endpoint.script.extend([LOOK, PASS])
     finished = []
 

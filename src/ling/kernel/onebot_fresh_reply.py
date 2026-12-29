@@ -42,7 +42,6 @@ logger = logging.getLogger(__name__)
 
 FENCE_SCOPE = "onebot:fresh:bound:send:v1"
 _MAX_AGE = timedelta(seconds=90)
-_DRAFT_SECONDS = 45
 _SEND_SECONDS = 3
 # Recovery archive accepts up to 32 characters; do not alter that stored
 # contract for the fixture. Only one canonical decimal spelling may reply.
@@ -373,7 +372,7 @@ async def _run(app: Any, connector: Any, live: Fresh) -> None:
             from ling.ports.model_routing import message_endpoint
 
             endpoint = message_endpoint("onebot", live.receiver.instance_id)
-            async with track_calls("fresh_group", live.event_id, endpoint=endpoint), asyncio.timeout(_DRAFT_SECONDS):
+            async with track_calls("fresh_group", live.event_id, endpoint=endpoint):
                 status, reply = await _draft(
                     app, live, cfg, persona, situation, still_allowed, decision_persona=decision_persona,
                 )
