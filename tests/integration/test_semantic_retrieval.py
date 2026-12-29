@@ -289,20 +289,6 @@ async def test_embedding_model_switch_does_not_crash(logged_in: TestEnv) -> None
     assert len({r.model_id for r in rows}) == 2, f"模型向量没有并存: {[r.model_id for r in rows]}"
 
 
-class _ReversedCandidateResult:
-    """Only the candidate-pool query is reversed; every other query is untouched."""
-
-    def __init__(self, result, rows) -> None:  # noqa: ANN001
-        self._result = result
-        self._rows = rows
-
-    def scalars(self):  # noqa: ANN201
-        return list(reversed(self._rows))
-
-    def __getattr__(self, name: str):  # noqa: ANN401
-        return getattr(self._result, name)
-
-
 def _selects_memory_rows(statement) -> bool:  # noqa: ANN001
     try:
         descriptions = statement.column_descriptions
@@ -324,17 +310,20 @@ class _ReverseCandidateRowsSession:
 
     def __init__(self, session) -> None:  # noqa: ANN001
         self._session = session
-        self.captured_row_orders: list[list[str]] = []
+        self.captured_row_orders: list[tuple[list[str], list[str]]] = []
 
     async def execute(self, statement, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
         result = await self._session.execute(statement, *args, **kwargs)
         if _selects_memory_rows(statement):
-            rows = list(result.scalars())
-            # Record the order the service actually receives (reversed).
-            self.captured_row_orders.append(
-                [row.id for row in reversed(rows)]
-            )
-            return _ReversedCandidateResult(result, rows)
+            # Preserve the actual result shape, including path and candidate ID.
+            # Use a separate cursor for inspection so the service gets every row.
+            original = result.freeze()
+            flipped = original.with_new_rows(original().all()[::-1])
+            self.captured_row_orders.append((
+                [row.id for row in original().scalars()],
+                [row.id for row in flipped().scalars()],
+            ))
+            return flipped()
         return result
 
     def __getattr__(self, name: str):  # noqa: ANN401
@@ -410,9 +399,10 @@ async def test_recall_order_is_stable_when_sql_rows_are_reversed(
             .values(updated_at=fixed_created + timedelta(seconds=1))
         )
 
-    # Only the query and the semantic row have a vector along [1, 0].  All
-    # other texts are orthogonal (the fake's default is [0, 1]).
-    table = {query: [1.0, 0.0], semantic_text: [1.0, 0.0]}
+    # All rows must enter ranking. Orthogonal distractors would be filtered
+    # before fusion and leave a one-item result that passes in either order.
+    table = {text: [0.8, 0.6] for text in texts}
+    table[query] = table[semantic_text] = [1.0, 0.0]
 
     async with session_scope() as session:
         normal = await MemoryService(
@@ -438,14 +428,16 @@ async def test_recall_order_is_stable_when_sql_rows_are_reversed(
         )
 
     assert reversing.captured_row_orders, "没有拦截到候选池查询"
-    received = reversing.captured_row_orders[0]
+    original, received = reversing.captured_row_orders[0]
+    assert received == original[::-1] and received != original
     assert set(received) == set(ids.values()), "反转的不是同一批候选行"
-    assert received[-1] == ids[semantic_text], (
+    assert list(dict.fromkeys(received))[-1] == ids[semantic_text], (
         f"语义命中没有落在反转后的末尾: {received} semantic={ids[semantic_text]}"
     )
 
     normal_ids = [hit.memory_id for hit in normal.hits]
     reversed_ids = [hit.memory_id for hit in reversed_result.hits]
+    assert set(normal_ids) == set(ids.values()), "六条记忆都应参与最终排序"
     assert normal_ids == reversed_ids, (
         "候选池 SQL 行序改变了 recall 的最终顺序：\n"
         f"  正序: {[hit.text for hit in normal.hits]}\n"
