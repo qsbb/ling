@@ -70,6 +70,15 @@ def manual_onebot_projection(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest_asyncio.fixture(scope="function")
 async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
+    from ling import worker
+
+    # The worker can run inside this test process. Its provider state belongs
+    # to the same isolated schema and event loop as the app, including failed
+    # startup revisions that would otherwise trigger a reload in the next test.
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", None)
+    monkeypatch.setattr(worker, "_SECRET_CACHE_REVISION", None)
+    monkeypatch.setattr(worker, "_SECRET_CACHE", {})
+    monkeypatch.setattr(worker, "_ROUTER_REFRESH_LOCK", asyncio.Lock())
     database_url = _local_test_database_url()
 
     schema = f"t_{uuid.uuid4().hex[:12]}"
