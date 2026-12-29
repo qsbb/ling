@@ -238,12 +238,14 @@ async def observe_agenda(
     budget: int | None = 420,
     binding_time: datetime | None = None,
     settings: Settings | None = None,
+    include_contacts: bool = True,
 ) -> Observation:
     request = ObserveRequest(
         actor_id=actor_id, mode=mode, now=now, timezone=timezone,
         scope_start=scope_start or now, scope_end=scope_end or now + timedelta(hours=12),
         subject_id=subject_id, audience=audience, target=target, budget=budget,
         strict_time=bool(settings and settings.autonomous_life_enabled), binding_time=binding_time,
+        excluded_sources=frozenset() if include_contacts else frozenset({"action_receipt"}),
     )
     return await read_observation(db, request, settings)
 

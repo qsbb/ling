@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from ling.domains.agenda.day_context import _stamp, valid_sources
 from ling.domains.evidence_kinds import schedule_choice
@@ -49,7 +49,7 @@ class Offer:
 async def offer(
     db: AsyncSession, actor: str, config_reader, *, enabled: bool, lock: bool = False,
 ) -> Offer | None:
-    if not enabled:
+    if not enabled or config_reader is None:
         return None
     epoch = await autonomous_life_epoch(db, actor, lock=lock)
     if epoch is None:
@@ -243,3 +243,25 @@ async def read(
     return Question(
         key, note, at, segment_id, due, receipt, _stamp(value), tuple(value["refs"]), tuple(value["memory"]),
     )
+
+
+async def retire_expired(db: AsyncSession, actor: str, now: datetime) -> None:
+    """Never run yesterday's question, even if the worker was stopped at midnight."""
+    await db.execute(update(DayPlanRow).where(
+        DayPlanRow.actor_id == actor, DayPlanRow.window_end_at <= now,
+        DayPlanRow.outline.has_key("revisit"),  # noqa: W601
+    ).values(outline=DayPlanRow.outline.delete_path(["revisit"])).execution_options(synchronize_session=False))
+
+
+async def retire_invalid(db: AsyncSession, plan: DayPlanRow, now: datetime) -> bool:
+    """Don't let a read of a cancelled meal erase a replacement submitted concurrently."""
+    values = dict(plan.outline or {})
+    values.pop("revisit", None)
+    result = await db.execute(update(DayPlanRow).where(
+        DayPlanRow.id == plan.id, DayPlanRow.revision == plan.revision, DayPlanRow.outline == plan.outline,
+    ).values(outline=values or None, updated_at=now).execution_options(synchronize_session=False))
+    if not getattr(result, "rowcount", 0):
+        return False
+    await db.commit()
+    await db.refresh(plan)
+    return True

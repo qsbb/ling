@@ -51,6 +51,7 @@ class ObserveRequest:
     strict_time: bool = False
     # Exact verification can reconstruct an explicitly time-derived projection.
     binding_time: datetime | None = None
+    excluded_sources: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -362,7 +363,7 @@ class ObservationRegistry:
         for source in sorted(self._sources.values(), key=lambda item: item.identity):
             if keys_by_source is not None and source.identity not in keys_by_source:
                 continue
-            if request.audience not in source.audiences:
+            if source.identity in request.excluded_sources or request.audience not in source.audiences:
                 continue
             try:
                 keys = keys_by_source[source.identity] if keys_by_source is not None else None

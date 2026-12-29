@@ -277,10 +277,11 @@ async def read_day_focus(
     return value.focus if value else None
 
 
-async def revise_heading(
-    db: AsyncSession, plan: DayPlanRow, *, focus: str, prior: DayHeading | None, refs: Sequence[str],
-) -> None:
-    """Only a verified local change can publish a new, private version of the sentence."""
+async def revised_proofs(
+    db: AsyncSession, plan: DayPlanRow, *, prior: DayHeading | None, refs: Sequence[str],
+    memory: Sequence[str] = (),
+) -> dict:
+    """A local update inherits every dependency of previous material shown in the request."""
     from ling.domains.agenda import timeline as t
 
     current = await day_context(
@@ -290,11 +291,15 @@ async def revise_heading(
         db, actor_id=plan.actor_id, window_start=plan.window_start_at, window_end=plan.window_end_at,
         subject_id=None,
     )
-    clear_heading(plan)
-    plan.outline = {
-        **(plan.outline or {}), "choice": "revise", "focus": focus, "persona": await t._resolve_persona_id(db),
+    return {
+        "persona": await t._resolve_persona_id(db),
         "calendar": current.snapshot, "reservations": _reservations(reservations),
         "refs": list(dict.fromkeys([*(prior.refs if prior else ()), *refs])),
-        "memory": list(prior.memory) if prior else [],
+        "memory": list(dict.fromkeys([*(prior.memory if prior else ()), *memory])),
     }
+
+
+async def revise_heading(db: AsyncSession, plan: DayPlanRow, *, focus: str, proofs: dict) -> None:
+    clear_heading(plan)
+    plan.outline = {**(plan.outline or {}), "choice": "revise", "focus": focus, **proofs}
     await bind_heading(db, plan)

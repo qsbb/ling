@@ -586,6 +586,8 @@ __all__ = [
 
 REVIEW_NOTES = {
     "revisit_registered": "安排未动，已记下稍后再看。",
+    "revisit_cancelled": "安排未动，已撤下稍后再看的提示。",
+    "revised_without_revisit": "已更新安排，稍后再看的条件未能登记。",
     "revisit_not_recorded": "已保留有效安排，稍后再看的条件未能登记。",
     "agenda_observation_incomplete": "她还缺少安排这一天所需的信息，现有约定保留。",
     "intentional_keep": "她决定沿用已有安排。",
@@ -651,9 +653,10 @@ async def handle_page_job(session: AsyncSession, payload: dict, *, day: date, ac
                                   config_reader=config_reader, revision=revision, timezone=zone, job_id=job_id, page=page)
     else:
         return False
-    result = JOB_READY if reason == "revised" else (
-        JOB_UNCHANGED if reason in {"keep", "leave_open", "need_info", "same"} else JOB_FAILED
-    )
-    await record_result(session, job_id, revision=revision + int(reason == "revised"),
+    revised = reason in {"revised", "revised_without_revisit"}
+    unchanged = {"keep", "leave_open", "need_info", "same", "revisit_registered", "revisit_cancelled",
+                 "revisit_not_recorded"}
+    result = JOB_READY if revised else JOB_UNCHANGED if reason in unchanged else JOB_FAILED
+    await record_result(session, job_id, revision=revision + int(revised),
                         state=result, reason=reason, plan_state=state)
     return True

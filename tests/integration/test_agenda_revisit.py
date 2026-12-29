@@ -1,6 +1,8 @@
 """A voluntary return to one question, using the real planner and isolated persistence."""
 from __future__ import annotations
 
+import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -14,12 +16,21 @@ from ling.domains.presence.outcomes import Proposal, Result
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
+    AgendaObservationCheckpointRow,
     AgendaObservationControlRow,
+    AgendaObservationItemRow,
+    BehaviorModelCallRow,
     BodyEpisode,
     DayPlanRow,
+    OutboxEvent,
     PresenceState,
+    ProactiveOpportunity,
     ScheduleSegmentRow,
+    SpeakLeaseRow,
+    WorkAttempt,
+    WorkRow,
 )
+from ling.ports.agenda import PagePlanningScope
 from ling.ports.config import ProfileBinding
 from tests.integration import test_daily_focus as daily
 from tests.integration.test_body_coordination import DONE, body
@@ -34,7 +45,7 @@ from tests.integration.test_daily_focus import (
     _seed,
 )
 from tests.integration.test_life_timeline import _insert_activity
-from tests.integration.test_schedule_outline import _config, _StubConfig
+from tests.integration.test_schedule_outline import _config, _StubConfig, _StubRouter
 
 pytestmark = pytest.mark.w0_web
 NOTE = "回头想想下午要不要去看湖。"
@@ -272,3 +283,307 @@ def test_repeated_clock_times_are_distinguishable_and_missing_wall_time_is_rejec
     assert revisit.local_instant("2028-11-05T01:30-04:00", zone, start, end, first) is None
     start, end = timeline.plan_day_window(datetime(2028, 3, 12).date(), zone.key)
     assert revisit.local_instant("2028-03-12T02:30-05:00", zone, start, end, now) is None
+
+
+class _Reply(_StubRouter):
+    def __init__(self, *choices, wait=None):
+        super().__init__([json.dumps(c, ensure_ascii=False) for c in choices])
+        self.wait = wait
+        self.material = []
+
+    async def stream(self, config, **kwargs):
+        assert kwargs["profile"] == "life.plan"
+        self.material.append(json.loads(kwargs["messages"][-1].content.rsplit("\n", 1)[1]))
+        if self.wait:
+            await self.wait()
+        async for result in super().stream(config, **kwargs):
+            yield result
+
+
+KEEP = {"decision": "keep", "items": []}
+
+
+async def _scan(router, minute=635, *, manual=False, job="manual-1", config=None):
+    now = _at(minute)
+    async with session_scope() as db:
+        args = {"actor_id": ACTOR, "now": now, "router": router, "config_reader": config or _StubConfig(_with_action())}
+        if not manual:
+            return await state_replan.replan_on_observation_change(db, **args)
+
+        async def current(_):
+            return True
+
+        plan = await timeline.load_day_plan(db, actor_id=ACTOR, plan_day=MON)
+        return await state_replan.review_day(
+            db, day=MON, revision=plan.revision, timezone=ZONE, job_id=job, page=PagePlanningScope(now, current), **args,
+        )
+
+
+async def _new_fact():
+    async with session_scope() as db:
+        db.add(AgendaObservationItemRow(
+            actor_id=ACTOR, key="sketchbook", content={"text": "铅笔已经削好了"},
+            updated_at=_at(600), created_at=_at(600),
+        ))
+
+
+@pytest.mark.parametrize("choice", ["keep", "leave_open", "need_info", "revise"])
+async def test_due_time_is_a_single_decision_even_when_nothing_changed(enabled, choice):
+    payload = _ask()
+    payload["day_focus"] = FOCUS
+    await _outline(enabled, payload)
+    router = _Reply(_request(_item(MON)) if choice == "revise" else {"decision": choice, "items": []})
+    assert await _scan(router, 620) == "unchanged" and not router.material
+    assert await _scan(router) == {"revise": "revised", "need_info": "need_info"}.get(choice, "kept")
+    assert len(router.material) == 1 and router.material[0]["day_focus"] == FOCUS
+    trigger = router.material[0]["revisit"]
+    assert trigger["note"] == NOTE and trigger["due"] and "evidence" not in trigger
+    assert not await _saved()
+    assert await _scan(router, 652) == "unchanged" and len(router.material) == 1
+
+
+async def test_due_change_and_question_combine_without_a_follow_up_or_new_timer(enabled):
+    await _outline(enabled, _ask())
+    await _new_fact()
+    router = _Reply({**_request(_item(MON)), "revisit": _when(720)})
+    assert await _scan(router) == "revised"
+    assert "铅笔已经削好了" in router.prompts[0] and NOTE in router.prompts[0]
+    assert not await _saved() and await _scan(router, 750) == "unchanged"
+    assert len(router.material) == 1
+
+
+@pytest.mark.parametrize("manual_first", [False, True])
+async def test_manual_and_automatic_share_a_committed_claim(enabled, manual_first):
+    await _outline(enabled, _ask())
+    await _new_fact()
+    loser = _Reply(KEEP)
+
+    async def race():
+        assert await asyncio.wait_for(_scan(loser, manual=not manual_first), timeout=3) == "busy"
+
+    winner = _Reply(KEEP, wait=race)
+    assert await _scan(winner, manual=manual_first) == ("keep" if manual_first else "kept")
+    assert not loser.material and not await _saved()
+    assert await _scan(loser, 650) == "unchanged" and not loser.material
+    async with session_scope() as db:
+        cursor = await db.get_one(AgendaObservationCheckpointRow, (ACTOR, MON))
+        assert cursor.generation == 1 and not cursor.pending_stamp and not cursor.lease_until
+        assert len(list(await db.scalars(select(BehaviorModelCallRow)))) == 2
+
+
+@pytest.mark.parametrize("event", ["pause", "working", "withdraw", "later", "changed"])
+async def test_late_result_cannot_consume_a_question_with_new_authority_or_evidence(enabled, monkeypatch, event):
+    await _outline(enabled, _breakfast())
+    await _record(enabled)
+    clock = [0.0]
+    monkeypatch.setattr(state_replan, "monotonic", lambda: clock[0])
+
+    async def change():
+        if event == "later":
+            clock[0] = 24 * 3600
+        elif event == "working":
+            await _insert_activity(started_at=_at(633))
+        else:
+            async with session_scope() as db:
+                if event == "pause":
+                    db.add(AgendaObservationControlRow(actor_id=ACTOR, autonomous_paused=True, autonomous_epoch=1))
+                if event == "withdraw":
+                    (await db.get_one(BodyEpisode, "meal-test")).invalidated_at = _at(635)
+                if event == "changed":
+                    row = await db.scalar(select(DayPlanRow))
+                    other = {**revisit.pending(row), "request_id": "replacement"}
+                    revisit.replace_request(row, other, _at(635))
+
+    router = _Reply(_request(_item(MON)), wait=change)
+    assert await _scan(router) == "stale"
+    saved = await _saved()
+    assert saved and (event != "changed" or saved["request_id"] == "replacement")
+    async with session_scope() as db:
+        assert (await db.scalar(select(DayPlanRow))).revision == 1
+        assert daily.OTHER not in str([s.title for s in await daily._segments(db)])
+
+
+async def test_simulated_meal_waits_for_attention_and_consumes_only_one_decision(enabled):
+    await _outline(enabled, _breakfast())
+    router = _Reply(KEEP)
+    await _record(enabled, finish=False)
+    await _scan(router, 565)
+    assert not router.material and await _saved()
+    seg = (await _meal())[0]
+    async with session_scope() as db:
+        assert await ActivityService(db, actor_id=ACTOR).advance_simulation(seg.id, now=seg.end_at, active=False)
+    assert await _scan(router, 580) == "kept"
+    trigger = router.material[0]["revisit"]
+    assert trigger["due"] and trigger["evidence"] == "有过部分模拟进食"
+    assert "私下动作" not in router.prompts[0] and seg.id not in router.prompts[0]
+    assert await _scan(router, 600) == "unchanged" and not await _saved()
+    assert len(router.material) == 1
+
+
+async def test_drinking_clears_a_meal_request_without_asking_the_question(enabled):
+    await _outline(enabled, _breakfast())
+    await _record(enabled, kind="drink", finish=False)
+    router = _Reply(KEEP)
+    await _scan(router, 566)
+    assert not await _saved() and all(NOTE not in str(item) for item in router.material)
+
+
+async def test_failed_return_waits_for_manual_or_new_evidence_after_one_retry(enabled):
+    await _outline(enabled, _ask())
+    router = _Reply({}, {}, KEEP)
+    assert await _scan(router) == "invalid" and await _saved()
+    assert await _scan(router, 638) == "busy"
+    assert await _scan(router, 641) == "invalid"
+    assert await _scan(router, 650) == "retry_deferred" and await _saved()
+    assert len(router.material) == 2
+    assert await _scan(router, 651, manual=True) == "keep"
+    assert not await _saved() and len(router.material) == 3
+
+
+async def test_callback_crash_recovery_is_fenced_by_the_claim_lease(enabled):
+    await _outline(enabled, _ask())
+
+    async def stop():
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await _scan(_Reply(KEEP, wait=stop))
+    retry = _Reply(KEEP)
+    assert await _scan(retry, 636) == "busy" and not retry.material
+    assert await _scan(retry, 665) == "kept" and not await _saved()
+    assert await _scan(retry, 675) == "unchanged" and len(retry.material) == 1
+
+
+@pytest.mark.parametrize("choice", ["keep", "leave_open"])
+async def test_manual_refresh_can_register_replace_keep_and_drop_only_a_visible_request(enabled, choice):
+    await _outline(enabled, _request(_item(MON)))
+    router = _Reply(_ask(choice, 780), KEEP, _ask("keep", 950), {**KEEP, "revisit": None}, {**KEEP, "revisit": None})
+    assert await _scan(router, manual=True) == "revisit_registered"
+    initial = await _saved()
+    assert initial and "revisit" not in router.material[0] and "revisit:null" not in router.prompts[0]
+    assert await _scan(router, manual=True, job="2") == "keep"
+    assert await _saved() == initial
+    assert router.material[1]["revisit"]["due"] is False and "revisit:null" in router.prompts[1]
+    assert await _scan(router, manual=True, job="3") == "revisit_registered"
+    assert (await _saved())["request_id"] != initial["request_id"]
+    assert await _scan(router, manual=True, job="4") == "revisit_cancelled"
+    assert not await _saved()
+    assert await _scan(router, manual=True, job="5") == "revisit_not_recorded"
+    async with session_scope() as db:
+        plan = await db.scalar(select(DayPlanRow))
+        cursor = await db.get_one(AgendaObservationCheckpointRow, (ACTOR, MON))
+        assert plan.revision == 1 and FOCUS in str(plan.outline) and cursor.generation == 0
+
+
+async def test_manual_meal_points_to_real_ordinal_when_a_noop_is_omitted(enabled):
+    await _outline(enabled, _request(_item(MON)))
+    window = _item(MON)["window"]
+
+    class Returning(_Reply):
+        async def stream(self, config, **kwargs):
+            material = json.loads(kwargs["messages"][-1].content.rsplit("\n", 1)[1])
+            ref = next(r["id"] for r in material["plan"] if r["title"] == daily.OTHER)
+            self._responses = [json.dumps({
+                "decision": "revise", "items": [
+                    {"op": "move", "ref": ref, "window": window, "based_on": []},
+                    _item(MON, 790, 815, kind="meal", title="吃午饭"),
+                ], "revisit": {"after_eat": 2, "note": NOTE},
+            })]
+            async for part in super().stream(config, **kwargs):
+                yield part
+
+    assert await _scan(Returning(), manual=True) == "revised"
+    assert (await _saved())["segment"] == (await _meal())[0].id
+
+
+@pytest.mark.parametrize("block", ["sleep", "rest", "speaking", "pause"])
+async def test_do_not_wake_or_interrupt_and_resume_after_rechecking_the_condition(enabled, block):
+    await _outline(enabled, _ask())
+    router = _Reply(KEEP)
+    async with session_scope() as db:
+        if block == "pause":
+            db.add(AgendaObservationControlRow(actor_id=ACTOR, autonomous_paused=True, autonomous_epoch=1))
+        elif block == "speaking":
+            db.add(SpeakLeaseRow(actor_id=ACTOR, window_id="w", turn_id="t", expires_at=_at(645)))
+        else:
+            db.add(PresenceState(actor_id=ACTOR, body={
+                "mode": block, "generation": 1, "since": _at(600).isoformat(), "until": _at(645).isoformat(),
+            }))
+    assert await _scan(router) == ("autonomous_paused" if block == "pause" else "busy")
+    assert not router.material and await _saved()
+    if block == "pause":
+        async with session_scope() as db:
+            control = await db.get_one(AgendaObservationControlRow, ACTOR)
+            control.autonomous_paused, control.autonomous_epoch = False, 2
+    assert await _scan(router, 650) == "kept" and len(router.material) == 1
+
+
+async def test_no_private_contact_data_or_operations_in_a_question_only_review(enabled):
+    plan, _ = await _outline(enabled, _ask())
+    async with session_scope() as db:
+        db.add(ProactiveOpportunity(
+            id="unrelated-slot", actor_id=ACTOR, subject_id="other-person", target_window_id="private-contact",
+            kind="schedule_contact", reason_code="schedule_contact",
+            reason=json.dumps({"motive": "借一叠白纸", "cue": "借东西", "topic": None}, ensure_ascii=False),
+            state="candidate", created_at=_at(600), not_before=_at(850), best_until=_at(870),
+            expires_at=_at(870), visibility="actor_private", source_event_id=f"agenda-plan:{plan.plan_id}",
+            dedupe_key="independent", delivery_operation_id="external-op", delivery_state="uncertain",
+        ))
+    router = _Reply({"decision": "revise", "items": [{"op": "release", "ref": "c1", "based_on": []}]}, KEEP, KEEP)
+    assert await _scan(router) == "invalid" and await _saved()
+    assert all(k not in router.prompts[0] for k in ("借一叠白纸", "联系执行记录", "c1", "private-contact", "other-person"))
+    assert await _scan(router, 642) == "kept" and not await _saved()
+    assert await _scan(router, 647) == "kept" and len(router.material) == 3
+    assert "联系执行记录" in router.prompts[2] and NOTE not in router.prompts[2]
+    async with session_scope() as db:
+        assert (await db.get_one(ProactiveOpportunity, "unrelated-slot")).state == "candidate"
+
+
+async def test_expiry_clears_the_private_note_even_if_the_scanner_missed_midnight(enabled):
+    await _outline(enabled, _ask())
+    async with session_scope() as db:
+        router = _Reply(KEEP)
+        assert await state_replan.replan_on_observation_change(
+            db, actor_id=ACTOR, now=_at() + timedelta(days=1), router=router, config_reader=_StubConfig(_with_action()),
+        ) == "no_plan"
+    assert not await _saved() and not router.material
+
+
+async def test_old_worker_cannot_win_after_a_reclaimed_generation(enabled):
+    await _outline(enabled, _ask())
+    late = _Reply(KEEP)
+
+    async def expire():
+        assert await _scan(late, 671) == "kept"
+
+    assert await _scan(_Reply(_request(_item(MON)), wait=expire)) == "stale"
+    async with session_scope() as db:
+        cursor = await db.get_one(AgendaObservationCheckpointRow, (ACTOR, MON))
+        assert cursor.generation == 2 and not cursor.pending_stamp
+        assert (await db.scalar(select(DayPlanRow))).revision == 1
+        assert sorted(await db.scalars(select(BehaviorModelCallRow.state))) == ["committed", "committed", "expired"]
+    assert not await _saved() and len(late.material) == 1
+
+
+@pytest.mark.parametrize("occupied", ["solitude", "work"])
+async def test_inflight_thinking_yields_only_when_the_real_lease_ends(enabled, occupied):
+    await _outline(enabled, _ask())
+    async with session_scope() as db:
+        if occupied == "solitude":
+            db.add(OutboxEvent(
+                id="offer_gap_qa", topic="activity.intent.consider", state="in_flight", processed_by="runner",
+                payload={"actor_id": ACTOR, "life_boundary_id": "gap_qa"}, available_at=_at(646),
+            ))
+        else:
+            db.add(WorkRow(
+                id="w", actor_id=ACTOR, request_key="one", fingerprint="first", source={"kind": "life"},
+                objective="看一封信", requirements="自己慢慢看", state="thinking", wake_at=_at(646), budget=2,
+            ))
+            await db.flush()
+            db.add(WorkAttempt(
+                id="attempt", work_id="w", revision=1, epoch=1, state="active", runner="self", expires_at=_at(646),
+            ))
+    router = _Reply(KEEP)
+    assert await _scan(router) == "busy"
+    assert not router.material and await _saved()
+    assert await _scan(router, 647) == "kept" and not await _saved()
