@@ -1006,6 +1006,46 @@ describe('ChatPage 统一抽屉、滚动胶囊、焦点恢复与图片灯箱', (
     expect(screen.queryByTestId('session-details')).toBeNull();
   });
 
+  it('最后一个平台会话归档后，等待列表刷新期间也不再显示旧目标的发送入口', async () => {
+    const group = makeSession({ session_id: 'g1', channel: 'onebot', title: GROUP_KEY, display_name: '本群' });
+    const web = makeSession({ session_id: 'w1' });
+    let archived = false;
+    let resume!: () => void;
+    const refresh = new Promise<void>(resolve => { resume = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split('?')[0];
+      if (path === '/v1/sessions') {
+        if (archived) await refresh;
+        return jsonResponse({ sessions: archived ? [web] : [group, web] });
+      }
+      if (path === '/v1/sessions/g1') {
+        if (init?.method === 'DELETE') archived = true;
+        return jsonResponse({ ...group, archived });
+      }
+      return jsonResponse({ messages: [], active_turn: null, proposals: [], voice_messages: [] });
+    }));
+
+    render(
+      <ChatPage
+        sessionId="g1" mode="platform" user={OWNER} sidebarOpen
+        onCloseSidebar={() => undefined} onTestMode={() => undefined} onOpenSettings={() => undefined}
+      />,
+    );
+    const input = await screen.findByLabelText('消息输入框');
+    await waitFor(() => expect((input as HTMLTextAreaElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: '更多操作：本群' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /归档会话/ }));
+    fireEvent.click(screen.getByTestId('session-archive-confirm-btn'));
+    try {
+      await waitFor(() => expect(archived).toBe(true));
+      await waitFor(() => expect(screen.queryByLabelText('消息输入框')).toBeNull());
+    } finally {
+      await act(async () => resume());
+    }
+    expect(await screen.findByText('暂无平台会话')).toBeTruthy();
+    expect(screen.queryByLabelText('消息输入框')).toBeNull();
+  });
+
   it.each([false, true])('receive_only 会话仅能查看（已有消息：%s）', async (hasHistory) => {
     const roSession = makeSession({
       session_id: 's-ro',
