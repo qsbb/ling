@@ -315,7 +315,10 @@ async def _group(db: AsyncSession, window: Window, origin: Source, msg: Outbound
         and target.sender_subject_id == origin.subject
     )
     require(await published_group_reply_delivery_enabled(db))
+    from ling.infra.group_routing import permitted
+
     require(await current_worker_source(db, window, origin.key))
+    require(not target.recovery_record_only and await permitted(db, window.id, source_id=origin.key))
     if origin.kind == "focus":
         require(
             target.handled_reason == FOCUSED_PICKED

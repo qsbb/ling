@@ -1,0 +1,236 @@
+"""Serialize only the choice of receiving account. Dispatch and model work happen after commit."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime
+
+from sqlalchemy import and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from ling.contracts.v1 import InteractionEnvelope
+from ling.infra.group_identity import Route, current_group, interval, primary, routes
+from ling.infra.models import (
+    GroupArrival,
+    GroupAssignment,
+    GroupIdentity,
+    GroupSource,
+    IdempotencyKey,
+    Message,
+    Window,
+    utcnow,
+)
+from ling.infra.platform_messages import FOCUSED_ACCOUNT_KEY, PLATFORM_MESSAGE_ID_SCOPE
+from ling.infra.security import new_id
+
+
+def _key(*items: object) -> str:
+    return hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()
+
+
+def event_id(window_id: str, event: str) -> str:
+    return _key("group-arrival", window_id, event)
+
+
+def _state(group: GroupIdentity, entries: list[Route]) -> tuple[str, str | None, dict]:
+    normal = primary(group, entries)
+    chosen = normal.window.id if normal and not group.paused else None
+    participants = {
+        r.window.id: {"instance": r.source.instance, "account": r.source.receiver,
+                      "enabled": r.usable, "generation": r.generation}
+        for r in entries if r.source.evidence == "native"
+    }
+    return _key(chosen, participants, group.paused), chosen, participants
+
+
+async def assignment(
+    db: AsyncSession, group: GroupIdentity, entries: list[Route], *, change: bool = False,
+    at: datetime | None = None,
+) -> GroupAssignment:
+    """The caller holds the group lock. A reconnect with the same proof keeps the assignment."""
+    stamp, chosen, participants = _state(group, entries)
+    active = await db.scalar(select(GroupAssignment).where(
+        GroupAssignment.group_id == group.id, GroupAssignment.ended_at.is_(None),
+    ).execution_options(populate_existing=True))
+    if active and active.fingerprint == stamp:
+        return active
+    now = at or utcnow()
+    if active:
+        active.ended_at = now
+        await db.flush()
+    # A new mirror that has never handled an event must not create a blind
+    # interval for the primary. A real handoff closes the old interval.
+    boundary = now if change or (active and active.primary_window != chosen) else None
+    previous = active.receivers.get("boundary") if active else None
+    row = GroupAssignment(
+        id=new_id("gassign"), group_id=group.id, primary_window=chosen, started_at=now, fingerprint=stamp,
+        receivers={"routes": participants, "boundary": boundary.isoformat() if boundary else previous},
+    )
+    db.add(row)
+    await db.flush()
+    return row
+
+
+async def _quoted_account(
+    db: AsyncSession, window: Window, native_id: str, accounts: set[str],
+) -> tuple[str | None, bool]:
+    """Only a unique, confirmed local original may direct a reply to a bot."""
+    sender = aliased(IdempotencyKey)
+    found = (await db.execute(select(Message, sender.result_ref).join(
+        IdempotencyKey, and_(IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE, IdempotencyKey.key == Message.id),
+    ).outerjoin(sender, and_(sender.key == Message.id, sender.scope == FOCUSED_ACCOUNT_KEY)).where(
+        Message.window_id == window.id, IdempotencyKey.result_ref == native_id,
+    ).limit(2))).all()
+    if len(found) != 1:
+        return None, False
+    original, account = found[0]
+    if original.retracted_at or original.recalled_at or original.memory_hidden_at or original.state != "completed":
+        return None, False
+    if original.role == "actor":
+        return (window.platform_account_ref, True) if original.delivery_confirmed_at else (None, False)
+    return (account if account in accounts else None), original.role == "user"
+
+
+async def choose(
+    db: AsyncSession, window: Window, envelope: InteractionEnvelope, *, active: GroupAssignment,
+    entries: list[Route], known: set[str],
+) -> tuple[str | None, str]:
+    related = known | {entry.source.receiver for entry in entries if entry.source.evidence == "native"}
+    if envelope.account_ref in related:
+        return None, "associated_sender"
+    if not active.primary_window:
+        return None, "paused"
+    boundary = active.receivers.get("boundary")
+    if boundary and (not envelope.occurred_at or envelope.occurred_at.tzinfo is None
+                     or envelope.occurred_at < datetime.fromisoformat(boundary)):
+        return None, "before_switch"
+    addresses = set(envelope.platform_mention_refs or ()) & related
+    if envelope.mentions_actor and window.platform_account_ref:
+        addresses.add(window.platform_account_ref)
+    if not envelope.platform_mentions_complete and len(related) > 1:
+        return None, "ambiguous"
+    basis = "mention"
+    if not addresses and envelope.reply_to:
+        target, resolved = await _quoted_account(db, window, envelope.reply_to, related)
+        if target:
+            addresses = {target}
+            basis = "reply"
+        elif not resolved and len(related) > 1:
+            return None, "unknown_quote"
+    if addresses:
+        subset = [r for r in entries if r.source.receiver in addresses and r.usable]
+        if not subset:
+            return None, "unavailable_target"
+        first = min(subset, key=lambda r: (r.window.id != active.primary_window, r.order))
+        return first.window.id, basis
+    return active.primary_window, "ordinary"
+
+
+async def arrive(
+    db: AsyncSession, window: Window, envelope: InteractionEnvelope, *, native_id: str | None,
+    known: set[str], verified_event: str | None = None,
+) -> GroupArrival | None:
+    """Only pass a cross-receiver key supplied by a trusted provider, never a raw OneBot message_id."""
+    group = await current_group(db, window.id, lock=True, include_excluded=True)
+    if not group:
+        return None
+    key = event_id(window.id, envelope.external_event_id)
+    existing = await db.get(GroupArrival, key, populate_existing=True)
+    if existing:
+        return existing
+    entries = await routes(db, group.id)
+    own = next((item for item in entries if item.window.id == window.id), None)
+    if not own:
+        return None
+    active = await assignment(db, group, entries)
+    chosen, reason = await choose(db, window, envelope, active=active, entries=entries, known=known)
+    if chosen and chosen != window.id:
+        reason = "secondary"
+    event = _key(group.namespace, group.external_id, verified_event) if verified_event else None
+    if event:
+        priors = list(await db.scalars(select(GroupArrival).where(
+            GroupArrival.group_id == group.id, GroupArrival.event_key == event,
+        )))
+        if any(r.admitted or r.recalled_at or r.assignment_id != active.id for r in priors):
+            chosen, reason = None, "already_handled"
+    item = GroupArrival(
+        id=key, group_id=group.id, assignment_id=active.id, window_id=window.id,
+        receiver=own.source.receiver, generation=own.generation, event_key=event,
+        native_id=native_id if native_id and len(native_id) <= 128 else None,
+        admitted=chosen == window.id and own.usable, reason=reason,
+        occurred_at=envelope.occurred_at, received_at=envelope.received_at or utcnow(),
+    )
+    db.add(item)
+    await db.flush()
+    return item
+
+
+def eligible():
+    """An old unread may still be inspected but must not launch an action on the new account."""
+    invalid = select(GroupArrival.id).join(
+        GroupAssignment, GroupAssignment.id == GroupArrival.assignment_id,
+    ).where(
+        GroupArrival.message_id == Message.id,
+        or_(GroupArrival.admitted.is_(False), GroupArrival.recalled_at.is_not(None),
+            GroupAssignment.ended_at.is_not(None)),
+    ).correlate(Message).exists()
+    blocked = select(GroupSource.id).join(GroupIdentity, GroupIdentity.id == GroupSource.group_id).where(
+        interval(), or_(GroupIdentity.paused.is_(True), GroupIdentity.ended_at.is_not(None), GroupSource.excluded.is_(True)),
+    ).correlate(Message).exists()
+    return and_(Message.recovery_record_only.is_(False), ~invalid, ~blocked)
+
+
+async def permitted(
+    db: AsyncSession, window_id: str, *, source_id: str | None = None, turn_id: str | None = None,
+    arrival_id: str | None = None, proactive: bool = False,
+) -> bool:
+    """Check the current receiver before each side effect. This is not used for receipt lookup."""
+    group = await current_group(db, window_id, include_excluded=True)
+    if group is None:
+        return not arrival_id and not await db.scalar(select(GroupSource.id).where(
+            GroupSource.window_id == window_id, GroupSource.through_sequence.is_(None),
+        ).limit(1))
+    if group.paused:
+        return False
+    entries = await routes(db, group.id)
+    own = next((entry for entry in entries if entry.window.id == window_id), None)
+    if not own or not own.usable:
+        return False
+    stamp, chosen, _ = _state(group, entries)
+    if proactive:
+        return chosen == window_id
+    checks = []
+    if arrival_id:
+        checks.append(GroupArrival.id == arrival_id)
+    if source_id:
+        checks.append(GroupArrival.message_id == source_id)
+    if turn_id:
+        checks.append(GroupArrival.message_id.in_(select(Message.id).where(
+            Message.window_id == window_id, Message.turn_id == turn_id, Message.role == "user",
+        )))
+    if not checks:
+        return chosen == window_id
+    matches = list((await db.execute(select(GroupArrival, GroupAssignment).join(
+        GroupAssignment, GroupAssignment.id == GroupArrival.assignment_id,
+    ).where(GroupArrival.window_id == window_id, or_(*checks)).execution_options(populate_existing=True))).all())
+    if not matches:
+        return not arrival_id and chosen == window_id
+    return all(
+        item.group_id == group.id and item.admitted and not item.recalled_at
+        and not era.ended_at and era.fingerprint == stamp for item, era in matches
+    )
+
+
+def explanation(reason: str) -> str:
+    return {
+        "secondary": "已收件，由同群另一接入负责处理",
+        "associated_sender": "关联账号的群发言已保留，不触发自动回复",
+        "before_switch": "发生在接管前或无法确认边界，仅保留原件",
+        "paused": "本群暂停自动参与，仅保留原件",
+        "ambiguous": "原生点名不完整，仅保留原件",
+        "unavailable_target": "被点名的账号不可用，其他账号不代答",
+        "unknown_quote": "无法核对被引用的原件，仅保留这份收件",
+        "already_handled": "同一群事件已有处置记录",
+    }.get(reason, "这份收件只供查阅")

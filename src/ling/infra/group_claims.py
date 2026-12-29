@@ -19,8 +19,10 @@ _DIRECT = "group_direct:"
 
 def eligible_for_group_poll() -> ColumnElement[bool]:
     """已归属直入的原件仍可在群历史中看到，不能再次作为发言来源。"""
+    from ling.infra.group_routing import eligible
+
     return and_(
-        Message.turn_id.is_(None),
+        eligible(), Message.turn_id.is_(None),
         or_(Message.handled_reason.is_(None), ~Message.handled_reason.startswith(_DIRECT, autoescape=True)),
     )
 

@@ -395,6 +395,7 @@ class InteractionEnvelope(StrictModel):
     platform_mentions_people: bool | None = None
     # None = unavailable; [] = inspected native group message, no explicit @.
     platform_mention_refs: list[IdStr] | None = Field(default=None, max_length=MAX_PLATFORM_MENTION_REFS)
+    platform_mentions_complete: bool = True
     receiver_account_ref: IdStr | None = None
     attachments: list[InputAttachment] = Field(default_factory=list, max_length=128)
     # 文本片段用于决策；这里保留不算正文的显示内容（例如给角色自己的 @）。

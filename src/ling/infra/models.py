@@ -354,6 +354,53 @@ class GroupIdentity(Base, TimestampMixin):
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class GroupAssignment(Base):
+    """A change of the responsible route never changes an earlier receipt."""
+
+    __tablename__ = "group_assignments"
+    __table_args__ = (
+        Index("uq_active_group_assignment", "group_id", unique=True,
+              postgresql_where=sa.text("ended_at IS NULL")),
+        Index("ix_group_assignment_time", "group_id", "started_at"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    group_id: Mapped[str] = mapped_column(ForeignKey("group_identities.id", ondelete="CASCADE"))
+    primary_window: Mapped[str | None] = mapped_column(String(64))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    receivers: Mapped[dict] = mapped_column(JSONB)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class GroupArrival(Base):
+    """A per-route receipt and, only with independent evidence, a shared event claim."""
+
+    __tablename__ = "group_arrivals"
+    __table_args__ = (
+        Index("uq_group_event_claim", "group_id", "event_key", unique=True,
+              postgresql_where=sa.text("event_key IS NOT NULL AND admitted")),
+        Index("ix_group_arrival_native", "window_id", "native_id"),
+        Index("ix_group_arrival_event", "group_id", "event_key"),
+        Index("ix_group_arrival_time", "window_id", "occurred_at"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    group_id: Mapped[str] = mapped_column(ForeignKey("group_identities.id", ondelete="CASCADE"))
+    assignment_id: Mapped[str] = mapped_column(ForeignKey("group_assignments.id", ondelete="CASCADE"))
+    window_id: Mapped[str] = mapped_column(ForeignKey("windows.id", ondelete="CASCADE"))
+    message_id: Mapped[str | None] = mapped_column(
+        ForeignKey("messages.id", ondelete="SET NULL"), unique=True,
+    )
+    native_id: Mapped[str | None] = mapped_column(String(128))
+    event_key: Mapped[str | None] = mapped_column(String(64))
+    receiver: Mapped[str] = mapped_column(String(128))
+    generation: Mapped[int | None] = mapped_column(Integer)
+    admitted: Mapped[bool] = mapped_column(Boolean)
+    reason: Mapped[str] = mapped_column(String(32))
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    recalled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class GroupSource(Base, TimestampMixin):
     """Non-overlapping, inclusive intervals of one original conversation."""
 

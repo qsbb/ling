@@ -21,6 +21,7 @@ from ling.audit import audit_event
 from ling.contracts.v1 import ErrorCode, IdStr
 from ling.domains.conversation.group_directory import directory, timeline
 from ling.infra import group_identity as groups
+from ling.infra.group_routing import assignment
 from ling.infra.memory_privacy import verified_archive
 from ling.infra.models import MemoryRow
 
@@ -116,6 +117,7 @@ async def amend(
         session, group, source_id, excluded=body.excluded, start=body.start, end=body.end, subject=auth.user.subject_id,
     ):
         raise changed()
+    await assignment(session, group, await groups.routes(session, group.id), change=True)
     audit_event("group_source_changed", actor=auth.user.id, target_type="group", target_id=group.id,
                 attributes={"source": source_id, "revision": group.revision, "excluded": body.excluded})
     return {"revision": group.revision}
@@ -135,6 +137,7 @@ async def participate(
         group.primary_window, group.paused = body.primary, body.paused
         group.revision += 1
         await session.flush()
+        await assignment(session, group, await groups.routes(session, group.id), change=True)
         audit_event("group_participation_changed", actor=auth.user.id, target_type="group", target_id=group.id,
                     attributes={"primary": body.primary, "paused": body.paused, "revision": group.revision})
     selected = groups.primary(group, entries)

@@ -701,6 +701,13 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 secret_reader=getattr(state, "secret_cache", {}).get,
                 private_ticket=_ticket_resume[3] if _ticket_resume else None,
             )
+        managed: set[str] = set()
+        if group_id and trusted_instance_key and trusted_instance_key[0] == "onebot":
+            runtime = getattr(state, "connector_runtime", None)
+            pool = getattr(runtime, "connectors", None)
+            live_connectors = list(pool("onebot")) if callable(pool) else []
+            live_connectors.append(getattr(state, "onebot_connector", None))
+            managed = {account for c in live_connectors if (account := getattr(c, "configured_account_id", None))}
         bridge = InboundBridge(
             session,
             settings=settings,
@@ -715,6 +722,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             reply_when_addressed=decision.reply_when_addressed,
             persona_id=persona_id,
             trusted_instance_key=trusted_instance_key,
+            managed_receivers=managed, actor_id=settings.actor_id,
             audio_claim=audio,
             # 有没有票据循环在跑：没有就绝不把私聊消息放进票据（收下了没人看）。
             attention_tickets=bool(getattr(state, "attention_tickets_active", False)),
@@ -840,7 +848,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             inbound_diagnostic_id=entry_id,
         )
 
-    if not _resume and result.accepted and result.decision != "media_only":
+    if not _resume and result.accepted and result.decision not in {"media_only", "record_only"}:
         await _collect_inbound_stickers(connector, payload, envelope, event_scope, settings.data_dir)
 
     outcome = {

@@ -36,6 +36,15 @@ HISTORY_LIMIT = 8
 STATUSES = frozenset(get_args(InboundStatus))
 # Only static enumerations are persisted, never vendor errors or a model's explanation.
 GENERATION_FAILURES = {
+    "group_route_changed": "群接收入口已变更，旧任务停止",
+    "group_secondary": "其他接入负责本次参与，仅保存这份收件",
+    "group_associated_sender": "关联账号在群里发言，仅保存这份收件",
+    "group_paused": "本群已暂停自动参与",
+    "group_before_switch": "发生在接管前或无法确认切换边界",
+    "group_unavailable_target": "被点名的接入不可用",
+    "group_unknown_quote": "无法核对被引用的原件",
+    "group_ambiguous": "群原生点名信息不完整",
+    "group_already_handled": "同一群事件已有处置记录",
     "group_format": "群聊动作格式无效",
     "group_quoted_command": "群聊动作重复了引用内容中的指令",
     "group_unoffered": "动作或对象不在本轮群聊菜单内",

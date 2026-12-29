@@ -53,6 +53,7 @@ from ling.domains.conversation.service import (
 from ling.domains.identity.service import IdentityService
 from ling.domains.media.service import MediaEvidenceError, MediaEvidenceService
 from ling.inbound_diagnostics import GENERATION_FAILURES
+from ling.infra import group_routing
 from ling.infra.group_budget import reserve_turn, settle_turn
 from ling.infra.group_claims import (
     can_reverse_wake,
@@ -61,7 +62,7 @@ from ling.infra.group_claims import (
     pending_direct_source,
 )
 from ling.infra.group_limits import GroupLimit, period
-from ling.infra.models import IdempotencyKey, Message, Operation, Turn, Window
+from ling.infra.models import GroupArrival, IdempotencyKey, Message, Operation, Turn, Window
 from ling.infra.platform_messages import media_event_key
 from ling.infra.security import new_id
 from ling.kernel.autonomy import (
@@ -111,6 +112,10 @@ async def _voice_delivery_still_allowed(session: AsyncSession, message: Message)
     turn = await session.get(Turn, message.turn_id, populate_existing=True)
     window = await session.get(Window, message.window_id, populate_existing=True)
     if turn is None or turn.state != "completed" or window is None or window.archived:
+        return False
+    if window.visibility == "group_scope" and not await group_routing.permitted(
+        session, window.id, turn_id=turn.id,
+    ):
         return False
     newer_user_message = await session.scalar(
         select(Message.id)
@@ -792,7 +797,10 @@ class InboundBridge:
         # **没有循环就绝不把消息放进票据**——收下了却没人去看，等于丢消息。
         attention_tickets: bool = False,
         audio_claim: MixedAudioClaim | None = None,
+        managed_receivers: set[str] | None = None,
     ) -> None:
+        self._group_arrival: GroupArrival | None = None
+        self._managed_receivers = managed_receivers or set()
         self._audio_claim = audio_claim
         self._settings = settings
         self._attention_tickets = attention_tickets
@@ -855,6 +863,35 @@ class InboundBridge:
         # 之后 turn.py / worker.py 全都跟着错。
         is_group = is_group_window_ref(envelope.window_ref)
         identity = IdentityService(self._session)
+        prepared_route: tuple[Window, bool] | None = None
+        if (is_group and self._trusted_instance_key and self._trusted_instance_key[0] == "onebot"
+                and pilot_dispatch.get() is None and envelope.receiver_account_ref
+                and envelope.receiver_account_ref == getattr(self._connector, "configured_account_id", None)):
+            if resume_message_id and resume_window_id:
+                if not await group_routing.permitted(self._session, resume_window_id, source_id=resume_message_id):
+                    return BridgeResult(
+                        accepted=True, reason="原群接收入口已变化", window_id=resume_window_id,
+                        processing_status="ignored", processing_reason="group_route_changed", decision="record_only",
+                    )
+            elif not resume_window_id and (owner := await identity.owner_subject_id()):
+                # Determine the receiving route before provisioning a speaker.
+                # A second account belonging to this actor must not become a new friend.
+                prepared_route = await self._ensure_window(subject_id=owner, envelope=envelope, is_group=True)
+                entry, _ = prepared_route
+                self._group_arrival = await group_routing.arrive(
+                    self._session, entry, envelope, native_id=self._platform_message_id(envelope),
+                    known=self._managed_receivers,
+                )
+                arrival = self._group_arrival
+                if arrival and not arrival.admitted:
+                    return await self._record_group_copy(entry, envelope, arrival)
+                if arrival and arrival.message_id and not await group_routing.permitted(
+                    self._session, entry.id, arrival_id=arrival.id,
+                ):
+                    return BridgeResult(
+                        accepted=True, reason="原收件仅供查阅，参与入口已变化", window_id=entry.id,
+                        processing_status="ignored", processing_reason="group_route_changed", decision="record_only",
+                    )
         private_path = None
         if not is_group and getattr(self._connector, "connector_id", "") == "onebot":
             private_path = (
@@ -955,7 +992,7 @@ class InboundBridge:
 
         async with self._session.begin_nested():
             if resume_window_id is None:
-                window, window_created = await self._ensure_window(
+                window, window_created = prepared_route or await self._ensure_window(
                     subject_id=window_subject, envelope=envelope, is_group=is_group
                 )
             else:
@@ -2596,6 +2633,8 @@ class InboundBridge:
            ``PendingRollbackError``——消息照样被拒收，只是换了个地方炸。
            包在 SAVEPOINT 里之后，失败只回滚这一段，主流程照常提交。
         """
+        if self._group_arrival and self._group_arrival.message_id is None:
+            self._group_arrival.message_id = message_id
         if envelope.attachments:
             from ling.domains.conversation.attachments import record_attachments
 
@@ -2748,6 +2787,10 @@ class InboundBridge:
             or attempt.instance_scope != current.instance_scope
             or attempt.instance_id != current.instance_id
         )
+        changed = changed or not await group_routing.permitted(
+            self._session, window.id, turn_id=turn.id,
+            arrival_id=self._group_arrival.id if self._group_arrival else None,
+        )
         budget = current.resolved.group_turn_budget
         row = await self._actor_reply(receipt) if text else None
         if resuming and text:
@@ -2781,6 +2824,7 @@ class InboundBridge:
                     row.text = ""
             if await reserve_turn(
                 self._session, window.id, turn.id, limit=budget.value, exempt=exempt, resume_plan=resuming,
+                arrival_id=self._group_arrival.id if self._group_arrival else None,
             ):
                 return None
         reason = "群聊人设或接收实例已变化" if changed else "群聊发言达到上限"
@@ -3327,6 +3371,28 @@ class InboundBridge:
             self._secret_box,
             test_mode_default=self._test_mode_default,
             persona_id=self._default_persona_id,
+        )
+
+    async def _record_group_copy(
+        self, window: Window, envelope: InteractionEnvelope, arrival: GroupArrival,
+    ) -> BridgeResult:
+        if not arrival.message_id:
+            text = envelope.display_text or "".join(
+                part.text or "" for part in envelope.parts if part.modality.value == "text"
+            )
+            reason = "群内关联账号发言" if arrival.reason == "associated_sender" else "仅保留这份收件"
+            record = await ConversationService(self._session, actor_id=self._actor_id).add_message(
+                window.id, role="user", text=text, handled_as="ignored", handled_reason=reason,
+            )
+            row = await self._session.get_one(Message, record.message_id)
+            row.recovery_record_only = True
+            await self._remember_platform_message_id(row.id, envelope)
+            await self._session.flush()
+        return BridgeResult(
+            accepted=True, window_id=window.id, reason=group_routing.explanation(arrival.reason),
+            decision="record_only", handled_as="ignored", processing_status="ignored",
+            processing_message_id=arrival.message_id, processing_reason="group_" + arrival.reason,
+            processing_hard_rule=True,
         )
 
     async def _ensure_window(
@@ -4333,6 +4399,10 @@ class InboundBridge:
         sent = 0
 
         async def before_send() -> bool:
+            if self._group_arrival and not await group_routing.permitted(
+                self._session, self._group_arrival.window_id, arrival_id=self._group_arrival.id,
+            ):
+                return False
             if not await projection_allowed():
                 return False
             return sent > 0 or first_group_check is None or await first_group_check()
@@ -4342,6 +4412,10 @@ class InboundBridge:
             sent = int(bool(confirmed))
             pilot = pilot_dispatch.get()
             if pilot is not None and not await pilot.valid():
+                return False
+            if self._group_arrival and not await group_routing.permitted(
+                self._session, self._group_arrival.window_id, arrival_id=self._group_arrival.id,
+            ):
                 return False
             if is_group and not await self._group_sender_allowed(envelope):
                 return False

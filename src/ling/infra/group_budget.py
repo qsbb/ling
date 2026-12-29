@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.infra.group_identity import current_group, related_windows
 from ling.infra.group_limits import MAX_MINUTES, RECENT_MINUTES, GroupLimit, exhausted, period
+from ling.infra.group_routing import permitted
 from ling.infra.models import (
     DeliveryReceiptRow,
     IdempotencyKey,
@@ -47,27 +49,29 @@ async def participation_counts(
     confirmed_at = func.coalesce(Message.delivery_confirmed_at, Message.created_at)
     # A completed message carries the time of the *last* bubble. A reservation
     # already confirmed at the start of the turn takes precedence over it.
-    prefix = window_id + ":"
+    windows = await related_windows(session, window_id)
+    prefixes = sorted((wid + ":" for wid in windows), key=len, reverse=True)
     earlier_turn = select(IdempotencyKey.id).where(
-        IdempotencyKey.scope == _SCOPE, IdempotencyKey.key == prefix + Message.turn_id,
+        IdempotencyKey.scope == _SCOPE, IdempotencyKey.key == Message.window_id + ":" + Message.turn_id,
         IdempotencyKey.created_at < cutoff, IdempotencyKey.result_ref.not_in(("", "pending")),
     ).exists()
     rows = await session.execute(select(Message.turn_id, Message.id).join(
         Window, Window.id == Message.window_id,
     ).where(
-        Message.window_id == window_id, Message.role == "actor", Message.text != "",
+        Message.window_id.in_(windows), Message.role == "actor", Message.text != "",
         Message.state == "completed", confirmed_at >= cutoff, ~earlier_turn,
         (Message.delivery_confirmed_at.is_not(None) | (Window.channel == "web") | Message.turn_id.is_(None)),
     ))
     parts = {turn or mid: 1 for turn, mid in rows}
     marks = await session.execute(select(IdempotencyKey.key, IdempotencyKey.result_ref).where(
-        IdempotencyKey.scope == _SCOPE, IdempotencyKey.key.startswith(prefix, autoescape=True),
+        IdempotencyKey.scope == _SCOPE,
+        or_(*(IdempotencyKey.key.startswith(prefix, autoescape=True) for prefix in prefixes)),
         IdempotencyKey.created_at >= cutoff,
     ))
     pending: set[str] = set()
     unconfirmed: set[str] = set()
     for key, value in marks:
-        turn = key[len(prefix):]
+        turn = next(key[len(prefix):] for prefix in prefixes if key.startswith(prefix))
         count = (value or "").removeprefix("partial:")
         if count.isdecimal() and int(count):
             parts[turn] = int(count)
@@ -84,7 +88,7 @@ async def participation_counts(
         recovered = await session.execute(select(plan, func.count(func.distinct(Operation.id))).join(
             DeliveryReceiptRow, DeliveryReceiptRow.operation_id == Operation.id,
         ).join(Window, Window.actor_id == Operation.actor_id).where(
-            Window.id == window_id, DeliveryReceiptRow.channel == Window.channel,
+            Window.id.in_(windows), DeliveryReceiptRow.channel == Window.channel,
             Operation.kind == "delivery", Operation.payload["is_group"].as_boolean().is_(True),
             Operation.payload["window_ref"].as_string() == func.coalesce(Window.connector_window_ref, Window.title),
             plan.in_(["plan_" + t for t in unconfirmed]), DeliveryReceiptRow.state.in_(("sent", "delivered")),
@@ -98,11 +102,17 @@ async def participation_counts(
 
 async def reserve_turn(
     session: AsyncSession, window_id: str, turn_id: str, *, limit: GroupLimit, exempt: bool = False,
-    resume_plan: bool = False,
+    resume_plan: bool = False, source_id: str | None = None, arrival_id: str | None = None,
 ) -> bool:
     """Serialize the final admission only. Release the row lock before network I/O."""
     from sqlalchemy.dialects.postgresql import insert
 
+    # Every route for one audience contends on the same row, even when mentions
+    # address different bots. Quota exemptions never bypass the handoff.
+    await current_group(session, window_id, lock=True, include_excluded=True)
+    if not await permitted(session, window_id, turn_id=turn_id, source_id=source_id, arrival_id=arrival_id):
+        await session.commit()
+        return False
     active = await session.scalar(select(Window.id).where(
         Window.id == window_id, Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
     ).with_for_update())

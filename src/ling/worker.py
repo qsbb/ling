@@ -3128,6 +3128,7 @@ def _group_account_matches(window: Window, connector: ChannelConnector) -> bool 
 
 async def _verified_group_source(session, window: Window, message_id: str | None) -> bool:
     """Check the worker's own sender as well as the API's current inbound connection."""
+    from ling.infra.group_routing import permitted
     from ling.infra.models import Message, OneBotRecoveryReceiver
     from ling.kernel.onebot_group_pilot import current_worker_source
     from ling.kernel.onebot_recovery import _account_digest
@@ -3137,6 +3138,8 @@ async def _verified_group_source(session, window: Window, message_id: str | None
         Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
         Message.recovery_record_only.is_(False),
     )):
+        return False
+    if not await permitted(session, window.id, source_id=message_id):
         return False
     if not await current_worker_source(session, window, message_id):
         return False
@@ -3601,6 +3604,12 @@ async def _reply_in_group_window(  # noqa: ANN001
         target = getattr(result, "target_message_id", None)
         if not admitted and target:
             admitted = (target,)
+        from ling.infra.group_routing import permitted
+
+        if not await permitted(session, window.id, source_id=target):
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", "group_route_changed"
+            return False
         if not confirmed and not await inputs_current(
             session, window.id, through=getattr(result, "batch_opened_through", 0),
             admitted=admitted, browse=qq_browse,
@@ -3670,7 +3679,7 @@ async def _reply_in_group_window(  # noqa: ANN001
                     evidence.status, evidence.reason = "rule_skip", "group_identity_changed"
                 return False
             limit = latest.config.dialogue.group_turn_budget
-        if speaking and not await reserve_turn(session, window.id, turn.id, limit=limit):
+        if speaking and not await reserve_turn(session, window.id, turn.id, limit=limit, source_id=target):
             if evidence is not None:
                 evidence.status, evidence.reason = "rule_skip", "group_budget_exceeded"
             return False

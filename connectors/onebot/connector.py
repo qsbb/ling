@@ -1780,6 +1780,7 @@ class OneBotV11Connector(ChannelConnector):
             display_text=parsed.display_text if parsed.mention_ids or parsed.attachments or parsed.has_link_card else None,
             platform_mentions_people=bool(parsed.mention_ids),
             platform_mention_refs=native_mentions,
+            platform_mentions_complete=not is_group or not set(parsed.mention_ids).difference(native_mentions or []),
             receiver_account_ref=str(self._config.self_id or payload.get("self_id") or "") or None,
             reply_to=parsed.reply_to_message_id,
             media_refs=parsed.media_refs,
@@ -1816,6 +1817,7 @@ class OneBotV11Connector(ChannelConnector):
             occurred_at=observed_at,
             received_at=datetime.now(UTC),
             mentions_actor=addressed,
+            platform_mention_refs=[target] if group_id and target.isascii() and target.isdecimal() else None,
             parts=[InputPart(
                 modality=Modality.text,
                 text="[戳一戳：对方戳了你]" if addressed else f"[戳一戳：群友戳了另一位群友 {target}]",

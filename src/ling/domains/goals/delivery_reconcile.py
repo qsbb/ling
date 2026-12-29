@@ -385,6 +385,10 @@ async def _pending_group_window(
         if (source.retracted_at or source.recalled_at or source.memory_hidden_at or source.recovery_record_only
                 or authorized is None or not await authorized(session, window, source.id)):
             return None
+    from ling.infra.group_routing import permitted
+
+    if not await permitted(session, window.id, turn_id=turn_id):
+        return None
     if reserve and not await reserve_turn(
         session, window.id, turn_id, limit=snapshot.config.dialogue.group_turn_budget,
         exempt=op.payload.get("group_addressed") is True, resume_plan=True,
