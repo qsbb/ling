@@ -43,6 +43,8 @@ python -m connectors.bilibili --server http://127.0.0.1:8080 --instance bili-liv
 
 如配置了上报令牌或签名密钥，采集端分别读取 `LING_INGRESS_TOKEN` 和 `LING_INGRESS_SIGNING_SECRET`。从本场已播出的互动中选择观众并保存公开备注，再到「关系」合并账号。账号归属使用接入器前缀和平台稳定 ID，昵称用于显示，场内候选队列与互动记录有数量上限。
 
+短时断线时，采集程序在内存中保留至多 64 条互动。重新读到相同房间和场次后，仍在 30 秒接收期内的互动沿用原事件号上报，服务端会识别近期重复事件。切换场次、接入被拒、队列溢出或采集进程退出都可能丢失互动。连接异常和恢复日志中的未确认次数包含重复尝试，不能直接当作漏计人数。
+
 ## 其他服务上报
 
 读 `GET /v1/custom/{id}/session` 获得当前 `session_id` 与 `room_id`。向接入器显示的 `POST /v1/custom/{id}/events` 上报 JSON，事件时间使用带时区的 ISO 8601 时间。

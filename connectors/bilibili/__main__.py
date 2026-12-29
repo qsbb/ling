@@ -22,6 +22,7 @@ if find_spec("ling") is None:
 
 from ling.ops.bili_poll import BiliPollBackoff
 from ling.ops.transport import transport_problem
+from ling.ports.live_events import within_event_window
 
 logger = logging.getLogger(__name__)
 PLATFORM_EVENTS = {"live_start", "live_end"}
@@ -51,7 +52,10 @@ class Forwarder:
         self.room_http = room_http
         self.path = f"/v1/custom/{instance}"
         self.signing_secret = signing_secret.encode()
-        self.queue: asyncio.Queue[tuple[dict, str | None]] = asyncio.Queue(maxsize=64)
+        self.queue: asyncio.Queue[tuple[dict, str, bool]] = asyncio.Queue(maxsize=64)
+        self.unconfirmed = 0
+        self.not_queued = 0
+        self.discarded = 0
         self.session_id: str | None = None
         self.room_id: str | None = None
         self.platform: tuple[dict, str] | None = None
@@ -70,13 +74,62 @@ class Forwarder:
         if kind == "comment" and getattr(message, "is_mirror", False):
             return
         event = event_from_message(kind, message)
+        if not self.session_id or event["room_id"] != self.room_id:
+            self.not_queued += 1
+            return
         if kind in PLATFORM_EVENTS:
-            if self.session_id is not None:
-                self.platform = (event, self.session_id)
-        elif self.session_id is not None:
-            if self.queue.full():
-                self.queue.get_nowait()
-            self.queue.put_nowait((event, self.session_id))
+            self.platform = (event, self.session_id)
+            return
+        if self.queue.full():
+            self.queue.get_nowait()
+            self.queue.task_done()
+            self.discarded += 1
+        self.queue.put_nowait((event, self.session_id, False))
+
+    def _forget_assignment(self) -> None:
+        self.session_id = None
+        self.platform = None
+        while not self.queue.empty():
+            self.queue.get_nowait()
+            self.queue.task_done()
+            self.discarded += 1
+
+    async def _drain(self) -> None:
+        problem = None
+        # One attempt per queued event per confirmed assignment. A repeatedly
+        # rejected item yields to its peers. Stop on a general outage.
+        for _ in range(min(16, self.queue.qsize())):
+            item, assigned, retry = self.queue.get_nowait()
+            self.queue.task_done()
+            if (
+                assigned != self.session_id or item["room_id"] != self.room_id
+                or not within_event_window(datetime.fromisoformat(item["occurred_at"]), datetime.now(UTC))
+            ):
+                self.discarded += 1
+                continue
+            try:
+                status = await self._post(item, assigned)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                if code and code < 500 and code not in (408, 429):
+                    self.discarded += 1
+                    raise
+                self.unconfirmed += 1
+                if self.queue.full():
+                    self.discarded += 1
+                else:
+                    self.queue.put_nowait((item, assigned, True))
+                if not retry or problem or code == 429 or isinstance(exc, httpx.ConnectError):
+                    raise
+                problem = exc
+                continue
+            if status not in ("accepted", "duplicate"):
+                self.discarded += 1
+                if status in ("other_session", "no_session"):
+                    self._forget_assignment()
+                    return
+        if problem:
+            raise problem
 
     async def _post(self, event: dict, session_id: str) -> str:
         body = json.dumps({**event, "session_id": session_id}, ensure_ascii=False).encode()
@@ -130,13 +183,21 @@ class Forwarder:
                 response = await self.http.get(f"{self.path}/session", headers=self.headers(b""))
                 response.raise_for_status()
                 source = response.json()
-                self.session_id = source["session_id"]
-                self.room_id = source["room_id"]
+                session_id, room_id = source["session_id"], source["room_id"]
+                if (session_id, room_id) != (self.session_id, self.room_id):
+                    self._forget_assignment()
+                    if room_id != self.room_id:
+                        self.next_probe = 0.0
+                self.session_id, self.room_id = session_id, room_id
                 step = "上报 B 站事件"
                 if self.platform:
                     event, session_id = self.platform
                     key = (session_id, event["event_id"])
-                    if session_id == self.session_id and event["room_id"] == self.room_id and key != sent_platform:
+                    if (
+                        session_id == self.session_id and event["room_id"] == self.room_id
+                        and key != sent_platform
+                        and within_event_window(datetime.fromisoformat(event["occurred_at"]), datetime.now(UTC))
+                    ):
                         await self._post(event, session_id)
                         sent_platform = key
                 if self.session_id is not None and self.room_id is not None and monotonic() >= self.next_probe:
@@ -149,22 +210,27 @@ class Forwarder:
                             await self._post(state, self.session_id)
                     finally:
                         self.next_probe = monotonic() + self.room_backoff.current_interval_sec
-                # Drain a bounded batch, then refresh the session assignment.
-                for _ in range(16):
-                    if self.queue.empty():
-                        break
-                    item, queued_session_id = self.queue.get_nowait()
-                    if queued_session_id and queued_session_id == self.session_id and item["room_id"] == self.room_id:
-                        await self._post(item, queued_session_id)
+                await self._drain()
             except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-                self.session_id = None
+                # Keep buffering against the last known assignment only. Every
+                # new POST still requires a successful session GET on this pass.
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403, 404, 409):
+                    self._forget_assignment()
                 problem = f"{step}失败，{transport_problem(exc)}"
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 409:
                     problem = f"{step}失败，接入器已停用（HTTP 409）"
                 if problem != last_problem:
-                    logger.warning("%s", problem)
+                    logger.warning(
+                        "%s；累计未确认 %d 次，未入队 %d 条，已丢弃 %d 条",
+                        problem, self.unconfirmed, self.not_queued, self.discarded,
+                    )
                 last_problem = problem
             else:
+                if last_problem:
+                    logger.info(
+                        "B 站事件上报恢复。累计未确认 %d 次，未入队 %d 条，已丢弃 %d 条",
+                        self.unconfirmed, self.not_queued, self.discarded,
+                    )
                 last_problem = None
             await asyncio.sleep(0.5)
 

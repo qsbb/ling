@@ -5,6 +5,8 @@ from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from ling.ports.live_events import EVENT_MAX_AGE, within_event_window
+
 CUSTOM_SCOPE = "custom_http"
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 LiveRole = Literal["host", "companion"]
@@ -72,5 +74,5 @@ def account_namespace(instance_id: str) -> str:
     return f"custom-http.{instance_id}"
 
 
-def event_is_fresh(event: CustomEvent, now: datetime, *, max_age: float = 30) -> bool:
-    return -5 <= (now - event.occurred_at).total_seconds() <= max_age
+def event_is_fresh(event: CustomEvent, now: datetime, *, max_age: float = EVENT_MAX_AGE) -> bool:
+    return within_event_window(event.occurred_at, now, max_age=max_age)

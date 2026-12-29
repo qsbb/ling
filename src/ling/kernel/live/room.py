@@ -197,20 +197,26 @@ def receive_event(run: LiveSessionRow, event: CustomEvent, *, now: datetime) -> 
         if event.kind == "comment" and event.text:
             queue = fresh_comments(runtime, now)
             account = event.sender.id if event.sender else None
-            # The latest comment per account occupies a single slot.
-            queue = [
-                item for item in queue
-                if not account or item["account_ref"] != account
-            ]
-            runtime["queue"] = [
-                *queue, {
+            # A replay after a transport failure can arrive behind newer comments.
+            # Count it, but keep each viewer's latest comment in the speaking queue.
+            if not any(
+                account and item["account_ref"] == account
+                and datetime.fromisoformat(item["at"]) > event.occurred_at
+                for item in queue
+            ):
+                queue = [
+                    item for item in queue
+                    if not account or item["account_ref"] != account
+                ]
+                queue.append({
                     "id": event.event_id,
                     "account_ref": account,
                     "display_name": normalize_display_name(event.sender.name if event.sender else None),
                     "text": event.text,
                     "at": event.occurred_at.isoformat(),
-                },
-            ][-MAX_WAITING:]
+                })
+                queue.sort(key=lambda item: datetime.fromisoformat(item["at"]))
+            runtime["queue"] = queue[-MAX_WAITING:]
     runtime["recent_ids"] = [*recent, event.event_id][-MAX_RECENT_IDS:]
     run.runtime = runtime
     return "accepted"
