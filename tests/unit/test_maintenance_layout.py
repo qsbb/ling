@@ -251,11 +251,13 @@ def test_worker_restart_is_one_signal_and_needs_new_generation(site, monkeypatch
     monkeypatch.setattr(
         operations,
         "role_state",
-        lambda cid: {"worker": {"generation": 1 + len(calls), "pid": 10, "started_at": "new"}},
+        lambda cid: {"worker": {
+            "generation": 1 + len(calls), "pid": 10, "started_at": "2026-02-03T13:01:00Z",
+        }},
     )
     monkeypatch.setattr(Stack, "running", lambda self, names: {"app": app})
     monkeypatch.setattr(operations, "docker", lambda *args: calls.append(args))
-    monkeypatch.setattr(operations, "worker_observed", lambda stack, since: since == "new")
+    monkeypatch.setattr(operations, "worker_observed", lambda stack, since: since == "2026-02-03T13:01:00Z")
     with pytest.raises(BackupError):
         operations.expect_launch(site, ("app",), worker_only=True, before=1)
     assert operations.lifecycle(site, "restart", worker_only=True)["phase"] == "succeeded"
@@ -567,3 +569,83 @@ def test_restart_with_stopped_database_leaves_start_available(
     assert result["phase"] == "succeeded" and result["id"] == "recovery"
     assert events == [("start", "db-id"), ("start", *(name + "-id" for name in roles))]
     assert not journal.inspect()
+
+
+@pytest.mark.parametrize("interruption", ["before", "before_ack", "after_ack", "started"])
+def test_worker_restart_resumes_only_the_unfinished_generation(
+    site, tmp_path, monkeypatch, interruption
+):
+    monkeypatch.setattr(processes, "RUN", tmp_path)
+    monkeypatch.setenv("LING_PROCESS_API_GROUPS", "10002")
+    stops = []
+
+    class Worker:
+        pid = 24
+        code = None
+
+        def poll(self):
+            return self.code
+
+        def terminate(self):
+            stops.append(self.pid)
+            self.code = -signal.SIGTERM
+
+    monkeypatch.setattr(processes.subprocess, "Popen", lambda *args, **kwargs: Worker())
+    worker = processes.Role("worker")
+    worker.start()
+    original = worker.started_at
+    app = {
+        "Id": "app-id",
+        "Config": {"Labels": {"local.ling.generation": "current"}},
+        "State": {"Running": True},
+    }
+    monkeypatch.setattr(operations, "get_roles", lambda stack, names: {
+        "app": app, "db": {"Id": "database", "State": {"Running": True}}
+    })
+    monkeypatch.setattr(Stack, "run", lambda *args, **kwargs: "t")
+    monkeypatch.setattr(Stack, "running", lambda self, names: {"app": app})
+    monkeypatch.setattr(operations, "role_state", lambda cid: {"worker": worker.view()})
+    launches = []
+    monkeypatch.setattr(
+        operations, "worker_observed", lambda stack, since: launches.append(since) or since != original
+    )
+    attempts = []
+
+    def send(*args):
+        assert args[:2] == ("exec", "app-id") and args[-4] == "restart-worker"
+        task, generation, stamp = args[-3:]
+        attempts.append(task)
+        if len(attempts) == 1 and interruption == "before":
+            raise KeyboardInterrupt
+        processes.request_worker_restart(task, int(generation), stamp)
+        if len(attempts) == 1 and interruption == "before_ack":
+            raise KeyboardInterrupt
+        assert processes.take_worker_restart(worker)
+        if len(attempts) == 1 and interruption == "after_ack":
+            raise KeyboardInterrupt
+        worker.tick(False)
+        worker.tick(False)
+        if len(attempts) == 1:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(operations, "docker", send)
+    with pytest.raises(KeyboardInterrupt):
+        operations.lifecycle(site, "restart", worker_only=True)
+    journal = Journal(site.group.env_file)
+    task = journal.inspect()["id"]
+    if interruption == "before_ack":
+        # The host cannot tell whether the first submission reached PID 1.
+        (tmp_path / "restart-worker.json").unlink()
+    if interruption == "after_ack":
+        worker.tick(False)
+        worker.tick(False)
+    result = operations.lifecycle(site, "restart", resume=task)
+    assert result["phase"] == "succeeded" and not journal.inspect()
+    assert set(attempts) == {task}
+    assert stops == [24] and worker.generation == 2
+    assert launches == [worker.started_at]
+    processes.request_worker_restart(task, 1, original)
+    assert not processes.take_worker_restart(worker)
+    processes.request_worker_restart("older", 1, original)
+    assert not processes.take_worker_restart(worker)
+    assert stops == [24]

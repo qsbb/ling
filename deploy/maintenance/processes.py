@@ -164,6 +164,7 @@ class Role:
     last_exit: int | None = None
     requested: bool = False
     forced: bool = False
+    restart_task: str = ""
 
     def start(self) -> None:
         env = role_environment(self.name, dict(os.environ))
@@ -231,7 +232,36 @@ class Role:
             failures=self.failures,
             failed=self.failures > RESTART_LIMIT,
             forced=self.forced,
+            restart_task=self.restart_task,
         )
+
+
+def request_worker_restart(task: str, generation: int, started_at: str) -> None:
+    """Publish a complete request on the supervisor's private tmpfs."""
+    path = RUN / f"restart-{os.getpid()}.tmp"
+    path.write_text(json.dumps([task, generation, started_at]))
+    path.replace(RUN / "restart-worker.json")
+
+
+def take_worker_restart(worker: Role) -> bool:
+    request = RUN / "restart-worker.json"
+    if not request.exists():
+        return False
+    claimed = RUN / "claimed-worker.json"
+    request.replace(claimed)
+    try:
+        task, generation, started_at = json.loads(claimed.read_bytes())
+    finally:
+        claimed.unlink()
+    if (
+        task == worker.restart_task
+        or generation != worker.generation
+        or started_at != worker.started_at
+    ):
+        return False
+    worker.restart_task = task
+    worker.stop(restart=True)
+    return True
 
 
 def supervise() -> int:
@@ -261,6 +291,8 @@ def supervise() -> int:
                     stopping_roles.add(role.name)
                 role.stop(restart=False)
             closed = changed = True
+        if not stopping and take_worker_restart(roles["worker"]):
+            changed = True
         while restart and not stopping:
             roles[restart.pop()].stop(restart=True)
             changed = True
@@ -298,6 +330,9 @@ def supervise() -> int:
 if __name__ == "__main__":
     if sys.argv[1:] == ["supervise"]:
         sys.exit(supervise())
+    if len(sys.argv) == 5 and sys.argv[1] == "restart-worker":
+        request_worker_restart(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "role":
         run_role(sys.argv[2])
     else:

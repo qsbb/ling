@@ -27,6 +27,7 @@ from deploy.backup.restore_full import (
 from deploy.maintenance.installation import read_runtime
 from deploy.maintenance.journal import Journal
 from deploy.maintenance.layout import (
+    LAUNCHER,
     app_services,
     check_database,
     layout_permit,
@@ -498,14 +499,46 @@ def get_roles(stack: Stack, names: tuple[str, ...]) -> dict[str, dict]:
     return found
 
 
+def _worker_replaced(worker: dict, generation: int, started_at: str) -> bool:
+    if worker["generation"] > generation:
+        return True
+    # Container restarts also restart PID 1 and reset its generation counter.
+    return bool(started_at) and datetime.fromisoformat(worker["started_at"]) > datetime.fromisoformat(started_at)
+
+
+def _restart_worker(journal: Journal, container: str) -> None:
+    task = journal.record
+    worker = role_state(container)["worker"]
+    before = task["generation"]
+    started = task.get("worker_started_at", "")
+    if _worker_replaced(worker, before, started) or worker.get("stopping"):
+        return
+    if task["phase"] == "preparing":
+        journal.save("restarting_worker", opened=True)
+    if "restart_task" in worker:
+        if worker["restart_task"] != task["id"]:
+            docker(
+                "exec", container, "python", "-I", "-S", "-B", LAUNCHER + "/processes.py",
+                "restart-worker", task["id"], str(before), worker["started_at"],
+            )
+    elif not task.get("signal_sent"):
+        # A running installation can still use the legacy signal-only launcher.
+        docker("kill", "--signal", "USR1", container)
+        journal.save("restarting_worker", signal_sent=True)
+
+
 def expect_launch(
-    stack: Stack, names: tuple[str, ...], *, worker_only: bool = False, before: int = 0
+    stack: Stack, names: tuple[str, ...], *, worker_only: bool = False, before: int = 0,
+    started_before: str = "",
 ) -> None:
     live = stack.running(names)
     if "app" in names:
         processes = role_state(live["app"]["Id"])
         worker = processes["worker"]
-        if not worker.get("pid") or worker["generation"] <= before:
+        if (
+            not worker.get("pid") or worker.get("stopping")
+            or not _worker_replaced(worker, before, started_before)
+        ):
             raise BackupError("等待新 Worker 进程")
         started = worker["started_at"]
     else:
@@ -573,10 +606,8 @@ def lifecycle(
         elif not resume:
             if worker_only and layout == "combined" and not found["app"]["State"]["Running"]:
                 raise BackupError("应用容器未运行，请先启动应用")
-            before = (
-                role_state(ids["app"])["worker"]["generation"]
-                if worker_only and layout == "combined"
-                else 0
+            previous = (
+                role_state(ids["app"])["worker"] if worker_only and layout == "combined" else {}
             )
             journal.begin(
                 project,
@@ -584,17 +615,19 @@ def lifecycle(
                 uuid4().hex,
                 worker_only=worker_only,
                 containers=ids,
-                generation=before,
+                generation=previous.get("generation", 0),
+                worker_started_at=previous.get("started_at", ""),
             )
         task = journal.record
         if task["containers"] != ids:
             raise BackupError("任务涉及的容器已经变化")
         if worker_only and layout == "combined":
-            if task["phase"] == "preparing":
-                journal.save("restarting_worker", opened=True)
-                docker("kill", "--signal", "USR1", ids["app"])
+            _restart_worker(journal, ids["app"])
             wait_for(
-                lambda: expect_launch(stack, names, worker_only=True, before=task["generation"]),
+                lambda: expect_launch(
+                    stack, names, worker_only=True, before=task["generation"],
+                    started_before=task.get("worker_started_at", ""),
+                ),
                 "后台重启未确认，请核对进程和原任务",
                 seconds=120,
             )
