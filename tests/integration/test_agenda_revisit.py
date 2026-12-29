@@ -180,6 +180,25 @@ async def test_adding_a_time_only_does_not_recreate_a_valid_schedule(enabled):
         assert [s.id for s in await daily._segments(db)] == ids and FOCUS in str((await db.scalar(select(DayPlanRow))).outline)
 
 
+@pytest.mark.parametrize("rewrite", [True, False])
+async def test_outline_cannot_replace_a_new_question_at_the_same_revision(enabled, rewrite):
+    first, _ = await _outline(enabled, _ask("keep"))
+
+    async def change_time():
+        async with session_scope() as db:
+            plan = await db.scalar(select(DayPlanRow))
+            assert plan.revision == first.revision
+            revised = {**revisit.pending(plan), "request_id": "replacement", "at": _at(790).isoformat()}
+            revisit.replace_request(plan, revised, _at(530))
+
+    answer = _request(_item(MON)) if rewrite else _ask("keep", 680)
+    result, _ = await _outline(enabled, answer, force=True, while_waiting=change_time)
+    assert result.state == "busy" and result.reason_code == "stale_revision"
+    assert (await _saved())["request_id"] == "replacement"
+    async with session_scope() as db:
+        assert not any(row.kind == "leisure" for row in await daily._segments(db))
+
+
 async def _question(minute=605):
     async with session_scope() as db:
         plan = await db.scalar(select(DayPlanRow).where(DayPlanRow.plan_day == MON))

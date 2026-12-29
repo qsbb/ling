@@ -4234,6 +4234,8 @@ async def ensure_day_plan(
             routine=routine,
         )
 
+    # A question can be replaced or consumed without changing any segment revision.
+    initial_plan = (row.revision, row.outline, row.calendar_refresh_required)
     # 时区/作息变了：抬快照版本再重排（只重排 max(now, 窗口起点) 之后的可变段）。
     timezone_revision = int(row.timezone_revision)
     if not snapshot_same:
@@ -4597,6 +4599,12 @@ async def ensure_day_plan(
                 or (await resolve_plan_timezone(session))[0] != timezone
             ):
                 raise StaleRevisionError("revisit_changed")
+            locked_plan = (await session.execute(
+                select(DayPlanRow.revision, DayPlanRow.outline, DayPlanRow.calendar_refresh_required)
+                .where(DayPlanRow.id == row.id).with_for_update(skip_locked=True)
+            )).one_or_none()
+            if locked_plan != initial_plan:
+                raise StaleRevisionError("plan_changed")
             if snapshot_same and int(row.revision) > 0 and choice in {"keep", "leave_open", "need_info"}:
                 # No proposals are authorised. Do not turn an explicit choice
                 # to leave time open, or missing evidence, into a deletion.

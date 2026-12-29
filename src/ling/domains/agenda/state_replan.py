@@ -789,7 +789,10 @@ async def _consider(
         if night_view.previous:
             context["previous_night"] = night_view.previous
     free = await _free_windows(session, actor_id, start, end, tz)
-    heading = await read_day_heading(session, plan, actor_id=actor_id, now=now, is_owner=True)
+    verified = question.request_id if question else None
+    heading = await read_day_heading(
+        session, plan, actor_id=actor_id, now=now, is_owner=True, verified_revisit=verified,
+    )
     all_targets = targets
     prompt, sent, targets = _request_material(
         facts, targets, now, start, end, tz, persona, free, request, heading=heading, review=context,
@@ -859,7 +862,9 @@ async def _consider(
         or revisit.pending(plan) != saved
         or await agenda_persona_summary(session, actor_id=actor_id, now=moment) != persona
         or await rest(session, actor_id, moment) != initial_rest
-        or await read_day_heading(session, plan, actor_id=actor_id, now=moment, is_owner=True) != heading
+        or await read_day_heading(
+            session, plan, actor_id=actor_id, now=moment, is_owner=True, verified_revisit=verified,
+        ) != heading
         or not sent.still_valid(await observe(moment))
         or await _targets(session, actor_id, plan_id, start, end, review=ordinary) != all_targets
         or await _free_windows(session, actor_id, start, end, tz) != free

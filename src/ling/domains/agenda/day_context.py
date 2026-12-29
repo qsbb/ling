@@ -203,7 +203,12 @@ async def main_schedule_stamp(db: AsyncSession, plan: DayPlanRow) -> str:
 async def bind_heading(db: AsyncSession, plan: DayPlanRow) -> None:
     if plan.outline:
         await db.flush()
-        plan.outline = {**plan.outline, "schedule": await main_schedule_stamp(db, plan)}
+        data = {**plan.outline, "schedule": await main_schedule_stamp(db, plan)}
+        # Free text written with a question may itself say "wait until breakfast".
+        # A later question alone must never bind or prolong an earlier heading.
+        if data.get("focus") and (question := data.get("revisit")):
+            data["focus_revisit"] = question["request_id"]
+        plan.outline = data
 
 
 def clear_heading(plan: DayPlanRow) -> None:
@@ -221,6 +226,7 @@ class DayHeading:
 
 async def read_day_heading(
     db: AsyncSession, plan: DayPlanRow | None, *, actor_id: str, now: datetime, is_owner: bool,
+    verified_revisit: str | None = None,
 ) -> DayHeading | None:
     from ling.domains.agenda import timeline as t
 
@@ -238,7 +244,10 @@ async def read_day_heading(
     if not await valid_sources(db, plan, data, now):
         return None
     try:
-        return DayHeading(data["choice"], t.plan_detail(data.get("focus")), tuple(data["refs"]), tuple(data["memory"]))
+        focus = data.get("focus")
+        if "focus_revisit" in data and (not verified_revisit or data["focus_revisit"] != verified_revisit):
+            focus = None
+        return DayHeading(data["choice"], t.plan_detail(focus), tuple(data["refs"]), tuple(data["memory"]))
     except ValueError:
         return None
 

@@ -1199,16 +1199,18 @@ async def get_life_timeline(
         display_day = day or display_day_for(now, pair.display_timezone)
         window = resolve_dual_window(display_day, pair.display_timezone, pair.actor_timezone)
         plan = await _load_plan(session, actor_id=actor_id, plan_day=window.plan_day) if is_owner else None
-        heading = await read_day_heading(session, plan, actor_id=actor_id, now=now, is_owner=is_owner)
-        focus = heading.focus if heading else None
-        revisit_note = None
+        question = None
         if is_owner and plan and (pending := revisit.pending(plan)) and not pending.get("deferred"):
             offered = await revisit.offer(session, actor_id, config, enabled=settings.agenda_observation_enabled)
             question = await revisit.read(
                 session, plan, actor_id=actor_id, now=now, timezone=pair.actor_timezone, offered=offered,
             )
-            if question:
-                revisit_note = question.note
+        revisit_note = question.note if question else None
+        heading = await read_day_heading(
+            session, plan, actor_id=actor_id, now=now, is_owner=is_owner,
+            verified_revisit=question.request_id if question else None,
+        )
+        focus = heading.focus if heading else None
         outline_note = None
         if heading and heading.choice == "leave_open":
             outline_note = "这次决定把剩下的时间留空。"

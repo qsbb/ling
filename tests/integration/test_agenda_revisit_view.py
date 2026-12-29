@@ -23,11 +23,14 @@ from tests.integration.test_agenda_revisit import (
 from tests.integration.test_daily_focus import (
     ACTOR,
     FOCUS,
+    MON,
     _create_member,
+    _item,
     _login,
     _member_client,
     _outline,
     _page,
+    _request,
 )
 from tests.integration.test_timeline_rest import freeze
 
@@ -69,6 +72,48 @@ async def test_manual_metadata_change_is_visible_without_new_activity_or_revisio
     assert not final.get("revisit_note")
     assert before["revision"] == current["revision"] == final["revision"]
     assert before["segments"] == current["segments"] == final["segments"]
+
+
+async def test_later_question_does_not_expire_the_independent_original_focus(enabled, monkeypatch):
+    freeze(monkeypatch, _at(530))
+    await _outline(enabled, _request(_item(MON)))
+    router = _Reply(_ask("keep"), {**KEEP, "revisit": None})
+    assert await _scan(router, 561, manual=True) == "revisit_registered"
+    active = await _page(enabled.client)
+    assert active["day_focus"] == FOCUS and active["revisit_note"] == NOTE
+    assert await _scan(router, 570, manual=True, job="remove") == "revisit_cancelled"
+    after = await _page(enabled.client)
+    assert after["day_focus"] == FOCUS and not after["revisit_note"]
+
+
+@pytest.mark.parametrize("cause", ["pause", "consumed", "drink", "replace", "retract", "deferred"])
+async def test_return_specific_focus_follows_verified_question_even_if_segments_did_not_change(enabled, monkeypatch, cause):
+    freeze(monkeypatch, _at(510))
+    payload = _breakfast() if cause == "drink" else _ask()
+    focus = "等这一回有了结果，再看看要不要去湖边。"
+    await _outline(enabled, {**payload, "day_focus": focus})
+    before = await _page(enabled.client)
+    assert before["day_focus"] == focus and before["revisit_note"] == NOTE
+    if cause == "pause":
+        async with session_scope() as db:
+            db.add(AgendaObservationControlRow(actor_id=ACTOR, autonomous_paused=True, autonomous_epoch=1))
+    elif cause == "consumed":
+        router = _Reply(KEEP)
+        assert await _scan(router) == "kept"
+        assert router.material[0]["day_focus"] == focus
+    elif cause == "drink":
+        await _record(enabled, kind="drink")
+    elif cause == "replace":
+        assert await _scan(_Reply(_ask("keep", 750)), 586, manual=True) == "revisit_registered"
+    elif cause == "retract":
+        assert await _scan(_Reply({**KEEP, "revisit": None}), 587, manual=True) == "revisit_cancelled"
+    else:
+        bad = _Reply({}, {})
+        assert await _scan(bad) == "invalid" and await _scan(bad, 641) == "invalid"
+    freeze(monkeypatch, _at(650))
+    after = await _page(enabled.client)
+    assert after["revision"] == before["revision"] and focus not in str(after)
+    assert after["revisit_note"] == (NOTE if cause == "replace" else None)
 
 
 @pytest.mark.parametrize("reason", ["pause", "consumed", "drink", "deferred", "midnight"])
