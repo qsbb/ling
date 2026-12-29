@@ -7,6 +7,7 @@ import { makeConnector, makeField, makeResponse, onebotFields } from './connecto
 import { draftFromFields } from './connectors/model';
 import { ACCOUNT, LISTENER, napcatAddress, oneBotPlan, savedOneBot, TRANSPORT } from './connectors/onebot';
 import type { ConnectorChangeRequest, OneBotListener, OneBotMode, OneBotTransport } from './types';
+import type { Choices } from './onebotHandover';
 
 const ws = { mode:'reverse_ws', listener:'shared' } as const;
 it('地址按实例和协议生成，不把通配、回环、登录信息或令牌放进客户端', () => {
@@ -741,7 +742,9 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
 
 it('进入连接设置后，新的键盘焦点能停在换接按钮', async ctx => {
   if (launchError) ctx.skip(launchError);
-  const {page, button} = await open({ mode: 'reverse_ws', width: 1280 });
+  const {page, button, errors} = await open({ mode: 'reverse_ws', width: 1280 });
+  const choices: Choices = { instances: [{ instance: 'daily', name: '日常 QQ', enabled: true }], groups: [] };
+  await page.route('**/v1/onebot/instances/daily/handover', route => route.fulfill({ json: choices }));
   await button('返回连接列表').click();
   await button('日常 QQ · 连接设置').waitFor();
   // 模拟键盘辅助工具在控件出现时立刻移入焦点。
@@ -761,5 +764,7 @@ it('进入连接设置后，新的键盘焦点能停在换接按钮', async ctx 
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
   expect(await button('核对换接').evaluate(el => el === document.activeElement)).toBe(true);
   await page.keyboard.press('Enter');
-  await page.getByRole('dialog', {name: '核对换接'}).waitFor();
+  const sheet = page.getByRole('dialog', {name: '核对换接'});
+  await sheet.getByText('此接入还没有可以核对的群收件记录。').waitFor();
+  expect(errors).toEqual([]);
 }, 30000);
