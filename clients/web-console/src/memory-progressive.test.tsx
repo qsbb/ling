@@ -410,3 +410,17 @@ it('旧快照失效只请求回到首页一次，新请求丢弃原来的位置'
   expect(pages.mock.calls[2]![0]).not.toHaveProperty('snapshot');
   expect(restart).toHaveBeenCalledOnce();
 });
+
+it('全图按新读取的范围撤下已不可见的标题和缺少成员的旧星云', async () => {
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue(events);
+  vi.spyOn(api, 'memoryGraphThemes').mockResolvedValue({
+    ...themes, points: [['e1', at, '合成事件e1'], ['e3', at, '更正后的标题'], ['off-page', at, '远处的书店']],
+  });
+  const { result, rerender } = start();
+  await waitFor(() => expect(result.current.graph.data?.points).toHaveLength(3));
+  expect(result.current.graph.data?.events.map(event => event.id)).toEqual(['e1']);
+  expect(result.current.graph.data?.themes).toEqual([]);
+  expect(JSON.stringify(result.current.graph.data)).not.toContain('合成事件e3');
+  rerender({ active: false, offset: 0 });
+  expect(result.current.graph.data).toBeNull();
+});

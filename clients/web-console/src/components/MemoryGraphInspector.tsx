@@ -36,6 +36,9 @@ export interface DetailSectionState<T> {
 }
 
 export interface MemoryGraphInspectorProps {
+  context?: React.ReactNode;
+  memberIds?: ReadonlySet<string>;
+  visibleCount?: number;
   selection:
     | { kind: 'theme'; themeId: string }
     | { kind: 'event'; eventId: string; fromThemeId: string | null }
@@ -271,6 +274,9 @@ function useInspectorSheet() {
 
 export function MemoryGraphInspector({
   selection,
+  context,
+  memberIds,
+  visibleCount,
   summaryTheme,
   summaryEvent,
   pageEventIds,
@@ -330,7 +336,7 @@ export function MemoryGraphInspector({
               <span>{graphOriginLabel(theme.summary_origin)}</span>
               <span>{graphVisibilityLabel(theme.source_visibility)}</span>
               {confidence ? <span>置信度 {confidence}</span> : null}
-              <span>共 {theme.event_ids.length} 件事件</span>
+              <span>共 {visibleCount ?? theme.event_ids.length} 件事件</span>
             </div>
             {theme.topic_terms.length > 0 ? (
               <div className="mg-term-list" aria-label="主题关键词">
@@ -349,12 +355,12 @@ export function MemoryGraphInspector({
             <GistEditor key={themeDetail.data.id} item={themeDetail.data.experience}
               onChanged={() => { onClose(); onReloadGraph(); }} />
           )}
-          <div className="mg-inspector__section-head">
+          {context ?? <div className="mg-inspector__section-head">
             <h4>{theme?.summary_origin === 'period_gist' || theme?.summary_origin === 'followup' ? '相关经历' : '主题包含的事件'}</h4>
             {themeDetail.status === 'ok' && themeDetail.data ? (
               <span className="mg-muted">{themeDetail.data.events.length} 件</span>
             ) : null}
-          </div>
+          </div>}
 
           {themeDetail.status === 'loading' ? (
             <div className="mg-inline-loading" role="status" data-testid="mg-theme-loading">
@@ -395,8 +401,8 @@ export function MemoryGraphInspector({
 
           {themeDetail.status === 'ok' && themeDetail.data ? (
             <ul className="mg-theme-events" data-testid="mg-theme-events">
-              {themeDetail.data.events.map((ev) => {
-                const crossPage = !pageEventIds.has(ev.id);
+              {themeDetail.data.events.filter(ev => !memberIds || memberIds.has(ev.id)).map((ev) => {
+                const crossPage = !memberIds && !pageEventIds.has(ev.id);
                 const openableCount = ev.sources.filter(
                   (src) => resolveOriginalDialogue(src).status === 'openable',
                 ).length;
@@ -512,6 +518,7 @@ export function MemoryGraphInspector({
       ) : null}
 
       <div className="mg-inspector__body">
+        {context}
         <div className="mg-inspector__section-head">
           <h4>{ev?.summary_origin === 'gist' ? '记得的大意' : '来源依据'}</h4>
           {eventDetail.status === 'ok' && eventDetail.data && !eventDetail.data.experience ? (

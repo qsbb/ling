@@ -783,6 +783,7 @@ function readGraph<T>(query: MemoryGraphQuery, signal?: AbortSignal, part?: 'eve
   if (query.offset !== undefined) params.set('offset', String(query.offset));
   if (query.snapshot) params.set('snapshot', query.snapshot);
   if (part) params.set('part', part);
+  if (part === 'themes') params.set('atlas', 'true');
   const suffix = params.toString();
   return request<T>(`/v1/memory/graph${suffix ? `?${suffix}` : ''}`, {
     cache: 'no-store',
@@ -2201,11 +2202,12 @@ export const api = {
    * 主题的 `event_ids` 可能跨出当前分页，展开主题时应调用此接口取得完整内容。
    */
   memoryGraphTheme(
-    themeId: string, signal?: AbortSignal, range: Pick<MemoryGraphQuery, 'from_at' | 'to_at'> = {},
+    themeId: string, signal?: AbortSignal, range: Pick<MemoryGraphQuery, 'from_at' | 'to_at'> & { include_sources?: boolean } = {},
   ): Promise<MemoryGraphThemeDetail> {
     const params = new URLSearchParams();
     if (range.from_at) params.set('from_at', range.from_at);
     if (range.to_at) params.set('to_at', range.to_at);
+    if (range.include_sources === false) params.set('include_sources', 'false');
     return request<MemoryGraphThemeDetail>(
       `/v1/memory/graph/themes/${encodeURIComponent(themeId)}${params.size ? `?${params}` : ''}`,
       {

@@ -1388,3 +1388,191 @@ describe('记忆工作区：独立浏览器验收', () => {
     }
   }, 90_000);
 });
+
+describe('记忆星云', () => {
+  for (const width of [1440, 390, 320]) {
+    it(`线性缩放、跨页检索、跨组和时间定位（${width}）`, async () => {
+      const mobile = width < 600;
+      const { page } = await openWorkspace({
+        start: '学习设置', mobile, viewport: { width, height: mobile ? 844 : 930 },
+      });
+      const errors: string[] = [];
+      page.on('pageerror', error => errors.push(error.message));
+      const events = Array.from({ length: 10_000 }, (_, i) => {
+        const day = `${2026 - i % 4}-${String(1 + Math.floor(i / 4) % 12).padStart(2, '0')}-09`;
+        const title = i === 7724 ? '相机修好后去河湾书店取书' : '傍晚的街景摄影练习 ' + i;
+        return {
+          id: 'walk-' + i, summary: title, summary_origin: 'gist', source_visibility: 'subject_private',
+          source_window_id: null, confidence: null, source_count: 1, source_ids: [], source_event_ids: [],
+          occurred_start: day, occurred_end: day, sources: [],
+        };
+      });
+      const pointers = new Map(events.map(e => [e.id, e]));
+      const group = (id: string, summary: string, origin: string, ids: string[]) => ({
+        id, summary, summary_origin: origin, event_ids: ids, topic_terms: [], confidence: null,
+        period_start: '2023-01-09', period_end: '2026-12-09',
+        source_window_id: null, source_visibility: 'subject_private',
+      });
+      const places = ['老街', '河岸', '海边', '钟楼', '小岛', '书店', '城南', '湿地', '灯塔', '山里', '湖畔'];
+      const stories = ['的夏夜录音', '的手绘地图', '的第一场雪', '的萤火虫', '的旧相册', '的散步日记',
+        '的晨雾', '的雨声投稿', '的夜市', '的胶片冲洗', '的咖啡店', '的屋顶花园', '的周末集市'];
+      const themes = Array.from({ length: 1200 }, (_, i) => group(
+        'rain-' + i, i === 965 ? '修理老相机' : places[i % places.length]! + stories[i % stories.length]!, 'period_gist',
+        events.slice(i * 8, i * 8 + 8).map(e => e.id),
+      ));
+      themes.push(group('shop', '河湾书店搬迁', 'followup', ['walk-7724', 'walk-9999']));
+      themes.push(group('object', '老相机', 'shared_object', ['walk-7724', 'walk-2']));
+      themes.push(group('topic', '摄影', 'shared_topic', events.slice(0, 1049).map(e => e.id)));
+      const calls: URL[] = [];
+      await page.route('**/v1/memory/graph**', route => {
+        const url = new URL(route.request().url());
+        calls.push(url);
+        if (url.searchParams.get('part') === 'events') return route.fulfill(json({
+          graph_version: 'gist-v1', part: 'events', generated_at: null, state: 'ready', snapshot: 'range',
+          events: events.slice(0, 100), total_events: events.length, offset: 0, limit: 100, has_more: true,
+        }));
+        if (url.searchParams.get('part') === 'themes') return route.fulfill(json({
+          part: 'themes', state: 'ready', themes, total_themes: themes.length,
+          points: events.map(e => [e.id, e.occurred_start, e.summary]),
+        }));
+        const key = url.pathname.split('/').pop()!;
+        const cloud = themes.find(g => g.id === key);
+        if (cloud) return route.fulfill(json({ ...cloud, events: cloud.event_ids.map(id => pointers.get(id)) }));
+        if (pointers.has(key)) return route.fulfill(json(pointers.get(key)));
+        return route.fallback();
+      });
+      if (width === 320) await page.addInitScript(() => localStorage.setItem('ling.theme','dark'));
+      await page.goto(baseUrl + '/memory');
+      const stage = page.locator('.mg-linear-sky .mg-viewport');
+      await visible(stage);
+      const stats = page.getByTestId('mg-stats');
+      expect(await stats.innerText()).toContain('10,000 件记忆');
+      expect(calls.every(url => url.pathname === '/v1/memory/graph')).toBe(true);
+      const scope = calls.filter(url => url.searchParams.get('part') === 'themes');
+      expect(scope.map(url => url.searchParams.get('atlas'))).toEqual(['true']);
+      expect(scope[0]!.searchParams.get('snapshot')).toBe('range');
+      await visible(page.getByTestId('mg-theme-node').first());
+      expect(await stage.locator('button').count()).toBeLessThan(50);
+      expect(await stage.evaluate(el => getComputedStyle(el).backgroundImage)).toBe('none');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await stage.scrollIntoViewIfNeeded();
+      const zoom = async () => Number(await stage.getAttribute('data-zoom'));
+      const rect = (await stage.boundingBox())!;
+      const x = Math.floor(rect.width * .45);
+      const y = Math.floor(rect.height * .4);
+      if (mobile) {
+        const touch = await page.context().newCDPSession(page);
+        const fingers = (delta: number) => [-1, 1].map((sign, id) => ({
+          id, x: rect.x + x + delta * sign, y: rect.y + y,
+        }));
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: fingers(35) });
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: fingers(70) });
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await expect.poll(zoom).toBeCloseTo(2, 1);
+        await touch.detach();
+      } else {
+        for (const scale of [1.5, 2, 2.5]) {
+          await stage.dispatchEvent('wheel', {
+            clientX: rect.x + x, clientY: rect.y + y, deltaY: -100, cancelable: true,
+          });
+          await expect.poll(zoom).toBe(scale);
+          expect(Number(await stage.getAttribute('data-tx')) + x * scale).toBeCloseTo(x, 0);
+          expect(Number(await stage.getAttribute('data-ty')) + y * scale).toBeCloseTo(y, 0);
+        }
+      }
+      await stage.press('0');
+      await stage.getByRole('button', { name: '放大' }).click();
+      expect(await zoom()).toBe(2);
+      await stage.press('+');
+      expect(await zoom()).toBe(3);
+      await stage.getByRole('slider').press('ArrowRight');
+      expect(await zoom()).toBeCloseTo(3.01, 2);
+      await stage.press('0');
+      expect(await zoom()).toBe(1);
+      if (!mobile) {
+        await stage.getByRole('button', {name:'进入全屏'}).click();
+        await visible(stage.getByRole('button', {name:'退出全屏'}));
+        await stage.getByRole('button', {name:'退出全屏'}).click();
+        await visible(stage.getByRole('button', {name:'进入全屏'}));
+      }
+      await stage.getByRole('button', {name:'切换至暖白底色'}).click();
+      const input = page.getByTestId('mg-theme-search');
+      await input.fill('相机修好后');
+      const match = page.getByTestId('mg-event-node');
+      await visible(match);
+      expect(await match.innerText()).toContain(events[7724]!.summary);
+      await match.click();
+      const panel = page.getByTestId('mg-event-inspector');
+      await visible(panel);
+      if (mobile && await panel.getAttribute('data-expanded') === 'false') await panel.getByTestId('mg-sheet-toggle').click();
+      await visible(panel.getByText('相机修好后去河湾书店取书', {exact:true}));
+      await visible(panel.getByText('按经历 · 修理老相机'));
+      await visible(panel.getByText('按经历 · 河湾书店搬迁'));
+      await visible(panel.getByText('按对象 · 老相机'));
+      await panel.getByText('本次隐藏关联').first().click();
+      await stats.getByText(/撤销隐藏关联/).click();
+      await input.fill('');
+      await stats.getByText('1 件跨组').click();
+      await page.getByTestId('mg-view-list').click();
+      await visible(page.getByTestId('mg-atlas-list').getByText(/相机修好后/));
+      await page.getByTestId('mg-view-star').click();
+      await page.getByRole('tab', {name:'按话题'}).click();
+      await input.fill('摄影');
+      const photo = page.getByTestId('mg-theme-node').filter({hasText:'摄影'});
+      await visible(photo);
+      await photo.click();
+      const cloud = page.getByTestId('mg-theme-inspector');
+      await visible(cloud);
+      if (mobile && await cloud.getAttribute('data-expanded') === 'false') await cloud.getByTestId('mg-sheet-toggle').click();
+      await visible(cloud.getByText(/共同话题 ·/));
+      expect(calls.find(url => url.pathname.endsWith('/themes/topic'))?.searchParams.get('include_sources')).toBe('false');
+      await visible(cloud.getByTestId('mg-theme-event-item').first());
+      expect(await cloud.getByTestId('mg-theme-event-item').count()).toBe(8);
+      await cloud.getByRole('button', {name:/2023 年/}).click();
+      await cloud.getByRole('button', {name:/^3 月/}).click();
+      await cloud.getByRole('button', {name:'下一页'}).click();
+      expect(await cloud.getByTestId('mg-theme-event-item').first().innerText()).toContain('2023');
+      await cloud.getByRole('button', {name:'收起详情面板'}).click();
+      expect(await zoom()).toBe(1);
+      expect(errors).toEqual([]);
+    }, CASE_TIMEOUT);
+  }
+});
+
+it('少量独立记忆在纯色星图中展示完整标题，检索时间片段仍能定位两条记录', async () => {
+  const { page } = await openWorkspace({ start:'学习设置', viewport:{width:1440, height:930} });
+  const titles = [
+    '散步时在河堤遇见小橘', '散步时拍下山坡的晚霞', '多休息两天再去爬山', '多休息一会儿再回信',
+    '第二天到书店取画册', '第二天晚饭后去修相机', '周三下午两点去看牙', '周五下午两点送洗窗帘',
+    '提醒别把胶片留在车里', '提醒别忘给小橘添水', '凌晨五点出发等日出', '凌晨五点坐首班车回家',
+    '吃午饭前给画册包书皮', '吃午饭后在阳台晒太阳', '在旧书店预订植物画册', '旧书店阁楼的木窗',
+  ];
+  const events = titles.map((summary,i) => ({
+    id:'e'+i, summary, summary_origin:'gist', source_visibility:'subject_private',
+    source_window_id:null, confidence:null, source_count:1, source_ids:[], source_event_ids:[],
+    occurred_start:'2026-06-' + (26-i), occurred_end:'2026-06-' + (26-i),
+  }));
+  await page.route('**/v1/memory/graph**', route => {
+    const part = new URL(route.request().url()).searchParams.get('part');
+    return route.fulfill(json(part==='events' ? {
+      graph_version:'gist-v1', part, state:'ready', generated_at:null,
+      events, total_events:events.length, limit:100, offset:0, has_more:false,
+    } : {
+      part, state:'ready', themes:[], total_themes:0,
+      points:events.map(e=>[e.id,e.occurred_start,e.summary]),
+    }));
+  });
+  await page.addInitScript(()=>localStorage.setItem('ling.theme','dark'));
+  await page.goto(baseUrl+'/memory');
+  const stage = page.locator('.mg-linear-sky .mg-viewport');
+  await visible(stage);
+  expect(await stage.getAttribute('data-visible')).toBe('16');
+  expect(await page.getByTestId('mg-theme-node').count()).toBe(0);
+  const captions = await stage.locator('.mg-map-caption b').allTextContents();
+  expect(captions.length).toBeGreaterThan(8);
+  expect(captions.every(title=>titles.includes(title))).toBe(true);
+  await page.getByTestId('mg-theme-search').fill('下午两');
+  await expect.poll(()=>stage.locator('.mg-map-caption b').allTextContents())
+    .toEqual(expect.arrayContaining(titles.slice(6,8)));
+  expect(await stage.getAttribute('data-visible')).toBe('2');
+}, CASE_TIMEOUT);

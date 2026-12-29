@@ -1,5 +1,5 @@
 /** 星体用可访问按钮，星线只取自后端给出的主题成员。 */
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   formatGraphDateRange,
   formatThemePeriod,
@@ -77,33 +77,6 @@ function Glyph({ path }: { path: string }) {
 
 const starPath = 'M10 3l2.5 7.5L20 13l-7.5 2.5L10 23l-2.5-7.5L0 13l7.5-2.5z M19 1v7 M15.5 4.5h7';
 const targetPath = 'M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0M1 12h5m12 0h5M12 1v5m0 12v5m0-11h.1';
-
-/** 一块固定大小的星尘纹理。使用三条复合路径，避免为每个背景点分配 DOM。 */
-function StarDust({ stars }: { stars: MemoryGraphLayout['ambientStars'] }) {
-  const id = useId();
-  const paths = useMemo(() => {
-    const layers = ['', '', ''];
-    for (const star of stars) {
-      const x = star.x;
-      const y = star.y;
-      const layer = star.r < 1.45 ? 0 : star.opacity < 0.68 ? 1 : 2;
-      layers[layer] += layer === 2 ? `M${x - 2} ${y}h4m-2 -2v4` : `M${x} ${y}h.1`;
-    }
-    return layers;
-  }, [stars]);
-  return (
-    <svg className="mg-dust" aria-hidden="true">
-      <defs>
-        <pattern id={id} width="577" height="391" patternUnits="userSpaceOnUse" stroke="currentColor" strokeLinecap="round">
-          <path d={paths[0]} opacity=".28" strokeWidth=".78" />
-          <path d={paths[1]} opacity=".43" strokeWidth="1.4" />
-          <path d={paths[2]} opacity=".57" strokeWidth=".75" />
-        </pattern>
-      </defs>
-      <rect width="100%" height="100%" fill={`url(#${id})`} />
-    </svg>
-  );
-}
 
 export function MemoryGraphCanvas({
   viewport,
@@ -318,14 +291,14 @@ export function MemoryGraphCanvas({
     };
   }, [expanded]);
 
-  const zoomBy = useCallback((factor: number) => {
+  const zoomBy = useCallback((step: number) => {
     const el = viewportRef.current;
     interacted.current = true;
     setAnimateGlide(false);
     const cx = (el?.clientWidth ?? 800) / 2;
     const cy = (el?.clientHeight ?? 540) / 2;
     setTransform((prev) => {
-      const nextScale = clampScale(prev.scale * factor);
+      const nextScale = clampScale(prev.scale + step);
       const ratio = nextScale / prev.scale;
       return {
         scale: nextScale,
@@ -350,9 +323,10 @@ export function MemoryGraphCanvas({
       const rect = el.getBoundingClientRect();
       const pointerX = event.clientX - rect.left;
       const pointerY = event.clientY - rect.top;
-      const factor = event.deltaY < 0 ? 1.12 : 0.89;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientHeight : 1;
+      const step = -event.deltaY * unit / 1000;
       setTransform((prev) => {
-        const nextScale = clampScale(prev.scale * factor);
+        const nextScale = clampScale(prev.scale + step);
         const ratio = nextScale / prev.scale;
         return {
           scale: nextScale,
@@ -501,8 +475,8 @@ export function MemoryGraphCanvas({
       setTransform((old) => ({ ...old, x: old.x + motion[0], y: old.y + motion[1] }));
     } else if (event.key === 'Home') frame(false);
     else if (event.key === '0') frame(true);
-    else if (event.key === '+' || event.key === '=') zoomBy(1.2);
-    else if (event.key === '-') zoomBy(1 / 1.2);
+    else if (event.key === '+' || event.key === '=') zoomBy(0.1);
+    else if (event.key === '-') zoomBy(-0.1);
     else if (event.key === 'Escape' && !expanded) onClearSelection?.();
     else return;
     event.preventDefault();
@@ -566,7 +540,6 @@ export function MemoryGraphCanvas({
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
       >
-        <StarDust stars={layout.ambientStars} />
         <div
           className={`mg-world${animateGlide && !dragging ? ' mg-world--animated' : ''}`}
           style={{
@@ -778,11 +751,11 @@ export function MemoryGraphCanvas({
           )}
         </div>}
         <div className="mg-controls" role="group" aria-label="画布控制">
-          <button type="button" className="mg-controls__btn" aria-label="缩小星图" onClick={() => zoomBy(1 / 1.2)}>
+          <button type="button" className="mg-controls__btn" aria-label="缩小星图" onClick={() => zoomBy(-0.1)}>
             <Glyph path="M4 12h16" />
           </button>
           <span className="mg-controls__zoom" aria-live="polite">{Math.max(1, Math.round(transform.scale * 100))}%</span>
-          <button type="button" className="mg-controls__btn" aria-label="放大星图" onClick={() => zoomBy(1.2)}>
+          <button type="button" className="mg-controls__btn" aria-label="放大星图" onClick={() => zoomBy(0.1)}>
             <Glyph path="M4 12h16M12 4v16" />
           </button>
           <button type="button" className="mg-controls__btn" title="适配全图" aria-label="适配全图"

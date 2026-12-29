@@ -8,10 +8,7 @@
 
 .mg-sky.mg-stage--sky {
   color-scheme: dark;
-  --mg-sky-bg:
-    radial-gradient(ellipse at 36% 62%, #1b625d73, transparent 56%),
-    radial-gradient(ellipse at 90% 46%, #45456565, transparent 54%),
-    linear-gradient(119deg, #0c212e 0%, #13283c 57%, #171e34);
+  --mg-sky-bg: #0a1326;
   --mg-theme-glow: #a7eddb;
   --mg-theme-ink: #e4fcf5;
   --mg-theme-fill: #0d3338;
@@ -25,15 +22,11 @@
   --mg-chrome-border: #b7e1ff40;
   --mg-chrome-ink: #e3eff7;
   --mg-star-center: white;
-  --mg-dust: #c3e4ff;
 }
 
 .mg-sky.mg-stage--paper {
   color-scheme: light;
-  --mg-sky-bg:
-    radial-gradient(ellipse at 27% 54%, #e4ede2, transparent 58%),
-    radial-gradient(ellipse at 80% 64%, #e9e6db, transparent 55%),
-    linear-gradient(120deg, #fcfaf2, #f2ecdd);
+  --mg-sky-bg: #faf8f2;
   --mg-theme-glow: #226558;
   --mg-theme-ink: #17463e;
   --mg-theme-fill: #ecf7f0;
@@ -47,22 +40,12 @@
   --mg-chrome-border: #6858393b;
   --mg-chrome-ink: #323e3f;
   --mg-star-center: #fff8df;
-  --mg-dust: #87765c;
   border: 1px solid var(--mg-chrome-border);
 }
 
 .mg-sky .mg-viewport {
   height: var(--mg-sky-height, clamp(435px, calc(100dvh - 340px), 780px));
   background: var(--mg-sky-bg);
-}
-
-.mg-sky .mg-dust {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  color: var(--mg-dust);
-  pointer-events: none;
 }
 
 .mg-sky .mg-world {

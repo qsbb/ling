@@ -824,7 +824,10 @@ export interface MemoryGraphTheme {
   event_ids: string[];
 }
 
+export type MemoryGraphPoint = [id: string, occurredStart: string, title: string];
+
 export interface MemoryGraphResponse {
+  points?: MemoryGraphPoint[];
   snapshot?: string;
   pending?: number;
   oldest_pending_seconds?: number | null;
@@ -848,7 +851,7 @@ export type MemoryGraphEvents = Omit<MemoryGraphResponse, 'themes' | 'total_them
   part: 'events';
 };
 
-export type MemoryGraphThemes = Pick<MemoryGraphResponse, 'state' | 'themes' | 'total_themes'> & {
+export type MemoryGraphThemes = Pick<MemoryGraphResponse, 'state' | 'themes' | 'total_themes' | 'points'> & {
   part: 'themes';
 };
 

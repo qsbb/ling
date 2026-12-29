@@ -467,14 +467,6 @@ export interface GraphPeriodIndexEntry {
   themeIds: string[];
 }
 
-export interface GraphAmbientStar {
-  x: number;
-  y: number;
-  r: number;
-  opacity: number;
-  twinkleDelay: number;
-}
-
 export interface MemoryGraphLayout {
   width: number;
   height: number;
@@ -486,7 +478,6 @@ export interface MemoryGraphLayout {
   /** 时期索引条数据（按年月归并），主题少于 2 组时为空。 */
   periods: GraphPeriodIndexEntry[];
   equatorY: number | null;
-  ambientStars: GraphAmbientStar[];
   themeMap: Record<string, GraphThemeCluster>;
   eventMap: Record<string, GraphStarEventNode>;
 }
@@ -584,28 +575,6 @@ function formatMeridianLabel(ms: number, spanDays: number): string {
   }
   return `${d.getFullYear()}.${pad2(d.getMonth() + 1)}`;
 }
-
-/** 固定种子伪随机，确保背景星尘在 SSR 与客户端渲染间完全一致。 */
-function buildAmbientStars(width: number, height: number, count: number): GraphAmbientStar[] {
-  let seed = 0x5f3759df;
-  const next = () => {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return seed / 0x100000000;
-  };
-  const stars: GraphAmbientStar[] = [];
-  for (let i = 0; i < count; i += 1) {
-    stars.push({
-      x: Math.round(next() * width),
-      y: Math.round(next() * height),
-      r: Number((0.6 + next() * 1.35).toFixed(2)),
-      opacity: Number((0.18 + next() * 0.55).toFixed(2)),
-      twinkleDelay: Number((next() * 5).toFixed(2)),
-    });
-  }
-  return stars;
-}
-
-const SKY_DUST = buildAmbientStars(577, 391, 446);
 
 /**
  * 构建确定性星图排布。
@@ -881,7 +850,6 @@ export function buildMemoryGraphLayout(
     meridians,
     periods,
     equatorY,
-    ambientStars: SKY_DUST,
     themeMap,
     eventMap,
   };

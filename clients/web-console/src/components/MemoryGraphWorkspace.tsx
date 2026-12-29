@@ -1,3 +1,6 @@
+import { createPortal } from 'react-dom';
+import { MemoryGalaxy } from './memory/galaxy/MemoryGalaxy';
+import type { Lens } from './memory/galaxy/atlasData';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { GistControls } from './memory/GistEditor';
@@ -177,7 +180,7 @@ export function MemoryGraphView({
   );
 
   const layout = useMemo(() => {
-    if (!data || isPurging || isEmpty) {
+    if (!data || data.points || isPurging || isEmpty) {
       return null;
     }
     return buildMemoryGraphLayout(data, hydratedThemes);
@@ -186,6 +189,7 @@ export function MemoryGraphView({
   const periods = layout?.periods ?? [];
   const [activePeriodKey, setActivePeriodKey] = useState<string | null>(null);
   const [themeQuery, setThemeQuery] = useState('');
+  const [lens, setLens] = useState<Lens>('story');
   const [focusRequest, setFocusRequest] = useState<{
     x: number;
     y: number;
@@ -209,6 +213,17 @@ export function MemoryGraphView({
       return;
     }
     if (graphState.status === 'loading') return;
+    if (data?.points && returning.current && !selection) {
+      const target = returning.current;
+      returning.current = null;
+      if (target.kind === 'theme' && data.themes.some(item => item.id === target.themeId)) {
+        onSelectTheme(target.themeId);
+      } else if (target.kind === 'event' && data.points.some(([id]) => id === target.eventId)) {
+        const parent = data.themes.find(item => item.id === target.fromThemeId && item.event_ids.includes(target.eventId));
+        onSelectEvent(target.eventId, parent?.id ?? null);
+      }
+      return;
+    }
     if (!layout || !data) {
       returning.current = null;
       viewport.current = null;
@@ -308,11 +323,17 @@ export function MemoryGraphView({
     [data, hydratedThemes, selection],
   );
 
+  const inspector = {
+    selection, summaryTheme, summaryEvent, pageEventIds, themeDetail, eventDetail, onClose: onCloseInspector,
+    onSelectEvent, onBackToTheme: onSelectTheme, onRetryTheme, onRetryEvent, onReloadGraph: onReload,
+    onFindRecord, onOpenOriginal,
+  };
+
   const errCopy = graphState.status === 'error' ? graphErrorCopy(graphState.error) : null;
   const rebuildErr = rebuildError ? rebuildErrorCopy(rebuildError) : null;
 
   return (
-    <section ref={workspace} className="mg-workspace" aria-label="记忆星图" data-testid="mg-workspace"
+    <section ref={workspace} className={data?.points ? 'mg-workspace mg-atlas-space' : 'mg-workspace'} aria-label="记忆星图" data-testid="mg-workspace"
       onPointerDownCapture={() => { returning.current = null; }}
       onKeyDownCapture={() => { returning.current = null; }}>
       <header className="mg-tools">
@@ -337,7 +358,10 @@ export function MemoryGraphView({
             <input
               type="search" data-testid="mg-theme-search" value={themeQuery}
               placeholder="找主题或搜索记忆" maxLength={200} aria-label="找主题或搜索记忆"
-              onChange={event => setThemeQuery(event.target.value)}
+              onChange={event => {
+                if (data?.points && selection) onCloseInspector();
+                setThemeQuery(event.target.value);
+              }}
             />
             {themeQuery.trim() && <button type="submit" className="mg-text-link">搜全部记忆</button>}
           </form>
@@ -437,7 +461,7 @@ export function MemoryGraphView({
         )}
       </header>
 
-      {data && !isPurging && (
+      {data && !data.points && !isPurging && (
         <div className="mg-summary" role="status" data-testid="mg-stats">
           <span>共 {totalEvents} 件事件</span>
           {themePhase === 'loading' && <span data-testid="mg-themes-loading">正在加载主题…</span>}
@@ -689,7 +713,20 @@ export function MemoryGraphView({
         </div>
       ) : null}
 
-      {data && !isPurging && !isEmpty && layout ? (
+      {data?.points && !isPurging && !isEmpty ? (
+        <MemoryGalaxy
+          lens={lens}
+          onLensChange={setLens}
+          points={data.points}
+          themes={data.themes}
+          query={themeQuery}
+          clearQuery={() => setThemeQuery('')}
+          list={viewMode === 'list'}
+          plate={plate}
+          onPlateChange={onPlateChange}
+          inspector={inspector}
+        />
+      ) : data && !isPurging && !isEmpty && layout ? (
         <div
           className={`mg-body${selection ? ' mg-body--with-inspector' : ''}${
             graphState.status === 'loading' ? ' mg-body--refreshing' : ''
@@ -948,23 +985,11 @@ export function MemoryGraphView({
 
           {selection ? (
             <MemoryGraphInspector
+              {...inspector}
               key={selection.kind === 'theme' ? 't:' + selection.themeId : 'e:' + selection.eventId}
               selection={selection.kind === 'event' && !selection.fromThemeId
                 ? { ...selection, fromThemeId: layout?.eventMap[selection.eventId]?.themeId ?? null }
                 : selection}
-              summaryTheme={summaryTheme}
-              summaryEvent={summaryEvent}
-              pageEventIds={pageEventIds}
-              themeDetail={themeDetail}
-              eventDetail={eventDetail}
-              onClose={onCloseInspector}
-              onSelectEvent={onSelectEvent}
-              onBackToTheme={onSelectTheme}
-              onRetryTheme={onRetryTheme}
-              onRetryEvent={onRetryEvent}
-              onReloadGraph={onReload}
-              onFindRecord={onFindRecord}
-              onOpenOriginal={onOpenOriginal}
             />
           ) : null}
         </div>
@@ -1051,6 +1076,16 @@ export function MemoryGraphWorkspace({
     }
   }, [graphState.data?.events, clearDetails]);
 
+  // An event may have been opened while the second, range-wide read
+  // was in flight. Cancel its detail if that read no longer authorizes it.
+  useLayoutEffect(() => {
+    const points = graphState.data?.points;
+    if (!points || selection?.kind !== 'event') return;
+    const point = points.find(([id]) => id === selection.eventId);
+    const event = eventDetail.data;
+    if (!point || (event && (event.occurred_start !== point[1] || event.summary !== point[2]))) clearDetails();
+  }, [graphState.data?.points, selection, eventDetail.data, clearDetails]);
+
   // New page nodes can request fresh detail during layout. Cleanup tied to
   // the previous page's events would cancel that new request after paint.
   useEffect(() => () => {
@@ -1072,17 +1107,25 @@ export function MemoryGraphWorkspace({
     setThemeDetail({ status: 'loading', data: null, error: null });
 
     api
-      .memoryGraphTheme(themeId, controller.signal, { from_at: appliedFrom, to_at: appliedTo })
+      .memoryGraphTheme(themeId, controller.signal, {
+        from_at: appliedFrom, to_at: appliedTo,
+        ...(graphState.data?.points ? { include_sources: false } : {}),
+      })
       .then((detail) => {
         if (controller.signal.aborted || seq !== themeReqSeq.current) return;
         const data = graphState.data;
         const summary = data?.themes.find(theme => theme.id === themeId);
-        if (!data || !summary || !sameGraphTheme(summary, detail, data.events)) {
+        const points = data?.points && new Map(data.points.map(item => [item[0], item]));
+        const changed = points && detail.events.some(event => {
+          const point = points.get(event.id);
+          return !point || point[1] !== event.occurred_start || point[2] !== event.summary;
+        });
+        if (!data || !summary || changed || !sameGraphTheme(summary, detail, data.events)) {
           refreshChangedPage();
           return;
         }
         setThemeDetail({ status: 'ok', data: detail, error: null });
-        setHydratedThemes((prev) => ({ ...prev, [detail.id]: detail }));
+        if (!data.points) setHydratedThemes((prev) => ({ ...prev, [detail.id]: detail }));
       })
       .catch((cause) => {
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
@@ -1109,7 +1152,10 @@ export function MemoryGraphWorkspace({
         const summary = findSummaryEvent(graphState.data, hydratedThemes, {
           kind: 'event', eventId, fromThemeId: null,
         });
-        if (!summary || !sameGraphEvent(summary, detail)) {
+        const point = graphState.data?.points?.find(([id]) => id === eventId);
+        const unchanged = summary ? sameGraphEvent(summary, detail)
+          : point && point[0] === detail.id && point[1] === detail.occurred_start && point[2] === detail.summary;
+        if (!unchanged) {
           refreshChangedPage();
           return;
         }
@@ -1284,13 +1330,14 @@ export function MemoryGraphWorkspace({
         }
       />
 
-      {active && originalTarget && graphState.data?.state === 'ready' ? (
+      {active && originalTarget && graphState.data?.state === 'ready' ? createPortal(
         <OriginalDialogueModal
           source={originalTarget.source}
           sessionId={originalTarget.sessionId}
           messageId={originalTarget.messageId}
           onClose={() => setOriginalTarget(null)}
-        />
+        />,
+        document.fullscreenElement ?? document.body,
       ) : null}
     </>
   );
