@@ -1472,6 +1472,75 @@ describe('记忆工作区：独立浏览器验收', () => {
 });
 
 describe('记忆星云', () => {
+  it.each([
+    ['事件', 404, '保留其他记忆'],
+    ['主题', 404, '保留其他记忆'],
+    ['事件', 403, '停止读取'],
+    ['事件', 404, '整页失效'],
+  ] as const)('星图重新核对旧%s的可见范围（%i，%s）', async (kind, status, outcome) => {
+    const { page } = await openWorkspace({ start: '学习设置' });
+    const events = ['旧档中的街景', '旧档中的河岸', '仍在的画册'].map((summary, i) => ({
+      id: 'e' + i, summary, summary_origin: 'gist', source_visibility: 'subject_private',
+      source_window_id: null, confidence: null, source_count: 1, source_ids: [], source_event_ids: [],
+      occurred_start: '2026-06-12', occurred_end: '2026-06-12',
+    }));
+    const theme = {
+      id: 'album', summary: '旧档中的散步', summary_origin: 'period_gist', event_ids: ['e0', 'e1'],
+      topic_terms: [], confidence: null, period_start: '2026-06-12', period_end: '2026-06-12',
+      source_window_id: null, source_visibility: 'subject_private',
+    };
+    const requests: string[] = [];
+    let changed = false;
+    await page.route('**/v1/memory/graph**', route => {
+      const url = new URL(route.request().url());
+      const part = url.searchParams.get('part');
+      const snapshot = changed ? 'current' : 'previous';
+      const rows = changed ? events.slice(-1) : events;
+      requests.push(part ? part + ':' + (url.searchParams.get('snapshot') ?? 'new') : url.pathname);
+      if (changed && part === 'events' && outcome === '整页失效') {
+        return route.fulfill(error('not_found', '记忆库暂时不可用', 404));
+      }
+      if (part === 'events') return route.fulfill(json({
+        graph_version: 'gist-v1', part, state: 'ready', generated_at: null, snapshot,
+        events: rows, total_events: rows.length, limit: 100, offset: 0, has_more: false,
+      }));
+      if (part === 'themes') {
+        const themes = !changed && kind === '主题' ? [theme] : [];
+        return route.fulfill(json({
+          part, state: 'ready', themes, total_themes: themes.length,
+          points: rows.map(e => [e.id, e.occurred_start, e.summary]),
+        }));
+      }
+      changed = true;
+      return route.fulfill(error(status === 404 ? 'not_found' : 'forbidden', '当前无法查阅', status));
+    });
+    await page.goto(baseUrl + '/memory');
+    await visible(page.locator('.mg-linear-sky .mg-viewport'));
+    const selected = kind === '事件' ? 'mg-event-node' : 'mg-theme-node';
+    const node = page.getByTestId(selected).filter({ hasText: kind === '事件' ? '街景' : '散步' });
+    await visible(node);
+    expect(requests.at(-1)).toBe('themes:previous');
+    requests.length = 0;
+    await node.click();
+    const expected = ['/v1/memory/graph/' + (kind === '事件' ? 'events/e0' : 'themes/album')];
+    if (status === 403) {
+      await visible(page.getByTestId('mg-error').getByText('当前账号无权读取记忆星图'));
+      expect(await page.getByTestId('mg-event-node').count()).toBe(0);
+    } else if (outcome === '整页失效') {
+      expected.push('events:new');
+      await visible(page.getByTestId('mg-error').getByText('记忆库暂时不可用'));
+      expect(await page.getByTestId('mg-event-node').count()).toBe(0);
+    } else {
+      expected.push('events:new', 'themes:current');
+      await expect.poll(() => requests, { timeout: WAIT }).toEqual(expected);
+      await visible(page.getByTestId('mg-event-node').filter({ hasText: '仍在的画册' }));
+      expect(await page.getByTestId('mg-error').count()).toBe(0);
+    }
+    expect(await page.getByText(/旧档中的/).count()).toBe(0);
+    expect(await page.getByTestId(/mg-(event|theme)-inspector/).count()).toBe(0);
+    expect(requests).toEqual(expected);
+  }, CASE_TIMEOUT);
+
   for (const width of [1440, 390, 320]) {
     it(`线性缩放、跨页检索、跨组和时间定位（${width}）`, async () => {
       const mobile = width < 600;

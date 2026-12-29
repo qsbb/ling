@@ -2,7 +2,7 @@ import { createPortal } from 'react-dom';
 import { MemoryGalaxy } from './memory/galaxy/MemoryGalaxy';
 import type { Lens } from './memory/galaxy/atlasData';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import { GistControls } from './memory/GistEditor';
 import { explainError, type ExplainedError } from '../errors';
 import {
@@ -1099,6 +1099,17 @@ export function MemoryGraphWorkspace({
     setReloadNonce(n => n + 1);
   }, [clearDetails]);
 
+  const handleDetailAccessLoss = useCallback((cause: unknown) => {
+    // A withdrawn original may remove just one item. Read a fresh first page
+    // without the old snapshot or selection. Page errors stay with useGraphPage.
+    if (cause instanceof ApiError && cause.status === 404 && cause.code === 'not_found') {
+      setOffset(0);
+      refreshChangedPage();
+      return;
+    }
+    invalidate(cause);
+  }, [invalidate, refreshChangedPage]);
+
   const fetchThemeDetail = useCallback((themeId: string) => {
     themeAbortRef.current?.abort();
     const controller = new AbortController();
@@ -1130,13 +1141,10 @@ export function MemoryGraphWorkspace({
       .catch((cause) => {
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
         if (controller.signal.aborted || seq !== themeReqSeq.current) return;
-        if (accessLost(cause)) {
-          invalidate(cause);
-          return;
-        }
+        if (accessLost(cause)) return handleDetailAccessLoss(cause);
         setThemeDetail({ status: 'error', data: null, error: explainError(cause) });
       });
-  }, [invalidate, appliedFrom, appliedTo, graphState.data, refreshChangedPage]);
+  }, [handleDetailAccessLoss, appliedFrom, appliedTo, graphState.data, refreshChangedPage]);
 
   const fetchEventDetail = useCallback((eventId: string) => {
     eventAbortRef.current?.abort();
@@ -1164,13 +1172,10 @@ export function MemoryGraphWorkspace({
       .catch((cause) => {
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
         if (controller.signal.aborted || seq !== eventReqSeq.current) return;
-        if (accessLost(cause)) {
-          invalidate(cause);
-          return;
-        }
+        if (accessLost(cause)) return handleDetailAccessLoss(cause);
         setEventDetail({ status: 'error', data: null, error: explainError(cause) });
       });
-  }, [invalidate, graphState.data, hydratedThemes, refreshChangedPage]);
+  }, [handleDetailAccessLoss, graphState.data, hydratedThemes, refreshChangedPage]);
 
   const handleSelectTheme = useCallback(
     (themeId: string) => {
