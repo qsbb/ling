@@ -533,6 +533,7 @@ class ModelRouter:
                 total_limit_ms=round(request.timeout_seconds * 1000),
             )
             stream = self._compatible_stream(provider, request, recheck_authorization)
+            completed = False
             try:
                 step["called"] = True
                 evidence["result"] = step["result"] = "interrupted"
@@ -619,9 +620,7 @@ class ModelRouter:
                 health.consecutive_failures = 0
                 health.last_latency_ms = int(outcome.provider_wait_ms)
                 health.last_error = None
-                accounting_started = time.monotonic()
-                await self._record_usage(target, provider, request.messages, outcome, tool_tokens, step)
-                outcome.accounting_ms = (time.monotonic() - accounting_started) * 1000
+                completed = True
                 return
             except RequestWithdrawn:
                 evidence["result"] = step["result"] = "recheck"
@@ -720,12 +719,14 @@ class ModelRouter:
                 # 部分协议在终止帧之后才送 usage。消费结束后更新同一个结果对象。
                 if outcome.error and (outcome.delivered_any or outcome.tool_call_proposed):
                     evidence["policy"] = "tool_proposed" if outcome.tool_call_proposed else "partial_output"
-                outcome.latency_ms = (time.monotonic() - started) * 1000
                 with contextlib.suppress(Exception):
                     outcome.usage = getattr(provider, "last_usage", None)
-                if "tokens" not in step and (outcome.text or tool_tokens or outcome.usage is not None):
-                    # 只要确实拿到回执或部分输出，失败也要计入额度。拒绝请求不凭空估算。
+                if completed or outcome.text or tool_tokens or outcome.usage is not None:
+                    # 每个候选只有一次记账尝试。中断时只记已收到的回执或部分输出。
+                    accounting_started = time.monotonic()
                     await self._record_usage(target, provider, request.messages, outcome, tool_tokens, step)
+                    outcome.accounting_ms = (time.monotonic() - accounting_started) * 1000
+                outcome.latency_ms = (time.monotonic() - started) * 1000
                 self._record_candidate(fields, step, outcome, fallback=index > 0)
 
         raise last_error or ModelError(
