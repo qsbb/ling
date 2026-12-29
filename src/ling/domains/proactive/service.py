@@ -135,7 +135,9 @@ class ProactivityService:
             actor_id=self._actor_id,
             subject_id=subject_id,
             kind=kind,
-            reason=reason[:1000],
+            # Scheduled contacts store a JSON record with provenance here.
+            # Its complete set of references is required at the next review.
+            reason=reason,
             state="candidate",
             expires_at=(
                 best_until if best_until and (related_memory_id or reason_code == REASON_SCHEDULE_CONTACT)

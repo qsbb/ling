@@ -732,8 +732,7 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
                 ]).encode()).hexdigest()
                 key = f"schedule_contact:action:{proposal}"
             metadata = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            if len(metadata) > 1000:
-                return None
+
             async def propose():
                 return await ProactivityService(db, actor_id=actor).propose(
                     kind=REASON_SCHEDULE_CONTACT, reason_code=REASON_SCHEDULE_CONTACT,

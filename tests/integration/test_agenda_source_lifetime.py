@@ -1,16 +1,27 @@
 """A plan retains only the access to its inputs that the actor still has."""
 
+import json
 from datetime import datetime, timedelta
 
 import pytest
 
+from ling import worker
 from ling.api.routes import life_timeline
 from ling.domains.agenda import observation_sources as sources
 from ling.domains.agenda.observation import OfferedFact
 from ling.domains.agenda.timeline import boundary_view
 from ling.infra.agenda_source_refs import current_authored_references
 from ling.infra.db import session_scope
-from tests.integration.test_scheduled_contact import ACTOR, START, TOMORROW, _plan, _prepare
+from tests.integration.test_scheduled_contact import (
+    ACTOR,
+    START,
+    TOMORROW,
+    _clock,
+    _plan,
+    _prepare,
+    _rows,
+    _sent,
+)
 
 pytestmark = pytest.mark.w0_web
 TITLE = "去排练室校音"
@@ -109,3 +120,50 @@ async def test_resolve_exact_input_independent_of_sampling_and_visibility_budget
         assert not await current_authored_references(db, "different-actor", later, refs)
         del sources._extra_sources["sound"]
         assert not await current_authored_references(db, ACTOR, later, refs)
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_contact_keeps_every_reference_even_when_the_identifiers_outgrow_the_motive(
+    logged_in, monkeypatch, withdraw,
+):
+    router = await _prepare(logged_in, monkeypatch)
+    monkeypatch.setattr(sources, "_extra_sources", dict(sources._extra_sources))
+    available = ["窗边光线", "工作台", "量杯容量", "温度"]
+
+    def factory(db, settings):
+        async def read(q):
+            return [
+                OfferedFact(f"studio.item.{i}", q.actor_id, "工作室", "v1", label=name, text="已确认", required=True)
+                for i, name in enumerate(available)
+            ]
+
+        return sources.guarded_source(db, "studio", "工作室", read)
+
+    sources.register_agenda_source("studio", factory)
+
+    def schedule(snapshot, people):
+        friend = next(key for key, card in people.items() if card.get("称呼") == "小雨")
+        ids = [fact["id"] for fact in snapshot["life"]["facts"] if fact.get("label") in available]
+        assert len(ids) == len(available)
+        return {"decision": "revise", "items": [{
+            "op": "consider_contact", "to": friend, "because": "想问挑杯子的诀窍",
+            "reconsider_if": "已经选好了就算了", "based_on": ids,
+            "window": [START.isoformat(), (START + timedelta(minutes=20)).isoformat()],
+        }]}
+
+    router.schedule = schedule
+    await _plan()
+    assert len(router.plans) == 1 and all(item in router.plans[0] for item in available)
+    row, = await _rows()
+    refs = json.loads(row.reason)["facts"]
+    assert len(refs) >= len(available) and len(row.reason) > 1000
+    assert row.target_window_id == "b" and not await _sent()
+    async with session_scope() as db:
+        assert await current_authored_references(db, ACTOR, START, refs) == frozenset(refs)
+    if withdraw:
+        available.pop()
+    router.actions = [{"decision": "pass"}]
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert len(router.drafts) == int(not withdraw)
+    assert not router.expressions and not await _sent()
