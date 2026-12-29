@@ -48,6 +48,7 @@ class ChatSession {
     required this.updatedAt,
     required this.archived,
     this.channel = 'web',
+    this.groupId,
     this.receiveOnly = false,
     this.sendUnavailableReason,
   });
@@ -58,10 +59,12 @@ class ChatSession {
   final DateTime updatedAt;
   final bool archived;
   final String channel;
+  final String? groupId;
   final bool receiveOnly;
   final String? sendUnavailableReason;
 
   bool get canChat =>
+      groupId == null &&
       channel == 'web' &&
       !archived &&
       !receiveOnly &&
@@ -69,6 +72,7 @@ class ChatSession {
 
   String get readOnlyReason {
     if (archived) return '已归档，仅可查看记录';
+    if (groupId != null) return '群记录按账号标注，手机端仅可查看';
     if (receiveOnly) return '这个会话仅接收消息';
     if (channel != 'web') return '手机端仅可查看平台会话';
     return sendUnavailableReason ?? '仅可查看记录';
@@ -80,6 +84,7 @@ class ChatSession {
             json['title'] as String? ??
             '新的对话',
         channel: json['channel'] as String? ?? 'web',
+        groupId: json['group_id'] as String?,
         receiveOnly: json['receive_only'] == true,
         sendUnavailableReason: json['send_unavailable_reason'] as String?,
         messageCount: json['message_count'] as int? ?? 0,
@@ -128,6 +133,11 @@ class ChatMessage {
     this.recalled = false,
     this.handledAs,
     this.handledReason,
+    this.receiver,
+    this.senderName,
+    this.deliveryConfirmed = false,
+    this.recordOnly = false,
+    this.historyOnly = false,
   });
 
   final String messageId;
@@ -144,6 +154,11 @@ class ChatMessage {
   final bool recalled;
   final String? handledAs;
   final String? handledReason;
+  final String? receiver;
+  final String? senderName;
+  final bool deliveryConfirmed;
+  final bool recordOnly;
+  final bool historyOnly;
 
   bool get isActor => role == 'actor';
   bool get isFailed => state == 'failed';
@@ -169,6 +184,11 @@ class ChatMessage {
           errorCode: errorCode,
           handledAs: handledAs,
           handledReason: handledReason,
+          receiver: receiver,
+          senderName: senderName,
+          deliveryConfirmed: deliveryConfirmed,
+          recordOnly: recordOnly,
+          historyOnly: historyOnly,
           recalled: recalled || hide);
 
   ChatMessage asRecalled() => withState(state, hide: true);
@@ -197,6 +217,13 @@ class ChatMessage {
         recalled: json['recalled_at'] != null || json['retracted_at'] != null,
         handledAs: json['handled_as'] as String?,
         handledReason: json['handled_reason'] as String?,
+        receiver: json['receiver'] as String?,
+        senderName: json['sender_name'] as String?,
+        deliveryConfirmed:
+            DateTime.tryParse(json['delivery_confirmed_at'] as String? ?? '') !=
+                null,
+        recordOnly: json['record_only'] == true,
+        historyOnly: json['history_only'] == true,
         sequence: json['sequence'] as int? ?? 0,
         createdAt: DateTime.tryParse(json['created_at'] as String? ?? '') ??
             DateTime.now(),
@@ -233,12 +260,14 @@ class TurnView {
 }
 
 class MessagePage {
-  const MessagePage({required this.messages, this.activeTurn});
+  const MessagePage({required this.messages, this.activeTurn, this.nextBefore});
 
   final List<ChatMessage> messages;
   final TurnView? activeTurn;
+  final String? nextBefore;
 
   factory MessagePage.fromJson(Map<String, dynamic> json) => MessagePage(
+        nextBefore: json['next_before'] as String?,
         messages: (json['messages'] as List<dynamic>)
             .map((e) => ChatMessage.fromJson(e as Map<String, dynamic>))
             .toList(),

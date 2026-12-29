@@ -116,9 +116,22 @@ class LingApi {
     );
   }
 
-  Future<MessagePage> messages(String sessionId, {int limit = 100}) async {
+  Future<MessagePage> messages(String sessionId, {int limit = 100}) =>
+      _messages(
+          Uri.parse('$baseUrl/v1/sessions/$sessionId/messages?limit=$limit'));
+
+  Future<MessagePage> groupMessages(String groupId,
+          {String? before, int limit = 100}) =>
+      _messages(Uri.parse(
+              '$baseUrl/v1/groups/${Uri.encodeComponent(groupId)}/messages')
+          .replace(queryParameters: {
+        'limit': '$limit',
+        if (before != null) 'before': before
+      }));
+
+  Future<MessagePage> _messages(Uri uri) async {
     final response = await _client.get(
-      Uri.parse('$baseUrl/v1/sessions/$sessionId/messages?limit=$limit'),
+      uri,
       headers: _headers,
     );
     if (response.statusCode != 200) {

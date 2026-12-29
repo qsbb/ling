@@ -5,10 +5,14 @@ import '../models/contracts.dart';
 /// 一条消息。状态必须可见：发送中 / 已完成 / 已停止 / 失败。
 class MessageBubble extends StatelessWidget {
   const MessageBubble(
-      {super.key, required this.message, this.streaming = false});
+      {super.key,
+      required this.message,
+      this.streaming = false,
+      this.showSource = false});
 
   final ChatMessage message;
   final bool streaming;
+  final bool showSource;
 
   @override
   Widget build(BuildContext context) {
@@ -36,6 +40,22 @@ class MessageBubble extends StatelessWidget {
         crossAxisAlignment:
             isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
         children: [
+          if (showSource && message.receiver != null)
+            Text(
+                [
+                  if (isUser && message.senderName?.trim().isNotEmpty == true)
+                    message.senderName!,
+                  '账号 ${message.receiver}',
+                  if (!isUser)
+                    message.deliveryConfirmed ? '已确认发出' : '发出未确认'
+                  else if (message.historyOnly)
+                    '历史补档'
+                  else if (message.recordOnly)
+                    '仅留档'
+                  else
+                    '接收',
+                ].join(' · '),
+                style: Theme.of(context).textTheme.labelSmall),
           if (!isUser)
             const Padding(
               padding: EdgeInsets.only(left: 4, bottom: 4),

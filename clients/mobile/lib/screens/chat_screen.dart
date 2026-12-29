@@ -76,7 +76,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void _refresh() {
     if (!mounted) return;
     setState(() {});
-    _scrollToBottom();
+    if (_chat?.groupId == null) _scrollToBottom();
   }
 
   void _scrollToBottom() {
@@ -93,16 +93,19 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _switchSession(ChatSession session) async {
     final previous = _currentSession;
-    if (previous?.sessionId == session.sessionId) return;
+    if (previous?.sessionId == session.sessionId &&
+        previous?.groupId == session.groupId) {
+      return;
+    }
     if (previous != null && previous.canChat && _input.text.isNotEmpty) {
       _drafts[previous.sessionId] =
           _input.value.copyWith(composing: TextRange.empty);
     }
     _chat?.dispose();
     _input.value = _drafts.remove(session.sessionId) ?? TextEditingValue.empty;
-    final chat =
-        ChatTurns(widget.api, session.sessionId, readOnly: !session.canChat)
-          ..addListener(_refresh);
+    final chat = ChatTurns(widget.api, session.sessionId,
+        readOnly: !session.canChat, groupId: session.groupId)
+      ..addListener(_refresh);
     setState(() {
       _loading = true;
       _error = null;
@@ -139,10 +142,18 @@ class _ChatScreenState extends State<ChatScreen> {
     final notice = _error ?? chat?.notice;
     final messages = chat?.messages ?? const <ChatMessage>[];
     final partial = chat?.partial ?? '';
+    final group = chat?.groupId != null;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('ling'),
+        title: Text(group ? _currentSession!.title : 'ling',
+            maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
+          if (group)
+            IconButton(
+              tooltip: '刷新群记录',
+              onPressed: chat!.readingGroup ? null : () => chat.load(),
+              icon: const Icon(Icons.refresh),
+            ),
           IconButton(
             tooltip: '新建对话',
             onPressed: _createSession,
@@ -162,7 +173,8 @@ class _ChatScreenState extends State<ChatScreen> {
               const ListTile(title: Text('我的会话'), dense: true),
               ..._sessions.map(
                 (session) => ListTile(
-                  selected: session.sessionId == _currentSession?.sessionId,
+                  selected: session.sessionId == _currentSession?.sessionId &&
+                      session.groupId == _currentSession?.groupId,
                   title: Text(session.title,
                       maxLines: 1, overflow: TextOverflow.ellipsis),
                   subtitle: Text(session.canChat
@@ -202,35 +214,70 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                 ],
               ),
-            Expanded(
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator())
-                  : ListView.builder(
-                      controller: _scroll,
-                      padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-                      itemCount: messages.length + (partial.isEmpty ? 0 : 1),
-                      itemBuilder: (context, index) {
-                        if (index >= messages.length) {
-                          return MessageBubble(
-                            message: ChatMessage(
-                              messageId: 'streaming',
-                              turnId: chat?.turnId,
-                              role: 'actor',
-                              text: partial,
-                              state: chat!.state,
-                              sequence: 1 << 30,
-                              createdAt: DateTime.now(),
-                            ),
-                          );
-                        }
-                        return MessageBubble(message: messages[index]);
-                      },
-                    ),
-            ),
+            if (_loading)
+              const Expanded(child: Center(child: CircularProgressIndicator()))
+            else if (group)
+              Expanded(child: _groupHistory(chat!))
+            else
+              Expanded(
+                child: ListView.builder(
+                  controller: _scroll,
+                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+                  itemCount: messages.length + (partial.isEmpty ? 0 : 1),
+                  itemBuilder: (context, index) {
+                    if (index >= messages.length) {
+                      return MessageBubble(
+                        message: ChatMessage(
+                          messageId: 'streaming',
+                          turnId: chat?.turnId,
+                          role: 'actor',
+                          text: partial,
+                          state: chat!.state,
+                          sequence: 1 << 30,
+                          createdAt: DateTime.now(),
+                        ),
+                      );
+                    }
+                    return MessageBubble(message: messages[index]);
+                  },
+                ),
+              ),
             _composer(),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _groupHistory(ChatTurns chat) {
+    final messages = chat.messages;
+    if (messages.isEmpty) {
+      return Center(
+          child: chat.readingGroup
+              ? const CircularProgressIndicator()
+              : const Text('暂无可查看的群记录'));
+    }
+    // 新消息位于底端，向前翻页时保持正在阅读的气泡位置。
+    return ListView.builder(
+      key: ValueKey(chat.groupId),
+      reverse: true,
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+      itemCount: messages.length + (chat.hasOlderGroupMessages ? 1 : 0),
+      itemBuilder: (context, index) {
+        if (index == messages.length) {
+          return Center(
+            child: TextButton(
+              onPressed:
+                  chat.readingGroup ? null : () => chat.load(older: true),
+              child: Text(chat.readingGroup ? '正在读取…' : '查看更早的群消息'),
+            ),
+          );
+        }
+        return MessageBubble(
+          message: messages[messages.length - index - 1],
+          showSource: true,
+        );
+      },
     );
   }
 

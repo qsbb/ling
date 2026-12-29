@@ -62,6 +62,7 @@ class ChatServer extends http.BaseClient {
   http.StreamedResponse Function() stop = conflict;
   List<Map<String, dynamic>> messages = [];
   Map<String, dynamic>? active;
+  http.StreamedResponse Function(Uri)? groupPage;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -76,6 +77,8 @@ class ChatServer extends http.BaseClient {
               {'session_id': 's', 'channel': 'web', 'title': '新的对话'}, 201);
         }
         return json({'sessions': sessions});
+      case '/v1/groups/g/messages':
+        return groupPage!(uri);
       case '/v1/sessions/s/messages':
         return json({'messages': messages, 'active_turn': active});
       case '/v1/sessions/other/messages':
@@ -151,6 +154,133 @@ void main() {
     await choose('当前会话');
     expect(find.text('还没发出去'), findsOneWidget);
     expect(server.inputs, isEmpty);
+  });
+
+  testWidgets('同群两号按群目录读取，分页显示原接入，保留两份同文收件且不发送', (tester) async {
+    final server = ChatServer()
+      ..sessions = [
+        {...platform, 'group_id': 'g', 'group_source_count': 2}
+      ]
+      ..groupPage = (uri) => json({
+            'messages': [
+              if (uri.queryParameters['before'] == 'rev.cursor')
+                {
+                  ...user,
+                  'message_id': 'early',
+                  'receiver': '100002',
+                  'text': '以前的消息',
+                  'history_only': true
+                }
+              else ...[
+                {
+                  ...user,
+                  'message_id': 'first',
+                  'receiver': '100001',
+                  'sender_name': '河畔',
+                  'sequence': 100
+                },
+                {
+                  ...user,
+                  'message_id': 'second',
+                  'receiver': '100002',
+                  'record_only': true
+                },
+              ]
+            ],
+            if (!uri.queryParameters.containsKey('before'))
+              'next_before': 'rev.cursor',
+            'active_turn': {'turn_id': 't', 'attempt': 6, 'state': 'streaming'},
+          });
+    await openChat(tester, server);
+    expect(server.calls.last, startsWith('GET /v1/groups/g/messages?'));
+    expect(find.text('在吗'), findsNWidgets(2));
+    final first = find.text('河畔 · 账号 100001 · 接收');
+    final second = find.text('账号 100002 · 仅留档');
+    expect(tester.getTopLeft(first).dy, lessThan(tester.getTopLeft(second).dy));
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byTooltip('停止生成'), findsNothing);
+    await tester.tap(find.text('查看更早的群消息'));
+    await tester.pumpAndSettle();
+    expect(server.calls.last, contains('before=rev.cursor'));
+    expect(find.text('以前的消息'), findsOneWidget);
+    expect(find.text('账号 100002 · 历史补档'), findsOneWidget);
+    expect(find.text('查看更早的群消息'), findsNothing);
+    expect(server.calls.where((c) => !c.startsWith('GET ')), isEmpty);
+    expect(server.calls.where((c) => c.contains('/sessions/other/')), isEmpty);
+  });
+
+  testWidgets('群发言按回执标注，缺失平台字段也不当作可发送的普通窗口', (tester) async {
+    tester.view.physicalSize = const Size(375, 740);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final server = ChatServer()
+      ..sessions = [
+        {'session_id': 'other', 'group_id': 'g', 'title': '一起读书'}
+      ]
+      ..groupPage = (_) => json({
+            'messages': [
+              {
+                ...user,
+                'role': 'actor',
+                'message_id': 'a',
+                'receiver': '100001'
+              },
+              {
+                ...user,
+                'role': 'actor',
+                'message_id': 'b',
+                'receiver': '100002',
+                'delivery_confirmed_at': '2026-01-01T12:34:56Z'
+              },
+              {
+                ...user,
+                'message_id': 'c',
+                'receiver': '100002',
+                'text': '撤回前的字样',
+                'retracted_at': '2026-01-01T12:35:00Z'
+              },
+            ],
+          });
+    await openChat(tester, server);
+    expect(find.text('账号 100001 · 发出未确认'), findsOneWidget);
+    expect(find.text('账号 100002 · 已确认发出'), findsOneWidget);
+    expect(find.text('消息已撤回'), findsOneWidget);
+    expect(find.text('撤回前的字样'), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('群来源变化时清空旧页，刷新重读第一屏，不绕回原账号', (tester) async {
+    var reads = 0;
+    final server = ChatServer()
+      ..sessions = [
+        {...platform, 'group_id': 'g'}
+      ]
+      ..groupPage = (uri) {
+        reads++;
+        if (uri.queryParameters.containsKey('before')) return json({}, 404);
+        return json({
+          'messages': [
+            {
+              ...user,
+              'text': reads == 1 ? '先前的原件' : '再次授权可读',
+              'receiver': '100001'
+            },
+          ],
+          'next_before': 'rev.cursor',
+        });
+      };
+    await openChat(tester, server);
+    expect(find.text('先前的原件'), findsOneWidget);
+    await tester.tap(find.text('查看更早的群消息'));
+    await tester.pumpAndSettle();
+    expect(find.text('先前的原件'), findsNothing);
+    expect(find.text('另一条'), findsNothing);
+    await tester.tap(find.byTooltip('刷新群记录'));
+    await tester.pumpAndSettle();
+    expect(find.text('再次授权可读'), findsOneWidget);
+    expect(server.calls.last, isNot(contains('before=')));
+    expect(server.calls.where((c) => c.contains('/sessions/other/')), isEmpty);
   });
 
   testWidgets('全是平台会话时可以查看历史并主动新建对话', (tester) async {

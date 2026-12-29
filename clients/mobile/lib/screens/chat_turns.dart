@@ -37,11 +37,17 @@ class _Turn {
 
 /// 每个打开的窗口只使用一个实例。切换窗口时终止本地订阅，不向服务端发停止。
 class ChatTurns extends ChangeNotifier {
-  ChatTurns(this.api, this.sessionId, {this.readOnly = false});
+  ChatTurns(this.api, this.sessionId, {bool readOnly = false, this.groupId})
+      : readOnly = readOnly || groupId != null;
 
   final LingApi api;
   final String sessionId;
+  final String? groupId;
   final bool readOnly;
+  String? _before;
+  bool _readingGroup = false;
+  bool get readingGroup => _readingGroup;
+  bool get hasOlderGroupMessages => _before != null;
   final List<ChatMessage> messages = [];
   final Set<String> _recalled = {};
   // 消息页可能晚于终帧更新，避免把同一次尝试重新接回。
@@ -122,7 +128,11 @@ class ChatTurns extends ChangeNotifier {
     }
   }
 
-  Future<void> load() async {
+  Future<void> load({bool older = false}) async {
+    if (groupId case final String group) {
+      await _loadGroup(group, older);
+      return;
+    }
     final revision = ++_pageRevision;
     try {
       final page =
@@ -173,6 +183,35 @@ class ChatTurns extends ChangeNotifier {
       _notice ??= '暂时无法读取消息，请稍后核对。';
     }
     notifyListeners();
+  }
+
+  // 群消息以服务端时间线为准。各窗口的序号不互通，不能按正文或序号去重。
+  Future<void> _loadGroup(String group, bool older) async {
+    if (_readingGroup || (older && _before == null)) return;
+    _readingGroup = true;
+    _notice = null;
+    notifyListeners();
+    try {
+      final page = await api
+          .groupMessages(group, before: older ? _before : null)
+          .timeout(const Duration(seconds: 30));
+      if (_disposed) return;
+      if (!older) messages.clear();
+      messages.insertAll(0, page.messages);
+      _before = page.nextBefore;
+    } catch (error) {
+      if (_disposed) return;
+      if (error is LingApiException && error.rejected) {
+        messages.clear();
+        _before = null;
+        _notice = '群来源或查看权限已变化，请刷新群记录。';
+      } else {
+        _notice = '暂时无法读取群记录，请稍后重试。';
+      }
+    } finally {
+      _readingGroup = false;
+      if (!_disposed) notifyListeners();
+    }
   }
 
   void send(String text) {
