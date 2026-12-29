@@ -778,3 +778,48 @@ async def test_skip_respects_the_piece_selected_after_leave(logged_in, part, wit
     assert {entry["id"] for entry in on(await month(client))} == remaining
     await apply(client, command(receipt, "restore", adjustment_id=receipt["adjustment_id"]))
     assert {entry["id"] for entry in on(await month(client))} == {item["id"] for item in pieces}
+
+
+@pytest.mark.parametrize("part", [0, 1, None])
+async def test_override_respects_the_piece_selected_after_leave(logged_in, part):
+    client = logged_in.client
+    current = await apply(client, save(slot("day", 540, 1020, location="店里", preparation_minutes=20)))
+    current = await apply(client, adjust(current, "leave", start_minute=720, end_minute=780, scope="personal"))
+    pieces = sorted(on(await month(client)), key=lambda item: item["start_at"])
+    assert len(pieces) == 2
+    target = {"slot_id": "day"}
+    if part is not None:
+        target["occurrence_id"] = pieces[part]["id"]
+    change = adjust(current, "override", location="线上", title="例会", preparation_minutes=5, **target)
+    view = await preview(client, change)
+    assert len(view["days"][0]["after"]) == 2
+    receipt = await apply(client, change, view)
+    result = {item["id"]: item for item in on(await month(client))}
+    assert result.keys() == {item["id"] for item in pieces}
+    for index, old in enumerate(pieces):
+        revised = result[old["id"]]
+        changed = part is None or part == index
+        assert revised["location"] == ("线上" if changed else "店里")
+        assert revised["title"] == ("例会" if changed else "day")
+        assert revised["preparation_minutes"] == (5 if part == index or (part is None and not index)
+                                                  else old["preparation_minutes"])
+    await apply(client, command(receipt, "restore", adjustment_id=receipt["adjustment_id"]))
+    assert all(item["location"] == "店里" for item in on(await month(client)))
+
+
+async def test_change_an_upcoming_night_shift_piece_after_midnight(logged_in, clock):
+    client = logged_in.client
+    current = await apply(client, save(slot("night", 1320, 360, weekdays=[0])))
+    current = await apply(client, adjust(
+        current, "leave", MON + DAY, start_minute=60, end_minute=120, scope="personal",
+    ))
+    clock.instant = datetime(2030, 1, 7, 16, 30, tzinfo=UTC)  # 次日 00:30
+    pieces = sorted(on(await month(client), MON + DAY), key=lambda item: item["start_at"])
+    assert len(pieces) == 2
+    change = adjust(current, "override", occurrence_id=pieces[1]["id"], start_minute=180, end_minute=300)
+    await apply(client, change)
+    revised = sorted(on(await month(client), MON + DAY), key=lambda item: item["start_at"])
+    assert [item["id"] for item in revised] == [item["id"] for item in pieces]
+    assert revised[0]["start_at"] == pieces[0]["start_at"]
+    assert datetime.fromisoformat(revised[1]["start_at"]) == datetime(2030, 1, 7, 19, tzinfo=UTC)
+    assert datetime.fromisoformat(revised[1]["end_at"]) == datetime(2030, 1, 7, 21, tzinfo=UTC)

@@ -229,3 +229,32 @@ def test_an_explicit_personal_change_survives_a_less_specific_replacement():
         assert sorted(times(ScheduleState(rule, changes), target)) == sorted([
             ("main", 9, 17), ("专项值班", 9, 17),
         ])
+
+
+def test_single_shift_edited_before_a_split_keeps_its_changes_on_both_pieces():
+    rule = schedule(slot())
+    original, = ScheduleState(rule).day(MON)
+    first = edit("override", occurrence_id=original.source_id, location="食堂")
+    leave = edit("leave", scope="personal", start_minute=720, end_minute=780)
+    before, after = ScheduleState(rule, (first, leave)).day(MON)
+    assert before.location == after.location == "食堂"
+    changed = edit("override", key="later", occurrence_id=after.source_id, start_minute=750, end_minute=900)
+    left, right = ScheduleState(rule, (first, leave, changed)).day(MON)
+    assert left == before
+    assert right.source_id == after.source_id
+    assert (right.start_at.hour, right.start_at.minute, right.end_at.hour) == (13, 0, 15)
+    # A withdrawn leave must not redirect the afternoon edit to the whole shift.
+    restored, = ScheduleState(rule, (first, changed)).day(MON)
+    assert restored.start_at == original.start_at and restored.end_at == original.end_at
+
+
+def test_override_one_part_after_midnight_uses_the_day_of_its_visible_start():
+    rule = schedule(slot(start=1320, end=360))
+    leave = edit("leave", MON + DAY, scope="personal", start_minute=60, end_minute=120)
+    before, after = ScheduleState(rule, (leave,)).day(MON)
+    changed = edit("override", occurrence_id=after.source_id, start_minute=180, end_minute=300)
+    first, second = ScheduleState(rule, (leave, changed)).day(MON)
+    assert first == before
+    assert second.source_id == after.source_id
+    assert second.start_at.date() == MON + DAY
+    assert (second.start_at.hour, second.end_at.hour) == (3, 5)

@@ -391,29 +391,49 @@ class ScheduleState:
                  or (c.action == "holiday" and priority == -1)),
                 default=-2,
             )
+            piece_edits: list[Adjustment] = []
             for edit in sorted(edits, key=lambda c: PRIORITY[c.scope]):
-                if (edit.action == "override" or (edit is creation and edit.action == "move")) and (
-                    PRIORITY[edit.scope] >= priority
+                if edit.action != "override" and not (edit is creation and edit.action == "move"):
+                    continue
+                if PRIORITY[edit.scope] < priority:
+                    continue
+                # The first surviving piece keeps the shift's id. A change
+                # made before the leave still belongs to the whole shift.
+                if edit.occurrence_id and (
+                    edit.occurrence_id != occurrence.source_id
+                    or len(list(self._subtract_leave(occurrence, before=edit))) > 1
                 ):
-                    occurrence = _override(occurrence, edit)
-                    priority = PRIORITY[edit.scope]
-            if max(replaced, cancelled) < priority and occurrence.start_at < occurrence.end_at:
-                # An occurrence id can refer to just one surviving piece. Slot
-                # cancellations applied above still address the entire shift.
-                skipped = {
-                    c.occurrence_id for c in edits
-                    if c.action == "skip" and c.occurrence_id and PRIORITY[c.scope] >= priority
-                }
-                for part in self._subtract_leave(occurrence):
-                    if part.source_id not in skipped:
-                        yield part
+                    piece_edits.append(edit)
+                    continue
+                occurrence = _override(occurrence, edit)
+                priority = PRIORITY[edit.scope]
+            if occurrence.start_at >= occurrence.end_at:
+                continue
+            for part in self._subtract_leave(occurrence):
+                revised, level = part, priority
+                for edit in piece_edits:
+                    if edit.occurrence_id == part.source_id and PRIORITY[edit.scope] >= level:
+                        revised = _override(revised, edit)
+                        level = PRIORITY[edit.scope]
+                if max(replaced, cancelled) >= level or any(
+                    c.action == "skip" and c.occurrence_id == part.source_id and PRIORITY[c.scope] >= level
+                    for c in edits
+                ):
+                    continue
+                if (revised.start_at, revised.end_at) == (part.start_at, part.end_at):
+                    yield revised
+                elif revised.start_at < revised.end_at:
+                    # Changing the time of one piece cannot undo a confirmed leave.
+                    yield from self._subtract_leave(revised)
 
-    def _subtract_leave(self, item: Occurrence) -> Iterator[Occurrence]:
+    def _subtract_leave(self, item: Occurrence, *, before: Adjustment | None = None) -> Iterator[Occurrence]:
         """Only an actual leave interval can cut the tail of yesterday's night shift."""
         zone = ZoneInfo(item.timezone)
         pieces = [(item.start_at, item.end_at)]
         changes: list[Adjustment] = []
         for leave in self.adjustments:
+            if leave is before:
+                break
             if leave.action != "leave" or (leave.slot_id and leave.slot_id != item.slot_id):
                 continue
             first = max(leave.date_start, item.occurrence_day - DAY)
@@ -422,7 +442,7 @@ class ScheduleState:
                 left, right = _minutes(day, zone, leave.start_minute or 0, leave.end_minute or 1440)
                 if not left < right or item.end_at <= left or item.start_at >= right:
                     continue
-                if leave not in changes:
+                if leave not in changes and leave.id not in item.adjustment_ids:
                     changes.append(leave)
                 pieces = [
                     (a, b)
@@ -430,7 +450,7 @@ class ScheduleState:
                     for a, b in ((start, min(left, end)), (max(start, right), end))
                     if a < b
                 ]
-        if not changes:
+        if not changes and pieces == [(item.start_at, item.end_at)]:
             yield item
             return
         for index, (start, end) in enumerate(pieces):
@@ -438,7 +458,7 @@ class ScheduleState:
                 item, start_at=start, end_at=end, overridden=True,
                 key=item.key if not index else f"{item.key}:p{int(start.timestamp())}",
                 adjustment_ids=(*item.adjustment_ids, *(change.id for change in changes)),
-                adjustment_actions=(*item.adjustment_actions, "leave"),
+                adjustment_actions=tuple(dict.fromkeys((*item.adjustment_actions, "leave"))),
                 explanation="、".join(filter(None, (item.explanation, *(c.source for c in changes)))),
                 preparation_minutes=item.preparation_minutes if not index else 0,
             )
@@ -456,9 +476,9 @@ class ScheduleState:
 def _override(item: Occurrence, change: Adjustment) -> Occurrence:
     start, end = item.start_at, item.end_at
     if change.start_minute is not None and change.end_minute is not None:
-        start, end = _minutes(
-            item.occurrence_day, ZoneInfo(item.timezone), change.start_minute, change.end_minute,
-        )
+        zone = ZoneInfo(item.timezone)
+        day = item.start_at.astimezone(zone).date() if change.occurrence_id else item.occurrence_day
+        start, end = _minutes(day, zone, change.start_minute, change.end_minute)
     return replace(
         item, title=change.title or item.title, start_at=start, end_at=end, overridden=True,
         location=item.location if change.location is None else (change.location or None),

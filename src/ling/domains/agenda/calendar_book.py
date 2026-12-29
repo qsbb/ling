@@ -212,11 +212,14 @@ def check_change(state: ScheduleState, change: Adjustment, now: datetime) -> Non
     change.check(rule)
     zone = ZoneInfo(rule.timezone)
     today = now.astimezone(zone).date()
-    if (change.action != "borrow" and change.date_end < today) or (
+    # An instance selected after midnight can still belong to yesterday.
+    # Its actual interval is checked against now in the matching branch below.
+    if (change.action != "borrow" and not change.occurrence_id and change.date_end < today) or (
         change.target_day and change.target_day < today
     ):
         raise ValueError("不能调整已经过去的日期")
     original = change.date_start
+    adjusted_day = change.target_day or original
     for source_day, target in change.transfers:
         slots = [
             s for s in state.template(source_day) if not change.slot_id or change.slot_id == s.id
@@ -259,16 +262,17 @@ def check_change(state: ScheduleState, change: Adjustment, now: datetime) -> Non
             raise ValueError("当天没有对应的有效时段，请核对日历变动")
         if change.action == "override" and len({item.source_id.partition(":p")[0] for item in matched}) != 1:
             raise ValueError("当天有多次同类安排，请选中具体的一次")
+        if change.occurrence_id:
+            adjusted_day = matched[0].start_at.astimezone(zone).date()
         if all(item.end_at <= now for item in matched) or (
             change.action == "override" and matched[0].start_at <= now
         ):
             raise ValueError("该安排已开始或已结束，不能改期")
     if change.start_minute is not None and change.action in ("override", "add", "move"):
-        day = change.target_day or original
-        instant = resolve_local_minute(day, change.start_minute, zone)
+        instant = resolve_local_minute(adjusted_day, change.start_minute, zone)
         if instant <= now:
             raise ValueError("不能把安排改到已经过去的时刻")
         assert change.end_minute is not None
-        end_day = day + DAY if change.end_minute < change.start_minute else day
+        end_day = adjusted_day + DAY if change.end_minute < change.start_minute else adjusted_day
         if resolve_local_minute(end_day, change.end_minute, zone) <= instant:
             raise ValueError("该时段在当地时间不存在，请检查夏令时切换")
