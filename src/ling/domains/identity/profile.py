@@ -212,12 +212,7 @@ _LIST = re.compile(r"\s*(?:以及|还有|和|跟|与|及|、|[,，]|\band\b)\s*"
 
 def _self_fields(message: str) -> set[FactField]:
     """Match a field to its owner, including lists such as 我的生日和昵称."""
-    from ling.domains.memory.recall_query import personal_fact_question
-
     fields: set[FactField] = set()
-    question = personal_fact_question(message)
-    if question and question.slot == "birthday" and not question.past:
-        fields.add("birthday")
     if re.search(r"怎么(?:称呼|叫)我|该叫我|叫我什么|\bcall me\b", message, re.I):
         fields.add("aliases")
     for owner in _OWNER.finditer(message):
@@ -238,6 +233,7 @@ def _self_fields(message: str) -> set[FactField]:
 
 async def private_profile_facts(
     session: AsyncSession, snapshot: AudienceView, window: Window, *, actor_id: str, message: str,
+    current_fact_slot: str | None = None,
 ) -> dict[str, str | list[str]]:
     """Project only self-shared, directly relevant fields to that private participant."""
     if (
@@ -247,6 +243,8 @@ async def private_profile_facts(
     ):
         return {}
     fields = _self_fields(message)
+    if current_fact_slot == "birthday":
+        fields.add("birthday")
     if not fields:
         return {}
     # Do not open a savepoint on unrelated turns; isolate the optional reads

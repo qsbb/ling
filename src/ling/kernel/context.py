@@ -1895,6 +1895,7 @@ class ContextCompiler:
                 # boundary text. The optional reader isolates its SQL failures.
                 dossier = await private_profile_facts(
                     self._session, snapshot, window_row, actor_id=self._actor_id, message=user_text,
+                    current_fact_slot=fact_request.slot if fact_request and not fact_request.past else None,
                 )
             except Exception as exc:  # noqa: BLE001 - fail closed for the optional projection
                 logger.debug("私聊名片不可用 type=%s", type(exc).__name__)
