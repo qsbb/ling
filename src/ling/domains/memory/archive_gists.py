@@ -8,7 +8,7 @@ import base64
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from sqlalchemy import String, and_, any_, bindparam, delete, func, or_, select
@@ -19,6 +19,7 @@ from ling.domains.memory.gist_store import MAX_SOURCE_LENGTH, TOPIC, enqueue, wi
 from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.infra.gist_privacy import archive_fingerprint, usable_import
 from ling.infra.models import (
+    ArchiveReviewItem,
     MemoryGist,
     MemoryGistDecision,
     MemoryRow,
@@ -89,6 +90,7 @@ async def current_sources(
 class Destination:
     window: Window
     proof: dict
+    recovered: dict[str, str] = field(default_factory=dict)
 
     @property
     def stamp(self) -> str:
@@ -105,6 +107,7 @@ async def destinations(
     db: AsyncSession, subject: str, *, actor: str | None = None, persona: str | None = None,
 ) -> list[Destination]:
     from ling.domains.memory.recall import platform_proof
+    from ling.domains.private_continuity import load_scope
 
     access = await db.get(SessionPolicyRow, subject, populate_existing=True)
     if (access and access.mode == "sealed") or await has_open_purge(db, subject_id=subject):
@@ -119,10 +122,13 @@ async def destinations(
     if persona:
         query = query.where(Window.persona_id == persona)
     result = []
+    scope = await load_scope(db, subject, actor=actor)
     for w in await db.scalars(query.order_by(Window.created_at.desc(), Window.id)):
+        if scope and w.id not in scope.endpoints:
+            continue
         proof = await platform_proof(db, w, subject)
         if proof is not None:
-            result.append(Destination(w, proof))
+            result.append(Destination(w, proof, scope.reviews.get(w.id, {}) if scope else {}))
     return result
 
 
@@ -134,10 +140,16 @@ def choose(options: list[Destination], window_id: str | None) -> Destination | N
 
 def _matches(dest: Destination):
     data = MemoryRow.import_source
+    target = data["target_window"].as_string()
+    allowed = or_(target.is_(None), target == dest.window.id)
+    if dest.recovered:
+        allowed = allowed | MemoryRow.id.in_(select(ArchiveReviewItem.memory_id).where(
+            ArchiveReviewItem.review_id.in_(dest.recovered.values()),
+        ))
     return (
         or_(data["target_actor"].as_string().is_(None), data["target_actor"].as_string() == dest.window.actor_id),
         or_(data["target_persona"].as_string().is_(None), data["target_persona"].as_string() == dest.window.persona_id),
-        or_(data["target_window"].as_string().is_(None), data["target_window"].as_string() == dest.window.id),
+        allowed,
     )
 
 
@@ -151,7 +163,16 @@ def _unfinished(subject: str):
 def is_covered(subject: str, dest: Destination | None = None, model_ref: str | None = None):
     # A changed model cannot consume a grant issued to the old destination.
     # An explicit new scan can restart that work from the source, without mixing drafts.
-    current = []
+    current = [Batch.basis["replaced_by"].astext.is_(None)]
+    if dest and dest.recovered:
+        # A deferred long record may be explicitly scheduled after review.
+        # Never let an unfinished projection for the old window claim it.
+        current.append(~and_(
+            Batch.window_id != dest.window.id, *_unfinished(subject),
+            Batch.import_ids.overlap(select(func.array_agg(ArchiveReviewItem.memory_id)).where(
+                ArchiveReviewItem.review_id.in_(dest.recovered.values()),
+            ).scalar_subquery()),
+        ))
     if model_ref and dest:
         current.append(~and_(
             *_unfinished(subject), Batch.window_id == dest.window.id,
@@ -237,7 +258,8 @@ def _batch(row: MemoryRow, dest: Destination, revision: int, policy: MemoryPolic
         message_ids=[], import_ids=[row.id], last_at=row.created_at, last_sequence=0, valid_until=expires,
         fingerprints={row.id: source_revision(row)},
         basis={"binding": dest.proof, "indirect": (row.import_source or {}).get("sayability") != "direct",
-               "archive_scope": _archive_scope(row)},
+               "archive_scope": _archive_scope(row),
+               **({"archive_reproof": dest.recovered[row.import_batch]} if row.import_batch in dest.recovered else {})},
     )
 
 

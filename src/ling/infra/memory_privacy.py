@@ -2,15 +2,31 @@
 
 from __future__ import annotations
 
-from sqlalchemy import ColumnElement, SQLColumnExpression, and_, func, literal, or_, select, tuple_
+from sqlalchemy import (
+    BigInteger,
+    ColumnElement,
+    SQLColumnExpression,
+    Text,
+    and_,
+    cast,
+    func,
+    literal,
+    or_,
+    select,
+    tuple_,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.infra.models import (
     ActorAccount,
+    ArchiveReview,
+    ArchiveReviewItem,
     MemoryImportForgetMarker,
     MemoryPurgeTombstone,
     MemoryRow,
     Message,
+    QQAccountClaim,
     Subject,
     User,
 )
@@ -51,6 +67,65 @@ def confirmed_stop() -> ColumnElement[bool]:
     )
 
 
+def active_reviews(subject: str | None = None):
+    """The login, both original and new ownership, and the exact live proof must still agree."""
+    r = ArchiveReview
+    claim = QQAccountClaim
+    old, new = aliased(ActorAccount), aliased(ActorAccount)
+    former, holder, owner = aliased(Subject), aliased(Subject), aliased(Subject)
+
+    def belongs(person):
+        other_login = select(User.id).where(User.subject_id == person.id).correlate(person).exists()
+        return or_(person.id == r.subject_id, and_(person.merged_into == r.subject_id, ~other_login))
+
+    query = (select(r).join(claim, claim.id == r.claim_id)
+             .join(old, old.id == r.source_id).join(former, former.id == old.subject_id)
+             .join(new, new.id == r.proof_id).join(holder, holder.id == new.subject_id)
+             .join(owner, owner.id == r.subject_id).join(User, User.id == r.user_id).where(
+                 r.ended_at.is_(None), owner.merged_into.is_(None),
+                 User.subject_id == r.subject_id, User.disabled.is_(False),
+                 old.subject_id == r.source_holder, belongs(former), belongs(holder),
+                 old.external_account_id == r.owner, r.source_account == old.connector_instance + ":" + r.owner,
+                 new.external_account_id == r.owner, new.updated_at == r.proof_version,
+                 new.proof.in_(("admin", "proven")), new.revoked_at.is_(None),
+                 claim.user_id == r.user_id, claim.subject_id == r.subject_id, claim.actor_id == r.actor_id,
+                 claim.account_id == new.id, claim.namespace == new.connector_instance, claim.account == r.owner,
+                 claim.status == "confirmed", claim.ended_at.is_(None),
+                 claim.instance_id == new.private_route["instance"].as_string(),
+                 claim.receiver == new.private_route["receiver"].as_string(),
+                 new.private_route["subject"].as_string() == r.subject_id,
+             ))
+    return query.where(r.subject_id == subject) if subject is not None else query
+
+
+def reviewed_fingerprint(row=MemoryRow):
+    # Only immutable provenance and the approved version of the material.
+    material = func.jsonb_build_array(
+        row.id, row.import_batch, row.import_key, row.subject_id, row.source_account, row.import_proof,
+        row.import_source, row.visibility, row.source_visibility, row.kind, row.text,
+    )
+    return func.encode(func.sha256(func.convert_to(cast(material, Text), "UTF8")), "hex")
+
+
+def reviewed_items(subject: str | None = None):
+    # Evaluate a small manifest as a set. A 30k-row archive must never multiply
+    # the number of login or claim lookups by the size of the inventory.
+    item = ArchiveReviewItem
+    review = ArchiveReview
+    original = aliased(MemoryRow)
+    meta = original.import_source
+    return (active_reviews(subject)
+            .join(item, item.review_id == review.id).join(original, original.id == item.memory_id)
+            .where(original.subject_id == review.subject_id, original.import_batch == review.batch,
+                   original.source_account == review.source_account, original.visibility == "subject_private",
+                   original.source_visibility == "subject_private", original.source_window_id.is_(None),
+                   meta["owner_qq"].as_string() == review.owner,
+                   meta["target_actor"].as_string() == review.actor_id,
+                   meta["target_persona"].as_string() == review.persona_id,
+                   item.fingerprint == reviewed_fingerprint(original))
+            .with_only_columns(item.memory_id).correlate(None))
+
+
 def verified_archive(scoped_subject_id: str | None = None) -> ColumnElement[bool]:
     """Use the same current login proof for the record and all of its projections."""
     forgotten_import = select(MemoryImportForgetMarker.source_key).where(
@@ -77,4 +152,10 @@ def verified_archive(scoped_subject_id: str | None = None) -> ColumnElement[bool
         # statement, not searched once per imported assertion. Never cache
         # authorization between queries.
         verified_import = (MemoryRow.subject_id == scoped_subject_id) & tuple_(owner_qq, MemoryRow.source_account).in_(bindings)
-    return ~forgotten_import & verified_import & MemoryRow.archive_reason.is_distinct_from("source_restricted")
+    proof = func.concat(ActorAccount.id, "@", cast(func.extract("epoch", ActorAccount.updated_at) * 1000000, BigInteger))
+    versions = bindings.with_only_columns(proof).correlate(MemoryRow)
+    verified_import = verified_import & or_(MemoryRow.import_proof.is_(None), MemoryRow.import_proof.in_(versions))
+    return and_(
+        ~forgotten_import, MemoryRow.archive_reason.is_distinct_from("source_restricted"),
+        or_(verified_import, MemoryRow.id.in_(reviewed_items(scoped_subject_id))),
+    )

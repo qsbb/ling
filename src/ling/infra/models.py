@@ -1421,6 +1421,46 @@ class OutboxEvent(Base):
     )
 
 
+class ArchiveReview(Base):
+    """An owner's replacement proof applies solely to the signed set of originals."""
+
+    __tablename__ = "archive_reviews"
+    __table_args__ = (
+        Index("uq_subject_archive_review", "subject_id", "batch", unique=True,
+              postgresql_where=sa.text("ended_at IS NULL")),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    subject_id: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[str] = mapped_column(String(64))
+    actor_id: Mapped[str] = mapped_column(String(64))
+    persona_id: Mapped[str] = mapped_column(String(64))
+    batch: Mapped[str] = mapped_column(String(64))
+    owner: Mapped[str] = mapped_column(String(32))
+    source_account: Mapped[str] = mapped_column(String(160))
+    source_id: Mapped[str] = mapped_column(String(64))
+    source_holder: Mapped[str] = mapped_column(String(64))
+    claim_id: Mapped[str] = mapped_column(String(64))
+    proof_id: Mapped[str] = mapped_column(String(64))
+    proof_version: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    target_window: Mapped[str | None] = mapped_column(String(64))
+    target_stamp: Mapped[str | None] = mapped_column(String(64))
+    request: Mapped[str] = mapped_column(String(64))
+    result: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ArchiveReviewItem(Base):
+    __tablename__ = "archive_review_items"
+    review_id: Mapped[str] = mapped_column(ForeignKey("archive_reviews.id", ondelete="CASCADE"), primary_key=True)
+    memory_id: Mapped[str] = mapped_column(
+        ForeignKey("memories.id", ondelete="CASCADE"), primary_key=True,
+    )
+    fingerprint: Mapped[str] = mapped_column(String(64))
+
+    __table_args__ = (Index("ix_review_memory", "memory_id"),)
+
+
 class MemoryGistDecision(Base):
     """A content-free fence against restoring an older, superseded understanding."""
 
@@ -2028,6 +2068,7 @@ class MemoryRow(Base, TimestampMixin):
     import_source: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     import_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     import_batch: Mapped[str | None] = mapped_column(String(64))
+    import_proof: Mapped[str | None] = mapped_column(String(96))
     # 来源窗口与来源可见范围：跨受众过滤必须能判断"这是哪个群说的"
     # 没有这两列就只能按 visibility 粗过滤，"群 A 的内容进群 B" 拦不住。
     source_window_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)

@@ -970,6 +970,8 @@ class MemoryService:
             source_visibility=old.source_visibility,
             import_source=old.import_source,
             import_key=old.import_key,
+            import_batch=old.import_batch,
+            import_proof=old.import_proof,
             slot=old.slot,
             # A read pin's value locates its consent-gated original attachment;
             # correcting its wording must not turn off that source check.
@@ -995,6 +997,8 @@ class MemoryService:
             window_id = await self._session.scalar(select(MemoryGistBatch.window_id).where(
                 MemoryGistBatch.subject_id == old.subject_id, MemoryGistBatch.kind == "archive",
                 MemoryGistBatch.import_ids.contains([old.id]),
+                MemoryGistBatch.basis["replaced_by"].astext.is_(None),
+                MemoryGistBatch.basis["archive_reproof"].astext.is_(None),
             ).limit(1)) or (old.import_source or {}).get("target_window")
             if window_id:
                 new_row.import_source = {**(old.import_source or {}), "target_window": window_id}

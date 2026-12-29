@@ -63,6 +63,10 @@ async def current_identity(
         })
     namespaces = {ep["namespace"] for ep in endpoints}
     known = {ref for ref, _, _ in windows}
+    imported = set(await session.scalars(select(MemoryRow.source_account).where(
+        MemoryRow.subject_id == user.subject_id, MemoryRow.visibility == "subject_private",
+        MemoryRow.import_batch.is_not(None), MemoryRow.import_key.is_not(None),
+    ).distinct()))
     accounts = []
     for row in records:
         proof = row.private_route or {}
@@ -71,12 +75,13 @@ async def current_identity(
             continue
         path = proof.get("instance"), proof.get("receiver")
         ref = f"{row.connector_instance}:private:{account}"
-        if not path[0] and row.connector_instance not in namespaces and ref not in known:
+        archive = f"{row.connector_instance}:{account}" in imported
+        if not archive and not path[0] and row.connector_instance not in namespaces and ref not in known:
             continue
         accounts.append({
             "id": row.id, "account": account, "namespace": row.connector_instance,
             "instance": path[0], "receiver": path[1], "proof": row.proof,
-            "revoked": row.revoked_at is not None, "window": windows.get((ref, *path)),
+            "revoked": row.revoked_at is not None, "window": windows.get((ref, *path)), "archive": archive,
         })
     return {"subject": user.display_name, "subject_id": user.subject_id, "endpoints": endpoints, "accounts": accounts}
 
@@ -102,7 +107,7 @@ async def impact(account_id: str, auth: OwnerAuth, response: Response, session: 
     segments = await session.scalar(select(func.count()).select_from(MemoryGist).join(
         batch, batch.id == MemoryGist.batch_id,
     ).where(
-        batch.subject_id == subject,
+        batch.subject_id == subject, batch.basis["replaced_by"].astext.is_(None),
         select(MemoryRow.id).where(*match, MemoryRow.id == any_(batch.import_ids)).correlate(batch).exists(),
     ))
     ledger = await session.get(PrivateContinuity, subject)

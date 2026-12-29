@@ -22,6 +22,7 @@ from sqlalchemy import (
 from ling.infra.memory_privacy import active_message, open_purge_exists, verified_archive
 from ling.infra.models import (
     ActorAccount,
+    ArchiveReview,
     MemoryEpisode,
     MemoryRow,
     Message,
@@ -53,7 +54,7 @@ def _private_summary() -> ColumnElement[bool]:
     )
 
 
-def usable_import(
+def eligible_import(
     now: datetime, *, subject: str | None = None, assertions: bool = False,
 ) -> ColumnElement[bool]:
     """Imported episodes are summaries, never a local utterance or a group grant."""
@@ -68,8 +69,14 @@ def usable_import(
         row.superseded_by.is_(None), row.text != "", row.created_at <= now,
         row.created_at + func.make_interval(0, 0, 0, row.retention_days) > now,
         or_(row.valid_from.is_(None), row.valid_from <= now),
-        or_(row.valid_until.is_(None), row.valid_until > now), verified_archive(subject),
+        or_(row.valid_until.is_(None), row.valid_until > now),
     )
+
+
+def usable_import(
+    now: datetime, *, subject: str | None = None, assertions: bool = False,
+) -> ColumnElement[bool]:
+    return eligible_import(now, subject=subject, assertions=assertions) & verified_archive(subject)
 
 
 def archive_fingerprint():
@@ -86,11 +93,15 @@ def _archive_check(now: datetime, cutoffs: list[datetime | ColumnElement[datetim
         archive_fingerprint() == Batch.fingerprints[MemoryRow.id].astext,
     ).correlate(Batch).scalar_subquery()
     size = func.cardinality(Batch.import_ids)
+    approved = Batch.basis["archive_reproof"].astext
+    current = or_(approved.is_(None), approved.in_(
+        select(ArchiveReview.id).where(ArchiveReview.ended_at.is_(None)).correlate(None)
+    ))
     return case(
         (size == 0, Batch.kind != "archive"),
         else_=and_(
             Batch.visibility == "subject_private", Batch.kind.in_(("archive", "period")),
-            count == size,
+            count == size, current,
         ),
     )
 
@@ -179,7 +190,7 @@ def available_batch(
     ).correlate(Batch).scalar_subquery()
     return and_(
         Batch.processed == Batch.version if ready else Batch.version > 0,
-        origin, Batch.valid_until > now, scope,
+        origin, Batch.valid_until > now, scope, Batch.basis["replaced_by"].astext.is_(None),
         # A confirmed memory has no original left to age out of the count below.
         *(Batch.last_at > cutoff for cutoff in cutoffs),
         select(Subject.id).where(Subject.id == Batch.subject_id, Subject.merged_into.is_(None)).correlate(Batch).exists(),

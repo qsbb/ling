@@ -1157,7 +1157,7 @@ async def recall(
         # verifiable reference on the answer, never on the user's next input.
         for hit in result.hits:
             if hit.source_window_id in private.grants or (
-                private.grants and any(r.startswith("archive:") for r in hit.source_event_ids)
+                (private.grants or private.reviews) and any(r.startswith(("archive:", "gist:")) for r in hit.source_event_ids)
             ):
                 hit.source_event_ids.append(private.receipt)
     result.strategy = (

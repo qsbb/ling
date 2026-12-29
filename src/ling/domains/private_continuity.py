@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -18,6 +18,8 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from ling.infra.models import (
     ActorAccount,
+    ArchiveReview,
+    ArchiveReviewItem,
     ConsentRule,
     MemoryGistBatch,
     MemoryRow,
@@ -65,11 +67,12 @@ class Bounds:
     batches: frozenset[tuple[str, str]]
     unassigned: frozenset[tuple[str, str]]
     original_accounts: frozenset[str]
+    reviews: dict[str, str] = field(default_factory=dict)
 
     @property
     def receipt(self) -> str:
         return "private_scope:" + digest(self.window_id, self.actor, self.persona, self.grants,
-                                         sorted(self.batches), sorted(self.unassigned))
+                                         sorted(self.batches), sorted(self.unassigned), self.reviews)
 
     def _imported(self) -> ColumnElement[bool]:
         meta = MemoryRow.import_source
@@ -81,6 +84,10 @@ class Bounds:
             tuple_(MemoryRow.import_batch, target).in_(self.batches),
             target.is_(None) & tuple_(MemoryRow.import_batch, MemoryRow.source_account).in_(self.unassigned),
         ]
+        if self.reviews:
+            allowed.append(MemoryRow.id.in_(select(ArchiveReviewItem.memory_id).where(
+                ArchiveReviewItem.review_id.in_(self.reviews.values()),
+            )))
         if self.original_account and self.account:
             allowed.append(target.is_(None) & (MemoryRow.source_account == self.account))
         if self.original_accounts:
@@ -114,7 +121,9 @@ class Bounds:
         if meta.get("target_actor") != self.actor or meta.get("target_persona") != self.persona:
             return False
         target = meta.get("target_window")
-        if target == self.window_id or (row.import_batch, target) in self.batches:
+        # verified_archive additionally checks exact manifest membership and the
+        # fingerprint. Never trust a matching batch id as proof of ownership.
+        if target == self.window_id or (row.import_batch, target) in self.batches or row.import_batch in self.reviews:
             return True
         if target is None and (row.import_batch, row.source_account) in self.unassigned:
             return True
@@ -142,6 +151,7 @@ class Scope:
     valid_until: datetime | None
     mode: str
     grant: bool
+    reviews: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def eligible(self, target: Endpoint) -> list[Endpoint]:
         return [s for s in self.endpoints.values() if (
@@ -184,7 +194,7 @@ class Scope:
         own = bool(original and all(original.get(k) == v for k, v in physical.items()))
         return Bounds(
             target.id, target.window.actor_id, target.window.persona_id, target.account, own,
-            grants, frozenset(batches), frozenset(unassigned), frozenset(accounts),
+            grants, frozenset(batches), frozenset(unassigned), frozenset(accounts), self.reviews.get(target.id, {}),
         )
 
 
@@ -247,7 +257,17 @@ async def load_scope(
             ):
                 continue
         endpoints[w.id] = _proof(w, login, policy, consent)
-    return Scope(ledger, endpoints, granted and mode == "continuous", valid_until, mode, granted)
+    active = granted and mode == "continuous"
+    adopted: dict[str, dict[str, str]] = {}
+    if ledger.revision and active:
+        from ling.infra.memory_privacy import active_reviews
+
+        query_reviews = active_reviews(subject).where(ArchiveReview.target_window.in_(endpoints.keys()))
+        for review in await db.scalars(query_reviews.execution_options(populate_existing=True)):
+            dest = endpoints.get(review.target_window or "")
+            if dest and review.target_stamp == digest(dest.proof):
+                adopted.setdefault(dest.id, {})[review.batch] = review.id
+    return Scope(ledger, endpoints, active, valid_until, mode, granted, adopted)
 
 
 async def limits(db: AsyncSession, subject: str, window_id: str) -> Bounds | None:

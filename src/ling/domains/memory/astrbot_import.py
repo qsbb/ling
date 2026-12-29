@@ -955,9 +955,11 @@ async def _insert_memories(
 
     entity_service = EntityService(session)
     batch = hashlib.sha256(json.dumps([
-        digest, target.destination.subject_id, target.binding_id, source.owner_qq, source.bot_qq,
+        digest, target.destination.subject_id, target.binding_id, target.binding_revision, source.owner_qq, source.bot_qq,
         target.library, target.source_persona, target.actor_id, target.persona_id, target.window_id,
     ]).encode()).hexdigest()
+    bound = datetime.fromisoformat(target.binding_revision)
+    proof = f"{target.binding_id}@{int(bound.timestamp()) * 1_000_000 + bound.microsecond}"
     group_windows: dict[str, str] = {}
     group_entities: dict[str, str] = {}
     for record in candidates.values():
@@ -1004,6 +1006,7 @@ async def _insert_memories(
             "retention_days": retention_days,
             "import_key": roots[memory_id],
             "import_batch": batch,
+            "import_proof": proof if not is_group else None,
             "import_source": {
                 "batch_version": "1",
                 "source": LM_SOURCE if living else SOURCE,
