@@ -71,6 +71,24 @@ async def test_contact_intervals_have_distinct_starting_points(answer, expected)
     assert await _decision(answer) == expected
 
 
+@pytest.mark.parametrize("review", [False, True])
+async def test_only_the_correspondents_supply_the_delays(review):
+    words = "过 97 分钟你来找我聊画面。"
+    conversation = {**CONVERSATION, "当初对方说": {**CONVERSATION["当初对方说"], "原话": words}}
+    if review:
+        conversation["上回我的决定"] = {"实际已等": "20 分钟"}
+    request = []
+    assert await _decision("draft 97分钟", conversation=conversation, request=request) == AT + timedelta(minutes=97)
+    system, data = request
+    assert words in data.content and words not in system.content
+    assert "想聊画面" in data.content and "想聊画面" not in system.content
+    assert ("20 分钟" in system.content) == review
+    # A concrete example here can overwrite either speaker's actual interval.
+    assert not re.search(r"\b(?:draft|wait)\s+\d", system.content)
+    assert await _decision("wait 17", conversation=conversation) == NOW + timedelta(minutes=17)
+    assert await _decision("skip", conversation=conversation) == "skip"
+
+
 async def test_quarters_are_measured_from_the_recorded_remark():
     earlier = {**CONVERSATION, "现在": (AT + timedelta(minutes=12)).isoformat()}
     assert await _decision("draft 3刻钟", conversation=earlier) == AT + timedelta(minutes=45)
