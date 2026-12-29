@@ -801,7 +801,7 @@ class InboundBridge:
         # **没有循环就绝不把消息放进票据**——收下了却没人去看，等于丢消息。
         attention_tickets: bool = False,
         audio_claim: MixedAudioClaim | None = None,
-        managed_receivers: set[str] | None = None,
+        managed_receivers: set[group_routing.ManagedReceiver] | None = None,
         verified_group_event: str | None = None,
     ) -> None:
         self._group_arrival: GroupArrival | None = None

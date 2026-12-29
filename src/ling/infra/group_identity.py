@@ -14,6 +14,7 @@ from ling.infra.models import (
     ConnectorConfigHead,
     ConnectorInstance,
     GroupArrival,
+    GroupAssignment,
     GroupIdentity,
     GroupSource,
     MemoryPurgeTombstone,
@@ -184,6 +185,7 @@ class Route:
     enabled: bool
     generation: int | None
     held: bool = False
+    incumbent: bool = False
 
     @property
     def usable(self) -> bool:
@@ -203,10 +205,21 @@ class Route:
         return self.source.instance or "", self.source.receiver, self.window.id
 
 
+def automatic_reader():
+    """Retain a working automatic choice as more receivers first become visible."""
+    return select(GroupAssignment.id).where(
+        GroupAssignment.group_id == GroupSource.group_id,
+        GroupAssignment.primary_window == GroupSource.window_id,
+        GroupAssignment.ended_at.is_(None),
+        GroupAssignment.receivers["automatic"].as_boolean().is_(True),
+    ).correlate(GroupSource).exists()
+
+
 async def routes(db: AsyncSession, group: str, *, visible_to: str | None = None, history: bool = False) -> list[Route]:
     slot = ConnectorInstance
     head = ConnectorConfigHead
-    query = (select(GroupSource, Window, slot.enabled, slot.deleted_at, head.generation, GroupIdentity.settings)
+    query = (select(GroupSource, Window, slot.enabled, slot.deleted_at, head.generation,
+                    GroupIdentity.settings, automatic_reader())
              .select_from(GroupSource).join(GroupIdentity, GroupIdentity.id == GroupSource.group_id)
              .join(Window, Window.id == GroupSource.window_id)
              .outerjoin(slot, and_(slot.scope == Window.channel, slot.instance_id == GroupSource.instance))
@@ -218,8 +231,8 @@ async def routes(db: AsyncSession, group: str, *, visible_to: str | None = None,
         query = query.where(GroupSource.through_sequence.is_(None))
     rows = await db.execute(query.order_by(GroupSource.instance, GroupSource.receiver, Window.id, GroupSource.from_sequence)
                             .execution_options(populate_existing=True))
-    return [Route(s, w, bool(enabled and not deleted), gen, on_hold(settings, s.instance))
-            for s, w, enabled, deleted, gen, settings in rows]
+    return [Route(s, w, bool(enabled and not deleted), gen, on_hold(settings, s.instance), incumbent)
+            for s, w, enabled, deleted, gen, settings, incumbent in rows]
 
 
 def on_hold(settings: dict | None, instance: str | None) -> bool:
@@ -229,7 +242,9 @@ def on_hold(settings: dict | None, instance: str | None) -> bool:
 
 def primary(group: GroupIdentity, sources: list[Route]) -> Route | None:
     available = [r for r in sources if r.usable]
-    return min(available, key=lambda r: (r.window.id != group.primary_window, r.order), default=None)
+    return min(available, key=lambda r: (
+        r.window.id != group.primary_window, not r.incumbent, r.order,
+    ), default=None)
 
 
 def _slice(source: GroupSource, start: int, end: int | None, begin: datetime, stop: datetime | None) -> GroupSource:

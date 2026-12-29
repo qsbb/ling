@@ -758,13 +758,24 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 secret_reader=getattr(state, "secret_cache", {}).get,
                 private_ticket=_ticket_resume[3] if _ticket_resume else None,
             )
-        managed: set[str] = set()
+        from ling.infra.group_routing import ManagedReceiver
+
+        managed: set[ManagedReceiver] = set()
         if group_id and trusted_instance_key and trusted_instance_key[0] == "onebot":
             runtime = getattr(state, "connector_runtime", None)
             pool = getattr(runtime, "connectors", None)
             live_connectors = list(pool("onebot")) if callable(pool) else []
             live_connectors.append(getattr(state, "onebot_connector", None))
-            managed = {account for c in live_connectors if (account := getattr(c, "configured_account_id", None))}
+            for candidate in live_connectors:
+                account = getattr(candidate, "configured_account_id", None)
+                if not account:
+                    continue
+                key = getattr(candidate, "_ling_instance_key", None)
+                live = getattr(candidate, "_ling_runtime_active", True) is not False
+                managed_slot = key[1] if live and key and key[0] == "onebot" else None
+                # Even without a trusted slot we can suppress an echo. Only a live,
+                # identified instance may claim priority for an unseen group.
+                managed.add(ManagedReceiver(account, managed_slot, getattr(candidate, "_ling_config_generation", 0)))
         bridge = InboundBridge(
             session,
             settings=settings,

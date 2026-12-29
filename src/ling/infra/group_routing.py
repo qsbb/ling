@@ -5,14 +5,24 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from ling.infra.group_identity import Route, current_group, forget_before, interval, primary, routes
+from ling.infra.group_identity import (
+    Route,
+    current_group,
+    forget_before,
+    interval,
+    on_hold,
+    primary,
+    routes,
+)
 from ling.infra.models import (
+    ConnectorConfigHead,
+    ConnectorInstance,
     GroupArrival,
     GroupAssignment,
     GroupIdentity,
@@ -24,6 +34,12 @@ from ling.infra.models import (
 )
 from ling.infra.platform_messages import FOCUSED_ACCOUNT_KEY, PLATFORM_MESSAGE_ID_SCOPE
 from ling.infra.security import new_id
+
+
+class ManagedReceiver(NamedTuple):
+    account: str
+    instance: str | None
+    generation: int
 
 
 class RoutingInput(Protocol):
@@ -55,10 +71,25 @@ def _state(group: GroupIdentity, entries: list[Route]) -> tuple[str, str | None,
                       "enabled": r.usable, "generation": r.generation}
         for r in entries if r.source.evidence == "native"
     }
+    return _fingerprint(group, chosen, participants), chosen, participants
+
+
+def _fingerprint(group: GroupIdentity, chosen: str | None, participants: dict) -> str:
     stamp = _key(chosen, participants, group.paused)
     if cutoff := (group.settings or {}).get("forgotten"):
         stamp = _key(stamp, cutoff)
-    return stamp, chosen, participants
+    return stamp
+
+
+def _only_added(group: GroupIdentity, active: GroupAssignment, chosen: str | None, participants: dict) -> bool:
+    # Discovering another native window is not a handoff. Compare the entire
+    # previous roster, including generations, the actual primary, pause and
+    # forget boundaries. A changed or removed participant still ends the era.
+    previous = active.receivers["routes"]
+    return (
+        previous.keys() < participants.keys()
+        and active.fingerprint == _fingerprint(group, chosen, {wid: participants[wid] for wid in previous})
+    )
 
 
 async def assignment(
@@ -70,7 +101,12 @@ async def assignment(
     active = await db.scalar(select(GroupAssignment).where(
         GroupAssignment.group_id == group.id, GroupAssignment.ended_at.is_(None),
     ).execution_options(populate_existing=True))
-    if active and active.fingerprint == stamp:
+    automatic = group.primary_window is None
+    if active and (active.fingerprint == stamp or (not change and _only_added(group, active, chosen, participants))):
+        if active.fingerprint != stamp or active.receivers.get("automatic") != automatic:
+            active.receivers = {**active.receivers, "routes": participants, "automatic": automatic}
+            active.fingerprint = stamp
+            await db.flush()
         return active
     now = at or utcnow()
     if active:
@@ -82,7 +118,8 @@ async def assignment(
     previous = active.receivers.get("boundary") if active else None
     row = GroupAssignment(
         id=new_id("gassign"), group_id=group.id, primary_window=chosen, started_at=now, fingerprint=stamp,
-        receivers={"routes": participants, "boundary": boundary.isoformat() if boundary else previous},
+        receivers={"routes": participants, "automatic": automatic,
+                   "boundary": boundary.isoformat() if boundary else previous},
     )
     db.add(row)
     await db.flush()
@@ -109,11 +146,39 @@ async def _quoted_account(
     return (account if account in accounts else None), original.role == "user"
 
 
+async def _earlier_receiver(
+    db: AsyncSession, group: GroupIdentity, first: Route, addresses: set[str],
+    entries: list[Route], known: set[ManagedReceiver],
+) -> bool:
+    """An earlier named receiver can still be creating its first window.
+
+    Never grant it an action without its own native receipt. Only defer a
+    lower-ranked copy when the earlier instance is still live and current.
+    """
+    # One QQ number can itself be connected on two overlapping instances.
+    established = {(r.source.instance, r.source.receiver) for r in entries if r.source.evidence == "native"}
+    pending = {
+        r.instance: r.generation for r in known
+        if r.account in addresses and r.instance and not on_hold(group.settings, r.instance)
+        and (r.instance, r.account) not in established and (r.instance, r.account) < first.order[:2]
+    }
+    if not pending:
+        return False
+    slot, head = ConnectorInstance, ConnectorConfigHead
+    current = await db.execute(
+        select(slot.instance_id, head.generation).select_from(slot)
+        .outerjoin(head, and_(head.scope == slot.scope, head.instance_id == slot.instance_id))
+        .where(slot.scope == "onebot", slot.instance_id.in_(pending),
+               slot.enabled.is_(True), slot.deleted_at.is_(None))
+    )
+    return any(pending[key] == (generation or 0) for key, generation in current)
+
+
 async def choose(
     db: AsyncSession, window: Window, envelope: RoutingInput, *, active: GroupAssignment,
-    entries: list[Route], known: set[str],
+    group: GroupIdentity, entries: list[Route], known: set[ManagedReceiver],
 ) -> tuple[str | None, str]:
-    related = known | {entry.source.receiver for entry in entries if entry.source.evidence == "native"}
+    related = {r.account for r in known} | {entry.source.receiver for entry in entries if entry.source.evidence == "native"}
     if envelope.account_ref in related:
         return None, "associated_sender"
     if not active.primary_window:
@@ -140,13 +205,16 @@ async def choose(
         if not subset:
             return None, "unavailable_target"
         first = min(subset, key=lambda r: (r.window.id != active.primary_window, r.order))
+        if (basis == "mention" and first.window.id != active.primary_window
+                and await _earlier_receiver(db, group, first, addresses, entries, known)):
+            return None, "pending_target"
         return first.window.id, basis
     return active.primary_window, "ordinary"
 
 
 async def arrive(
     db: AsyncSession, window: Window, envelope: RoutingInput, *, native_id: str | None,
-    known: set[str], verified_event: str | None = None,
+    known: set[ManagedReceiver], verified_event: str | None = None,
 ) -> GroupArrival | None:
     """Only pass a cross-receiver key supplied by a trusted provider, never a raw OneBot message_id."""
     group = await current_group(db, window.id, lock=True, include_excluded=True)
@@ -161,7 +229,7 @@ async def arrive(
     if not own:
         return None
     active = await assignment(db, group, entries)
-    chosen, reason = await choose(db, window, envelope, active=active, entries=entries, known=known)
+    chosen, reason = await choose(db, window, envelope, active=active, group=group, entries=entries, known=known)
     if chosen and chosen != window.id:
         reason = "secondary"
     event = _key(group.namespace, group.external_id, verified_event) if verified_event else None
@@ -249,7 +317,7 @@ async def permitted(
     own = next((entry for entry in entries if entry.window.id == window_id), None)
     if not own or not own.usable:
         return False
-    stamp, chosen, _ = _state(group, entries)
+    stamp, chosen, participants = _state(group, entries)
     if proactive:
         return chosen == window_id
     checks = []
@@ -270,7 +338,8 @@ async def permitted(
         return not arrival_id and chosen == window_id
     return all(
         item.group_id == group.id and item.admitted and not item.recalled_at
-        and not era.ended_at and era.fingerprint == stamp for item, era in matches
+        and not era.ended_at and (era.fingerprint == stamp or _only_added(group, era, chosen, participants))
+        for item, era in matches
     )
 
 
@@ -283,6 +352,7 @@ def explanation(reason: str) -> str:
         "paused": "本群暂停自动参与，仅保留原件",
         "ambiguous": "原生点名不完整，仅保留原件",
         "unavailable_target": "被点名的账号不可用，其他账号不代答",
+        "pending_target": "优先被点名的接入尚未在本群收件，仅保留这份原件",
         "unknown_quote": "无法核对被引用的原件，仅保留这份收件",
         "already_handled": "同一群事件已有处置记录",
     }.get(reason, "这份收件只供查阅")

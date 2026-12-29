@@ -87,17 +87,18 @@ async def grouped(
     slot = ConnectorInstance
     head = ConnectorConfigHead
     rows = await db.execute(
-        groups.current_sources().add_columns(slot.enabled, slot.deleted_at, head.generation)
+        groups.current_sources().add_columns(slot.enabled, slot.deleted_at, head.generation, groups.automatic_reader())
         .outerjoin(slot, and_(Window.channel == slot.scope, GroupSource.instance == slot.instance_id))
         .outerjoin(head, and_(head.scope == Window.channel, head.instance_id == GroupSource.instance))
         .where(Window.id.in_(ids), _authorized(subject))
     )
     identities = {}
     members: dict[str, list[groups.Route]] = defaultdict(list)
-    for group, source, window, enabled, deleted, generation in rows:
+    for group, source, window, enabled, deleted, generation, incumbent in rows:
         identities[group.id] = group
         members[group.id].append(groups.Route(
             source, window, bool(enabled and not deleted), generation, groups.on_hold(group.settings, source.instance),
+            incumbent,
         ))
     if not members:
         return records

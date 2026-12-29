@@ -118,7 +118,7 @@ export function GroupSources({ group, owner, onRefresh, close, onForget }: {
           <label className="field"><span className="field__label">普通消息入口</span>
             <select className="input" value={selected} disabled={busy || !available.length}
               onChange={e => setSelected(e.target.value)}>
-              <option value="">按可用接入顺序选择</option>
+              <option value="">自动选择并沿用可用入口</option>
               {available.map(s => <option value={s.window_id} key={s.id}>{label(s)}</option>)}
               {group.preferred && !available.some(s => s.window_id === group.preferred)
                 && <option value={group.preferred} disabled>原选择暂不可用</option>}
