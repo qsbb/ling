@@ -18,7 +18,7 @@ function PreferenceRow({
     <li className="life-list__row">
       <div className="life-list__main">
         <span>{item.text}</span>
-        <small> · {item.kind === 'boundary' ? '话题边界' : '表达习惯'}</small>
+        <small> · {item.kind === 'expression' ? '表达习惯' : item.proactive_only ? '不主动提起' : '始终避开'}</small>
         <small> · {item.scope === 'private' ? '私聊' : '来源群聊'}</small>
         {editing ? (
           <form className="life-controls__edit-form" onSubmit={(event) => {
@@ -91,7 +91,7 @@ export function ContinuityControls({
           }}>
             <label className="life-controls__field">
               <span>不希望提起的话题</span>
-              <input className="life-controls__input" value={text} maxLength={160} placeholder="例如：最近别提某段旧事" disabled={busy}
+              <input className="life-controls__input" value={text} maxLength={160} placeholder="例如  考试成绩" disabled={busy}
                 onChange={(event) => setText(event.target.value)} />
             </label>
             <button type="submit" className="button button--small" disabled={busy || text.trim().length < 2}>添加边界</button>

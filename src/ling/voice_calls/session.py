@@ -488,7 +488,7 @@ class LiveCall(Media):
                 if await forget_generation(db, self.target) != decision.generation:
                     raise TurnSourceChanged
                 live = await recent(db, self.target)
-                rules = await boundaries(db, self.target)
+                rules = await boundaries(db, self.target, proactive=entry is None)
                 if (
                     tuple(m[0] for m in live) != decision.sources
                     or respect_boundaries(phrase.text, rules) != phrase.text

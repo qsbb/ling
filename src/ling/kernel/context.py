@@ -1856,10 +1856,18 @@ class ContextCompiler:
                 self._session, actor_id=self._actor_id, subject_id=subject_id,
                 scope=preference_scope(window_row), active_only=True,
             )
-            topic_boundaries += [rule.text for rule in rules if rule.kind == "boundary"]
+            topic_boundaries += [
+                rule.text for rule in rules if rule.kind == "boundary" and (initiative or not rule.proactive_only)
+            ]
+            if not initiative:
+                conditional = [rule.text for rule in rules if rule.kind == "boundary" and rule.proactive_only]
+                if conditional:
+                    text += "\n对方不希望你主动开启以下话题。对方自己提起时可以接着聊。"
+                    text += "、".join(conditional) + "。"
+
             if topic_boundaries:
                 text += "请避开这些话题或行为，不要在回复里复述边界文字。"
-                text += "；".join(topic_boundaries[:5]) + "。"
+                text += "、".join(topic_boundaries) + "。"
                 if not is_group and "催促" in topic_boundaries:
                     text += "对方不希望被催着赶快做事或交代进度。请按对方实际说的话理解这项要求。"
             if snapshot.allows_long_term_memory() and not is_group:

@@ -267,7 +267,8 @@ async def test_distinguish_choosing_to_wait_from_a_retry_or_giving_up(conversati
     assert len(model.decisions) == 2 and len(model.expressions) == 1
 
 
-async def test_a_vague_draft_does_not_bypass_a_boundary_on_the_original_topic(conversation, monkeypatch):
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_a_vague_draft_does_not_bypass_a_boundary_on_the_original_topic(conversation, monkeypatch, legacy):
     from ling.domains.relationship.service import RelationshipService
 
     chat = conversation
@@ -278,8 +279,16 @@ async def test_a_vague_draft_does_not_bypass_a_boundary_on_the_original_topic(co
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
     async with session_scope() as db:
-        relation = await RelationshipService(db, actor_id=chat.env.settings.actor_id).state(chat.env.subject_id)
-        relation.boundaries = [DETAIL]
+        if legacy:
+            relation = await RelationshipService(db, actor_id=chat.env.settings.actor_id).state(chat.env.subject_id)
+            relation.boundaries = [DETAIL]
+        else:
+            from ling.domains.relationship.preferences import save_preference
+
+            await save_preference(
+                db, actor_id=chat.env.settings.actor_id, subject_id=chat.env.subject_id, scope="private",
+                kind="avoid_start", text=DETAIL, state="active",
+            )
         linked = await db.get_one(IntentRow, chat.intent)
         row = await db.get_one(ProactiveOpportunity, linked.handoff_ref.removeprefix("opportunity:"))
         assert not row.reason and row.draft_text == model.words

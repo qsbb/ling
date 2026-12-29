@@ -86,11 +86,11 @@ async def forget_generation(db: AsyncSession, target: Target) -> int | None:
     return await db.scalar(select(Subject.forget_generation).where(Subject.id == target.subject_id))
 
 
-async def boundaries(db: AsyncSession, target: Target) -> list[str]:
+async def boundaries(db: AsyncSession, target: Target, *, proactive: bool = False) -> list[str]:
     window = await db.get(Window, target.window_id)
     if not window:
         raise LookupError("window unavailable")
-    return await reply_boundaries(db, window=window, subject_id=target.subject_id)
+    return await reply_boundaries(db, window=window, subject_id=target.subject_id, proactive=proactive)
 
 
 async def choose(
@@ -121,7 +121,7 @@ async def choose(
             life_policy=cfg.life,
         )()
         past = await recent(db, target)
-        rules = await boundaries(db, target)
+        rules = await boundaries(db, target, proactive=occasion != "listen")
         observation = {
             "你": persona.decision_context("private", audience="private", limit=3200),
             "此刻": situation.energy_label,
@@ -138,6 +138,7 @@ async def choose(
             "这个私聊最近说过的话": [
                 ["对方" if who == "user" else "你", text] for _, who, text in past
             ],
+            "对方要求避开的话题或行为": rules,
             "可用动作": dict(gestures),
             "现场": facts,
         }

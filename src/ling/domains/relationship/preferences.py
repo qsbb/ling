@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Literal
 from unicodedata import normalize
@@ -23,11 +23,11 @@ from ling.infra.models import (
 from ling.infra.security import new_id
 
 PreferenceState = Literal["pending", "active", "disabled"]
-PreferenceKind = Literal["boundary", "expression"]
+PreferenceKind = Literal["boundary", "expression", "avoid_start"]
 
 _BOUNDARY = re.compile(
-    r"^(?:请|以后|下次|麻烦)?(?:不(?:要|想)再(?:提(?!醒)及?|谈|说|聊)|"
-    r"别(?:再|跟我|主动)*(?:提(?!醒)及?|聊|谈|说)|停止提(?!醒)及?)\s*[：:\s]*([^。.!！?？，,；;\n]{2,80})[。！!.]*"
+    r"^(?P<request>(?:请|麻烦)?(?:以后)?(?:请|麻烦)?(?:不(?:要|想)|别|停止)(?:再|跟我|主动)*"
+    r"(?:提(?!醒)[及起]?|聊|谈|说))\s*[：:\s]*(?P<topic>[^。.!！?？，,；;\n]+?)[。！!.]*"
 )
 _DONT_NUDGE = re.compile(
     r"^(?:(?:请|以后|下次|麻烦)?(?:不要(?:再|临时|一直)?|别(?:再|老|临时)?)"
@@ -43,18 +43,36 @@ def normalize_key(text: str) -> str:
     return re.sub(r"[\W_]+", "", normalize("NFKC", text).casefold())
 
 
-def boundary_from_message(text: str) -> str | None:
+@dataclass(frozen=True)
+class BoundaryRequest:
+    topic: str
+    proactive_only: bool
+
+
+def _unresolved(topic: str) -> bool:
+    return bool(re.fullmatch(r"[这那](?:个|件|次|些|种|段)?(?:事[情儿]?|话题|件事|个事|个话题|一切)?", topic)
+                or topic.startswith(("有多", "多么")))
+
+
+def boundary_request(text: str) -> BoundaryRequest | None:
+    """Only an explicit continuing request changes the participant's settings."""
     if _DONT_NUDGE.fullmatch(text.strip()):
-        return "催促"
-    # Only a complete, unqualified request can change a persistent boundary.
+        return BoundaryRequest("催促", False)
     match = _BOUNDARY.fullmatch(text.strip())
-    if match is None:
+    if not match or not re.search(r"再|主动|以后|停止", match["request"]):
         return None
-    topic = match.group(1).strip(" 「」“”")
+    topic = match["topic"].strip(" 「」“”")
     if topic.endswith(("吗", "呢", "么")) or re.search(r"除非|如果|否则|不过|只要|但是|仅限|的话就|才怪|开玩笑", topic):
         return None
     topic = re.sub(r"(?:的话题|这个话题|这件事)?了?$", "", topic).strip(" 「」“”")
-    return topic or None
+    if _unresolved(topic) or len(normalize_key(topic)) < 2 or len(topic) > 160:
+        return None
+    return BoundaryRequest(topic, "主动" in match["request"])
+
+
+def boundary_from_message(text: str) -> str | None:
+    request = boundary_request(text)
+    return request.topic if request else None
 
 
 def blocks_topic(topic: str, boundaries: list[str]) -> bool:
@@ -143,18 +161,47 @@ async def note_expression(
         )
 
 
+@dataclass(frozen=True)
+class PreferenceView:
+    id: str
+    kind: str
+    text: str
+    scope: str
+    state: str
+    source_message_id: str | None
+    proactive_only: bool
+
+
+def preference_view(row: RelationshipPreference, source: str | None = None) -> PreferenceView:
+    kind = "boundary" if row.kind == "avoid_start" else row.kind
+    proactive = row.kind == "avoid_start"
+    state = row.state
+    # Old automatic entries kept only the topic. Recover scope solely from
+    # the participant's still-visible source. Never infer it for a manual edit.
+    if row.kind == "boundary" and source:
+        request = boundary_request(source)
+        if request and normalize_key(request.topic) == row.key:
+            proactive = request.proactive_only
+        elif (state == "active" and row.created_at == row.updated_at and _unresolved(row.text)
+              and _BOUNDARY.fullmatch(source.strip())):
+            state = "pending"
+    return PreferenceView(row.id, kind, row.text, row.scope, state, row.source_message_id, proactive)
+
+
 async def preferences(
     session: AsyncSession, *,
     actor_id: str, subject_id: str, scope: str | None = None, active_only: bool = False,
-) -> list[RelationshipPreference]:
-    query = select(RelationshipPreference).outerjoin(Message, Message.id == RelationshipPreference.source_message_id)
+) -> list[PreferenceView]:
+    query = select(RelationshipPreference, Message.text).outerjoin(
+        Message, Message.id == RelationshipPreference.source_message_id,
+    )
     query = query.where(
         RelationshipPreference.actor_id == actor_id, RelationshipPreference.subject_id == subject_id,
         or_(
             RelationshipPreference.source_message_id.is_(None),
             and_(
                 Message.role == "user", Message.sender_subject_id == subject_id,
-                Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+                Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None), Message.recalled_at.is_(None),
                 or_(RelationshipPreference.scope == "private", RelationshipPreference.scope == Message.window_id),
             ),
         ),
@@ -163,13 +210,13 @@ async def preferences(
         query = query.where(RelationshipPreference.scope == scope)
     if active_only:
         query = query.where(RelationshipPreference.state == "active")
-    return list(await session.scalars(
-        query.order_by(RelationshipPreference.updated_at.desc(), RelationshipPreference.id).limit(100)
-    ))
+    rows = await session.execute(
+        query.order_by(RelationshipPreference.updated_at.desc(), RelationshipPreference.id)
+        .execution_options(populate_existing=True)
+    )
+    views = (preference_view(row, source) for row, source in rows)
+    return [rule for rule in views if not active_only or rule.state == "active"]
 
 
-def preference_record(row: RelationshipPreference) -> dict[str, str | None]:
-    return {
-        "id": row.id, "kind": row.kind, "text": row.text, "scope": row.scope,
-        "state": row.state, "source_message_id": row.source_message_id,
-    }
+def preference_record(row: PreferenceView | RelationshipPreference) -> dict[str, str | bool | None]:
+    return asdict(row if isinstance(row, PreferenceView) else preference_view(row))

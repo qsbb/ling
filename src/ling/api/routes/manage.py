@@ -1380,24 +1380,34 @@ async def edit_relationship_preference(
     preference_id: str, body: RelationshipPreferenceEdit,
     auth: CurrentAuth, session: DbSession, settings: SettingsDep,
 ) -> dict:
-    from ling.domains.relationship.preferences import normalize_key, preference_record
+    from ling.domains.relationship.preferences import (
+        normalize_key,
+        preference_record,
+        preference_view,
+    )
     from ling.infra.models import Message, RelationshipPreference
 
     row = await session.get(RelationshipPreference, preference_id, with_for_update=True)
     if row is None or row.subject_id != auth.user.subject_id or row.actor_id != _actor_id(settings):
         raise LingError(ErrorCode.not_found, "关系设置不可用", status_code=404)
+    source = None
     if row.source_message_id is not None:
         source = await session.get(Message, row.source_message_id)
-        if source is None or source.memory_hidden_at is not None or source.retracted_at is not None:
+        if (source is None or source.role != "user" or source.sender_subject_id != row.subject_id
+                or source.memory_hidden_at or source.retracted_at or source.recalled_at
+                or row.scope not in ("private", source.window_id)):
             raise LingError(ErrorCode.not_found, "关系设置不可用", status_code=404)
+    previous = preference_view(row, source.text if source else None)
     if body.text is not None:
         replacement = body.text.strip()
         if len(normalize_key(replacement)) < 2:
             raise LingError(ErrorCode.invalid_request, "请输入具体的话题或表达", status_code=422)
         row.text = replacement
     row.state = body.state
+    if previous.state == "pending" and body.state == "active":
+        row.updated_at = datetime.now(UTC)
     await session.flush()
-    return preference_record(row)
+    return preference_record(preference_view(row, source.text if source else None))
 
 
 class CommitmentMoveBody(BaseModel):

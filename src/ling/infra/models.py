@@ -2398,7 +2398,7 @@ class RelationshipPreference(Base, TimestampMixin):
     actor_id: Mapped[str] = mapped_column(String(64))
     subject_id: Mapped[str] = mapped_column(String(64))
     scope: Mapped[str] = mapped_column(String(64))  # private or one group window ID
-    kind: Mapped[str] = mapped_column(String(16))  # boundary | expression
+    kind: Mapped[str] = mapped_column(String(16))  # boundary | avoid_start | expression
     key: Mapped[str] = mapped_column(String(160))
     text: Mapped[str] = mapped_column(String(160))
     state: Mapped[str] = mapped_column(String(16))  # pending | active | disabled

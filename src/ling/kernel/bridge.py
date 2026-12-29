@@ -1929,11 +1929,12 @@ class InboundBridge:
                     if reply_reference and reply_reference.message else None,
                     config=effective,
                 )
-                control_message = await conversation.add_message(
-                    window.id, role="actor", text=control_reply,
-                    turn_id=turn.id, attempt=turn.attempt, origin=Origin.tool_receipt,
-                )
-                await conversation.set_turn_state(turn.id, TurnState.completed)
+                if control_reply is not None:
+                    control_message = await conversation.add_message(
+                        window.id, role="actor", text=control_reply,
+                        turn_id=turn.id, attempt=turn.attempt, origin=Origin.tool_receipt,
+                    )
+                    await conversation.set_turn_state(turn.id, TurnState.completed)
         # 轮次任务用自己的会话，必须先提交，否则后台看不到 turn 行
         if audio:
             await audio.checkpoint(user_row.message_id)

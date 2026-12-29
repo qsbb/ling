@@ -15,7 +15,7 @@ from ling.domains.memory.experience import pin_message
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import MemoryService
 from ling.domains.relationship.preferences import (
-    boundary_from_message,
+    boundary_request,
     preference_scope,
     save_preference,
     set_share_pause,
@@ -32,6 +32,7 @@ from ling.settings.user_preferences import load_user_timezone
 class ContinuityCommand:
     kind: str
     argument: str = ""
+    proactive_only: bool = False
 
 
 def read_command(text: str) -> ContinuityCommand | None:
@@ -57,8 +58,8 @@ def read_command(text: str) -> ContinuityCommand | None:
         return ContinuityCommand("reminder", f"{match[1].replace(' ', 'T')} {match[2]}")
     if match := re.fullmatch(r"/提醒\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2})\s+(.{1,180})", plain):
         return ContinuityCommand("reminder", f"{match[1].replace(' ', 'T')} {match[2].strip()}")
-    if boundary := boundary_from_message(plain):
-        return ContinuityCommand("boundary", boundary)
+    if boundary := boundary_request(plain):
+        return ContinuityCommand("boundary", boundary.topic, boundary.proactive_only)
     return None
 
 
@@ -70,7 +71,7 @@ async def execute_command(
     source: Message,
     quoted_id: str | None,
     config: EffectiveConfig,
-) -> str:
+) -> str | None:
     group = window.visibility == "group_scope"
     kind = command.kind
     if group and kind not in {"pin_text", "pin_quote", "boundary"}:
@@ -94,7 +95,8 @@ async def execute_command(
         try:
             rule = await save_preference(
                 session, actor_id=window.actor_id, subject_id=subject_id, scope=preference_scope(window),
-                kind="boundary", text=command.argument, state="active", source_message_id=source.id,
+                kind="avoid_start" if command.proactive_only else "boundary",
+                text=command.argument, state="active", source_message_id=source.id,
             )
         except ValueError as exc:
             return str(exc)
@@ -104,7 +106,8 @@ async def execute_command(
                 source_event_ids=[f"message:{source.id}", f"preference:{rule.id}"],
                 turn_id=source.turn_id, apply_to_projection=False,
             )
-        return "好，我会守住这个话题边界。"
+        # The setting is effective immediately. Leave the actual reply to the character.
+        return None
     if kind == "reminder":
         from ling.config import get_settings
         from ling.domains.consent.service import ConsentService

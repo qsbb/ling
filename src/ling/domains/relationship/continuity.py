@@ -80,12 +80,12 @@ async def latest_understanding_event(
 
 
 async def reply_boundaries(
-    session: AsyncSession, *, window: Window, subject_id: str,
+    session: AsyncSession, *, window: Window, subject_id: str, proactive: bool = False,
 ) -> list[str]:
     out = [rule.text for rule in await preferences(
         session, actor_id=window.actor_id, subject_id=subject_id, scope=preference_scope(window),
         active_only=True,
-    ) if rule.kind == "boundary"]
+    ) if rule.kind == "boundary" and (proactive or not rule.proactive_only)]
     if window.visibility != "group_scope" and window.subject_id == subject_id:
         legacy = await session.scalar(select(RelationshipState.boundaries).where(
             RelationshipState.actor_id == window.actor_id, RelationshipState.subject_id == subject_id,

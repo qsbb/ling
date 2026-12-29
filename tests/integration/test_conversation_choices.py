@@ -226,3 +226,95 @@ async def test_only_unambiguous_boundaries_persist(logged_in, text, expected):
         rules = await preferences(db, actor_id=logged_in.settings.actor_id,
                                   subject_id=logged_in.subject_id, scope="private", active_only=True)
         assert [r.text for r in rules if r.kind == "boundary"] == expected
+
+
+@pytest.mark.parametrize("request_text,answer,scope", [
+    ("别提这个了。", "这个天气真舒服。", None),
+    ("别提有多开心了。", "我知道你有多开心。", None),
+    ("别再提那件事了。", "那件事已经过去了。", None),
+    ("别主动提考试了。", "你的考试在周五。", "opening"),
+    ("不要再主动提起考试。", "你的考试在周五。", "opening"),
+    ("别再提考试了。", "你的考试在周五。", "all"),
+])
+async def test_boundary_scope_in_other_window_and_proactive_contact(
+    logged_in, monkeypatch, request_text, answer, scope,
+):
+    from tests.integration.test_w0_web import _new_session, _send
+
+    client = logged_in.client
+    first = await _new_session(client)
+    other = await _new_session(client)
+    outputs = ["嗯，我们换个话题吧。", answer]
+    model_outputs(monkeypatch, logged_in, outputs)
+    first_reply = await _send(client, first, request_text)
+    assert first_reply[-1][1]["message"]["text"] == "嗯，我们换个话题吧。"
+    prefs = (await client.get("/v1/relationship/preferences")).json()["preferences"]
+    if scope:
+        [item] = prefs
+        assert item["text"] == "考试" and item["proactive_only"] is (scope == "opening")
+    else:
+        assert not prefs
+    async with session_scope() as db:
+        target = await db.get_one(Window, other)
+        args = dict(window=target, subject_id=logged_in.subject_id)
+        assert ("考试" in await reply_boundaries(db, **args)) == (scope == "all")
+        assert ("考试" in await reply_boundaries(db, **args, proactive=True)) == bool(scope)
+    events = await _send(client, other, "考试是哪天？" if scope else "说点别的吧。")
+    assert not outputs
+    history = (await client.get(f"/v1/sessions/{other}/messages")).json()
+    if scope == "all":
+        assert events[-1][1]["decision"] == "boundary_blocked"
+        assert not any(name == "delta" and data.get("text") for name, data in events)
+        assert answer not in str(history)
+    else:
+        assert events[-1][1]["message"]["text"] == answer and answer in str(history)
+
+
+async def test_previous_automatic_boundaries_follow_their_sources(logged_in, monkeypatch):
+    from ling.domains.relationship.preferences import save_preference
+    from ling.infra.models import Message
+    from tests.integration.test_w0_web import _new_session, _send
+
+    client = logged_in.client
+    window = await _new_session(client)
+    model_outputs(monkeypatch, logged_in, ["嗯。", "知道了。"])
+    for request_text, topic in (("别提这个了", "这个"), ("别主动提考试", "考试")):
+        await _send(client, window, request_text)
+        async with session_scope() as db:
+            source = await db.scalar(select(Message).where(Message.text == request_text))
+            await save_preference(
+                db, actor_id=logged_in.settings.actor_id, subject_id=logged_in.subject_id,
+                scope="private", kind="boundary", text=topic, state="active", source_message_id=source.id,
+            )
+    settings = (await client.get("/v1/relationship/preferences")).json()["preferences"]
+    for item in settings:
+        if item["text"] == "这个":
+            assert item["state"] == "pending"
+        else:
+            assert item["text"] == "考试" and item["proactive_only"]
+    async with session_scope() as db:
+        assert not await reply_boundaries(
+            db, window=await db.get_one(Window, window), subject_id=logged_in.subject_id,
+        )
+    assert (await client.post("/v1/relationship/preferences/boundary", json={"text": "这个"})).is_success
+    async with session_scope() as db:
+        assert await reply_boundaries(
+            db, window=await db.get_one(Window, window), subject_id=logged_in.subject_id,
+        ) == ["这个"]
+
+
+async def test_all_active_boundaries_reach_the_dialogue_context(logged_in):
+    from ling.kernel.context import ContextCompiler
+    from tests.integration.test_w0_web import _new_session
+
+    client = logged_in.client
+    window = await _new_session(client)
+    topics = ["考试", "足球", "围棋", "钢琴", "花卉", "相册"]
+    for topic in topics:
+        assert (await client.post("/v1/relationship/preferences/boundary", json={"text": topic})).is_success
+    async with session_scope() as db:
+        compiled = await ContextCompiler(db).compile(
+            subject_id=logged_in.subject_id, window_id=window, user_text="周六有什么安排？",
+        )
+        rules = "".join(m.content for m in compiled.messages if m.role == "system")
+        assert all(topic in rules for topic in topics), rules

@@ -688,6 +688,30 @@ it('到再次考虑的时间刷新待处理项，不把时间当成送达', asyn
   expect(await section.innerText()).not.toMatch(/再考虑|写入会话|确认送达/);
 }, TIMEOUT);
 
+for (const width of [375, 1440]) {
+  it('话题边界标出主动提起和始终避开的区别，宽度 ' + width, async (ctx) => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 900 }, 'life-presence');
+    await page.route('**/v1/relationship/preferences', route => route.fulfill(json({
+      share_pause: { paused: false, until: null },
+      preferences: [
+        { id: 'one', kind: 'boundary', scope: 'private', state: 'active', text: '考试', proactive_only: true },
+        { id: 'two', kind: 'boundary', scope: 'private', state: 'active', text: '旧事' },
+      ],
+    })));
+    await page.reload();
+    await page.getByRole('button', { name: '管理话题边界与查看全部记录' }).click();
+    const controls = page.getByRole('region', { name: '联系与表达设置' });
+    await controls.getByText('考试', { exact: true }).waitFor();
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      expect(await controls.locator('li').filter({ hasText: '考试' }).innerText()).toContain('不主动提起');
+      expect(await controls.locator('li').filter({ hasText: '旧事' }).innerText()).toContain('始终避开');
+      expect(await controls.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    }
+  }, TIMEOUT);
+}
+
 it('回到世界页先收起失效的草稿，保留正在写的话题边界且分享开关只有一处', async (ctx) => {
   if (skip(ctx)) return;
   const page = await openRoute('/world', { width: 1440, height: 900 }, 'life-presence');

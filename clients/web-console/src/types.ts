@@ -2097,6 +2097,7 @@ export interface RelationshipReflection {
 export interface RelationshipPreference {
   id: string;
   kind: 'boundary' | 'expression';
+  proactive_only?: boolean;
   scope: string;
   text: string;
   state: 'pending' | 'active' | 'disabled';

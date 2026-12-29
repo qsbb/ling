@@ -1364,7 +1364,9 @@ class TurnCoordinator:
                 from ling.domains.relationship.continuity import reply_boundaries
 
                 private_reply = window.visibility == "subject_private" and window.subject_id == subject_id
-                rules = await reply_boundaries(session, window=window, subject_id=subject_id) if (
+                rules = await reply_boundaries(
+                    session, window=window, subject_id=subject_id, proactive=self._initiative is not None,
+                ) if (
                     window.channel == "web" or private_reply
                 ) else []
                 check_pressure = private_reply and "催促" in rules
@@ -1380,18 +1382,22 @@ class TurnCoordinator:
                             Message.window_id == window.id, Message.turn_id == turn_id, Message.role == "user",
                         ).order_by(Message.sequence.desc()).limit(1))
                         if source is not None:
-                            delivered = await execute_command(
+                            receipt = await execute_command(
                                 session, command=participant_command, window=window, subject_id=subject_id,
                                 source=source, quoted_id=None, config=config,
                             )
-                            await self._finalize(
-                                config=config,
-                                derive_input_facts=not quoted_external_content and not focus_only,
-                                conversation=conversation, persona_id=persona_id, window_id=window_id,
-                                subject_id=subject_id, turn_id=turn_id, delivered=delivered, target_label=None,
-                                stopped=False, error=None, settlement=settlement, attempt=attempt, floor_held=held_by_me,
-                            )
-                            return
+                            if receipt is not None:
+                                await self._finalize(
+                                    config=config,
+                                    derive_input_facts=not quoted_external_content and not focus_only,
+                                    conversation=conversation, persona_id=persona_id, window_id=window_id,
+                                    subject_id=subject_id, turn_id=turn_id, delivered=receipt, target_label=None,
+                                    stopped=False, error=None, settlement=settlement, attempt=attempt, floor_held=held_by_me,
+                                )
+                                return
+                            # The newly recorded boundary also applies to this answer.
+                            guarded_stream = True
+                            check_pressure = check_pressure or participant_command.argument == "催促"
                 from ling.capabilities.voice_reply import VoiceReplyService, voice_help
                 from ling.infra.security import SecretBox
                 from ling.settings.service import ConfigService
@@ -4082,7 +4088,9 @@ class TurnCoordinator:
             from ling.domains.relationship.continuity import reply_boundaries, respect_boundaries
 
             reply_window = await conversation.get_window_for_turn(window_id, subject_id=subject_id)
-            boundaries = await reply_boundaries(conversation.session, window=reply_window, subject_id=subject_id)
+            boundaries = await reply_boundaries(
+                conversation.session, window=reply_window, subject_id=subject_id, proactive=self._initiative is not None,
+            )
             if pressure and pressure.original == delivered and pressure.speech == speech_text and "催促" in boundaries:
                 delivered = pressure.kept
                 if not pressure.keep_speech:
