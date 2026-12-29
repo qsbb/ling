@@ -38,6 +38,7 @@ from ling.domains.agenda.original_expression import (
 from ling.domains.agenda.timeline import (
     load_commitment_anchors,
     plan_day_for,
+    refinement_persona,
     resolve_plan_timezone,
     resolve_zone,
 )
@@ -657,9 +658,6 @@ async def _legacy_planning_situation(
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass  # An unavailable state projection is not evidence of calm.
     if refining:
-        persona = await active_persona_view(db)
-        if persona:
-            info["人设"] = persona.decision_context(purpose="agenda", audience="background", limit=100)
         future = await load_future_intents(db, actor_id=actor, plan_day=day, now=now)
         if future.items:
             info["未来意向"] = [[i.state, str(i.target_start_day), i.title] for i in future.items[:3]]
@@ -691,10 +689,10 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
         else:
             info = {}
             private = bool(observation and observation.private)
-            if refining:
-                persona = await active_persona_view(db)
-                if persona:
-                    info["人设"] = persona.decision_context(purpose="agenda", audience="background", limit=100)
+        if refining:
+            if snapshot := await refinement_persona(db, actor_id=actor, now=now):
+                info["人设"] = snapshot
+            if settings.agenda_observation_enabled:
                 # The modern refine contract only changes subsegments, not contacts.
                 return PlanningContext(info, has_private_state=private, observation=observation)
         strict = settings.agenda_observation_enabled and settings.autonomous_life_enabled

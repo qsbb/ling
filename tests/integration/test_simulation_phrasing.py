@@ -90,7 +90,9 @@ async def test_schedule_active_and_ended_are_distinct_from_original_title(logged
         places=[], planning=PlanningContext(observation=observation),
     )
     rules, snapshot = prompt.rsplit("输入快照（JSON）：", 1)
-    assert '"title":"打算"' not in rules and "可能/打算/也许" in rules
+    assert '"title":"打算"' not in rules
+    assert "可能/打算/也许" not in rules and "intention_proposals" not in rules
+    assert "leave_open" in rules and "reserve_time" in rules
     fact, = json.loads(snapshot)["life"]["facts"]
     assert "散步已结束" in fact["text"] and TITLE in fact["explanation"]
     assert "打算" not in fact["text"] and "水鸟" not in fact["text"]

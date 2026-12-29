@@ -501,6 +501,22 @@ async def test_bad_json_degrades_to_rule_outline(web_env: TestEnv) -> None:  # n
     assert activities == 0 and experiences == 0
 
 
+@pytest.mark.parametrize("kind", ["sleep", "night"])
+async def test_repeated_routine_keeps_independent_daytime_choices(web_env: TestEnv, kind: str) -> None:  # noqa: ARG001
+    await _seed()
+    outline = json.loads(_valid_outline())
+    outline["segments"].append({
+        "kind": kind, "title": "睡觉",
+        "start_at": "2026-11-07T23:00:00+08:00", "end_at": "2026-11-08T00:00:00+08:00",
+    })
+    outcome, router = await _outline(responses=[json.dumps(outline)])
+    assert outcome.state == "ready" and outcome.source == "model" and len(router.prompts) == 1
+    assert await _counts() == (1, 0, 0, 4)
+    rows = await _segments()
+    assert [row.title for row in rows if row.source == "model"] == ["吃早饭", "写代码"]
+    assert sum(row.anchor_kind == "sleep" for row in rows) == 2
+
+
 async def test_invalid_then_repaired_outline_is_ready(web_env: TestEnv) -> None:  # noqa: ARG001
     """第一次越界/重叠，第二次修好 → ready（仍然只花 2 次预算）。"""
     bad = json.dumps(
@@ -962,6 +978,25 @@ async def test_persona_projection_keeps_an_exception_and_skips_chat_rules(web_en
     assert "她喜欢小提琴。不过每周只有周末练琴" in material
     for word in ("其他身份说明", "群梗", "私聊句尾", "另一位亲近的人", "很熟", "对方的私下要求"):
         assert word not in material
+
+
+async def test_persona_projection_fits_complete_preferences_before_dropping_them(web_env: TestEnv) -> None:
+    hobby = "我常带着蓝色的水彩本在河边画小船，喜欢从早晨的雾气一直画到夕阳落山。" + (
+        "附近人多时会选靠窗的桌子，坐下来慢慢挑颜色。可是明天眼睛需要休息，想听故事。"
+    )
+    motive = "我喜欢在夜里出门看远处的灯影，沿着有花的小巷去找好看的风景，走到河对岸再慢慢散步回来"
+    exception = "不过如果有朋友来访，就留在家里一起看书，给她泡杯热茶"
+    await _seed_persona(
+        system_prompt=f"仅在聊天时使用这句开场白。{motive}。{exception}。",
+        traits={"interests": hobby},
+    )
+    async with session_scope() as db:
+        projection = await build_persona_projection(db, "persona_ling", actor_id=ACTOR, now=NOW)
+    assert len(hobby) > 60 and len(motive + exception) > 60
+    assert hobby in str(projection.interests)
+    assert f"{motive}。{exception}" in projection.personality
+    assert not projection.truncated and projection.token_estimate <= projection.token_limit
+    assert "开场白" not in str(projection.as_dict())
 
 
 async def test_persona_projection_without_persona_row_is_unknown(web_env: TestEnv) -> None:  # noqa: ARG001

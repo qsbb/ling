@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -23,6 +24,7 @@ import pytest
 
 from ling.domains.agenda.timeline import (
     MIN_SLEEP_MINUTES,
+    OUTLINE_MAX_BLOCKS,
     OUTLINE_RESERVED_INPUT_TOKENS,
     PHASE_CATCHUP,
     PHASE_DUE,
@@ -645,6 +647,29 @@ def test_outline_rejects_unknown_place_and_kind() -> None:
     assert any("白名单" in item for item in excinfo.value.problems)
 
 
+@pytest.mark.parametrize("change", [
+    {"start_at": "2026-11-07T22:00:00+08:00"}, {"end_at": "2026-11-08T00:01:00+08:00"},
+    {"title": "早些休息"}, {"kind": "nap"}, {"place_id": "home"}, {"contact": {}},
+    {"intention_id": "i1"}, {"detail": "想做一件事"}, {"start_at": "23:00"},
+])
+def test_only_an_unchanged_sleep_anchor_can_be_repeated(change) -> None:
+    anchors = sleep_anchors_for_day(PLAN_DAY, SHANGHAI, _routine(8, 23))
+    work = _segment(_at(10 * 60).isoformat(), _at(11 * 60).isoformat())
+    repeated = anchors[-1].as_dict()
+    with pytest.raises(OutlineValidationError):
+        _validate([work, {**repeated, **change}], anchors=anchors)
+
+
+def test_sleep_echo_cannot_replace_daytime_choice_or_override_sleep() -> None:
+    anchors = sleep_anchors_for_day(PLAN_DAY, SHANGHAI, _routine(8, 23))
+    repeated = anchors[-1].as_dict()
+    overlap = _segment(_at(22 * 60).isoformat(), _at(23 * 60 + 5).isoformat())
+    with pytest.raises(OutlineValidationError):
+        _validate([repeated], anchors=anchors)
+    with pytest.raises(OutlineValidationError):
+        _validate([overlap, repeated], anchors=anchors)
+
+
 def test_outline_rejects_non_minute_and_naive_times() -> None:
     start, _ = plan_day_window(date(2026, 11, 7), SHANGHAI)
     t = (start + timedelta(hours=2)).isoformat()
@@ -1031,6 +1056,93 @@ def test_outline_omits_only_the_offer_that_does_not_fit() -> None:
     assert set(json.loads(prompt)["topics"]) == set(admitted.topics)
 
 
+@pytest.mark.parametrize(("day", "zone"), [
+    (PLAN_DAY, SHANGHAI), (date(2027, 3, 14), NY), (date(2027, 11, 7), NY),
+])
+def test_outline_during_sleep_shows_the_real_local_opening_and_only_available_references(day, zone):
+    start, end = plan_day_window(day, zone)
+    now = start + timedelta(minutes=5)
+    routine = RoutineSnapshot(480, 1380, 1, zone)
+    sleep = sleep_anchors_for_day(day, zone, routine)
+    wake = sleep[0].end_at
+    busy = Anchor("commitment", wake, wake + timedelta(minutes=35, seconds=15), "私人约定")
+    prompt = build_outline_prompt(
+        persona={}, plan_day=day, timezone=zone, now=now,
+        window_start=start, window_end=end, not_before=now, routine=routine,
+        anchors=[*sleep, busy], experiences=[], places=[], presence=None, night_help="今晚可调整休息时间。",
+    )
+    rules, data = prompt.split("输入快照（JSON）：\n")
+    snapshot = json.loads(data)
+    local = ZoneInfo(zone)
+    # The next minute after the commitment must not overlap the last 15 seconds.
+    assert (wake + timedelta(minutes=36)).astimezone(local).isoformat(timespec="minutes") in rules
+    assert end.astimezone(local).isoformat(timespec="minutes") in rules
+    fixed, expected = snapshot["immutable_anchors"], snapshot["expected_evening_rest"]
+    assert fixed[0]["start_at"] == start.astimezone(local).isoformat()
+    assert fixed[0]["end_at"] == wake.astimezone(local).isoformat()
+    assert fixed[1]["end_at"] == busy.end_at.astimezone(local).isoformat()
+    assert expected[0]["end_at"] == end.astimezone(local).isoformat()
+    assert "私人约定" not in prompt
+    assert f"{OUTLINE_MAX_BLOCKS}" in rules and "segments" in rules
+    assert all(key not in rules for key in ("place_id", "intention_id", "intention_proposals", "calendar_target"))
+    assert "keep" not in rules and "need_info" not in rules
+
+
+def test_observed_outline_explains_choice_values_and_only_offers_available_actions():
+    from unittest.mock import AsyncMock
+
+    from ling.domains.agenda.contacts import PlanningContext
+    from ling.domains.agenda.observation import Observation
+
+    planning = PlanningContext(
+        observation=Observation((), "empty"), people={"p1": {"称呼": "小雨"}},
+        strict_contact=True, register_window=AsyncMock(),
+    )
+    prompt = build_outline_prompt(
+        persona={}, plan_day=PLAN_DAY, timezone=SHANGHAI, now=WINDOW_START,
+        window_start=WINDOW_START, window_end=WINDOW_END, not_before=WINDOW_START,
+        routine=_routine(8, 23), anchors=[], experiences=[], places=[], presence=None, planning=planning,
+    )
+    rules, data = prompt.split("输入快照（JSON）：\n")
+    assert json.loads(data)["mode"] == "outline"
+    assert "consider_contact" not in rules and "reserve_time" in rules
+    for code in ("revise", "keep", "leave_open", "need_info"):
+        assert f'"{code}"' in rules
+    for code in ("keep", "leave_open", "need_info"):
+        raw = json.dumps({"decision": code, "items": [], "reason": "目前不想定下来。" * 30})
+        result = parse_outline_output(raw, planning=planning)
+        assert result.choice == code and result.segments == []
+    for decision, items in (("保留原状", []), ("keep", [{"op": "reserve_time"}]), ("revise", [])):
+        raw = json.dumps({"decision": decision, "items": items})
+        with pytest.raises(OutlineValidationError) as error:
+            parse_outline_output(raw, planning=planning)
+        assert error.value.issue == "decision"
+        assert "decision" in str(error.value.problems) and "revise" in str(error.value.problems)
+
+
+@pytest.mark.parametrize("form", ["items", "window", "full"])
+def test_retaining_an_outline_with_a_read_only_echo_does_not_recreate_an_intention(form):
+    from ling.domains.agenda.contacts import PlanningContext
+    from ling.domains.agenda.observation import Observation
+
+    planning = PlanningContext(observation=Observation((), "empty"))
+    zone = _zone(_intent())
+    view = zone.as_dict()
+    echo = {"items": view["items"], "window": {"items": view["items"], "window": view["window"]}, "full": view}
+    body = {"decision": "keep", "items": [], "future_intents": echo[form]}
+    kept = parse_outline_output(json.dumps(body), planning=planning, future_intents=zone)
+    assert kept.choice == "keep" and not kept.proposals and not kept.segments and not kept.day_focus
+    for edited in (
+        {"future_intents": [{**zone.items[0].as_dict(), "title": "改去别处"}]},
+        {"future_intents": {**view, "confirmed": True}},
+        {"intention_proposals": [{}]}, {"night": {}}, {"items": [{"op": "consider_contact"}]},
+    ):
+        with pytest.raises(OutlineValidationError):
+            parse_outline_output(json.dumps({**body, **edited}), planning=planning, future_intents=zone)
+    with pytest.raises(OutlineValidationError):
+        parse_outline_output(json.dumps(body), planning=planning)
+
+
 def test_outline_prompt_carries_zones_and_stays_inside_input_budget() -> None:
     """两块都要进 prompt，且**总输入**不许超过预算行预留的 token。"""
     start, end = plan_day_window(PLAN_DAY, SHANGHAI)
@@ -1077,6 +1189,9 @@ def test_outline_prompt_carries_zones_and_stays_inside_input_budget() -> None:
         intents=zone,
         memory=memory,
     )
+    rules = prompt.split("输入快照（JSON）：\n")[0]
+    assert all(key in rules for key in ("place_id", "intention_id", "intention_proposals", "source_ref", "prep_ready"))
+    assert "可能/打算/也许" in rules
     assert '"future_intents"' in prompt
     assert "i0a1b2c" in prompt and "i0a1b2d" in prompt
     assert '"prep_ready": [' in prompt

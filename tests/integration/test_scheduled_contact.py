@@ -265,6 +265,36 @@ async def test_contact_keeps_the_qualification_at_the_end_of_a_public_plan(logge
     assert not router.expressions and not await _sent()
 
 
+@pytest.mark.parametrize("observed", [False, True])
+async def test_refine_keeps_the_condition_in_the_persona_and_parent_plan(logged_in, monkeypatch, observed):
+    router = await _prepare(logged_in, monkeypatch)
+    monkeypatch.setattr(worker, "get_settings", lambda: replace(logged_in.settings, agenda_observation_enabled=observed))
+    parent = "备好颜料和水彩纸，出门去河边找找摆渡的木船，或许会去画晨雾和远处的小桥，雨天只在家听书"
+    habit = "很喜欢画河边的风景，" + "平时也会去码头看穿梭的小船。" * 6 + "但今天不想出门。"
+    assert len(parent) > 40 and len(habit) > 100
+    await _write_persona(
+        logged_in, system_prompt="私聊开场白仅用于聊天", traits={"interests": habit}, boundaries=[],
+    )
+    router.schedule = lambda *_: {"segments": [_slot(START, parent, minutes=90)]}
+    await _plan()
+    _clock(monkeypatch, START - timedelta(minutes=30))
+    router.schedule = lambda snapshot, _: (
+        {"decision": "keep", "items": []} if observed else {"parent_id": snapshot["parent"]["id"], "children": []}
+    )
+    await worker.handle_life_schedule({})
+    job, = await _outbox("schedule.refine")
+    await worker.handle_schedule_refine(job.payload)
+    _, prompt = router.plans
+    assert estimate_tokens(prompt) <= timeline.REFINE_RESERVED_INPUT_TOKENS
+    snapshot = json.loads(prompt.split("输入：\n")[-1])
+    assert snapshot["parent"]["title"] == parent
+    if observed:
+        assert all(f'"{code}"' in prompt for code in ("revise", "leave_open", "need_info", "keep"))
+        assert "reserve_time" in prompt and "consider_contact" not in prompt
+    assert habit in str(snapshot["life"]["人设"])
+    assert "私聊开场白" not in prompt and not await _sent()
+
+
 async def test_refinement_considers_fresh_state_and_can_add_a_short_private_slot(logged_in, monkeypatch):
     router = await _prepare(logged_in, monkeypatch)
     # Explicit downgrade check; modern refine only reserves time in the existing parent.
