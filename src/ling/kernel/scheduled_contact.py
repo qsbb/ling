@@ -768,7 +768,9 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
             return existing.id if existing is not None else None
 
         scoped: dict[str, str] = {}
+        times: dict[str, str] = {}
         if strict:
+            zone = resolve_zone(timezone)
             aliases: dict[str, tuple[str, str]] = {}
             for alias, allowed in routes.items():
                 window = await db.get(Window, allowed.window)
@@ -779,13 +781,14 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
                     name = f"t{len(aliases) + 1}"
                     aliases[name] = (token, message.text)
                     scoped[name] = alias
+                    times[name] = message.created_at.astimezone(zone).isoformat()
         else:
             topics = await _topics(db, actor, day, now) if people else {}
             aliases = {f"t{index}": topic for index, topic in enumerate(topics.items(), 1)}
         return PlanningContext(
             info, people, None if strict else register, aliases, has_private_state=private,
             register_window=register_window if settings.agenda_observation_enabled else None, observation=observation,
-            strict_contact=strict, scoped_topics=scoped,
+            strict_contact=strict, scoped_topics=scoped, topic_times=times,
         )
 
     return read
@@ -1037,6 +1040,8 @@ async def _window_input(
         return None
     topic_ref = metadata["topic"]
     topic = None
+    zone = resolve_zone(timezone)
+    said_at = None
     updates: list[dict[str, str]] = []
     inbound_version = None
     purpose_revision = None
@@ -1089,11 +1094,12 @@ async def _window_input(
             source = (await _scoped_topics(db, window, person, now, reference=topic_ref)).get(topic_ref)
             if source:
                 topic = source.text
+                said_at = source.created_at.astimezone(zone)
                 # The original topic is the only independent basis for writing.
                 # Later remarks inform the choice, never a second invitation.
                 heard = await _scoped_topics(db, window, person, now, after=source)
                 updates = [
-                    {"当时": message.created_at.isoformat(), "原话": message.text}
+                    {"当时": message.created_at.astimezone(zone).isoformat(), "原话": message.text}
                     for message in reversed(heard.values())
                 ]
         if topic is None:
@@ -1125,8 +1131,8 @@ async def _window_input(
         "facts": recipient.model_facts() if recipient else [],
     }
     decision_context: dict[str, object] = {
-        "mode": "contact", "target": "c1", "now": now.isoformat(), "timezone": timezone,
-        "scope": [row.not_before.isoformat(), row.expires_at.isoformat()],
+        "mode": "contact", "target": "c1", "now": now.astimezone(zone).isoformat(), "timezone": timezone,
+        "scope": [row.not_before.astimezone(zone).isoformat(), row.expires_at.astimezone(zone).isoformat()],
         "allowed": ["draft", "later", "pass"], "purpose": metadata["motive"],
         "facts": actor.model_facts() if actor else [],
     }
@@ -1140,7 +1146,7 @@ async def _window_input(
         if latest and not latest.context_sources and not await has_forward_preview(db, window, latest):
             recipient_context["recent"] = latest.text
             decision_context["recent"] = latest.text
-            decision_context["recent_at"] = latest.created_at.isoformat()
+            decision_context["recent_at"] = latest.created_at.astimezone(zone).isoformat()
     setting = None
     if not clean_basis:
         from ling.kernel.relationship_setting import background
@@ -1156,8 +1162,16 @@ async def _window_input(
         )
         if notes:
             decision_context["relationship"] = notes
-    if life:
-        decision_context["releasable_topic"] = {"id": "s1", "text": topic}
+    if said_at is not None:
+        # Use local calendar days, including when the two messages are only
+        # minutes apart across midnight. Leave the original words untouched.
+        days = (now.astimezone(zone).date() - said_at.date()).days
+        relative = {0: "今天", 1: "昨天"}.get(days, f"{days}天前")
+        recipient_context["topic_said_at"] = said_at.isoformat()
+        recipient_context["时间关系"] = f"对方是{relative}说的"
+        decision_context["releasable_topic"] = {
+            "id": "s1", "speaker": "对方", "said_at": said_at.isoformat(), "text": topic,
+        }
     if updates:
         decision_context["这之后对方在这里说过"] = updates
     if clean_basis:

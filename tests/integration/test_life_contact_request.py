@@ -51,7 +51,7 @@ class ContactRouter:
         self.requests.append(context if context.get("mode") == "contact" else [m.content for m in messages])
         if context.get("mode") == "contact":
             assert context["releasable_topic"]["text"] == OFFER
-            result = {"decision": "draft", "ref": "c1", "based_on": ["f1"], "reason": "测试", "topic": "s1"}
+            result = {"decision": "draft", "ref": "c1", "topic": "s1"}
             if self.on_decision is not None:
                 await self.on_decision()
         else:
@@ -97,7 +97,9 @@ async def _choose(db, settings, alias="f1"):
         TOMORROW, EVENING, False, target_subject_id="friend",
     )
     assert planning.strict_contact
-    assert planning.snapshot()["topics"] == {"t1": {"to": "p1", "text": OFFER}}
+    assert planning.snapshot()["topics"] == {"t1": {
+        "to": "p1", "speaker": "p1", "said_at": "2026-11-08T20:05:00+08:00", "text": OFFER,
+    }}
     raw = {"kind": "social", "contact": {"to": "p1", "about": "t1"}}
     request = planning.contact(raw, MOTIVE, need_ref=contact_need_ref(planning, alias))
     assert request is not None and planning.register_window
@@ -174,7 +176,12 @@ async def test_contact_uses_the_whole_offered_topic_through_both_model_calls(log
     _clock(monkeypatch, START)
     await worker.handle_scheduled_contact({})
     decision, wording = router.requests
-    assert decision["releasable_topic"]["text"] == offer and offer in str(wording)
+    said, now = "2026-11-08T20:05:00+08:00", "2026-11-09T10:00:00+08:00"
+    assert decision["releasable_topic"] == {"id": "s1", "speaker": "对方", "said_at": said, "text": offer}
+    assert decision["now"] == now and decision["scope"][0] == now
+    material = json.loads(wording[-1].splitlines()[-1])
+    assert material["对方在这段私聊里对我说过"] == {"当时": said, "原话": offer}
+    assert material["现在"] == now and material["时间关系"] == "对方是昨天说的"
     assert MOTIVE not in str(wording) and len(await _sent()) == 1
 
 
@@ -369,6 +376,23 @@ async def test_life_switch_holds_request_and_source_change_blocks_second_call(lo
     async with session_scope() as db:
         row = await db.get(ProactiveOpportunity, a)
         assert row.state == "rejected" and row.draft_text is None
+
+
+async def test_contact_quote_keeps_source_time_but_the_clock_can_move(logged_in, monkeypatch):
+    settings, source_id = await _request_env(logged_in, monkeypatch)
+    async with session_scope() as db:
+        action = await _register(db, settings)
+        row = await db.get_one(ProactiveOpportunity, action)
+        first = await scheduled_contact.scheduled_input(db, row, START)
+        again = await scheduled_contact.scheduled_input(db, row, START + timedelta(minutes=1))
+        assert first.references == again.references
+        assert first.decision_context["now"] != again.decision_context["now"]
+        source = await db.get_one(Message, source_id)
+        source.created_at -= timedelta(days=1)
+        await db.flush()
+        updated = await scheduled_contact.scheduled_input(db, row, START + timedelta(minutes=1))
+        assert updated.references != first.references
+        assert updated.context["时间关系"] == "对方是2天前说的"
 
 
 async def test_new_unread_invalidates_existing_bound_draft_before_handoff(logged_in, monkeypatch):

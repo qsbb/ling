@@ -199,6 +199,14 @@ def _initiative(
         if material.pop("has_excerpt", False):
             wish += "如果有摘录，可以引用这句正文。"
         wish += "保留不知道的细节，不添加标题、情节、创作经过、对方近况或操作说明"
+    elif "topic_said_at" in material and activity.decision_context:
+        wish = "我现在想主动找对方聊聊这件事。原话由对方说给自己听，里面的时间和称呼都从对方当时的角度理解"
+        material = {
+            "对方": material["recipient"],
+            "对方在这段私聊里对我说过": {"当时": material["topic_said_at"], "原话": material["topic"]},
+            "现在": activity.decision_context["now"], "时间关系": material["时间关系"],
+            **({"author_background": material["author_background"]} if "author_background" in material else {}),
+        }
     elif "模拟活动" in material:
         wish = "想和对方聊聊刚才在模拟生活中的经历"
         material = {key: value for key, value in material.items() if key in {

@@ -78,6 +78,7 @@ class PlanningContext:
     selected_facts: tuple[dict[str, object], ...] | None = None
     strict_contact: bool = False
     scoped_topics: dict[str, str] = field(default_factory=dict)
+    topic_times: dict[str, str] = field(default_factory=dict)
 
     @property
     def facts(self) -> tuple[dict[str, object], ...]:
@@ -106,7 +107,11 @@ class PlanningContext:
         result = {**data, "people": self.people, "topics": topics}
         if self.strict_contact:
             result["topics"] = {
-                key: {"to": self.scoped_topics[key], "text": title}
+                key: {
+                    "to": self.scoped_topics[key], "speaker": self.scoped_topics[key],
+                    **({"said_at": self.topic_times[key]} if key in self.topic_times else {}),
+                    "text": title,
+                }
                 for key, title in topics.items()
                 if self.scoped_topics.get(key) in self.people
             }
