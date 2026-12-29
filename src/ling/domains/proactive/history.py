@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.proactive.sources import (
     CONTACT_DECLINED,
+    CONTACT_TOPIC_BLOCKED,
     REASON_SCHEDULE_CONTACT,
     private_followup,
 )
@@ -30,7 +31,7 @@ _SAFE_TERMINAL_REASONS = frozenset({
     "已在对话中分享",
     "用户撤销了这次分享",
     "用户已暂停主动分享",
-    "用户已设定话题边界",
+    CONTACT_TOPIC_BLOCKED,
     "主动联系授权已失效",
     "共同经历已不可用",
     "原会话目标已不可用",

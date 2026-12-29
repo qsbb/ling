@@ -548,7 +548,7 @@ async def test_related_chat_can_share_then_consume_candidate_without_duplicate(
 
     transport, candidate_id = await _accepted_share(logged_in, monkeypatch)
     unrelated = await _completed_prompt(await _qq(logged_in, 687001, "刚才跟同事吵架了，有点烦。"))
-    assert "刚在模拟活动中经过青桐街" not in str(unrelated["messages"])
+    assert "在模拟活动中经过青桐街" not in str(unrelated["messages"])
     before = len(transport.sent)
     await worker.handle_proactive_dispatch({})
     assert len(transport.sent) == before
@@ -562,7 +562,7 @@ async def test_related_chat_can_share_then_consume_candidate_without_duplicate(
 
     async def generate(config, *, profile, messages, **kwargs):
         evidence = "\n".join(str(entry.content) for entry in messages)
-        if profile == "dialogue.fast" and "刚在模拟活动中经过青桐街" in evidence:
+        if profile == "dialogue.fast" and "在模拟活动中经过青桐街" in evidence:
             yield ModelChunk(delta=naturally_shared), StreamOutcome()
             yield ModelChunk(done=True), StreamOutcome(text=naturally_shared)
             return
@@ -571,7 +571,7 @@ async def test_related_chat_can_share_then_consume_candidate_without_duplicate(
 
     monkeypatch.setattr(router, "stream", generate)
     related = await _completed_prompt(await _qq(logged_in, 687002, "聊聊青桐街吧，你有想到什么吗？"))
-    assert "刚在模拟活动中经过青桐街" in str(related["messages"]), related["messages"]
+    assert "在模拟活动中经过青桐街" in str(related["messages"]), related["messages"]
     assert any(naturally_shared in str(record["body"]) for record in transport.sent[before:])
     async with session_scope() as session:
         item = await session.get(ProactiveOpportunity, candidate_id)
@@ -602,7 +602,7 @@ async def test_activity_can_remain_private_or_wait_for_conversation(logged_in, m
     if action == "chat":
         assert row.state == "candidate" and row.not_before == row.expires_at
         prompt = await _completed_prompt(await _qq(logged_in, 687099, "聊聊青桐街吧。"))
-        assert "刚在模拟活动中经过青桐街" in str(prompt["messages"])
+        assert "在模拟活动中经过青桐街" in str(prompt["messages"])
     elif action == "later":
         assert row.state == "candidate" and datetime.now(UTC) < row.not_before < row.expires_at
     elif action == "no_model":
@@ -819,3 +819,24 @@ async def test_other_places_never_hide_a_relevant_outing(logged_in, monkeypatch,
                 assert row.acknowledged_message_id == (None if ref == "other-message" else source.id)
     else:
         assert len(transport.sent) == before
+
+
+@pytest.mark.parametrize("setting,allowed", [
+    ("暂停主动联系", True), ("别主动提青桐街了", True), ("别再提青桐街了", False),
+])
+async def test_initiating_is_separate_from_answering_about_an_outing(logged_in, monkeypatch, setting, allowed):
+    transport, oid = await _accepted_share(logged_in, monkeypatch)
+    await _qq(logged_in, 686004, setting)
+    before = len(transport.sent)
+    await worker.handle_proactive_dispatch({})
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, oid)
+        assert not row.sent_at and len(transport.sent) == before
+        assert await share_decision(db, row, now=datetime.now(UTC))
+    turn = await _completed_prompt(await _qq(logged_in, 686005, "青桐街呢，你经过那里了吗？"))
+    materials = str(turn["messages"])
+    assert ("在模拟活动中经过青桐街" in materials) == allowed
+    assert "当时想把这个经历说给对方" not in materials
+    assert "刚在模拟活动中经过青桐街" not in materials
+    if allowed:
+        assert "结束时间" in materials and "+08:00" in materials

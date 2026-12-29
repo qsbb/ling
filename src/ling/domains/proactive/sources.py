@@ -42,6 +42,7 @@ RECONSIDER_AT_DUE = (REASON_ACTIVITY_DONE, REASON_SCHEDULE_CONTACT)
 # A delivery pause or an unavailable model must never be mistaken for a choice.
 CONTACT_DEFERRED = "角色选择稍后再考虑联系"
 CONTACT_DECLINED = "角色选择这次不联系"
+CONTACT_TOPIC_BLOCKED = "用户已设定话题边界"
 
 
 def private_followup(row: ProactiveOpportunity) -> bool:

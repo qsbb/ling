@@ -102,7 +102,7 @@ async def test_private_outing_from_event(
         return
     expected = [f"gist:{gist.batch_id}:1"]
     assert refs == expected
-    assert {"share": "已确认发出", "chat": "刚在模拟活动", "timeout": "结果未知", "failure": "未送达"}[mode] in text
+    assert {"share": "已确认发出", "chat": "在模拟活动", "timeout": "结果未知", "failure": "未送达"}[mode] in text
     if mode == "share":
         assert "是否阅读、理解或认可仍未知" in text
         visible = select(Message).where(

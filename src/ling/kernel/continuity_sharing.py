@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Select, String, case, cast, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.config import get_settings
 from ling.contracts.v1 import TurnState
 from ling.domains.activity_phrasing import simulation_text
 from ling.domains.agenda.contacts import CONTACT_PLAN_REF
@@ -25,12 +26,14 @@ from ling.domains.proactive.binding import target_fingerprint
 from ling.domains.proactive.draft import ActivityDraftInput
 from ling.domains.proactive.service import ProactivityService, ShareDecision
 from ling.domains.proactive.sources import (
+    CONTACT_TOPIC_BLOCKED,
     REASON_ACTIVITY_DONE,
     REASON_COMMITMENT_DUE,
     REASON_SCHEDULE_CONTACT,
     Candidate,
     private_followup,
 )
+from ling.domains.relationship.continuity import reply_boundaries
 from ling.domains.relationship.preferences import blocks_topic, preferences, share_pause
 from ling.infra.models import (
     ActivityRow,
@@ -464,7 +467,7 @@ async def activity_draft_context(
         item = await share_evidence(session, row, now=now)
         if item is None:
             return ShareDecision("共同经历或授权已不可用", True)
-        block = await share_decision(session, row, now=now, evidence=item, in_conversation=holding_floor)
+        block = await share_decision(session, row, now=now, evidence=item, holding_floor=holding_floor)
         if block:
             return block
         inputs = await _share_context_now(session, row, item, now=now, persona=persona, local=ZoneInfo(zone))
@@ -498,7 +501,7 @@ async def activity_draft_context(
 
 
 async def share_decision(
-    session: AsyncSession, row: ProactiveOpportunity, *, now: datetime, in_conversation: bool = False,
+    session: AsyncSession, row: ProactiveOpportunity, *, now: datetime, holding_floor: bool = False,
     evidence: ShareEvidence | None = None,
     scheduled: ActivityDraftInput | None = None,
     continuation: ContactContinuation | None = None,
@@ -541,8 +544,7 @@ async def share_decision(
     if (await share_pause(session, row.subject_id, now=now)).paused:
         return ShareDecision("用户已暂停主动分享")
     if (
-        (not in_conversation or evidence is not None)
-        and (row.reason_code == REASON_ACTIVITY_DONE or private_followup(row)
+        (row.reason_code == REASON_ACTIVITY_DONE or private_followup(row)
              or (row.reason_code == REASON_SCHEDULE_CONTACT and continuation is None))
         and await pending_input(session, row.target_window_id or "", row.subject_id, now)
     ):
@@ -591,15 +593,15 @@ async def share_decision(
                 return ShareDecision("主动联系授权已失效", True)
             return ShareDecision("共同经历已不可用", True)
         topics.extend((item.place.name, item.boundary_text))
-        if row.draft_text and not in_conversation:
+        if row.draft_text and not holding_floor:
             binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
             persona = (binding.snapshot or {}).get("persona_id") if binding else None
             expected = (await _share_context_now(session, row, item, now=now, persona=persona)).references
     elif boundaries:
         topics.append(await followup_topic(session, row))
     if boundaries and any(blocks_topic(text, boundaries) for text in topics if isinstance(text, str)):
-        return ShareDecision("用户已设定话题边界", True)
-    if in_conversation or row.reason_code not in {REASON_SCHEDULE_CONTACT, REASON_ACTIVITY_DONE}:
+        return ShareDecision(CONTACT_TOPIC_BLOCKED, True)
+    if holding_floor or row.reason_code not in {REASON_SCHEDULE_CONTACT, REASON_ACTIVITY_DONE}:
         return None
     if row.draft_text:
         binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
@@ -679,34 +681,51 @@ async def _matching_shares(
             yield row, item
 
 
+async def _conversation_share(
+    session: AsyncSession, *, window: Window, subject_id: str, text: str, now: datetime,
+) -> tuple[ProactiveOpportunity, ShareEvidence, str] | None:
+    # The participant brought up the place. Use the ordinary reply scope,
+    # without granting permission for a proactive message or reading its draft.
+    boundaries = None
+    async for row, item in _matching_shares(session, window=window, subject_id=subject_id, text=text, now=now):
+        if boundaries is None:
+            boundaries = await reply_boundaries(session, window=window, subject_id=subject_id)
+        place = item.place.name
+        if blocks_topic(place, boundaries):
+            continue
+        if status := await _share_status(session, row, window):
+            return row, item, f"关于{place}的分享已确认发出。{status}。"
+        if row.state in {"failed", "uncertain"}:
+            status = "未送达" if row.state == "failed" else "投递结果未知"
+            return row, item, f"关于{place}的分享{status}。"
+        blocked_opening = row.state == "rejected" and row.rejected_reason == CONTACT_TOPIC_BLOCKED
+        if row.state not in {"candidate", "drafting", "bound_candidate"} and not blocked_opening:
+            continue
+        if row.expires_at <= now or not item.activity.ended_at:
+            continue
+        context = (
+            f"{simulation_text(item.activity, ended=True)}关联地点是{place}。"
+            if item.activity.schedule_segment_id else f"在模拟活动中经过{place}。"
+        )
+        if blocks_topic(context, boundaries):
+            continue
+        zone, _ = await load_user_timezone(session, subject_id=subject_id, env=get_settings().user_timezone)
+        ended = item.activity.ended_at.astimezone(ZoneInfo(zone))
+        return row, item, f"{context}结束时间 {ended.isoformat()}。"
+    return None
+
+
 async def share_context(
     session: AsyncSession, *, window: Window, subject_id: str, text: str,
     dependencies: list[str] | None = None,
 ) -> str:
-    now = utcnow()
-    async for row, item in _matching_shares(session, window=window, subject_id=subject_id, text=text, now=now):
-        if await share_decision(session, row, now=now, in_conversation=True) is not None:
-            continue
-        def linked(text: str, reference: str | None = item.experience) -> str:
-            if reference and dependencies is not None:
-                dependencies.append(reference)
-            return text
-
-        if status := await _share_status(session, row, window):
-            return linked(f"关于{item.place.name}的分享已确认发出。{status}。")
-        if row.state in {"failed", "uncertain"}:
-            status = "未送达" if row.state == "failed" else "投递结果未知"
-            return linked(f"稍早想分享{item.place.name}，{status}。避免把尝试当作已经发过。")
-        if row.state in {"candidate", "drafting", "bound_candidate"} and row.expires_at > now:
-            context = (
-                f"{simulation_text(item.activity, ended=True)}关联地点是{item.place.name}。"
-                if item.activity.schedule_segment_id else f"刚在模拟活动中经过{item.place.name}，"
-            )
-            return linked(
-                context + "当时想把这个经历说给对方。"
-                "可按眼前话题自然带一句，或者继续聊眼前的事。"
-            )
-    return ""
+    match = await _conversation_share(session, window=window, subject_id=subject_id, text=text, now=utcnow())
+    if not match:
+        return ""
+    _, item, context = match
+    if item.experience and dependencies is not None:
+        dependencies.append(item.experience)
+    return context
 
 
 def _share_feedback(raw: str, place: str) -> str | None:
@@ -768,13 +787,12 @@ async def note_natural_continuation(
     if not latest:
         return
     now = utcnow()
-    async for row, item in _matching_shares(
-        session, window=window, subject_id=subject_id, text=latest, now=now,
-    ):
-        if row.state not in {"candidate", "drafting", "bound_candidate"} or row.expires_at <= now or item.place.name not in reply:
-            continue
-        if await share_decision(session, row, now=now, in_conversation=True) is None:
-            await session.execute(update(ProactiveOpportunity).where(
-                ProactiveOpportunity.id == row.id,
-                ProactiveOpportunity.state.in_(("candidate", "drafting", "bound_candidate")),
-            ).values(state="continued", draft_text=None, rejected_reason="已在对话中分享"))
+    match = await _conversation_share(session, window=window, subject_id=subject_id, text=latest, now=now)
+    if not match:
+        return
+    row, item, _ = match
+    if item.place.name in reply:
+        await session.execute(update(ProactiveOpportunity).where(
+            ProactiveOpportunity.id == row.id,
+            ProactiveOpportunity.state.in_(("candidate", "drafting", "bound_candidate")),
+        ).values(state="continued", draft_text=None, rejected_reason="已在对话中分享"))

@@ -2100,7 +2100,8 @@ class ContextCompiler:
         except Exception:  # noqa: BLE001 - 胶囊不可用时静默跳过
             pass
 
-        if snapshot.allows_long_term_memory() and not is_group and not low_information and history_scope != "opening":
+        if (not initiative and not is_group and not low_information and history_scope != "opening"
+                and snapshot.allows_long_term_memory()):
             from ling.kernel.continuity_sharing import share_context
 
             share_sources: list[str] = []
