@@ -564,12 +564,35 @@ async def test_mic_acknowledges_distinct_packets_not_words(logged_in, speech, as
 async def test_media_grant_only_renews_on_a_valid_connection(logged_in, speech, monkeypatch):
     from datetime import timedelta
 
+    from ling.infra.voice_calls import VoiceCall
     from ling.voice_calls import media
 
+    # A bound client already has a timer. Hold admission through the first
+    # renewal so the test covers a slow connection without depending on load.
+    connect = asyncio.Event()
+    renew = media.renew
+
+    async def gated_renew(*args, **kwargs):
+        if kwargs.get("connecting"):
+            await asyncio.wait_for(connect.wait(), 8)
+        return await renew(*args, **kwargs)
+
     monkeypatch.setattr(media, "LIVE_TTL", timedelta(seconds=3))
+    monkeypatch.setattr(media, "renew", gated_renew)
     _, ticket, _ = await setup(logged_in)
     async with serving(logged_in.app) as host, media_socket(logged_in, host, ticket) as ws:
-        await handshake(ws, ticket)
+        await send(ws, "bind", call_id=ticket["call_id"], ticket=ticket["ticket"])
+        assert (await receive(ws, "bound"))["ttl_ms"] == 3000
+        await send(ws, "ready", capture=False, playback=True, resources=[])
+        assert (await receive(ws, "grant"))["ttl_ms"] == 3000
+        async with session_scope() as db:
+            call = await db.get(VoiceCall, ticket["call_id"])
+            assert call.status == "bound" and call.connected_at is None
+        connect.set()
+        async with asyncio.timeout(8):
+            while (frame := await receive(ws))["type"] == "grant":
+                assert frame["ttl_ms"] == 3000
+        assert frame["type"] == "connected" and frame["mic_id"] is None
         assert (await receive(ws, "grant"))["ttl_ms"] == 3000
         await hangup(ws)
 
