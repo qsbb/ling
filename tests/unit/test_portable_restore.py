@@ -352,3 +352,46 @@ def test_restart_never_certifies_an_unrelated_restore(tmp_path, monkeypatch, mis
     with executor.active(deployed):
         assert json.loads(job.read_text())["status"] == "failed"
         assert not list((channel / "verified").iterdir())
+
+
+@pytest.mark.parametrize("case", ["done", "published", "changed", "missing", "unknown"])
+def test_web_backups_keep_independent_proof_until_acknowledged(tmp_path, case):
+    deployed = stack(tmp_path)
+    journal = Journal(deployed.group.env_file)
+    channel = tmp_path / "channel"
+    for directory in ("jobs", "archives"):
+        (channel / directory).mkdir(parents=True)
+    tickets = []
+    for index, task in enumerate(("a" * 32, "scheduled-2026-12-29")):
+        path = archive(channel / "archives", version=f"1.{index}").rename(
+            channel / "archives" / f"ling-20261229-10000{index}-12345678.ling-backup"
+        )
+        identity = backup_details(path)["archive_id"]
+        journal.begin("example", "backup", task, web_backup=True, output=path.name)
+        journal.save("packaging", opened=True, archive_id=identity)
+        journal.finish("interrupted" if case == "published" else "succeeded")
+        receipt = journal.backup_result_path(task)
+        assert json.loads(receipt.read_text())["archive_id"] == identity
+        job = channel / "jobs" / (task + ".json")
+        job.write_text(json.dumps(dict(id=task, action="create", status="running")))
+        tickets.append((job, path, identity, receipt))
+
+    journal.begin("example", "restart", "other")
+    journal.finish()
+    for job, path, identity, receipt in tickets:
+        if case == "changed":
+            archive(channel / "archives", version="3.0").replace(path)
+        if case == "missing":
+            path.unlink()
+        if case == "unknown":
+            receipt.unlink()
+        executor._reconcile(deployed, job, json.loads(job.read_text()))
+        result = json.loads(job.read_text())
+        if case in ("done", "published"):
+            assert result["status"] == "succeeded"
+            assert (result["name"], result["archive_id"]) == (path.name, identity)
+            assert not receipt.exists()
+        else:
+            assert result["status"] == "unknown"
+            assert "核对" in result["error"]
+            assert "name" not in result

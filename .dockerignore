@@ -49,6 +49,8 @@ logs
 **/.ling-layouts
 .ling-restores
 **/.ling-restores
+.ling-backup-results
+**/.ling-backup-results
 .ling-git
 **/.ling-git
 .ling-packages

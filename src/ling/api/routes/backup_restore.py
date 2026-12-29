@@ -62,7 +62,7 @@ def _observe_jobs(jobs: list[dict[str, Any]]) -> None:
         job_id, kind, status = job.get("id"), job.get("action"), job.get("status")
         if not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}|scheduled-\d{4}-\d{2}-\d{2}", job_id):
             continue
-        if kind not in ("create", "restore") or status not in ("queued", "running", "failed", "succeeded"):
+        if kind not in ("create", "restore") or status not in ("queued", "running", "failed", "succeeded", "unknown"):
             continue
         _observe_backup(diag.digest_ref("backup:" + job_id),
                         "backup" if kind == "create" else "restore", status)

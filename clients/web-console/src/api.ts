@@ -761,7 +761,7 @@ export interface BackupStatus {
   jobs: {
     id: string;
     action: 'create' | 'restore';
-    status: 'queued' | 'running' | 'succeeded' | 'failed';
+    status: 'queued' | 'running' | 'succeeded' | 'failed' | 'unknown';
     error?: string;
   }[];
   /**

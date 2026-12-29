@@ -17,6 +17,7 @@ const jobLabels = {
   running: '正在执行',
   succeeded: '完成',
   failed: '失败',
+  unknown: '结果待核对',
 };
 
 function localTime(time: string): string {

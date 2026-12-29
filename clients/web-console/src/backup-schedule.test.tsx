@@ -236,6 +236,14 @@ describe('恢复前核对数据截止时间与验证记录', () => {
     name: 'demo.ling-backup', version: '0.6.0', commit: 'a'.repeat(40), migration: '0186',
     bytes: 2000, created_at: '2026-01-01T00:10:00Z',
   };
+  it('执行器回执丢失时按待核对显示', async () => {
+    installFetch({ status: () => status({
+      jobs: [{ id: 'check', action: 'create', status: 'unknown', error: '请核对备份文件' }],
+    }) });
+    render(<BackupRestorePage onBack={() => {}} />);
+    expect(await screen.findByText(/备份 · 结果待核对 · 请核对备份文件/)).toBeTruthy();
+  });
+
   it('旧整包只知道打包时间', async () => {
     installFetch({ status: () => status({ archives: [archive] }) });
     render(<BackupRestorePage onBack={() => {}} />);

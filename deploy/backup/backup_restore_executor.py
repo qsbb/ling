@@ -9,7 +9,7 @@ import tarfile
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from deploy.maintenance.journal import Journal, PendingOperation
 
 from ling.backup_restore import (
     SUFFIX,
+    backup_details,
     backup_path,
     lock_backup_jobs,
     queue_scheduled_backup,
@@ -32,6 +33,15 @@ from ling.updates import protocol
 def _receipt(channel: Path, result: dict[str, Any]) -> None:
     receipt = {"verified_at": result["verified_at"], "archive_id": result["archive_id"]}
     write_channel_json(channel / "verified" / (result["archive_id"] + ".json"), receipt)
+
+
+def _publish(journal: Journal, job: Path, record: dict[str, Any]) -> None:
+    write_channel_json(job, record)
+    if record.get("action") == "create" and record["status"] in {"succeeded", "failed"}:
+        path = journal.backup_result_path(job.stem)
+        if path and protocol.directory_ready(path.parent):
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
 
 
 def _reconcile(stack: Stack, job: Path, record: dict[str, Any], error: str = "") -> None:
@@ -66,19 +76,41 @@ def _reconcile(stack: Stack, job: Path, record: dict[str, Any], error: str = "")
     if action == "restore" and not matches(result) and re.fullmatch(r"[0-9a-f]{32}", job.stem):
         path = journal.root / ".ling-restores" / job.stem / "result.json"
         result = protocol.read_json_file(path) or {}
-    if matches(result) and result.get("phase") == "succeeded":
-        if action == "restore":
-            if result.get("verified_at") and re.fullmatch(
-                r"[a-f0-9]{64}", result.get("archive_id") or ""
-            ):
-                _receipt(job.parent.parent, result)
-        else:
-            record["name"] = result.get("output") or record.get("name")
+    if action == "backup" and not matches(result):
+        path = journal.backup_result_path(job.stem)
+        if path and protocol.directory_ready(path.parent):
+            result = protocol.read_json_file(path) or {}
+
+    confirmed = matches(result) and result.get("phase") == "succeeded"
+    if action == "backup":
+        # A crash after the rename can also leave the journal "interrupted".
+        # Only accept the exact archive prepared by this job in this project.
+        if matches(result) and result.get("phase") in {"succeeded", "interrupted"}:
+            name = result.get("output")
+            expected = result.get("archive_id")
+            try:
+                archive = backup_path(job.parent.parent / "archives", name or "")
+                identity = backup_details(archive)["archive_id"]
+                # Older successful records have the exact output name but no manifest ID.
+                confirmed = identity == expected or ("archive_id" not in result and confirmed)
+            except (BackupError, TypeError, OSError):
+                confirmed = False
+            if confirmed:
+                record.update(name=name, archive_id=identity)
+        if not confirmed and not error and not (matches(result) and result.get("phase") == "failed"):
+            record.update(status="unknown", error=f"请核对备份文件与任务 {job.stem}")
+            write_channel_json(job, record)
+            return
+    if confirmed:
+        if action == "restore" and result.get("verified_at") and re.fullmatch(
+            r"[a-f0-9]{64}", result.get("archive_id") or ""
+        ):
+            _receipt(job.parent.parent, result)
         record.update(status="succeeded")
         record.pop("error", None)
     else:
         record.update(status="failed", error=error or f"维护中断，请核对原任务 {job.stem}")
-    write_channel_json(job, record)
+    _publish(journal, job, record)
 
 
 def run_job(stack: Stack, job: Path, archives: Path) -> None:
@@ -100,7 +132,8 @@ def run_job(stack: Stack, job: Path, archives: Path) -> None:
         if action == "create":
             stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
             name = f"ling-{stamp}-{uuid4().hex[:8]}{SUFFIX}"
-            create_snapshot(stack, archives / name, shared=True, task_id=job.stem)
+            snapshot = create_snapshot(stack, archives / name, shared=True, task_id=job.stem)
+            status["archive_id"] = snapshot["archive_id"]
         elif action == "restore" and isinstance(name, str):
             result = restore_snapshot(
                 stack, backup_path(archives, name), task_id=job.stem, archive_id=identity
@@ -123,7 +156,7 @@ def run_job(stack: Stack, job: Path, archives: Path) -> None:
         _reconcile(stack, job, status, error)
     else:
         status.update(status="succeeded", name=name)
-        write_channel_json(job, status)
+        _publish(Journal(stack.group.env_file), job, status)
     print(f"{action} {status['status']} ({job.stem})", flush=True)
 
 

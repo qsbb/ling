@@ -345,6 +345,7 @@ def create_snapshot(
             restart=restart,
             containers={k: c["Id"] for k, c in containers.items()},
             output=output.name,
+            web_backup=shared and task_id is not None,
             commit=version["commit"],
         )
         try:
@@ -425,6 +426,8 @@ def create_snapshot(
             bundle_path.chmod(0o660 if shared else 0o600)
             with bundle_path.open("rb") as stream:
                 os.fsync(stream.fileno())
+            if journal.record.get("web_backup"):
+                journal.save("packaging", archive_id=archive_identity(manifest))
             os.replace(bundle_path, output)
         except (Exception, KeyboardInterrupt):
             if journal.record["phase"] != "starting":

@@ -38,6 +38,7 @@ logs/
 .ling-channel/
 .ling-layouts/
 .ling-restores/
+.ling-backup-results/
 .ling-git/
 .ling-packages/
 *.ling-backup

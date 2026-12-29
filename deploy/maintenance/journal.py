@@ -98,9 +98,25 @@ class Journal:
                 return data.get("phase")
         return None
 
+    def backup_result_path(self, task: str) -> Path | None:
+        if not re.fullmatch(r"[a-f0-9]{32}|scheduled-\d{4}-\d{2}-\d{2}", task):
+            return None
+        return self.root / ".ling-backup-results" / (task + ".json")
+
     def finish(self, phase: str = "succeeded", **facts: Any) -> None:
         self.save(phase, **facts)
         action = self.record["action"]
+        if action == "backup" and self.record.get("web_backup"):
+            # Another maintenance command may replace "last" before the worker
+            # publishes the job. Keep the proof until that write is durable.
+            path = self.backup_result_path(self.record["id"])
+            if path is None:
+                raise PendingOperation("备份任务编号无效")
+            protocol.ensure_directory(path.parent, mode=0o700)
+            fields = ("id", "action", "project", "phase", "output", "archive_id", "updated_at")
+            protocol.atomic_write_json(
+                path, {k: self.record[k] for k in fields if k in self.record}, mode=0o600
+            )
         if action in ("upgrade", "restore") and self.record.get("directory"):
             parent = ".ling-packages" if action == "upgrade" else ".ling-restores"
             folder = self.root / parent / self.record["id"]
