@@ -85,7 +85,8 @@ def _profile_literals(source: str) -> str:
     )
 
 
-def _requested_profiles() -> str:
+@pytest.fixture(scope="module")
+def requested_profiles() -> str:
     return "\n".join(
         _profile_literals(p.read_text(encoding="utf-8"))
         for p in SRC.rglob("*.py")
@@ -130,13 +131,12 @@ def test_profile_scan_distinguishes_quota_accounting_from_routing() -> None:
 
 
 @pytest.mark.parametrize("role", list(ModelRole), ids=lambda r: r.value)
-def test_role_is_requested_or_declared_reserved(role: ModelRole) -> None:
+def test_role_is_requested_or_declared_reserved(role: ModelRole, requested_profiles: str) -> None:
     """绑定了却不生效的角色，不该出现在可选清单里。
 
     判据是"被**当作职责**请求"，不是"字符串出现过"——见 _used_as_profile。
     """
-    blob = _requested_profiles()
-    used = _used_as_profile(role.value, blob)
+    used = _used_as_profile(role.value, requested_profiles)
     reserved = role.value in RESERVED_PROFILES
     assert used or reserved, (
         f"角色 {role.value} 既没有被任何代码按职责请求，也没有在"
@@ -167,13 +167,12 @@ def test_reserved_profiles_are_real_roles() -> None:
         assert name in known, f"RESERVED_PROFILES 里有不存在的角色：{name}"
 
 
-def test_reserved_profiles_are_not_still_requested() -> None:
+def test_reserved_profiles_are_not_still_requested(requested_profiles: str) -> None:
     """已请求的角色应当进入设置页的可绑定清单。"""
-    blob = _requested_profiles()
     stale = [
         name
         for name in RESERVED_PROFILES
-        if _used_as_profile(name, blob)
+        if _used_as_profile(name, requested_profiles)
     ]
     assert not stale, f"这些角色已经在代码里被请求，却仍标为保留（用户看不到）：{stale}"
 
