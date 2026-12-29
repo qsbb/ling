@@ -19,6 +19,7 @@ from ling.domains.memory.extract import (
     ALLOWED_SLOTS,
     Candidate,
     build_prompt,
+    fact_operation,
     fallback_candidates,
     gate,
     parse_candidates,
@@ -215,8 +216,7 @@ def test_fallback_still_passes_gate() -> None:
     """降级路径的产出同样要过闸门（不能因为是降级就放松）。"""
     cands = fallback_candidates("我打算去 Iceland，我喜欢 Iceland")
     result = gate(cands, user_text="我打算去 Iceland，我喜欢 Iceland")
-    # 含未兑现计划 → 整条被拦
-    assert not result.accepted
+    assert [item.value for item in result.accepted] == ["Iceland"]
 
 
 # ------------------------------------------------------------------ 依据判定（避免过拒）
@@ -309,11 +309,47 @@ def test_non_plannable_slots_always_pass() -> None:
         assert result.accepted, f"{slot} 被计划标记误拒"
 
 
-def test_value_clause_falls_back_to_whole_text() -> None:
-    """值不在任何分句里时退回整句（保守判断，宁可严）。"""
-    from ling.domains.memory.extract import _value_clause
+@pytest.mark.parametrize(("slot", "value", "text"), [
+    ("name", "阿澄", "我叫“阿澄”。"),
+    ("likes", "角色扮演游戏", "我喜欢角色扮演游戏。"),
+    ("likes", "玩角色扮演类桌游", "我喜欢玩角色扮演类桌游。"),
+    ("likes", "我妈做的红烧肉", "我喜欢我妈做的红烧肉。"),
+    ("likes", "海鸥计划", "我最喜欢的电影是《海鸥计划》。"),
+    ("lives_in", "杭州", "我以前计划去杭州。我现在住在杭州。"),
+    ("lives_in", "杭州", "我朋友住在杭州。我现在也住在杭州。"),
+])
+def test_grounding_uses_the_speakers_statement_and_the_value_in_context(slot, value, text):
+    cand = Candidate(slot, value)
+    assert gate([cand], user_text=text).accepted == [cand]
+    assert fact_operation(cand, text) != "historical"
 
-    assert _value_clause("不存在的值", "我打算去苏州") == "我打算去苏州"
+
+@pytest.mark.parametrize(("slot", "value", "text"), [
+    ("name", "阿澄", "同事说：我叫“阿澄”。"),
+    ("name", "阿澄", "假设我是公主，我叫“阿澄”。"),
+    ("likes", "红烧肉", "我妈喜欢红烧肉。"),
+    ("likes", "奶糖", "我不喜欢奶糖。"),
+    ("lives_in", "杭州", "我计划去杭州，我朋友住在杭州。"),
+])
+def test_no_self_fact_when_every_occurrence_is_about_someone_else_or_unrealized(slot, value, text):
+    assert not gate([Candidate(slot, value)], user_text=text).accepted
+
+
+def test_corrections_only_apply_to_the_corresponding_statement():
+    mint = Candidate("likes", "薄荷糖")
+    lemon = Candidate("likes", "柠檬糖")
+    text = "我喜欢薄荷糖。" + "甲" * 1200 + "更正一下，我喜欢的是柠檬糖。"
+    assert gate([mint, lemon], user_text=text).accepted == [lemon]
+    assert fact_operation(lemon, text) == "assert"
+    assert fact_operation(mint, "我喜欢薄荷糖。更正一下，我现在住在宁波。") == "assert"
+    assert fact_operation(lemon, "我上次说错了。我喜欢的是柠檬糖。") == "correct"
+
+
+def test_fallback_never_commits_a_prefix_as_a_complete_name():
+    name = "AlexandriaMontgomeryWatson"
+    assert fallback_candidates(f"我叫{name}。")[0].value == name
+    assert not fallback_candidates("我叫" + "甲" * 50 + "。")
+    assert fallback_candidates("我叫Alexandra Silva。")[0].value == "Alexandra Silva"
 
 
 # ------------------------------------------------------------------ 他人 vs 亲属

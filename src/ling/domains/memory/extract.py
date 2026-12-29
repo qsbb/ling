@@ -77,7 +77,6 @@ _NON_PLANNABLE_SLOTS = {"name", "birthday", "family", "has_pet"}
 
 # 分句符：只判断**含该值的那一句**有没有未来标记，
 # 而不是整条消息。同一个句子里并列两件事很常见。
-_CLAUSE_SPLIT = re.compile(r"[，,。.！!？?；;\n]+")
 _SENTENCE_SPLIT = re.compile(r"[。.！!？?；;\n]+")
 _OWN_FACT_RESET = re.compile(r"^(?:但(?:是)?|不过|事实上|实际上|其实|我(?:其实|实际))")
 
@@ -110,16 +109,19 @@ _WORK_STATEMENT = re.compile(
 
 
 def fact_operation(candidate: Candidate, user_text: str) -> FactOperation:
-    clause = _value_clause(candidate.value, user_text).strip()
-    if _CORRECTION.search(user_text):
+    source, _ = _fact_evidence(candidate, user_text)
+    if source is None:
+        return "assert"
+    clause = source.clause
+    if source.correction:
+        # 在同一条消息里改口，只采纳后面的说法。不借主题关联撤销上一轮的其他偏好。
+        if candidate.slot == "likes" and _has_statement(candidate.slot, user_text[:source.start]):
+            return "assert"
         return "correct"
     if _PAST.match(clause):
         return "historical"
-    if candidate.slot == "likes":
-        if re.search(r"(?:改成|现在更)喜欢", clause):
-            return "change"
-        if "喜欢的是" in clause:
-            return "correct"
+    if candidate.slot == "likes" and re.search(r"(?:改成|现在更)喜欢", clause):
+        return "change"
     if _CHANGE.search(clause):
         return "change"
     return "assert"
@@ -221,7 +223,7 @@ def extraction_messages(
     relationship_data: dict[str, str] | None = None,
 ) -> list[ChatMessageIn]:
     """Separate the extraction contract from variable conversation and reflection material."""
-    reply = actor_text[:600]
+    reply = actor_text
     choose = not is_group and len(impression_choices) > 1
     if choose:
         # 在既有回复里标号，不重复传原文。
@@ -233,7 +235,7 @@ def extraction_messages(
             offset = position + len(marker) + len(sentence)
     rules = [_EXTRACT_STATIC_PREFIX]
     material: dict[str, object] = {
-        "场景": "群聊" if is_group else "私聊", "用户说": user_text[:1200], "角色回复": reply,
+        "场景": "群聊" if is_group else "私聊", "用户说": user_text, "角色回复": reply,
     }
     if choose:
         rules.append(
@@ -368,20 +370,6 @@ def _normalize(text: str) -> str:
     return out
 
 
-def _value_clause(value: str, text: str) -> str:
-    """取包含 ``value`` 的那个分句；找不到就退回整条消息。
-
-    退回整条是保守选择：宁可按严格判断（可能误拒）也不放过
-    真正的未兑现计划——但绝大多数情况能靠分句做出正确区分。
-    """
-    if not value:
-        return text
-    for clause in _CLAUSE_SPLIT.split(text):
-        if value in clause:
-            return clause
-    return text
-
-
 def _grounded(value: str, source: str, *, min_ratio: float = 0.6) -> bool:
     """值是否有原话依据（容忍改写，拦住编造）。
 
@@ -406,32 +394,108 @@ def _grounded(value: str, source: str, *, min_ratio: float = 0.6) -> bool:
     return prev[-1] / len(v) >= min_ratio
 
 
-def _personal_fact_sources(value: str, text: str) -> list[str]:
-    """Locate value-bearing clauses, retaining a leading attribution across a comma."""
-    clauses: list[tuple[str, str]] = []
-    for sentence in _SENTENCE_SPLIT.split(text):
-        prefix = ""
-        prefix_reason = ""
-        for part in _CLAUSE_SPLIT.split(sentence):
-            clause = part.strip()
-            if not clause:
+@dataclass(frozen=True)
+class _FactSource:
+    clause: str
+    context: str
+    correction: bool
+    start: int
+    end: int
+
+
+def _fact_clauses(text: str) -> list[_FactSource]:
+    """Preserve a reported speaker across commas and bind a repair to the next clause."""
+    clauses: list[_FactSource] = []
+    previous = ""
+    prefix = ""
+    prefix_reason = ""
+    for part in re.finditer(r"[^，,。.！!？?；;\n]+", text):
+        clause = part.group().strip()
+        if not clause:
+            continue
+        if clauses and _SENTENCE_SPLIT.search(text[clauses[-1].end:part.start()]):
+            prefix = ""
+        continues = prefix and not _OWN_FACT_RESET.match(clause) and (
+            prefix_reason == "role_play" or prefix.endswith("说") or not clause.startswith("我")
+        )
+        context = f"{prefix}，{clause}" if continues else clause
+        repair = _CORRECTION.search(previous)
+        correction = bool(repair and repair.end() == len(previous)) or bool(_CORRECTION.match(clause))
+        clauses.append(_FactSource(clause, context, correction, part.start(), part.end()))
+        _, reason = clause_level_personal_fact_gate(_claim_frame(clause))
+        if reason in {"reported_speech", "role_play"}:
+            prefix, prefix_reason = clause, reason
+        elif not continues:
+            prefix, prefix_reason = "", ""
+        previous = clause
+    return clauses
+
+
+_PREFERENCE_VERB = re.compile(r"我(?:其实|平时|一直|真的|最|很|更|特别|也|现在)*(?P<verb>不喜欢|喜欢|讨厌|不爱吃|不吃|不碰|受不了)")
+_SELF_NAME = re.compile(r'我(?:的名字)?叫\s*["“「『]([^"”」』]+)["”」』]')
+
+
+def _claim_frame(clause: str) -> str:
+    # 作品名和爱好的对象不是在陈述计划或扮演角色。
+    frame = re.sub(r"《[^》]+》", "《作品》", clause)
+    if verb := _PREFERENCE_VERB.search(frame):
+        # “喜欢扮演…”是爱好的对象。谓语之前的假设、扮演和转述仍须核实。
+        obj = re.sub(r"(?:角色)?扮演|cosplay|\bcos\b", "活动", frame[verb.end():], flags=re.I)
+        frame = frame[:verb.end()] + obj
+    return frame
+
+
+def _source_rejection(cand: Candidate, source: _FactSource) -> str | None:
+    clause, context = source.clause, source.context
+    quoted_name = cand.slot == "name" and any(
+        match[1].strip() == cand.value for match in _SELF_NAME.finditer(clause)
+    )
+    if not quoted_name and any(cand.value in quoted.group() for quoted in _QUOTED_TEXT.finditer(context)):
+        return "引号内台词/角色扮演不算事实"
+    subject = context
+    if (cand.slot in {"likes", "dislikes"} and (verb := _PREFERENCE_VERB.search(context))
+            and cand.value in context[verb.end():]):
+        if (verb["verb"] == "喜欢") != (cand.slot == "likes"):
+            return "偏好与原话的肯定或否定不符"
+        # “我喜欢我妈做的菜”陈述的是本人的偏好，亲属只修饰宾语。
+        subject = context[:verb.end()]
+    if any(m in subject for m in _OTHERS_MARKERS):
+        return "原话是他人情况，不写成用户事实"
+    if cand.slot in _KINSHIP_SELF_SLOTS and any(m in subject for m in _KINSHIP_MARKERS):
+        return "原话是家人情况，不写成用户自己的事实"
+    frame = _claim_frame(context)
+    if cand.slot not in {"boundary", "important_date"} | _NON_PLANNABLE_SLOTS and any(
+        word in frame for word in _FUTURE_MARKERS
+    ):
+        return "原话含未兑现计划，不写成既定事实"
+    allowed, reason = clause_level_personal_fact_gate(frame)
+    return None if allowed else reason
+
+
+def _has_statement(slot: str, text: str) -> bool:
+    return any(item.slot == slot for item in fallback_candidates(text))
+
+
+def _fact_evidence(cand: Candidate, text: str) -> tuple[_FactSource | None, str]:
+    """Check each occurrence independently, then use that same evidence to classify the write."""
+    clauses = _fact_clauses(text)
+    value = "".join(_normalize(cand.value).split())
+    matches = [item for item in clauses if value in "".join(_normalize(item.clause).split())]
+    if not matches:
+        matches = [item for item in clauses if _grounded(cand.value, item.clause)]
+    rejected = "值与原话重叠过低（疑似模型臆造）"
+    for source in reversed(matches):
+        if reason := _source_rejection(cand, source):
+            rejected = reason
+            continue
+        for later in clauses:
+            if later.start < source.end or not later.correction:
                 continue
-            continues = prefix and not _OWN_FACT_RESET.match(clause) and (
-                prefix_reason == "role_play" or prefix.endswith("说") or not clause.startswith("我")
-            )
-            source = f"{prefix}，{clause}" if continues else clause
-            clauses.append((clause, source))
-            _, reason = clause_level_personal_fact_gate(clause)
-            if reason in {"reported_speech", "role_play"}:
-                prefix, prefix_reason = clause, reason
-            elif not continues:
-                prefix, prefix_reason = "", ""
-    normalized = "".join(_normalize(value).split())
-    exact = [source for clause, source in clauses if normalized in "".join(_normalize(clause).split())]
-    if exact:
-        return exact
-    paraphrases = [source for clause, source in clauses if _grounded(value, clause, min_ratio=0.8)]
-    return paraphrases if len(paraphrases) == 1 else []
+            for new in fallback_candidates(later.clause):
+                if new.slot == cand.slot and new.value != cand.value and not _source_rejection(new, later):
+                    return None, "同一条消息后文已有更正"
+        return source, ""
+    return None, rejected
 
 
 def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | None:
@@ -450,68 +514,37 @@ def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | 
         return "unknown_attribution"
     if cand.attribution != "user":
         return f"not_user_attribution: {cand.attribution}"
-    # 值必须**有据可依**地来自原话：防模型凭空补全。
-    # 但不能要求逐字子串——模型会做合理改写（妈→母亲、省略量词），
-    # 逐字匹配会把这些正常提炼全判成臆造（实测过，过拒很严重）。
-    # 用最长公共子序列占比判断：改写仍高度相关，编造则几乎无重叠。
-    if cand.value and not _grounded(cand.value, user_text):
-        return "值与原话重叠过低（疑似模型臆造）"
-    if _ROLEPLAY_PATTERN.search(cand.value) or any(
-        cand.value in quote.group() for quote in _QUOTED_TEXT.finditer(user_text)
-    ):
+    if len(cand.value) > MAX_VALUE_CHARS:
+        return "值过长，疑似整句而非事实"
+    if _ROLEPLAY_PATTERN.search(cand.value):
         return "引号内台词/角色扮演不算事实"
-    # 第 5 条：他人信息不进当前用户档案。
-    # 只在**含该值的那一句**里看，避免整句连坐；同时区分他人与亲属。
-    _clause = _value_clause(cand.value, user_text)
-    if any(m in _clause for m in _OTHERS_MARKERS):
-        return "原话是他人情况，不写成用户事实"
-    if cand.slot in _KINSHIP_SELF_SLOTS and any(
-        m in _clause for m in _KINSHIP_MARKERS
-    ):
-        return "原话是家人情况，不写成用户自己的事实"
-
-    # 第 4 条：未兑现的计划不写成已完成事实。
-    # 但只在**含该值的那一句**里判断——整句判定会误伤并列的无关事实。
-    if cand.slot not in {"boundary", "important_date"} | _NON_PLANNABLE_SLOTS and any(
-        m in _value_clause(cand.value, user_text) for m in _FUTURE_MARKERS
-    ):
-        return "原话含未兑现计划，不写成既定事实"
     if any(m in cand.value for m in _TRANSIENT_MARKERS):
-        # 第 3 条：一次性寒暄/临时状态不升级为稳定偏好
         return "含临时状态标记，不写成长期偏好"
-    sources = _personal_fact_sources(cand.value, user_text)
-    if sources:
-        decisions = [clause_level_personal_fact_gate(source) for source in sources]
-        if not any(allowed for allowed, _ in decisions):
-            return decisions[0][1]
-    # 第 5 条在下面按"值所在的分句"判断（见 clause 变量）；
-    # 这里保留对值本身的老规则（值里直接出现"我朋友"之类）。
-    if any(m in cand.value for m in _OTHERS_MARKERS):
-        return "值里含第三人称指代，归属不明"
+    source, reason = _fact_evidence(cand, user_text)
+    if source is None:
+        return reason
     if is_group and cand.slot in {"boundary", "health", "family", "birthday"}:
         # 群聊里这些更敏感：宁可不记，也不要在群里沉淀别人的隐私
         return "群聊场景下的敏感槽位，不写入长期记忆"
-    if len(cand.value) > MAX_VALUE_CHARS:
-        return "值过长，疑似整句而非事实"
     return None
 
 
 # ---------------------------------------------------------------- 降级路径
 
 _FALLBACK_PATTERNS = (
-    ("name", r"我(?:的名字)?叫\s*([^\s，。,.！!？?]{1,20})"),
-    ("likes", r"(?:我(?:其实|真的|很|更)?喜欢(?:的是)?|(?:改成|现在更)喜欢)\s*([^\s，。,.！!？?；;]{1,20})"),
+    ("name", r"我(?:的名字)?叫\s*([^\s，。,.！!？?；;]+(?:[ \t]+[A-Za-zÀ-ž-]+)*)(?=\s*(?:[，。,.！!？?；;]|$))"),
+    ("likes", r"(?:我(?:其实|真的|很|更)?喜欢(?:的是)?|(?:改成|现在更)喜欢)\s*([^\s，。,.！!？?；;]+)"),
     # 「不吃 / 不碰 / 受不了 / 讨厌」都是长期忌口或偏好，不只是"不喜欢"
     (
         "dislikes",
-        r"我(?:不喜欢|不爱吃|不吃|不碰|受不了|讨厌)\s*([^\s，。,.！!？?]{1,20})",
+        r"我(?:不喜欢|不爱吃|不吃|不碰|受不了|讨厌)\s*([^\s，。,.！!？?；;]+)",
     ),
-    ("lives_in", r"(?:我(?:以前|曾经|现在|一直)?|以前|曾经|现在|一直)住(?:在)?\s*([^\s，。,.！!？?；;]{1,20})"),
-    ("lives_in", r"(?:我(?:已经)?|现在|我现在)搬到\s*([^\s，。,.！!？?；;]{1,20})"),
-    ("works_at", r"我在\s*([^\s，。,.！!？?]{1,20})\s*(?:工作|上班|上学|读书)"),
+    ("lives_in", r"(?:我(?:以前|曾经|现在|一直)?|以前|曾经|现在|一直)住(?:在)?\s*([^\s，。,.！!？?；;]+)"),
+    ("lives_in", r"(?:我(?:已经)?|现在|我现在)搬到\s*([^\s，。,.！!？?；;]+)"),
+    ("works_at", r"我在\s*([^\s，。,.！!？?；;]+)\s*(?:工作|上班|上学|读书)"),
     # 去掉数量词："养了只猫" → "猫"；"养了两只狗" → "狗"
-    ("has_pet", r"我养了?\s*(?:[一二两三几\d]*\s*[只条匹])?\s*([^\s，。,.！!？?]{1,12})"),
-    ("ongoing_project", r"我(?:最近|正在)(?:在)?(?:写|做|搞|弄)\s*([^\s，。,.！!？?]{1,24})"),
+    ("has_pet", r"我养了?\s*(?:[一二两三几\d]*\s*[只条匹])?\s*([^\s，。,.！!？?；;]+)"),
+    ("ongoing_project", r"我(?:最近|正在)(?:在)?(?:写|做|搞|弄)\s*([^\s，。,.！!？?；;]+)"),
 )
 
 
@@ -524,6 +557,11 @@ def fallback_candidates(user_text: str) -> list[Candidate]:
     for slot, pattern in _FALLBACK_PATTERNS:
         for match in re.finditer(pattern, user_text):
             value = match.group(1)
+            # 只认完整值。超出结构化槽能表达的长度时，原件仍然可查。
+            if slot == "name" and (quoted := _SELF_NAME.fullmatch(match.group())):
+                value = quoted[1]
+            if len(value) > MAX_VALUE_CHARS:
+                continue
             if slot == "lives_in":
                 value = value.removesuffix("了")
             out.append(Candidate(slot=slot, value=value, confidence=0.6, attribution="user"))
@@ -543,14 +581,10 @@ def expressed_impressions(text: str) -> tuple[str, ...]:
     if any(char in text for char in '「」『』“”"'):
         return ()
     choices: list[str] = []
-    offset = 0
     for part in re.split(r"(?<=[。！？!?])|\n+", text):
         sentence = part.strip()
         if not sentence:
             continue
-        offset = text.index(sentence, offset) + len(sentence)
-        if offset > 600:
-            break
         if 4 <= len(sentence) <= 240 and not sentence.endswith(("?", "？")) and _ACTOR_IMPRESSION.search(sentence):
             choices.append(sentence)
             if len(choices) == MAX_CANDIDATES:
