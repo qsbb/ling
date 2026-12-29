@@ -216,9 +216,9 @@ PY
 # 记录实际项目和有序 Compose 文件。与安装锁一样，跟随 .env 的真实位置，
 # 使使用多个发布目录的实例也能找到同一份记录。只记位置，不复制配置内容。
 source_installation() {
-  python3 -I - "$1" "$PROJECT" "$COMPOSE_OVERRIDE" <<'PY'
+  python3 -I - "$1" "$PROJECT" "$COMPOSE_OVERRIDE" "$ACTION" <<'PY'
 import json, os, pathlib, sys, tempfile
-mode, project, override = sys.argv[1:]
+mode, project, override, action = sys.argv[1:]
 base = pathlib.Path("deploy/compose.yaml").resolve()
 env = pathlib.Path("deploy/.env").resolve()
 path = env.parent / ".ling-runtime.json"
@@ -230,8 +230,19 @@ if os.path.lexists(path):
     if data.get("env") != str(env) or not data.get("project") or not data.get("files"):
         sys.exit("安装记录与环境文件不一致")
 managed = data.get("maintainer") or data.get("restore") or data.get("source") in ("git", "image")
+files = data.get("original_files") or data.get("files") or []
+if action == "install" and data.get("source") == "source" and data.get("restore") and not data.get("maintainer"):
+    root = pathlib.Path.cwd()
+    sys.path[:0] = [str(root), str(root / "src")]
+    from deploy.maintenance.installation import restored_source_files
+    from deploy.maintenance.journal import Journal
+    try:
+        Journal(env).require_idle()
+        files, _ = restored_source_files(root, data)
+    except (ValueError, OSError) as exc:
+        sys.exit(str(exc))
+    managed = False
 if mode == "read":
-    files = data.get("original_files") or data.get("files") or []
     releases = data.get("source") == "source" and data.get("maintainer") and data.get("update_enabled")
     print("releases" if releases else "managed" if managed else "source")
     print(data.get("project", ""))
@@ -1228,9 +1239,22 @@ environment = (services.get("api") or {}).get("environment") or {}
 if env_value(environment, "LING_WEB_DIST") != "/app/web":
     fail("api 环境里的 LING_WEB_DIST 不是 /app/web")
 
-# --- 持久命名卷不变量（仅在有宿主 override 时）-----------------------------
+# --- 持久命名卷不变量 ------------------------------------------------------
 if base is not None:
     check_persistent_volumes(base, config)
+
+from pathlib import Path
+runtime = Path("deploy/.env").resolve().with_name(".ling-runtime.json")
+if runtime.is_file():
+    record = json.loads(runtime.read_bytes())
+    if record.get("source") == "source" and record.get("restore") and not record.get("maintainer"):
+        root = Path.cwd()
+        sys.path[:0] = [str(root), str(root / "src")]
+        from deploy.maintenance.installation import restored_source_files
+        _, expected = restored_source_files(root, record)
+        for key, name in expected.items():
+            if (config.get("volumes") or {}).get(key, {}).get("name") != name:
+                fail("源码安装不能更换恢复后的数据卷", 5)
 
 # --- 基础镜像名（只回传镜像名，不含密钥）-----------------------------------
 print(
@@ -2052,6 +2076,13 @@ path = Path(sys.argv[1])
 before = path.read_bytes()
 pattern = rb"(?m)^[ \t]*(?:export[ \t]+)?LING_RESTORE_(?:API_IMAGE|WORKER_IMAGE|WEB_DIST|MIGRATIONS)[ \t]*=[^\n]*(?:\n|$)"
 after = re.sub(pattern, b"", before)
+# Only remove the temporary application image of a verified source restore.
+import json
+runtime = path.resolve().with_name(".ling-runtime.json")
+if runtime.is_file():
+    record = json.loads(runtime.read_bytes())
+    if record.get("source") == "source" and record.get("restore"):
+        after = re.sub(rb'(?m)^LING_APP_IMAGE="?ling-backup:[a-f0-9]{64}"?\s*$', b"", after)
 if after != before:
     with path.open("r+b") as stream:
         stream.write(after)

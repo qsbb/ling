@@ -33,10 +33,7 @@ git -C "$install_root" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
 [ -f "$install_root/deploy/install.sh" ] \
   || fail "LING_INSTALL_DIR 不是 ling 源码安装目录"
 
-if [ -f "$install_root/deploy/.env" ] \
-  && grep -Eq '^[[:space:]]*LING_APP_IMAGE=' "$install_root/deploy/.env"; then
-  fail "检测到镜像模式配置；请使用镜像模式发布流程，不能用源码安装器升级"
-fi
+selection=""
 
 # Stable releases may already be newer than the host checkout. Identify
 # those instances before fetching or modifying any local branch.
@@ -52,13 +49,29 @@ if os.path.lexists(path):
     record = json.loads(path.read_bytes())
     if record.get("env") != str(env):
         sys.exit("安装记录与环境文件不一致")
-    if record.get("source") != "source" or (record.get("maintainer") and record.get("update_enabled")):
+    if record.get("source") == "source" and record.get("maintainer") and record.get("update_enabled"):
+        print("releases")
+    elif record.get("source") == "source" and record.get("restore"):
+        root = Path(sys.argv[1]).parent.parent.resolve()
+        sys.path[:0] = [str(root), str(root / "src")]
+        from deploy.maintenance.installation import check_restored_source_upgrade
+        try:
+            check_restored_source_upgrade(root, record)
+        except (OSError, ValueError) as exc:
+            sys.exit(str(exc))
+        print("restored")
+    elif record.get("source") != "source":
         print("maintenance")
 PY
 )" || fail "无法核实原更新来源，请先查看 ./ling status"
-  if [ "$selection" = maintenance ]; then
-    exec "$install_root/ling" --env-file "$install_root/deploy/.env" upgrade "$@"
-  fi
+fi
+if [ "$selection" != restored ] && [ "$selection" != releases ] \
+  && [ -f "$install_root/deploy/.env" ] \
+  && grep -Eq '^[[:space:]]*LING_APP_IMAGE=' "$install_root/deploy/.env"; then
+  fail "检测到镜像模式配置；请使用镜像模式发布流程，不能用源码安装器升级"
+fi
+if [ "$selection" = maintenance ] || [ "$selection" = releases ]; then
+  exec "$install_root/ling" --env-file "$install_root/deploy/.env" upgrade "$@"
 fi
 
 if [ -n "$(git -C "$install_root" status --porcelain --untracked-files=normal)" ]; then
@@ -89,6 +102,11 @@ git -C "$install_root" remote get-url "$remote" >/dev/null 2>&1 \
 printf '获取 ling 更新 %s/%s\n' "$remote" "$ref"
 git -C "$install_root" fetch --quiet --no-tags "$remote" "$ref" \
   || fail "获取源码失败，请检查网络与 Git 凭据"
+if [ "$selection" = restored ]; then
+  for input in deploy/install.sh deploy/compose.yaml deploy/Dockerfile.api; do
+    git -C "$install_root" cat-file -e "FETCH_HEAD:$input" || fail "目标源码缺少 $input"
+  done
+fi
 git -C "$install_root" merge --ff-only --quiet FETCH_HEAD \
   || fail "本地提交与远端不构成快进关系，请先人工检查分支"
 

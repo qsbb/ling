@@ -334,6 +334,11 @@ if "config" in args:
             "worker": {"build": {"args": {"PIP_INDEX_URL": worker_pip}}},
         }
     }
+    if "LING_RESTORE_DB_VOLUME" in values:
+        config["volumes"] = {
+            "db-data": {"name": os.environ.get("LING_RESTORE_DB_VOLUME", values["LING_RESTORE_DB_VOLUME"])},
+            "app-data": {"name": values["LING_RESTORE_APP_VOLUME"]},
+        }
     print(json.dumps(config))
     sys.exit(0)
 if "build" in args:
@@ -1971,3 +1976,84 @@ def test_source_install_with_maintenance_keeps_login_after_removing_first_api(fa
     assert password and password not in proc.stdout + proc.stderr
     assert "LING_BOOTSTRAP_ADMIN_PASSWORD" in proc.stdout
     assert "--logs api" not in proc.stdout
+
+
+def test_split_source_restore_upgrades_and_restarts_on_original_volumes(fake_repo):
+    repo, env = fake_repo
+    deploy = repo / "deploy"
+    shutil.copytree(REPO_ROOT / "deploy/maintenance", deploy / "maintenance", ignore=IGNORE)
+    shutil.copy2(REPO_ROOT / "deploy/upgrade.sh", deploy / "upgrade.sh")
+    shutil.copy2(REPO_ROOT / ".gitignore", repo / ".gitignore")
+    env.update(
+        GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+        LING_INSTALL_REF="next", LING_INSTALL_REMOTE="origin", LING_INSTALL_DIR=str(repo),
+    )
+    env.pop("LING_COMMIT", None)
+
+    def git(*args):
+        return subprocess.check_output([
+            "git", "-c", "user.name=Example", "-c", "user.email=test@example.invalid", *args,
+        ], cwd=repo, env=env, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("add", ".")
+    git("commit", "-qm", "installed")
+    initial = git("rev-parse", "HEAD")
+    target = git("commit-tree", git("write-tree"), "-p", initial, "-m", "update")
+    git("update-ref", "refs/heads/next", target)
+    git("remote", "add", "origin", str(repo))
+
+    def upgrade(**extra):
+        return subprocess.run(
+            ["bash", "deploy/upgrade.sh"], cwd=repo, env={**env, **extra},
+            capture_output=True, text=True, timeout=120,
+        )
+
+    tag = "ling-backup:" + "a" * 64
+    stable = (
+        'LING_PORT=16520\nLING_RESTORE_DB_VOLUME="recovered_db"\n'
+        'LING_RESTORE_APP_VOLUME="recovered_app"\nLING_ROOT_KEY="unchanged"\n'
+        'LING_POSTGRES_IMAGE="' + tag + '"\n'
+    )
+    transient = (
+        f'LING_APP_IMAGE="{tag}"\nLING_RESTORE_API_IMAGE="{tag}"\n'
+        f'LING_RESTORE_WORKER_IMAGE="{tag}"\nLING_RESTORE_WEB_DIST="/old/web"\n'
+        'LING_RESTORE_MIGRATIONS="0"\n'
+    )
+    config = deploy / ".env"
+    config.write_text(stable + transient)
+    original = [str(deploy / "compose.yaml")]
+    files = original.copy()
+    for task in ("prior", "latest"):
+        overlay = deploy / ".ling-restores" / task / "restored.compose.json"
+        overlay.parent.mkdir(parents=True)
+        overlay.write_text(json.dumps({"volumes": {
+            "db-data": {"name": "recovered_db"}, "app-data": {"name": "recovered_app"},
+        }}))
+        files.append(str(overlay))
+    runtime = deploy / ".ling-runtime.json"
+    source = dict(
+        project="original", layout="split", files=files, source="source", restore="latest",
+        env=str(config.resolve()), commit=initial,
+    )
+    runtime.write_text(json.dumps(source))
+    failed = upgrade(LING_RESTORE_DB_VOLUME="wrong")
+    assert failed.returncode != 0 and "数据卷" in failed.stderr
+    assert git("rev-parse", "HEAD") == initial
+    assert config.read_text() == stable + transient
+    assert json.loads(runtime.read_text()) == source
+
+    result = upgrade()
+    calls = Path(env["CALL_LOG"]).read_text()
+    assert result.returncode == 0, result.stderr
+    assert git("rev-parse", "HEAD") == target
+    assert "--project-name original" in calls and "up -d --no-build" in calls
+    assert "restored.compose.json" not in calls
+    current = json.loads(runtime.read_text())
+    assert current["files"] == original and current["commit"] == target
+    assert current["source"] == "source" and not current.get("restore")
+    assert config.read_text().strip() == stable.strip()
+    for _ in range(2):
+        result, calls = run_install(repo, env, "--restart")
+        assert result.returncode == 0 and "--project-name original" in calls
+        assert config.read_text().strip() == stable.strip()

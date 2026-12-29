@@ -1302,16 +1302,12 @@ def promote(env: Path, journal: Journal, *, reviewed_gap: bool = False) -> dict[
     if database_guard(db["Id"], task["migration"], bool(task["program"])) != task["guard"]:
         raise BackupError("恢复数据库与离线验证的集群、修订或结构不一致")
     runtime = read_runtime(env, task["project"])
+    runtime.update({k: task[k] for k in ("version", "commit", "migration", "volumes")})
     if runtime.get("launcher"):
         from deploy.maintenance.layout import layout_permit
 
-        runtime.update(
-            guard=task["guard"],
-            app_image=task["images"][role],
-            database=db["Id"],
-            **{k: task[k] for k in ("version", "commit", "migration", "volumes")},
-        )
-        protocol.atomic_write_json(runtime_file(env), runtime, mode=0o600)
+        runtime.update(guard=task["guard"], app_image=task["images"][role], database=db["Id"])
+    protocol.atomic_write_json(runtime_file(env), runtime, mode=0o600)
     # This is the commit point even if the next Docker command loses its reply.
     journal.save("opening", opened=True)
     if task["program"]:

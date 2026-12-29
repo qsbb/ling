@@ -16,7 +16,12 @@ from uuid import uuid4
 from deploy.backup.restore_full import Stack, docker
 from deploy.cli.ling import ComposeGroup
 from deploy.maintenance import program
-from deploy.maintenance.installation import inputs_digest, read_runtime
+from deploy.maintenance.installation import (
+    check_restored_source_upgrade,
+    inputs_digest,
+    read_runtime,
+    restored_source_files,
+)
 from deploy.maintenance.journal import Journal
 from deploy.update.git_source import MANIFEST
 
@@ -198,6 +203,8 @@ def upgrade(
     root = Path(files[0]).parent.parent
     if not (root / "deploy/install.sh").is_file() or Path(files[0]).name != "compose.yaml":
         raise BackupError("此实例缺少原源码检出，请先核对安装记录")
+    if record.get("restore"):
+        restored_source_files(root, record)
     if checkout:
         if checkout.resolve() != root or not record.get("maintainer"):
             raise BackupError("源码检出与维护程序接管的安装目录不同")
@@ -219,6 +226,10 @@ def upgrade(
             if read_runtime(stack.group.env_file, stack.group.project) != record:
                 raise BackupError("部署已变化，请重新检查")
             clean(root, result["checkout"])
+            if record.get("restore"):
+                check_restored_source_upgrade(root, record)
+                for path in ("deploy/install.sh", "deploy/compose.yaml", "deploy/Dockerfile.api"):
+                    git(root, "cat-file", "-e", f"{target}:{path}")
             git(root, "merge", "--ff-only", "--quiet", target)
             clean(root, target)
         if not record.get("maintainer"):
