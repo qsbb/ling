@@ -104,7 +104,7 @@ export function AttachmentPreview({ att, label, own, icon, open }: {
     return (
       <button type="button" className={sticker ? 'message__attachment-sticker-btn' : 'message__attachment-image-btn'}
         aria-label={`${sticker ? '查看表情包' : '预览图片'}：${label}`}
-        onClick={() => open?.(src, label, asset?.signal)}>
+        onClick={() => asset ? open?.(src, label, asset.signal) : open?.(src, label)}>
         <img src={src} alt={label} loading="lazy" onError={() => setFailure('format')}
           className={sticker ? 'message__attachment-sticker' : 'message__attachment-image'}
           data-testid={sticker ? 'message-attachment-sticker' : 'message-attachment-image'} />
