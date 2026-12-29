@@ -57,7 +57,7 @@ from ling.domains.memory.experience import (
     search_originals,
 )
 from ling.domains.memory.mention_policy import (
-    select_recall_phrasing_tier,
+    mention_policy_for_request,
     with_recall_budget_breaker,
 )
 from ling.domains.memory.recall_query import (
@@ -222,7 +222,7 @@ def _render_knowledge(items: list[KnowledgeView], represented: set[str]) -> str:
 def _memory_evidence(
     hits: list[MemoryHit], *,
     window_id: str, budget: int, max_items: int, history_roles: dict[str, set[str]],
-    tentative_ids: set[str], tone_only_ids: set[str], source_links: bool = True,
+    evidence_notes: dict[str, str], tone_only_ids: set[str], source_links: bool = True,
 ) -> tuple[list[MemoryHit], str, dict[str, MemoryHit]]:
     selected: list[MemoryHit] = []
     refs: dict[str, str] = {}
@@ -245,7 +245,7 @@ def _memory_evidence(
             continue
         candidate_refs = dict(refs)
         if (
-            source_links and hit.source_window_id == window_id
+            source_links and hit.memory_id not in tone_only_ids and hit.source_window_id == window_id
             and hit.turn_id
             and f"turn:{hit.turn_id}" in hit.source_event_ids
         ):
@@ -255,26 +255,12 @@ def _memory_evidence(
         tone_only_hits = [item for item in candidate_hits if item.memory_id in tone_only_ids]
         parts: list[str] = []
         if mentionable_hits:
-            rendered = render_evidence(mentionable_hits, refs=candidate_refs) + "\n"
-            # 在冲突分类完成后装饰展示文本，保留用于比较的原始断言。
-            for item in mentionable_hits:
-                if item.memory_id not in tentative_ids:
-                    continue
-                hint = "（印象模糊，提及请用试探口吻）"
-                ref = candidate_refs.get(item.memory_id)
-                marker = f"[{ref}] " if ref else ""
-                excerpt = evidence_excerpt(item.kind, item.text)
-                bullet = f"- {marker}" + excerpt.replace("\n", "\n  ")
-                rendered = rendered.replace(f"\n{bullet}\n", f"\n{bullet}{hint}\n", 1)
-            parts.append(rendered.removesuffix("\n"))
+            parts.append(render_evidence(mentionable_hits, refs=candidate_refs, notes=evidence_notes))
         if tone_only_hits:
-            tone_lines: list[str] = []
-            for item in tone_only_hits:
-                ref = candidate_refs.get(item.memory_id)
-                marker = f"[{ref}] " if ref else ""
-                excerpt = evidence_excerpt(item.kind, item.text)
-                bullet = f"- {marker}" + excerpt.replace("\n", "\n  ")
-                tone_lines.append(f"{bullet}（对方不想被提起，只作语气参考，别说出这件事）")
+            tone_lines = [
+                "- " + evidence_excerpt(item.kind, item.text).replace("\n", "\n  ")
+                for item in tone_only_hits
+            ]
             parts.append("仅作语气参考（不要直接提及）：\n" + "\n".join(tone_lines))
         candidate = "\n\n".join(parts)
         if estimate_tokens(candidate) > budget or len(candidate) > budget * 2:
@@ -2706,7 +2692,7 @@ class ContextCompiler:
                         )
                         compiled_meta[f"{kind}_shortlist"] = sum(h.kind == kind for h in recall.hits)
         recall.hits = [hit for hit in recall.hits if not blocks_topic(hit.text, topic_boundaries)]
-        tentative_ids: set[str] = set()
+        evidence_notes: dict[str, str] = {}
         tone_only_ids: set[str] = set()
         if recall.hits:
             data_dir = self._data_dir if self._data_dir is not None else get_settings().data_dir
@@ -2719,27 +2705,26 @@ class ContextCompiler:
                 wants_history(user_text)
                 and (explicit_facts is not None or bool(re.search(r"[？?]|什么|哪里|哪儿|怎么|几时|记得|告诉我", user_text)))
             )
+            requested_slot = fact_request.slot if fact_request else explicit_facts[0] if explicit_facts else None
             visible_hits = []
             for hit in recall.hits:
                 policy = overrides.get(hit.memory_id, overrides.get(hit.fact_slot or "", "direct"))
+                asked = hit.fact_slot == requested_slot if requested_slot else explicit_history
+                policy = mention_policy_for_request(policy, asked=asked)
                 if policy == "avoid_unless_asked":
-                    if not explicit_history:
-                        recall.filtered_out += 1
-                        continue
-                    policy = "direct"
-                occurred_at = recall_dates.get(hit.memory_id, snapshot.frozen_at)
-                age_days = (as_utc(snapshot.frozen_at) - as_utc(occurred_at)).total_seconds() / 86400
-                tier = select_recall_phrasing_tier(
-                    confidence=hit.confidence, age_days=age_days, policy=policy,
-                )
-                # `tone_only` 来自对方连续两次尴尬/否认后的降权。原来这一档
-                # 没人消费：置信度高的照样排进「记得的事」被直接说出来，降权
-                # 只有降到 `avoid_unless_asked` 才生效。对方主动问起时与
-                # `avoid_unless_asked` 的放行同理，退回试探口吻。
-                if tier == "tentative" or (tier == "tone_only" and explicit_history):
-                    tentative_ids.add(hit.memory_id)
-                elif tier == "tone_only":
+                    recall.filtered_out += 1
+                    continue
+                if policy == "tone_only":
                     tone_only_ids.add(hit.memory_id)
+                notes = []
+                if occurred_at := recall_dates.get(hit.memory_id):
+                    days = (as_utc(snapshot.frozen_at) - as_utc(occurred_at)).days
+                    if days > 0:
+                        notes.append(f"记录于{days}天前")
+                if policy == "soft_echo":
+                    notes.append("少主动提及")
+                if notes:
+                    evidence_notes[hit.memory_id] = "，".join(notes)
                 visible_hits.append(hit)
             if recall.strategy == "fact_conflict" and len(visible_hits) != len(recall.hits):
                 recall.strategy = "fulltext+structured"
@@ -2765,7 +2750,7 @@ class ContextCompiler:
             ]
         selected, evidence_text, memory_sources = _memory_evidence(
             recall.hits, window_id=window_id, budget=evidence_budget,
-            max_items=max_injected_memories, history_roles=history_roles, tentative_ids=tentative_ids,
+            max_items=max_injected_memories, history_roles=history_roles, evidence_notes=evidence_notes,
             tone_only_ids=tone_only_ids, source_links=not records_on_request,
         )
         if knowledge_index is not None:

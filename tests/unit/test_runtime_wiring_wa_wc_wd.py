@@ -177,19 +177,37 @@ async def test_mention_reaction_demotes_only_the_recalled_key(inputs, post_turn,
     monkeypatch.setattr(MemoryService, "recall", AsyncMock(side_effect=lambda **kw: RecallResult(hits[:])))
     query = "周末可以安排些什么？"
     before = _prompt(await inputs.compile(query))
-    assert sensitive in before and uncertain + "（印象模糊，提及请用试探口吻）" in before
+    assert sensitive in before and uncertain in before and "试探口吻" not in before
 
     await post_turn(user_text="别提这件事了", recalled_keys=["sensitive"], purge_open=True)
     assert sensitive in _prompt(await inputs.compile(query))
     await post_turn(user_text="好尴尬", recalled_keys=["sensitive", "sensitive"])
     demoted = _prompt(await inputs.compile(query))
-    assert sensitive + "（印象模糊，提及请用试探口吻）" in demoted
+    assert sensitive + "（少主动提及）" in demoted
     await post_turn(user_text="别提这件事了", recalled_keys=["sensitive"])
     after = await inputs.compile(query)
     assert after.memory_ids == ["other"]
     assert sensitive not in _prompt(after) and uncertain in _prompt(after)
     assert sensitive in _prompt(await inputs.compile("我以前去过什么展览？"))
     assert sensitive not in _prompt(await inputs.compile("那次展览以前很热闹。"))
+
+
+@pytest.mark.parametrize("first_person", [True, False])
+async def test_current_question_only_restores_its_own_slot_without_prescribing_tone(
+    inputs, post_turn, monkeypatch, first_person,
+):
+    birthday = "我的生日是三月十五日。" if first_person else "用户的生日：三月十五日"
+    hits = [
+        MemoryHit(key, "assertion", text, Origin.user_statement, Visibility.subject_private,
+                  0.95, [f"message:{key}"], 1.0, None, fact_slot=key)
+        for key, text in [("birthday", birthday), ("name", "用户名字是雪线")]
+    ]
+    monkeypatch.setattr(MemoryService, "recall", AsyncMock(side_effect=lambda **kw: RecallResult(hits[:])))
+    await post_turn(user_text="别提这件事了", recalled_keys=["birthday", "name"])
+    assert not (await inputs.compile("周末可以安排些什么？")).memory_ids
+    asked = await inputs.compile("我生日几号？")
+    assert asked.memory_ids == ["birthday"]
+    assert birthday in _prompt(asked) and "试探口吻" not in _prompt(asked)
 
 
 async def test_tone_only_memory_is_marked_unless_the_user_asks(inputs, post_turn, monkeypatch):
@@ -202,8 +220,8 @@ async def test_tone_only_memory_is_marked_unless_the_user_asks(inputs, post_turn
     ]
     monkeypatch.setattr(MemoryService, "recall", AsyncMock(side_effect=lambda **kw: RecallResult(hits[:])))
     query = "周末可以安排些什么？"
-    tone_hint = sensitive + "（对方不想被提起，只作语气参考，别说出这件事）"
-    tentative_hint = sensitive + "（印象模糊，提及请用试探口吻）"
+    tone_hint = "仅作语气参考（不要直接提及）："
+    tentative_hint = sensitive + "（少主动提及）"
 
     assert sensitive in _prompt(await inputs.compile(query))
     await post_turn(user_text="好尴尬", recalled_keys=["sensitive"])
@@ -212,7 +230,8 @@ async def test_tone_only_memory_is_marked_unless_the_user_asks(inputs, post_turn
     toned = await inputs.compile(query)
     assert toned.memory_ids == ["sensitive"]
     toned_prompt = _prompt(toned)
-    assert tone_hint in toned_prompt and tentative_hint not in toned_prompt
+    assert tone_hint in toned_prompt and tentative_hint not in toned_prompt and sensitive in toned_prompt
+    assert "对方不想被提起" not in toned_prompt
     assert "记得的事：" not in toned_prompt
     assert "仅作语气参考（不要直接提及）：" in toned_prompt
     asked = _prompt(await inputs.compile("我以前去过什么展览？"))
@@ -251,11 +270,11 @@ async def test_tone_only_is_separated_from_remembered_section_and_holds_at_low_c
     assert normal in remembered_block
     assert sensitive not in remembered_block
     assert low_conf_sensitive not in remembered_block
-    assert f"- {sensitive}（对方不想被提起，只作语气参考，别说出这件事）" in tone_block
-    assert f"- {low_conf_sensitive}（对方不想被提起，只作语气参考，别说出这件事）" in tone_block
+    assert f"- {sensitive}" in tone_block
+    assert f"- {low_conf_sensitive}" in tone_block
 
 
-async def test_tentative_hint_keeps_conflicting_assertions_in_the_conflict_section(inputs, monkeypatch):
+async def test_conflicting_assertions_stay_in_the_conflict_section(inputs, monkeypatch):
     hits = [
         MemoryHit(slot, "assertion", text, Origin.user_statement, Visibility.subject_private,
                   confidence, [f"message:{slot}"], 1.0, None, fact_slot=slot)
@@ -269,7 +288,7 @@ async def test_tentative_hint_keeps_conflicting_assertions_in_the_conflict_secti
     assert compiled.memory_ids == ["likes", "dislikes"]
     assert (
         "记录存在矛盾（需要时向对方确认）：\n"
-        "- 用户喜欢 手冲咖啡（印象模糊，提及请用试探口吻）\n"
+        "- 用户喜欢 手冲咖啡\n"
         "- 用户不喜欢 手冲咖啡"
     ) in _prompt(compiled)
 

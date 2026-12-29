@@ -1,7 +1,7 @@
 """有分寸的记忆策略与从句级归因门（Sprint B2）。
 
 本模块提供纯确定性、无外部 I/O 的记忆提及策略、反应调权闭环、
-回忆措辞档位选择、从句级个人事实准入以及记忆召回延迟熔断器。
+本人询问时的适用范围、从句级个人事实准入以及记忆召回延迟熔断器。
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from ling.domains.personal_facts import (
 
 MentionPolicy = Literal["direct", "soft_echo", "tone_only", "avoid_unless_asked"]
 DecayTier = Literal["standard", "promise_slow", "scar_slow"]
-RecallPhrasingTier = Literal["assertive", "tentative", "tone_only", "withhold"]
 
 T = TypeVar("T")
 
@@ -93,30 +92,15 @@ def adjust_mention_policy_from_reaction(
     return current, "unchanged:neutral_reply"
 
 
-def select_recall_phrasing_tier(
-    *,
-    confidence: float,
-    age_days: float,
-    policy: MentionPolicy,
-) -> RecallPhrasingTier:
-    """结合置信度、记忆年龄与当前提及策略，选择回忆措辞档位。"""
+def mention_policy_for_request(policy: MentionPolicy, *, asked: bool) -> MentionPolicy:
+    """提及范围随本次询问变化。记录时间、证据强弱和角色措辞各自独立。"""
     if policy not in MENTION_POLICY_ORDER:
         raise ValueError(f"Unknown mention policy: {policy!r}")
-
-    if policy == "avoid_unless_asked":
-        return "withhold"
-
-    if policy == "tone_only":
-        return "tone_only"
-
-    if confidence < 0.35:
-        return "withhold"
-
-    normalized_age = max(0.0, age_days)
-    if policy == "direct" and confidence >= 0.8 and normalized_age <= 30.0:
-        return "assertive"
-
-    return "tentative"
+    if asked and policy == "avoid_unless_asked":
+        return "direct"
+    if asked and policy == "tone_only":
+        return "soft_echo"
+    return policy
 
 
 async def with_recall_budget_breaker[T](

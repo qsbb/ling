@@ -12,7 +12,7 @@ from ling.domains.memory.mention_policy import (
     adjust_mention_policy_from_reaction,
     clause_level_personal_fact_gate,
     effective_decay_half_life_days,
-    select_recall_phrasing_tier,
+    mention_policy_for_request,
     with_recall_budget_breaker,
 )
 from ling.kernel.tool_view import (
@@ -71,40 +71,12 @@ def test_adjust_mention_policy_warm_confirmation_and_lock() -> None:
     assert neutral_kept == "soft_echo"
 
 
-def test_select_recall_phrasing_tier() -> None:
-    assert (
-        select_recall_phrasing_tier(confidence=0.9, age_days=5.0, policy="direct")
-        == "assertive"
-    )
-    # 置信度中等或较久远 -> tentative
-    assert (
-        select_recall_phrasing_tier(confidence=0.6, age_days=5.0, policy="direct")
-        == "tentative"
-    )
-    assert (
-        select_recall_phrasing_tier(confidence=0.95, age_days=45.0, policy="direct")
-        == "tentative"
-    )
-    # soft_echo 即使高置信也保持试探
-    assert (
-        select_recall_phrasing_tier(confidence=0.95, age_days=2.0, policy="soft_echo")
-        == "tentative"
-    )
-    # tone_only -> tone_only；avoid_unless_asked 或极低置信 -> withhold
-    assert (
-        select_recall_phrasing_tier(confidence=0.8, age_days=3.0, policy="tone_only")
-        == "tone_only"
-    )
-    assert (
-        select_recall_phrasing_tier(
-            confidence=0.95, age_days=1.0, policy="avoid_unless_asked"
-        )
-        == "withhold"
-    )
-    assert (
-        select_recall_phrasing_tier(confidence=0.2, age_days=1.0, policy="direct")
-        == "withhold"
-    )
+def test_mention_scope_only_changes_for_the_requested_memory() -> None:
+    for policy in ("direct", "soft_echo", "tone_only", "avoid_unless_asked"):
+        assert mention_policy_for_request(policy, asked=False) == policy
+    assert mention_policy_for_request("direct", asked=True) == "direct"
+    assert mention_policy_for_request("tone_only", asked=True) == "soft_echo"
+    assert mention_policy_for_request("avoid_unless_asked", asked=True) == "direct"
 
 
 @pytest.mark.parametrize(

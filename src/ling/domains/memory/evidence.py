@@ -109,7 +109,9 @@ def evidence_excerpt(kind: str, text: str) -> str:
     return text[:239].rstrip() + "…"
 
 
-def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
+def render_evidence(
+    hits: list, *, refs: dict[str, str] | None = None, notes: dict[str, str] | None = None,
+) -> str:
     """Give the character context, with only the distinctions that change its use."""
     from ling.domains.memory.conflicts import find_conflicting_hit_ids
 
@@ -125,7 +127,7 @@ def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
     if not hits:
         return ""
     labels = {
-        "recent": "刚才还在聊的事（进展要核实，申请或受理不能证明已经完成）",
+        "recent": "刚才还在聊的事",
         "gist": "依稀记得的大意（转述不等于本人确认，细节、原话和履行情况需另行核对）",
         "mention": "记得的事",
         "episode": "曾经聊过的话（按署名理解）",
@@ -156,7 +158,11 @@ def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
                 if hit.kind == "assertion" and hit.origin == Origin.user_statement and excerpt.startswith("我"):
                     marker += "用户提供的记录（第一人称指用户）："
                 text = excerpt.replace("\n", "\n  ")
-                lines.append(f"- {marker}{text}")
+                note = (notes or {}).get(getattr(hit, "memory_id", ""))
+                if key == "recent" and ("申请" in excerpt or "受理" in excerpt):
+                    note = "，".join(filter(None, (note, "申请或受理不能证明已经完成")))
+                suffix = f"（{note}）" if note else ""
+                lines.append(f"- {marker}{text}{suffix}")
             blocks.append(f"{label}：\n" + "\n".join(lines))
     return "\n\n".join(blocks)
 

@@ -23,6 +23,7 @@ def test_pending_request_has_no_authority_to_assert_completion() -> None:
     prompt = render_evidence([recent])
     assert recent.text in prompt and "受理" in prompt and "完成" in prompt
     assert "受理" not in render_evidence([hit("gist", "提过退款的事。")])
+    assert "受理" not in render_evidence([hit("recent", "刚刚去门口拍了照片。")])
 
 
 @pytest.mark.parametrize("kind", ["recent", "gist"])
@@ -35,14 +36,14 @@ def test_never_split_a_final_condition_to_fit_the_evidence_lane(kind: str, lane:
     def compile_with_budget(budget: int):
         return _memory_evidence(
             [record], window_id="one", budget=budget, max_items=1, history_roles={},
-            tentative_ids={"entry"} if lane == "tentative" else set(),
+            evidence_notes={"entry": "记录于31天前"} if lane == "tentative" else {},
             tone_only_ids={"entry"} if lane == "tone" else set(),
         )
 
     selected, prompt, _ = compile_with_budget(2048)
     assert selected == [record] and text in prompt and "…" not in prompt
     if lane == "tentative":
-        assert "试探口吻" in prompt
+        assert "记录于31天前" in prompt and "试探口吻" not in prompt
     if lane == "tone":
         assert "不要直接提及" in prompt
     short, rendered, _ = compile_with_budget(estimate_tokens(prompt) - 1)
