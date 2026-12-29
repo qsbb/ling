@@ -12,6 +12,7 @@ class AuthState {
     required this.role,
     required this.configRevision,
     required this.testMode,
+    this.mustChangePassword = false,
   });
 
   final String userId;
@@ -21,6 +22,7 @@ class AuthState {
   final String role;
   final int configRevision;
   final bool testMode;
+  final bool mustChangePassword;
 
   factory AuthState.fromJson(Map<String, dynamic> json) {
     final user = json['user'] as Map<String, dynamic>;
@@ -33,6 +35,7 @@ class AuthState {
       role: user['role'] as String? ?? 'member',
       configRevision: json['config_revision'] as int? ?? 0,
       testMode: json['test_mode'] as bool? ?? false,
+      mustChangePassword: user['must_change_password'] == true,
     );
   }
 }

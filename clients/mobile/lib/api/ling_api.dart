@@ -72,9 +72,19 @@ class LingApi {
     );
   }
 
+  Future<void> changePassword(String current, String next) async {
+    final response = await _client.post(Uri.parse('$baseUrl/v1/auth/password'),
+        headers: _headers, body: jsonEncode({'current': current, 'new': next}));
+    if (response.statusCode != 204) {
+      throw LingApiException.fromResponse(response);
+    }
+    _absorbCookies(response);
+  }
+
   Future<void> logout() async {
-    await _client.post(Uri.parse('$baseUrl/v1/auth/logout'), headers: _headers);
+    final headers = _headers;
     _sessionCookie = null;
+    await _client.post(Uri.parse('$baseUrl/v1/auth/logout'), headers: headers);
   }
 
   Future<List<ChatSession>> sessions() async {

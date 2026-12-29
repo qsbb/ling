@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'api/ling_api.dart';
 import 'models/contracts.dart';
+import 'screens/change_password_screen.dart';
 import 'screens/chat_screen.dart';
 import 'screens/login_screen.dart';
 
@@ -16,7 +17,9 @@ void main() {
 }
 
 class LingApp extends StatefulWidget {
-  const LingApp({super.key});
+  const LingApp({super.key, this.api});
+
+  final LingApi? api;
 
   @override
   State<LingApp> createState() => _LingAppState();
@@ -28,7 +31,7 @@ class _LingAppState extends State<LingApp> {
     defaultValue: 'http://127.0.0.1:8080',
   );
 
-  late final LingApi _api = LingApi(baseUrl: _baseUrl);
+  late final LingApi _api = widget.api ?? LingApi(baseUrl: _baseUrl);
   AuthState? _auth;
   bool _booting = true;
 
@@ -51,8 +54,37 @@ class _LingAppState extends State<LingApp> {
 
   @override
   void dispose() {
-    _api.dispose();
+    if (widget.api == null) _api.dispose();
     super.dispose();
+  }
+
+  void _setAuth(AuthState? auth) {
+    if (mounted) setState(() => _auth = auth);
+  }
+
+  Future<void> _signOut() async {
+    try {
+      await _api.logout();
+    } catch (_) {
+      // The local session is already cleared even if the server is offline.
+    }
+    _setAuth(null);
+  }
+
+  Widget _home() {
+    if (_booting) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    final auth = _auth;
+    if (auth == null) return LoginScreen(api: _api, onSignedIn: _setAuth);
+    if (auth.mustChangePassword) {
+      return ChangePasswordScreen(
+        api: _api,
+        onVerified: _setAuth,
+        onSignOut: _signOut,
+      );
+    }
+    return ChatScreen(api: _api, auth: auth, onSignOut: _signOut);
   }
 
   @override
@@ -69,21 +101,7 @@ class _LingAppState extends State<LingApp> {
         scaffoldBackgroundColor: const Color(0xFFF7F4EF),
         fontFamily: 'PingFang SC',
       ),
-      home: _booting
-          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
-          : (_auth == null
-              ? LoginScreen(
-                  api: _api,
-                  onSignedIn: (auth) => setState(() => _auth = auth),
-                )
-              : ChatScreen(
-                  api: _api,
-                  auth: _auth!,
-                  onSignOut: () async {
-                    await _api.logout();
-                    if (mounted) setState(() => _auth = null);
-                  },
-                )),
+      home: _home(),
     );
   }
 }
