@@ -244,7 +244,10 @@ def test_worker_restart_is_one_signal_and_needs_new_generation(site, monkeypatch
         "Config": {"Labels": {"local.ling.generation": "current"}},
         "State": {"Running": True},
     }
-    monkeypatch.setattr(operations, "get_roles", lambda stack, names: {"app": app})
+    monkeypatch.setattr(operations, "get_roles", lambda stack, names: {
+        "app": app, "db": {"Id": "database", "State": {"Running": True}}
+    })
+    monkeypatch.setattr(Stack, "run", lambda *args, **kwargs: "t")
     monkeypatch.setattr(
         operations,
         "role_state",
@@ -520,3 +523,47 @@ def test_read_only_git_check_exposes_original_request_without_reporting_downtime
     state.update(action="apply", state="stopping")
     protocol.atomic_write_json(root / git_channel.STATE, state)
     assert operations.local_status(site)["active"]["phase"] == "stopping"
+
+
+@pytest.mark.parametrize("worker_only", [True, False])
+@pytest.mark.parametrize("layout_name", ["split", "combined"])
+def test_restart_with_stopped_database_leaves_start_available(
+    site, monkeypatch, layout_name, worker_only
+):
+    env = site.group.env_file
+    save_runtime(env, site.group.project, site.group.files, layout=layout_name, source="source")
+    journal = Journal(env)
+    events = []
+    roles = layout.app_services(layout_name)
+    containers = {
+        name: {"Id": name + "-id", "State": {"Running": False}}
+        for name in ("db", *roles)
+    }
+    monkeypatch.setattr(
+        operations, "get_roles", lambda stack, names: {n: containers[n] for n in names}
+    )
+    monkeypatch.setattr(operations, "docker", lambda *args, **kwargs: events.append(args))
+    monkeypatch.setattr(Stack, "migration", lambda self: "0186")
+    monkeypatch.setattr(operations, "expect_launch", lambda *args, **kwargs: None)
+    with pytest.raises(BackupError, match="ling start"):
+        operations.lifecycle(site, "restart", worker_only=worker_only)
+    assert not journal.inspect() and not events
+
+    # A restart persisted by an earlier version cannot finish against an offline DB.
+    prior = ("worker",) if worker_only and layout_name == "split" else roles
+    journal.begin(
+        site.group.project, "restart", "recovery", worker_only=worker_only,
+        containers={name: name + "-id" for name in prior},
+    )
+    journal.save("starting", opened=True)
+    with pytest.raises(BackupError, match="ling start"):
+        operations.lifecycle(site, "restart", resume="recovery")
+    containers[prior[0]]["Id"] = "replacement"
+    with pytest.raises(BackupError, match="容器已经变化"):
+        operations.lifecycle(site, "start")
+    assert journal.inspect()["id"] == "recovery" and not events
+    containers[prior[0]]["Id"] = prior[0] + "-id"
+    result = operations.lifecycle(site, "start")
+    assert result["phase"] == "succeeded" and result["id"] == "recovery"
+    assert events == [("start", "db-id"), ("start", *(name + "-id" for name in roles))]
+    assert not journal.inspect()

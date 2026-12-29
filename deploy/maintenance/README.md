@@ -70,7 +70,7 @@ docker build -f deploy/maintenance/Dockerfile -t ling-maintainer:local .
 | `./ling status` | 实际版本和提交、数据库修订、服务、当前进程、队列、维护心跳和任务编号。Docker 不可用时只显示本机记录 |
 | `./ling logs -f` | 跟踪 API 与 Worker 的结构化事件。用 `--service worker` 或 `--service api` 过滤。显式指定 `--service db` 查看原始数据库日志 |
 | `./ling restart worker` | 只重启后台，核对新进程的启动或轮询事件 |
-| `./ling restart` | 停止并重启应用，核对 API 和后台。保持数据库和维护容器运行 |
+| `./ling restart` | 停止并重启应用，核对 API 和后台。保持数据库和维护容器运行。数据库已停止时用 `./ling start`，旧版停在等待数据库的启动任务也可由它接续 |
 | `./ling stop`、`./ling start` | 按顺序停止或恢复应用与数据库，保留数据和维护入口 |
 | `./ling repair` | 按本机记录重建维护容器，可在应用和数据库停止时运行。换维护镜像时加 `--maintainer-image` 并指定已准备好的镜像 |
 

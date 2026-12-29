@@ -523,9 +523,14 @@ def lifecycle(
     with stack.locked():
         journal = Journal(env)
         record = read_runtime(env, project)
+        stranded = journal.inspect() if action == "start" and not resume else {}
         if resume:
             task = journal.resume(project, action, resume)
             worker_only = task["worker_only"]
+        elif stranded.get("action") == "restart" and stranded.get("phase") == "starting":
+            # Older installations could leave an application restart waiting
+            # for a stopped database. Only an explicit start brings it online.
+            task = journal.resume(project, "restart", stranded["id"])
         else:
             journal.require_idle()
         stack = stack.effective()
@@ -533,8 +538,7 @@ def lifecycle(
         names = app_services(layout)
         if worker_only and layout == "split":
             names = ("worker",)
-        affected = names if action == "restart" else ("db", *names)
-        found = get_roles(stack, affected)
+        found = get_roles(stack, ("db", *names))
         for name, item in found.items():
             key = "db-data" if name == "db" else "app-data"
             if (
@@ -549,8 +553,24 @@ def lifecycle(
                 and item["Config"]["Labels"].get("local.ling.generation") != record["generation"]
             ):
                 raise BackupError("业务容器不属于当前布局")
+        if action == "restart":
+            # Restart only touches the application. Check its prerequisite
+            # before acquiring a persistent task or stopping a healthy role.
+            if not found.pop("db")["State"]["Running"]:
+                raise BackupError("数据库已停止，请用 ling start 启动整站")
+            try:
+                stack.run("exec", "-T", "db", *PSQL, "SELECT true", timeout=5)
+            except BackupError as exc:
+                raise BackupError("数据库暂不可用，请核对数据库后再重启应用") from exc
         ids = {k: v["Id"] for k, v in found.items()}
-        if not resume:
+        if stranded:
+            if found["db"]["State"]["Running"]:
+                journal.require_idle()
+            expected = ("worker",) if task["worker_only"] and layout == "split" else names
+            if task["containers"] != {name: ids[name] for name in expected}:
+                raise BackupError("任务涉及的容器已经变化")
+            journal.save("starting", action="start", worker_only=False, containers=ids)
+        elif not resume:
             if worker_only and layout == "combined" and not found["app"]["State"]["Running"]:
                 raise BackupError("应用容器未运行，请先启动应用")
             before = (
