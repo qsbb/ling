@@ -1602,7 +1602,7 @@ export interface Persona {
 }
 
 export interface PersonaUpdate {
-  name?: string;
+  expected_revision?: number;
   display_name?: string;
   system_prompt?: string;
   traits?: Record<string, unknown>;

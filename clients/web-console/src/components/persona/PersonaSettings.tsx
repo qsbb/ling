@@ -29,6 +29,7 @@ export function PersonaSettings({ owner = false }: { owner?: boolean } = {}) {
   const [loadError, setLoadError] = useState<ExplainedError | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const loadId = useRef(0);
   const alive = useRef(true);
 
   useEffect(() => {
@@ -39,12 +40,13 @@ export function PersonaSettings({ owner = false }: { owner?: boolean } = {}) {
   }, []);
 
   const load = useCallback(async () => {
+    const requestId = ++loadId.current;
     setLoading(true);
     setLoadError(null);
     try {
       const list = await api.listPersonas();
       const [currentResult] = await Promise.allSettled([api.persona()]);
-      if (!alive.current) return;
+      if (!alive.current || requestId !== loadId.current) return;
       const fallbackActive =
         currentResult.status === 'fulfilled' ? currentResult.value : null;
       setTurnActiveId(list.activePersonaId);
@@ -59,19 +61,20 @@ export function PersonaSettings({ owner = false }: { owner?: boolean } = {}) {
             : Promise.reject(new Error(`人格没有 id：${personaTitle(item)}`));
         }),
       );
-      if (!alive.current) return;
+      if (!alive.current || requestId !== loadId.current) return;
       setPersonas(
         list.items.map((item, index) => {
           const detail = details[index];
-          if (!detail || detail.status !== 'fulfilled') return item;
+          if (!detail || detail.status !== 'fulfilled' || personaId(detail.value) !== personaId(item)) return item;
           return { ...item, ...detail.value };
         }),
       );
+      return list.activePersonaId;
     } catch (error) {
-      if (!alive.current) return;
+      if (!alive.current || requestId !== loadId.current) return;
       setLoadError(explainError(error));
     } finally {
-      if (alive.current) setLoading(false);
+      if (alive.current && requestId === loadId.current) setLoading(false);
     }
   }, []);
 
@@ -109,7 +112,7 @@ export function PersonaSettings({ owner = false }: { owner?: boolean } = {}) {
       if (!alive.current) return;
       await load();
       if (!alive.current) return;
-      setMessage(`已切换到「${personaTitle(persona)}」，后续轮次整套按这套人格走`);
+      setMessage(`已切换到「${personaTitle(persona)}」，已单独绑定人设的会话和接入实例仍沿用原设置`);
     } catch (error) {
       if (alive.current) setFormError(personaErrorMessage(error));
     } finally {
@@ -200,10 +203,11 @@ export function PersonaSettings({ owner = false }: { owner?: boolean } = {}) {
         onSaved={async (saved) => {
           setCreating(false);
           invalidatePersonaName();
-          await load();
+          const active = await load();
           if (alive.current) {
             setMessage(
-              `已创建「${personaTitle(saved)}」（修订 #${saved.revision}），后续轮次立即生效`,
+              `已创建「${personaTitle(saved)}」（修订 #${saved.revision}）` +
+                (active === personaId(saved) ? '，当前默认人设' : active ? '，未切换默认人设' : ''),
             );
           }
         }}
@@ -231,6 +235,19 @@ export function PersonaSettings({ owner = false }: { owner?: boolean } = {}) {
         </div>
       );
     }
+    if (typeof target.system_prompt !== 'string' || !target.traits || !Array.isArray(target.boundaries)
+        || !target.scenario_prompts || !Array.isArray(target.scenarios) || !Number.isInteger(target.revision)) {
+      return (
+        <div className="load-error" role="alert">
+          <strong>未能读取「{personaTitle(target)}」的完整设定</strong>
+          <p>列表里只有摘要。请重新读取后再编辑，原有内容会保留。</p>
+          <button type="button" className="button button--small" disabled={loading} onClick={() => void load()}>
+            {loading ? '正在读取…' : '重新读取'}
+          </button>
+          <button type="button" className="button button--small" onClick={() => setView({ kind: 'list' })}>返回人格列表</button>
+        </div>
+      );
+    }
     return (
       <>
       <div className="panel__actions">
@@ -250,10 +267,11 @@ export function PersonaSettings({ owner = false }: { owner?: boolean } = {}) {
         onSaved={async (saved) => {
           setView({ kind: 'list' });
           invalidatePersonaName();
-          await load();
+          const active = await load();
           if (alive.current) {
             setMessage(
-              `已保存「${personaTitle(saved)}」（修订 #${saved.revision}），后续轮次立即生效`,
+              `已保存「${personaTitle(saved)}」（修订 #${saved.revision}）` +
+                (active === personaId(saved) ? '，当前默认人设' : active ? '，未切换默认人设' : ''),
             );
           }
         }}

@@ -47,6 +47,7 @@ from ling.api.routes.actor import (
     PersonaUpdate,
     TypingSpeed,
     _persona_out,
+    persona_revision_conflict,
     validate_scenario_keys,
 )
 from ling.audit import audit_event
@@ -55,6 +56,7 @@ from ling.domains.persona import current as persona_current
 from ling.domains.persona.service import (
     DEFAULT_TYPING_CHARS_PER_SECOND,
     PersonaActiveError,
+    PersonaConflictError,
     PersonaInstanceOverrideError,
     PersonaInUseError,
     PersonaNotFoundError,
@@ -261,6 +263,7 @@ async def update_persona_detail(
     validate_scenario_keys(body.scenario_prompts)
     try:
         view = await persona.update(
+            expected_revision=body.expected_revision,
             persona_id=persona_id,
             display_name=body.display_name,
             system_prompt=body.system_prompt,
@@ -274,6 +277,8 @@ async def update_persona_detail(
         )
     except PersonaNotFoundError as exc:
         raise _not_found(persona_id) from exc
+    except PersonaConflictError as exc:
+        raise persona_revision_conflict() from exc
     # 改名后立刻失效名字缓存：否则"剥离自己名字前缀"还按旧名判断。
     from ling.capabilities.naming import invalidate_names
 

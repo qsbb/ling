@@ -12,12 +12,17 @@ from ling.api.errors import LingError
 from ling.api.guards import OwnerWrite
 from ling.contracts.v1 import ErrorCode, Origin
 from ling.domains.persona.scenarios import (
+    MAX_SCENARIO_CHARS,
     SCENARIOS,
     effective_text,
     is_custom,
     known_keys,
 )
-from ling.domains.persona.service import DEFAULT_TYPING_CHARS_PER_SECOND, PersonaView
+from ling.domains.persona.service import (
+    DEFAULT_TYPING_CHARS_PER_SECOND,
+    PersonaConflictError,
+    PersonaView,
+)
 from ling.kernel.turn import ActorSequencer
 
 router = APIRouter(tags=["actor"])
@@ -69,7 +74,17 @@ class PersonaOut(BaseModel):
 PERSONA_PROMPT_MAX_CHARS = 200_000
 
 
+def persona_revision_conflict() -> LingError:
+    return LingError(
+        ErrorCode.conflict,
+        "这套人设已在其他地方修改，请核对最新修订后再保存",
+        status_code=409,
+        detail="persona_revision_conflict",
+    )
+
+
 class PersonaUpdate(BaseModel):
+    expected_revision: int | None = Field(default=None, ge=0, strict=True)
     display_name: str | None = Field(default=None, max_length=64)
     system_prompt: str | None = Field(default=None, max_length=PERSONA_PROMPT_MAX_CHARS)
     traits: dict | None = None
@@ -92,6 +107,12 @@ def validate_scenario_keys(scenario_prompts: dict[str, str] | None) -> None:
     """
     if scenario_prompts is None:
         return
+    if any(len(text.strip()) > MAX_SCENARIO_CHARS for text in scenario_prompts.values()):
+        raise LingError(
+            ErrorCode.invalid_request,
+            f"每条场景补充最多 {MAX_SCENARIO_CHARS} 字，请缩短后再保存",
+            status_code=422,
+        )
     unknown = sorted(set(scenario_prompts) - known_keys())
     if unknown:
         raise LingError(
@@ -204,8 +225,13 @@ async def update_persona(
     创建即"设为当前"是**必然**的：它本来就是当前激活id的那个位置。
     """
     validate_scenario_keys(body.scenario_prompts)
+    from ling.settings.window_policy import lock_dialogue_config
+
+    await lock_dialogue_config(session)
     created = False
     if await persona.get_or_none() is None:
+        if body.expected_revision not in (None, 0):
+            raise persona_revision_conflict()
         from ling.domains.persona import current as persona_current
 
         active_id = await persona_current.effective_persona_id()
@@ -235,17 +261,21 @@ async def update_persona(
         # 否则 revision 会白加一（前端按 revision 判断"有没有人改过"）。
         view = await persona.get()
     else:
-        view = await persona.update(
-            display_name=body.display_name,
-            system_prompt=body.system_prompt,
-            traits=body.traits,
-            boundaries=body.boundaries,
-            scenario_prompts=body.scenario_prompts,
-            anti_prompt_injection=body.anti_prompt_injection,
-            anti_prompt_leak=body.anti_prompt_leak,
-            deny_ai_assistant=body.deny_ai_assistant,
-            typing_chars_per_second=body.typing_chars_per_second,
-        )
+        try:
+            view = await persona.update(
+                expected_revision=body.expected_revision,
+                display_name=body.display_name,
+                system_prompt=body.system_prompt,
+                traits=body.traits,
+                boundaries=body.boundaries,
+                scenario_prompts=body.scenario_prompts,
+                anti_prompt_injection=body.anti_prompt_injection,
+                anti_prompt_leak=body.anti_prompt_leak,
+                deny_ai_assistant=body.deny_ai_assistant,
+                typing_chars_per_second=body.typing_chars_per_second,
+            )
+        except PersonaConflictError as exc:
+            raise persona_revision_conflict() from exc
     # 改名后要立刻失效名字缓存：否则"剥离自己名字前缀"还在按旧名判断，
     # 新前缀就漏过去了。
     from ling.capabilities.naming import invalidate_names

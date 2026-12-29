@@ -665,6 +665,11 @@ boundaries?, scenario_prompts?, typing_chars_per_second?}`。`persona_id` **由�
 `actor_events.persona_id` 与窗口里，纯 uuid 排查时认不出是谁；纯 slug 则会
 "删除重建后 id 复用"，让历史事件被误认成新人格。
 
+编辑器从详情读取完整内容和修订号，只提交改动字段并附上 `expected_revision`。
+两种 PUT 都在写入前核对该修订号，冲突返回 409 `persona_revision_conflict`，保留服务器上的新内容。
+旧客户端可以省略修订号。显示名使用 `display_name`，`name` 为只读标识。
+正文最多 200,000 个 Unicode 码点，每条场景补充去掉首尾空白后最多 600 个。超限返回 422，不保存部分内容。
+
 创建和更新人设时，`typing_chars_per_second` 接受 0.1 至 100 的 JSON 数字，单位是字/秒。
 新建时省略该字段或从旧版本升级时取 10，部分更新省略时保留原值。此设置不写入模型提示词。
 降级到迁移 `0139_diagnostics` 会移除自定义速度。

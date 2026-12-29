@@ -362,3 +362,32 @@ async def test_persona_ling_literal_is_not_used_as_a_default() -> None:
                     continue
                 offenders.append(f"{rel}:{node.lineno}")
     assert not offenders, "还有写死的 persona_ling 代码常量：" + "、".join(offenders)
+
+
+async def test_edit_card_checks_revision_and_keeps_unedited_fields(logged_in: TestEnv) -> None:
+    client = logged_in.client
+    original = {
+        "display_name": "林",
+        "system_prompt": "云" * 8050 + "🌲🍃",
+        "boundaries": ["别替我做决定"],
+        "traits": {"兴趣": "天文"},
+        "scenario_prompts": {"group": "🍃" * 600},
+    }
+    created = await client.put("/v1/persona", json={**original, "expected_revision": 0})
+    assert created.status_code == 200
+    card = created.json()
+    uri = f"/v1/personas/{card['persona_id']}"
+    patch = {"display_name": "小林", "expected_revision": card["revision"]}
+    updated = (await client.put(uri, json=patch)).json()
+    for key, value in original.items():
+        assert updated[key] == ("小林" if key == "display_name" else value)
+    for route in (uri, "/v1/persona"):
+        conflict = await client.put(route, json={**patch, "system_prompt": "旧页的覆盖"})
+        assert conflict.status_code == 409
+        assert "persona_revision_conflict" in conflict.text
+        invalid = await client.put(route, json={"scenario_prompts": {"group": "🍃" * 601}})
+        assert invalid.status_code == 422
+    assert (await client.get(uri)).json() == updated
+    clear = await client.put(uri, json={"system_prompt": "", "expected_revision": updated["revision"]})
+    assert clear.json()["system_prompt"] == ""
+    assert clear.json()["traits"] == original["traits"]

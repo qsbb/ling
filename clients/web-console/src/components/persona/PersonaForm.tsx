@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { api, personaId } from '../../api';
-import type { Persona, PersonaScenario, PersonaSummary } from '../../types';
+import { api, ApiError, personaId } from '../../api';
+import type { Persona, PersonaScenario, PersonaSummary, PersonaUpdate } from '../../types';
 import { ArrowLeftIcon } from '../Icons';
 import { ScenarioEditor } from './ScenarioEditor';
 import {
+  MAX_SCENARIO_CHARS,
   personaErrorMessage,
   personaTitle,
   scenarioDraftsFrom,
@@ -33,7 +34,7 @@ function initialTraitsState(persona: PersonaSummary | null): TraitsState {
 }
 
 export function PersonaForm({
-  persona,
+  persona: initial,
   current,
   busy,
   onBusyChange,
@@ -42,8 +43,9 @@ export function PersonaForm({
   onCancel,
   onSaved,
 }: PersonaFormProps) {
+  const [persona, setPersona] = useState(initial);
+  const [latest, setLatest] = useState<PersonaSummary | null>(null);
   const editing = persona !== null;
-  const [name, setName] = useState(persona?.name ?? '');
   const [displayName, setDisplayName] = useState(persona?.display_name ?? '');
   const [systemPrompt, setSystemPrompt] = useState(persona?.system_prompt ?? '');
   const [traits, setTraits] = useState<TraitsState>(() => initialTraitsState(persona));
@@ -61,8 +63,7 @@ export function PersonaForm({
   const validSpeed = speed >= 0.1 && speed <= 100;
   const [localError, setLocalError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setName(persona?.name ?? '');
+  function loadDraft(persona: PersonaSummary | null) {
     setDisplayName(persona?.display_name ?? '');
     setSystemPrompt(persona?.system_prompt ?? '');
     setTraits(initialTraitsState(persona));
@@ -73,7 +74,13 @@ export function PersonaForm({
     setDenyAiAssistant(persona?.deny_ai_assistant ?? false);
     setTypingSpeed(String(persona?.typing_chars_per_second ?? 10));
     setLocalError(null);
-  }, [persona]);
+  }
+
+  useEffect(() => {
+    setPersona(initial);
+    setLatest(null);
+    loadDraft(initial);
+  }, [initial]);
 
   const shownError = localError ?? error;
 
@@ -83,13 +90,16 @@ export function PersonaForm({
     setLocalError(null);
     onError(null);
 
-    const trimmedName = name.trim();
     const trimmedDisplay = displayName.trim();
-    if (!editing && !trimmedName && !trimmedDisplay) {
-      setLocalError('先给这套人格起个名字（只用于区分，不影响她怎么说话）');
+    if (!editing && !trimmedDisplay) {
+      setLocalError('请填写显示名');
       return;
     }
 
+    if (Array.from(trimmedDisplay).length > 64 || Array.from(systemPrompt).length > 200_000) {
+      setLocalError('显示名最多 64 字，系统提示最多 20 万字。请缩短后再保存。');
+      return;
+    }
     if (!validSpeed) {
       setLocalError('打字速度应在每秒 0.1 到 100 字之间');
       return;
@@ -119,23 +129,44 @@ export function PersonaForm({
       .filter(Boolean);
     const scenariosPayload = scenarioPayload(scenarioDrafts);
 
+    const oversize = scenarios.find(({ key }) =>
+      Array.from(scenariosPayload[key] ?? '').length > MAX_SCENARIO_CHARS);
+    if (oversize) {
+      setLocalError(`「${oversize.label}」最多 ${MAX_SCENARIO_CHARS} 字，请缩短后再保存`);
+      return;
+    }
+
+    const patch: PersonaUpdate = {};
+    if (persona) {
+      if (displayName !== persona.display_name) patch.display_name = trimmedDisplay;
+      if (systemPrompt !== persona.system_prompt) patch.system_prompt = systemPrompt;
+      if (JSON.stringify(traitsValue ?? {}) !== JSON.stringify(persona.traits)) patch.traits = traitsValue ?? {};
+      if (boundariesText !== persona.boundaries.join('\n')) patch.boundaries = boundaries;
+      if (JSON.stringify(scenariosPayload) !== JSON.stringify(persona.scenario_prompts)) {
+        patch.scenario_prompts = scenariosPayload;
+      }
+      if (antiPromptInjection !== (persona.anti_prompt_injection ?? false)) patch.anti_prompt_injection = antiPromptInjection;
+      if (antiPromptLeak !== (persona.anti_prompt_leak ?? false)) patch.anti_prompt_leak = antiPromptLeak;
+      if (denyAiAssistant !== (persona.deny_ai_assistant ?? false)) patch.deny_ai_assistant = denyAiAssistant;
+      if (speed !== (persona.typing_chars_per_second ?? 10)) patch.typing_chars_per_second = speed;
+      if (Object.keys(patch).length === 0) {
+        setLocalError('设定没有变化');
+        return;
+      }
+      if (latest) {
+        // 用户核对后，只把本页改过的字段带到新修订上。此步骤不写库。
+        setPersona(latest);
+        loadDraft({ ...latest, ...patch });
+        setLatest(null);
+        return;
+      }
+    }
     onBusyChange(true);
     try {
       const saved = editing
-        ? await api.updatePersonaById(personaId(persona), {
-            ...(trimmedName && trimmedName !== persona.name ? { name: trimmedName } : {}),
-            display_name: trimmedDisplay,
-            system_prompt: systemPrompt,
-            traits: traitsValue ?? {},
-            boundaries,
-            scenario_prompts: scenariosPayload,
-            anti_prompt_injection: antiPromptInjection,
-            anti_prompt_leak: antiPromptLeak,
-            deny_ai_assistant: denyAiAssistant,
-            typing_chars_per_second: speed,
-          })
+        ? await api.updatePersonaById(personaId(persona), { ...patch, expected_revision: persona.revision })
         : await api.createPersona({
-            display_name: trimmedDisplay || trimmedName,
+            display_name: trimmedDisplay,
             ...(systemPrompt.trim() ? { system_prompt: systemPrompt } : {}),
             ...(traitsValue ? { traits: traitsValue } : {}),
             ...(boundaries.length > 0 ? { boundaries } : {}),
@@ -149,6 +180,17 @@ export function PersonaForm({
           });
       await onSaved(saved, editing ? '已保存' : '已创建');
     } catch (caught) {
+      if (persona && caught instanceof ApiError && caught.status === 409) {
+        try {
+          const updated = await api.getPersona(personaId(persona));
+          if (personaId(updated) === personaId(persona) && updated.revision !== persona.revision) {
+            setLatest(updated);
+          }
+        } catch {
+          setLocalError('人设已有新修订，暂时无法读取。草稿已保留，请稍后重试。');
+          return;
+        }
+      }
       setLocalError(personaErrorMessage(caught));
     } finally {
       onBusyChange(false);
@@ -168,8 +210,8 @@ export function PersonaForm({
           <h2 className="page__title">{editing ? '编辑人格' : '新建人设'}</h2>
           <p className="page__subtitle">
             {editing
-              ? `${personaTitle(persona)} · persona_id ${personaId(persona)} · 当前修订 #${persona.revision}。保存会新建一条修订，后续轮次立即生效。`
-              : '先起个名字；其余字段都可以留空，留空就是不注入。'}
+              ? `${personaTitle(persona)} · persona_id ${personaId(persona)} · 当前修订 #${persona.revision}。只影响使用这套人设的后续轮次。`
+              : '先填写显示名，其余字段可以留空。创建后可设为当前人设。'}
           </p>
         </div>
       </div>
@@ -181,24 +223,11 @@ export function PersonaForm({
         </div>
 
         <label className="field">
-          <span className="field__label">名称（用于区分）</span>
-          <input
-            className="field__input"
-            value={name}
-            maxLength={64}
-            placeholder="例如 hexia"
-            onChange={(event) => setName(event.target.value)}
-            data-testid="persona-field-name"
-          />
-        </label>
-
-        <label className="field">
           <span className="field__label">显示名</span>
           <input
             className="field__input"
             value={displayName}
-            maxLength={64}
-            placeholder="她自称的名字；留空则用名称"
+            placeholder="角色的显示名"
             onChange={(event) => setDisplayName(event.target.value)}
             data-testid="persona-field-display-name"
           />
@@ -231,7 +260,6 @@ export function PersonaForm({
           <textarea
             className="field__input field__textarea"
             rows={8}
-            maxLength={8000}
             value={systemPrompt}
             placeholder="留空只省略这段正文。特质、边界、档案和场景补充仍可按用途生效。"
             onChange={(event) => setSystemPrompt(event.target.value)}
@@ -299,14 +327,38 @@ export function PersonaForm({
           </div>
         ) : null}
 
+        {latest && persona && (
+          <div className="banner" role="status">
+            <strong>你的草稿已保留。请先核对修订 #{latest.revision} 中的更改。</strong>
+            <p>继续编辑会保留本页改过的字段，其余使用新修订。相同字段以本页为准，再次保存后生效。</p>
+            {([
+              ['display_name', '显示名'], ['system_prompt', '系统提示'], ['traits', '性格特征'],
+              ['boundaries', '叙事边界'], ['scenario_prompts', '场景补充'], ['typing_chars_per_second', '打字速度'],
+              ['anti_prompt_injection', '保持角色设定'], ['anti_prompt_leak', '提示词复述'], ['deny_ai_assistant', '角色口吻'],
+            ] as const).map(([key, label]) => JSON.stringify(latest[key]) !== JSON.stringify(persona[key]) && (
+              <details key={key}>
+                <summary>{label}（最新内容）</summary>
+                <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                  {typeof latest[key] === 'string' ? latest[key] || '已清空' : JSON.stringify(latest[key], null, 2)}
+                </div>
+              </details>
+            ))}
+            <button type="button" className="button button--small" onClick={() => {
+              setPersona(latest);
+              loadDraft(latest);
+              setLatest(null);
+            }}>放弃本页改动，读取新修订</button>
+          </div>
+        )}
+
         <div className="panel__actions">
           <button type="submit" className="button button--primary" disabled={busy}>
-            {busy ? '保存中…' : editing ? '保存设定' : '创建'}
+            {busy ? '保存中…' : latest ? '保留改动并继续编辑' : editing ? '保存设定' : '创建'}
           </button>
           <button type="button" className="button" onClick={onCancel} disabled={busy}>
             取消
           </button>
-          <span className="panel__hint">留空的字段不会写入，也不会用默认值补上</span>
+          <span className="panel__hint">{editing ? '只保存改动的字段。清空后保存会移除原内容。' : '创建后不会切换默认人设。'}</span>
         </div>
       </form>
     </div>

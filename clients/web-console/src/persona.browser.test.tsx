@@ -175,7 +175,7 @@ function detail(persona: FakePersona, backend: Backend) {
 
 async function openPersona(
   initial: FakePersona[],
-  options: { activeId?: string; refuseDelete?: string } = {},
+  options: { activeId?: string; refuseDelete?: string; failDetails?: boolean } = {},
 ): Promise<{ page: Page; backend: Backend; createBodies: Array<Record<string, unknown>> }> {
   if (!browser || launchError) throw new Error(launchError ?? '浏览器未启动');
   const context = await browser.newContext({
@@ -273,9 +273,13 @@ async function openPersona(
         return route.fulfill(json({ persona_id: id }));
       }
       if (method === 'GET' && !idMatch[2]) {
+        if (options.failDetails) return route.fulfill(json({ error: { code: 'internal' } }, 500));
         return route.fulfill(json(detail(found, backend)));
       }
       if (method === 'PUT') {
+        if (body?.expected_revision !== found.revision) {
+          return route.fulfill(json({ error: { code: 'conflict', message: '修订已更新' } }, 409));
+        }
         const updated = { ...found, ...(body as Partial<FakePersona>), revision: found.revision + 1 };
         backend.personas[index] = updated;
         return route.fulfill(json(detail(updated, backend)));
@@ -490,7 +494,7 @@ describe('无人设时的空状态', () => {
     // 关键回归：不许预填任何"默认人设"。
     expect(await prompt.inputValue()).toBe('');
     expect(await prompt.getAttribute('placeholder')).toContain('留空只省略这段正文');
-    expect(await page.getByTestId('persona-field-name').inputValue()).toBe('');
+    expect(await page.getByTestId('persona-field-name').count()).toBe(0);
     expect(await page.getByTestId('persona-field-boundaries').inputValue()).toBe('');
     // traits：框里是合法的 `{}`，但**不是用户写的**——placeholder 在，提醒"没写过"。
     expect(await page.getByTestId('persona-field-traits').inputValue()).toBe('{}');
@@ -500,7 +504,6 @@ describe('无人设时的空状态', () => {
     expect(await speed.inputValue()).toBe('10');
     expect(await page.locator('#persona-typing-interval').innerText()).toContain('0.1 秒');
     await speed.fill('5');
-    await page.getByTestId('persona-field-name').fill('xinxia');
     await page.getByTestId('persona-field-display-name').fill('心夏 1022-kimi');
     await page.getByRole('button', { name: '创建', exact: true }).click();
 
@@ -609,6 +612,48 @@ describe('有人设时的卡片列表', () => {
       async () => (await page.getByTestId('persona-summary-p1').innerText()).includes('新的人设'),
       '列表重读后卡片摘要更新',
     );
+  }, 30_000);
+
+  it('详情失败保留卡片，成功重读后只发送修改字段和修订号', async (ctx) => {
+    if (skip(ctx)) return;
+    const options = { failDetails: true };
+    const { page, backend } = await openPersona([seed('江', '正文', { id: 'p1' })], options);
+    await page.getByTestId('persona-edit-p1').click();
+    await page.getByText(/未能读取.*完整设定/).waitFor();
+    expect(await page.getByTestId('persona-form').count()).toBe(0);
+    options.failDetails = false;
+    await page.getByRole('button', { name: '重新读取' }).click();
+    await page.getByTestId('persona-field-display-name').fill('林');
+    const sent = page.waitForRequest((req) => req.method() === 'PUT');
+    await page.getByRole('button', { name: '保存设定' }).click();
+    expect((await sent).postDataJSON()).toEqual({ display_name: '林', expected_revision: 3 });
+    await page.getByTestId('persona-grid').waitFor();
+    expect(backend.personas[0]?.system_prompt).toBe('正文');
+  }, 30_000);
+
+  it('旧页保留草稿并核对新修订，再保存不覆盖另一页的改动', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page, backend } = await openPersona([seed('江', '原稿', { id: 'p1' })]);
+    await page.getByTestId('persona-edit-p1').click();
+    const prompt = page.getByTestId('persona-field-system-prompt');
+    const draft = '🌲'.repeat(4050) + '结尾';
+    await prompt.fill(draft);
+    Object.assign(backend.personas[0]!, { display_name: '新名字', system_prompt: '新正文', revision: 4 });
+    await page.getByRole('button', { name: '保存设定' }).click();
+    await page.getByText(/请先核对修订 #4/).waitFor();
+    expect(await prompt.inputValue()).toBe(draft);
+    expect(backend.personas[0]?.system_prompt).toBe('新正文');
+    for (const [width, theme] of [[360, 'dark'], [1400, 'light']] as const) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.emulateMedia({ colorScheme: theme });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    }
+    await page.getByRole('button', { name: '保留改动并继续编辑' }).click();
+    expect(await page.getByTestId('persona-field-display-name').inputValue()).toBe('新名字');
+    expect(backend.personas[0]?.revision).toBe(4);
+    await page.getByRole('button', { name: '保存设定' }).click();
+    await page.getByTestId('persona-grid').waitFor();
+    expect(backend.personas[0]).toMatchObject({ display_name: '新名字', system_prompt: draft, revision: 5 });
   }, 30_000);
 
   it('清空系统提示词能存下去（空就是空，不会被补回默认值）', async (ctx) => {

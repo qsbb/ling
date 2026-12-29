@@ -1,5 +1,4 @@
 import type { PersonaScenario } from '../../types';
-import { MAX_SCENARIO_CHARS } from './helpers';
 
 interface ScenarioEditorProps {
   scenarios: PersonaScenario[];
@@ -55,7 +54,6 @@ export function ScenarioEditor({ scenarios, drafts, onChange }: ScenarioEditorPr
               <textarea
                 className="field__input field__textarea scenario__input"
                 rows={3}
-                maxLength={MAX_SCENARIO_CHARS}
                 aria-label={`${scenario.label}的处理方式`}
                 placeholder={scenario.default_text}
                 value={draft}
