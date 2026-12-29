@@ -58,8 +58,7 @@ logger = logging.getLogger("ling.domains.deferred")
 #: 认领租约。一次生成（上下文重编译 + 模型 + 投递）必须在它之内完成，否则
 #: 另一个 worker 会接手同一条记录并**再生成一次**——用户收到两条。
 #:
-#: 取 240 秒 = 硬截止 60 秒 + 投递与重试余量，且明显大于一轮正常生成。
-#: 与 `media_read_jobs` 的 240 秒租约同一量级（那里是"下载 + 抽帧 + 视觉"）。
+#: 240 秒为回收的基础时长；更长的生成窗口仍只允许原执行器工作到登记的硬截止。
 CLAIM_LEASE_SECONDS = 240
 
 #: 被新输入抢占的原因码（稳定字符串，会落库与进行为日志）。
@@ -119,6 +118,7 @@ async def schedule(
     clamped: bool,
     now: datetime | None = None,
     delivery_target: dict | None = None,
+    generation_window: timedelta = timedelta(seconds=HARD_DEADLINE_SECONDS),
 ) -> DeferredReply | None:
     """登记一条延后回复。返回**新建**的行；重复登记返回 ``None``。
 
@@ -131,7 +131,7 @@ async def schedule(
     """
     moment = now or utcnow()
     due_at = moment + timedelta(milliseconds=max(0, applied_delay_ms))
-    hard_deadline = due_at + timedelta(seconds=HARD_DEADLINE_SECONDS)
+    hard_deadline = due_at + generation_window
     row = DeferredReply(
         id=defer_reply_id_for(source_turn_id),
         actor_id=actor_id,
@@ -271,7 +271,7 @@ async def claim_due(
         .values(
             state=DeferredReplyState.claimed.value,
             lease_owner=lease_owner,
-            lease_until=moment + timedelta(seconds=CLAIM_LEASE_SECONDS),
+            lease_until=func.greatest(moment + timedelta(seconds=CLAIM_LEASE_SECONDS), DeferredReply.hard_deadline_at),
             claim_generation=DeferredReply.claim_generation + 1,
             claimed_at=moment,
             updated_at=moment,

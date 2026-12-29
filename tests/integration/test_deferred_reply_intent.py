@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -254,6 +255,23 @@ async def test_clamped_values_reach_the_client(logged_in: TestEnv) -> None:  # n
     assert payload["applied_seconds"] == MAX_DELAY_SECONDS, payload
     assert payload["clamped"] is True, payload
     assert payload["due_at"] and payload["hard_deadline_at"], payload
+
+
+async def test_long_provider_wait_is_covered_by_a_single_deferred_claim(logged_in, monkeypatch):  # noqa: F811
+    from dataclasses import replace
+
+    from ling.domains.deferred import service
+
+    config = _config()
+    provider = replace(config.providers["scripted"], request_mode="custom", timeout_seconds=330)
+    monkeypatch.setitem(globals(), "_config", lambda: replace(config, providers={"scripted": provider}))
+    window_id = await _new_window(logged_in.client)
+    await _run(logged_in, window_id=window_id, text="等会再聊", model_output="<<等会回 45>>")
+    row, = await _deferred_rows(window_id)
+    assert row.hard_deadline_at == row.chosen_due_at + timedelta(seconds=360)
+    async with session_scope() as db:
+        claim = await service.claim_due(db, lease_owner="worker", now=row.chosen_due_at)
+        assert claim.id == row.id and claim.lease_until >= row.hard_deadline_at
 
 
 async def test_unclamped_values_are_honest(logged_in: TestEnv) -> None:  # noqa: F811

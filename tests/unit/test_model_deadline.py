@@ -31,6 +31,15 @@ def config(kind="openai_compatible", *, first=60, total=120, second=None):
     )
 
 
+def test_delivery_wait_covers_the_selected_model_without_changing_recipients():
+    from ling.kernel.bridge import TurnResult, describe_timeout, turn_wait_seconds
+
+    assert turn_wait_seconds(config()) == 180
+    seconds = turn_wait_seconds(config(total=330))
+    assert seconds > 330
+    assert str(int(seconds)) in describe_timeout(TurnResult(timed_out=True, wait_seconds=seconds))
+
+
 @pytest.fixture
 def clock(monkeypatch):
     state = SimpleNamespace(now=0.0, calls=[], closed=[])

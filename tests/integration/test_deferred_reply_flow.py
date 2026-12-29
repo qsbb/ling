@@ -183,12 +183,14 @@ async def _sweep_at(moment: datetime) -> None:
         return
     with pytest.MonkeyPatch.context() as clock:
         clock.setattr(web_deferred, "utcnow", lambda: moment)
+        clock.setattr(worker_module, "utcnow", lambda: moment)
         outcome, reason, delivered_turn_id = await worker_module._run_deferred_turn(
             reply_id=claimed.id,
             window_id=claimed.window_id,
             subject_id=str(claimed.subject_id or ""),
             input_sequence=int(claimed.input_sequence),
             claim_generation=int(claimed.claim_generation),
+            deadline_at=min(claimed.hard_deadline_at, claimed.lease_until),
         )
     await worker_module._settle_deferred(
         claimed, outcome=outcome, reason=reason, delivered_turn_id=delivered_turn_id

@@ -58,6 +58,8 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+from ling.ports.model import DEFAULT_MODEL_TIMEOUT_SECONDS
+
 __all__ = [
     "ALLOWED_TRANSITIONS",
     "ACTIVE_STATES",
@@ -77,16 +79,9 @@ __all__ = [
 #: 时长。生成另给 :data:`HARD_DEADLINE_SECONDS` 的宽限（见那里）。
 MAX_DELAY_SECONDS = 300
 
-#: 到点之后允许生成多久。到 `chosen_due_at + 这个数` 还没交付正文就发兜底短句。
-#:
-#: 为什么必须有这个上界：没有它，"她选了 300 秒"会变成"用户等 300 秒 + 生成
-#: 超时（不知道多久）+ 再等"——用户面对的是**无上界**的等待，而这正是延后
-#: 回复最容易变成"消息石沉大海"的地方。
-#:
-#: 为什么是 60 秒而不是更长：一轮正常生成在 P95 上远小于这个数（见
-#: `kernel/turn.py` 的流式超时），60 秒足够覆盖"上下文重编译 + 一次生成"；
-#: 再长就变成"她说了 5 分钟却 7 分钟才回"，与她承诺的时长不符。
-HARD_DEADLINE_SECONDS = 60
+#: 登记时固化的生成窗口，包含所用模型的一次请求与上下文、提交时间。
+#: 既有记录以原截止时间为准，配置更改不会追溯延展一次旧授权。
+HARD_DEADLINE_SECONDS = DEFAULT_MODEL_TIMEOUT_SECONDS + 30
 
 
 class DeferredReplyState(StrEnum):

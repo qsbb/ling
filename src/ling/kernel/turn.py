@@ -2923,6 +2923,7 @@ class TurnCoordinator:
                         turn_id=turn_id,
                         intent=defer_intent,
                         user_text=user_text,
+                        generation_window=config.model_lease(profile),
                     )
                     if defer_plan is not None:
                         # `turn.deferred` 必须**先于** `turn.completed` 发出：
@@ -3693,6 +3694,7 @@ class TurnCoordinator:
         turn_id: str,
         intent: DeferIntent,
         user_text: str,
+        generation_window: timedelta,
     ) -> dict[str, object] | None:
         """把她的延后意图登记成一条持久记录，返回 `turn.deferred` 的载荷。
 
@@ -3755,6 +3757,7 @@ class TurnCoordinator:
             requested_delay_ms=int(intent.requested_seconds) * 1000,
             clamped=bool(intent.clamped),
             delivery_target=delivery_target,
+            generation_window=generation_window,
         )
         if row is None:
             # 同一轮已经有一条了（重试 / 两个入口都解析到标记）。

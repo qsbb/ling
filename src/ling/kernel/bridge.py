@@ -95,6 +95,8 @@ from ling.models.call_evidence import collect_calls, record_delivery
 from ling.ops.diagnostics import reason_text
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import GroupHistoryAccess
+from ling.ports.config import EffectiveConfig
+from ling.ports.model import DEFAULT_MODEL_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from ling.config import Settings
@@ -151,9 +153,14 @@ SEND_BUCKET_CAPACITY = 3.0  # 每窗口突发 3 段
 SEND_BUCKET_REFILL_SECONDS = 3.0  # 之后每 3 秒补 1 段
 WINDOW_GATE_LIMIT = 256  # 进程内最多保留多少个窗口的闸门
 
-# 一轮生成最多等多久（秒）。**这是工程初值**：180 秒是原来写死的值，
-# 保留它，但抽成常量便于测试注入（测试不可能真等三分钟）。
-TURN_WAIT_TIMEOUT_SECONDS = 180.0
+# 平台事件流的静默保护，给上下文与工具留出原有余量。
+TURN_WAIT_TIMEOUT_SECONDS = DEFAULT_MODEL_TIMEOUT_SECONDS + 60
+
+
+def turn_wait_seconds(config: object) -> float:
+    if not isinstance(config, EffectiveConfig):
+        return TURN_WAIT_TIMEOUT_SECONDS
+    return TURN_WAIT_TIMEOUT_SECONDS + max(0.0, config.model_timeout("dialogue.fast") - DEFAULT_MODEL_TIMEOUT_SECONDS)
 
 
 async def _sleep(seconds: float) -> None:
@@ -414,6 +421,7 @@ class TurnResult:
     # 这一轮**生成超时**了（没有等到 turn.completed/failed）。
     # 正文可能还在路上，也可能已经落库；总之**不能记成"回了"**。
     timed_out: bool = False
+    wait_seconds: float | None = None
     # 超时时已经流出来的字数（0 = 一个字都还没生成）。
     partial_chars: int = 0
     # 她想引用但 id 对不上（被降级为普通消息）。留痕，别让它静默消失。
@@ -495,7 +503,7 @@ def describe_timeout(result: TurnResult) -> str:
     - 一个字都没生成 → 这一轮真的没有内容；
     - 请求了停止但收尾还没跑完 → 正文会在收尾时落库。
     """
-    seconds = int(TURN_WAIT_TIMEOUT_SECONDS)
+    seconds = int(result.wait_seconds if result.wait_seconds is not None else TURN_WAIT_TIMEOUT_SECONDS)
     if result.partial_chars <= 0:
         return (
             f"生成超时（{seconds} 秒）：还没有生成任何内容，已请求停止；"
@@ -2208,7 +2216,7 @@ class InboundBridge:
                 envelope=envelope,
                 turn_id=turn.id,
                 subject_id=subject_id,
-                text_len_readable=len(reply_text), receipt=receipt,
+                text_len_readable=len(reply_text), receipt=receipt, wait_seconds=turn_result.wait_seconds,
                 addressed=addressed,
             )
             await conversation.correct_handled_for_turn(
@@ -3153,6 +3161,7 @@ class InboundBridge:
         turn_id: str,
         subject_id: str,
         text_len_readable: int,
+        wait_seconds: float | None = None,
         receipt: ReplyReceiptTarget,
         addressed: bool,
     ) -> str:
@@ -3173,7 +3182,7 @@ class InboundBridge:
             turn_id=turn_id,
             reason="generation_timeout",
             detail=(
-                f"生成超过 {int(TURN_WAIT_TIMEOUT_SECONDS)} 秒未结束；"
+                f"等待生成超过 {int(wait_seconds or TURN_WAIT_TIMEOUT_SECONDS)} 秒"
                 f"返回时可见正文 {text_len_readable} 字"
             ),
         )
@@ -4215,8 +4224,9 @@ class InboundBridge:
         operation_unconfirmed = False
         recall_result = None
         target = ReplyReceiptTarget(window_id, turn_id, attempt, None)
+        wait_seconds = turn_wait_seconds(effective)
         async for event in platform_events(
-            queue, target=target, actor_id=self._actor_id, subject_id=subject_id, timeout=TURN_WAIT_TIMEOUT_SECONDS,
+            queue, target=target, actor_id=self._actor_id, subject_id=subject_id, timeout=wait_seconds,
         ):
             if event.event == "turn.timeout":
                 # **超时不等于没内容**：已经流出来的部分还在（`CancelRegistry`
@@ -4226,7 +4236,7 @@ class InboundBridge:
                 logger.warning(
                     "轮次 %s 超过 %.0f 秒未结束（已生成 %d 字），转交收尾/续发",
                     turn_id,
-                    TURN_WAIT_TIMEOUT_SECONDS,
+                    wait_seconds,
                     len(partial_text),
                 )
                 break
@@ -4327,6 +4337,7 @@ class InboundBridge:
             suppressed_reason=suppressed_reason,
             raw_chars=raw_chars,
             timed_out=timed_out,
+            wait_seconds=wait_seconds,
             deferred=deferred,
             deferred_due_at=deferred_due_at,
             deferred_id=deferred_id,

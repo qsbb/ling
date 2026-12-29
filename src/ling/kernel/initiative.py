@@ -26,7 +26,7 @@ async def run_initiative(
     query: str = "",
 ) -> tuple[str, StagedReply | None]:
     """Both scheduled and manually triggered contact use the ordinary private turn."""
-    from ling.kernel.bridge import TURN_WAIT_TIMEOUT_SECONDS
+    from ling.kernel.bridge import TURN_WAIT_TIMEOUT_SECONDS, turn_wait_seconds
 
     subject = window.subject_id
     if not subject or window.visibility != "subject_private" or window.archived or not initiative.wish:
@@ -42,7 +42,7 @@ async def run_initiative(
     )
     async for event in platform_events(
         queue, target=ReplyReceiptTarget(window.id, turn_id, 1, None),
-        actor_id=window.actor_id, subject_id=subject, timeout=TURN_WAIT_TIMEOUT_SECONDS,
+        actor_id=window.actor_id, subject_id=subject, timeout=turn_wait_seconds(snapshot.config),
     ):
         if event.event in {"turn.timeout", "turn.checking", "turn.failed", "turn.stopped"}:
             return event.event, None

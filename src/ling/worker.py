@@ -1845,6 +1845,7 @@ async def _run_deferred_turn(
     subject_id: str,
     input_sequence: int,
     claim_generation: int,
+    deadline_at: datetime,
     delivery_target: dict[str, str] | None = None,
 ) -> tuple[str, str, str]:
     """到点后跑一个**新的逻辑轮次**并投递。返回 ``(结果, 原因, 消息 id)``。
@@ -1885,7 +1886,6 @@ async def _run_deferred_turn(
     """
     from ling.domains.conversation.service import ConversationService
     from ling.domains.deferred import service as deferred
-    from ling.domains.deferred.state import HARD_DEADLINE_SECONDS
     from ling.infra.coordination import SpeakLeaseStore
     from ling.infra.models import Window
     from ling.infra.security import SecretBox
@@ -2018,7 +2018,8 @@ async def _run_deferred_turn(
 
     target = ReplyReceiptTarget(window_id, turn_id, int(turn.attempt), None)
     async for event in platform_events(
-        queue, target=target, actor_id=settings.actor_id, subject_id=subject_id, timeout=float(HARD_DEADLINE_SECONDS),
+        queue, target=target, actor_id=settings.actor_id, subject_id=subject_id,
+        timeout=(deadline_at - utcnow()).total_seconds(), total=True,
     ):
         name, data = event.event, cast(dict, event.data)
         if name == "turn.timeout":
@@ -2216,6 +2217,7 @@ async def handle_deferred_reply_sweep(payload: dict) -> None:  # noqa: ARG001
         subject_id=str(claimed.subject_id or ""),
         input_sequence=int(claimed.input_sequence),
         claim_generation=int(claimed.claim_generation),
+        deadline_at=min(claimed.hard_deadline_at, claimed.lease_until),
         delivery_target=claimed.delivery_target,
     )
     await _settle_deferred(
@@ -3488,7 +3490,11 @@ async def _reply_in_group_window(  # noqa: ANN001
     from ling.kernel.platform_turn import platform_events, remember_check
 
     target = ReplyReceiptTarget(window.id, turn.id, reply_attempt, None)
-    async for event in platform_events(queue, target=target, actor_id=settings.actor_id, subject_id=subject_id, timeout=180.0):
+    from ling.kernel.bridge import turn_wait_seconds
+
+    async for event in platform_events(
+        queue, target=target, actor_id=settings.actor_id, subject_id=subject_id, timeout=turn_wait_seconds(effective),
+    ):
         name, data = event.event, cast(dict, event.data)
         if name == "turn.receipts":
             if evidence is not None:

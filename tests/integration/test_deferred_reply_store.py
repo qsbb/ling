@@ -123,8 +123,8 @@ async def test_schedule_persists_deadlines_from_now(web_env: TestEnv) -> None:  
     assert row is not None
     assert row.state == DeferredReplyState.pending.value
     assert row.chosen_due_at == NOW + timedelta(seconds=45)
-    # 生成宽限 60 秒，且**短于**"用户再等一轮"的直觉
-    assert row.hard_deadline_at == NOW + timedelta(seconds=45 + 60)
+    # 角色选择的等待和模型生成分开，另留事务收尾时间。
+    assert row.hard_deadline_at == NOW + timedelta(seconds=45 + 120 + 30)
     assert row.applied_delay_ms == 45_000
 
 

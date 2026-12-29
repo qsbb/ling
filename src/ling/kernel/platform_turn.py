@@ -49,12 +49,16 @@ def _matches(item: TurnStreamEvent, target: ReplyReceiptTarget) -> bool:
 
 async def platform_events(
     queue: asyncio.Queue, *, target: ReplyReceiptTarget, actor_id: str, subject_id: str, timeout: float,
+    total: bool = False,
 ) -> AsyncIterator[TurnStreamEvent]:
     """Accept a single matching outcome. Deltas prove reading, never delivery."""
     deferred = None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout if total else None
     while True:
         try:
-            item = await asyncio.wait_for(queue.get(), timeout)
+            remaining = deadline - loop.time() if deadline is not None else timeout
+            item = await asyncio.wait_for(queue.get(), remaining)
         except TimeoutError:
             yield TurnStreamEvent("turn.timeout")
             return
