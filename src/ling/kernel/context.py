@@ -1568,25 +1568,23 @@ class ContextCompiler:
         # **模型推断必须标注为不确定**——这是 fact_eligible 在上下文侧的对应物：
         # 库里已经把 model_inference 挡在事实之外，提示里也要挡一次，
         # 否则模型会把自己上一轮的猜测当成"用户告诉过我"继续说下去。
-        from ling.domains.media.service import ORIGIN_MODEL, MediaEvidenceService
+        from ling.domains.media.service import CHAT_MEDIA_KINDS, ORIGIN_MODEL, MediaEvidenceService
         from ling.domains.media.video import short_ref_for
         from ling.infra.models import Subject as _Subject
 
         media_service = MediaEvidenceService(self._session, actor_id=self._actor_id)
         try:
-            attached_ids = await media_service.turn_attachments(window_id, current_turn_id)
-            media_items = await media_service.described_in_window(
+            # 原生群聊的已读描述、未看视频和操作入口全部跟随实际展示的气泡。
+            attached_ids = [] if qq_group_screen else await media_service.turn_attachments(window_id, current_turn_id)
+            media_items = [] if qq_group_screen else await media_service.described_in_window(
                 window_id=window_id, limit=3, attached=attached_ids,
             )
-            if qq_group_screen:
-                # The QQ screen uses the actual message and attachment number, never recency rank.
-                media_items = [item for item in media_items if item.kind not in {"image", "emoji"}]
         except Exception as exc:  # noqa: BLE001 - 媒体失败不影响本轮
             media_items = []
             attached_ids = []
             compiled_meta["media_error"] = f"{type(exc).__name__}: {exc}"[:200]
         try:
-            videos = await media_service.undescribed_videos(
+            videos = [] if qq_group_screen else await media_service.undescribed_videos(
                 window_id=window_id, limit=3, attached=attached_ids,
             )
         except Exception as exc:  # noqa: BLE001 - 视频提示失败不影响本轮
@@ -3264,8 +3262,8 @@ class ContextCompiler:
                 label = prior.coverage.label(prior.kind)
                 if source:
                     label += f"；源消息 {MESSAGE_ID_MARKER.format(token=source)}"
-                picture = qq_group_screen and prior.kind in {"image", "emoji"}
-                if picture:
+                group_media = qq_group_screen and prior.kind in CHAT_MEDIA_KINDS
+                if group_media:
                     attachment = await self._session.get(MessageAttachment, prior.attachment_id)
                     if attachment is None or not attachment.evidence_id:
                         continue
@@ -3287,7 +3285,7 @@ class ContextCompiler:
                 )
                 read_history.append(CompiledMessage(
                     role="user", content=content, key=lane_key("short_memory"), lane="short_memory",
-                    source_attachment_id=prior.attachment_id if picture else None,
+                    source_attachment_id=prior.attachment_id if group_media else None,
                 ))
                 read_source_ids.add(prior.message_id)
                 if use_digest:

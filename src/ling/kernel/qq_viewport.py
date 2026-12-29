@@ -24,6 +24,7 @@ from ling.domains.conversation.service import (
     split_window_ref,
     visible_to_model,
 )
+from ling.domains.media.service import CHAT_MEDIA_KINDS
 from ling.infra.models import (
     IdempotencyKey,
     MediaEvidenceRow,
@@ -69,7 +70,7 @@ def _label(text: str | None, limit: int) -> str:
     return hide_link_locations(text or "")[:limit]
 
 
-def _with_picture_event(query, receiver: str, platform_id):
+def _with_media_event(query, receiver: str, platform_id):
     """Use the same attachment, author and ingress event for previews, reads and reopens."""
     a, e = MessageAttachment, MediaEvidenceRow
     return query.join(a, a.message_id == Message.id).join(
@@ -83,12 +84,12 @@ def _with_picture_event(query, receiver: str, platform_id):
     )
 
 
-async def matches_picture_event(
+async def matches_media_event(
     db: AsyncSession, attachment: MessageAttachment, receiver: str, platform_id: str | None,
 ) -> bool:
     if not platform_id or not attachment.evidence_id:
         return False
-    query = _with_picture_event(select(Message.id), receiver, platform_id)
+    query = _with_media_event(select(Message.id), receiver, platform_id)
     return await db.scalar(query.where(
         Message.id == attachment.message_id, MessageAttachment.id == attachment.id,
         MediaEvidenceRow.id == attachment.evidence_id,
@@ -169,8 +170,8 @@ class QQViewport:
         self.page_quotes: dict[str, str] = {}
         self._messages: dict[str, str] = {}
         self._items: dict[tuple[str, int], str] = {}
-        self.picture_sources: set[str] = set()
-        self.picture_attachments: set[str] = set()
+        self.media_sources: set[str] = set()
+        self.media_attachments: set[str] = set()
 
     @property
     def page_end_sequence(self) -> int:
@@ -301,7 +302,7 @@ class QQViewport:
         ).execution_options(populate_existing=True))
         return (line[0], a) if a else None
 
-    async def _group_pictures(
+    async def _group_media(
         self, db: AsyncSession, window: Window, attachments: list[str],
     ) -> dict[str, dict[str, Any]]:
         """Only already-described items from the actual opening page. Never fetch on display."""
@@ -318,25 +319,27 @@ class QQViewport:
             MemoryPurgeTombstone.subject_id == Message.sender_subject_id,
             MemoryPurgeTombstone.requested_at >= Message.created_at,
         ).correlate(Message).exists()
-        rows = await db.execute(_with_picture_event(query, self.receiver, query.selected_columns.mid).where(
+        rows = await db.execute(_with_media_event(query, self.receiver, query.selected_columns.mid).where(
             a.id.in_(attachments), a.actor_id == self.actor_id,
             a.platform_ref["instance"].as_string() == self.instance,
             e.description.is_not(None), e.describe_failed_at.is_(None),
             media_source_available(now=utcnow()), ~forgotten,
         ).with_only_columns(
-            Message.id, a.id, e.id, e.description_origin, e.description,
+            Message.id, a.id, e.id, e.kind, e.description_origin, e.description,
         ).order_by(Message.sequence.desc(), a.ordinal))
         remaining = DEFAULT_BUDGETS["media"]
         allowed: dict[str, bool] = {}
         previews: dict[str, dict[str, Any]] = {}
-        for message_id, aid, evidence_id, origin, body in rows:
+        for message_id, aid, evidence_id, media_kind, origin, body in rows:
             if message_id not in allowed:
                 allowed[message_id] = await current_worker_source(db, window, message_id)
             if not allowed[message_id] or not body:
                 continue
-            self.picture_sources.update((f"message:{message_id}", f"media:{evidence_id}"))
+            self.media_sources.update((f"message:{message_id}", f"media:{evidence_id}"))
             text = hide_link_locations(body)
-            field = "visual_inference" if origin == ORIGIN_MODEL else "description"
+            field = "description"
+            if origin == ORIGIN_MODEL:
+                field = "audio_inference" if media_kind == "audio" else "visual_inference"
             cost = estimate_tokens(text)
             if cost <= remaining:
                 previews[aid] = {field: text}
@@ -450,7 +453,7 @@ class QQViewport:
         by_message: dict[str, list[MessageAttachment]] = defaultdict(list)
         for item in items:
             by_message[item.message_id].append(item)
-        labels, accounts = await ConversationService(db, actor_id=self.actor_id)._sender_labels(
+        labels, accounts = ({}, {}) if group else await ConversationService(db, actor_id=self.actor_id)._sender_labels(
             self.window_id, [r[0] for r in rows],
         )
         own: tuple[GroupSpeech, ...] = ()
@@ -507,13 +510,13 @@ class QQViewport:
         page = {mid: row.id for row, mid, _ in rows if counts[mid] == 1}
         previews = {}
         if group and picture_context:
-            # The screen owns all visible pictures, even when a prior read is no longer authorized.
-            self.picture_attachments = {
-                a.id for items in by_message.values() for a in items if a.kind in {"image", "emoji"}
+            # The screen owns the visible media, even after a prior read loses authorization.
+            self.media_attachments = {
+                a.id for items in by_message.values() for a in items if a.kind in CHAT_MEDIA_KINDS
             }
-            pictures = [a.id for source in page.values() for a in by_message[source] if a.kind in {"image", "emoji"}]
-            if pictures:
-                previews = await self._group_pictures(db, window, pictures)
+            media = [a.id for source in page.values() for a in by_message[source] if a.kind in CHAT_MEDIA_KINDS]
+            if media:
+                previews = await self._group_media(db, window, media)
         self_by_mid = {
             mid: item.message.message_id for item in own for mid in item.platform_ids if counts[mid] == 1
         }

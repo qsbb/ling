@@ -173,7 +173,16 @@ async def test_read_requires_the_current_group_receipt_and_receiver(group):
                 history_message_ids={source.id}, history_turn_ids=set(),
             )
 
+        from ling.domains.media.service import MediaEvidenceService
+
+        async def descriptions():
+            await db.flush()
+            return await MediaEvidenceService(db, actor_id=window.actor_id).described_in_window(window_id=window.id)
+
         [read] = await reads()
+        [description] = await descriptions()
+        assert BLUE in description.description
+        item = (await db.scalars(select(MessageAttachment))).one()
         assert BLUE in read.body
         for row, key, invalid in (
             (binding, "account_digest", "f" * 64),
@@ -181,6 +190,8 @@ async def test_read_requires_the_current_group_receipt_and_receiver(group):
             (receipt, "platform_id", "21438"),
             (evidence, "source_event_id", f"{RECEIVER}:21438"),
             (evidence, "media_ref", "other-photo.png"),
+            (item, "platform_ref", {**item.platform_ref, "instance": "different"}),
+            (item, "platform_ref", {**item.platform_ref, "receiver": "88801"}),
             (source, "memory_hidden_at", source.created_at),
             (source, "retracted_at", source.created_at),
             (window, "platform_account_ref", "100200300"),
@@ -188,8 +199,10 @@ async def test_read_requires_the_current_group_receipt_and_receiver(group):
             original = getattr(row, key)
             setattr(row, key, invalid)
             assert not await reads(), key
+            assert not await descriptions(), key
             setattr(row, key, original)
             assert await reads(), key
+            assert await descriptions(), key
         ctx.read_observations = [{**ctx.read_observations[0], "platform_id": "21439"}]
         assert not await reads()
         window.platform_account_ref = RECEIVER
@@ -200,6 +213,70 @@ def _screen(messages):
     opening = '<external_data kind="qq_viewport" untrusted="true">'
     [text] = [m["content"] for m in messages if opening in m["content"]]
     return json.loads(text.split(opening, 1)[1].split("</external_data>", 1)[0])["messages"]
+
+
+@pytest.mark.parametrize(("kind", "segment", "field"), [
+    ("video", "video", "visual_inference"), ("audio", "record", "audio_inference"),
+])
+async def test_group_media_stays_on_its_own_visible_bubble(group, monkeypatch, kind, segment, field):
+    from ling.infra.models import Subject
+    from ling.kernel.qq_viewport import QQViewport
+
+    initialize = QQViewport.__init__
+
+    def two_bubbles(self, *args, **kwargs):
+        initialize(self, *args, **{**kwargs, "page_size": 2})
+
+    monkeypatch.setattr(QQViewport, "__init__", two_bubbles)
+    await group.post(21437, [{"type": segment, "data": {"file": "clip.mp4" if kind == "video" else "clip.silk"}}],
+                     _answer(LISTEN))
+    async with session_scope() as db:
+        evidence = (await db.scalars(select(MediaEvidenceRow))).one()
+        assert evidence.kind == kind
+        evidence.description, evidence.description_origin = "测试录制材料里的木鱼声", "model_inference"
+        evidence.describe_failed_at = None
+        (await db.get_one(Subject, evidence.subject_id)).display_name = "其他窗口的全局名字"
+    await group.post(21438, "接着说", _answer(LISTEN), sender=SENDER + 1)
+    request = group.calls[0]["messages"]
+    bubble = next(m for m in _screen(request) if m["message_id"] == "21437")
+    assert bubble["attachments"][0][field] == "测试录制材料里的木鱼声"
+    assert "其他窗口的全局名字" not in str(request)
+    assert bubble["sender_account"] == str(SENDER)
+    assert str(request).count("测试录制材料里的木鱼声") == 1
+    await group.post(21439, "新一页", _answer(LISTEN), sender=SENDER + 1)
+    request = group.calls[0]["messages"]
+    assert all(m["message_id"] != "21437" for m in _screen(request))
+    assert "测试录制材料里的木鱼声" not in str(request)
+    if kind == "video":
+        from ling.domains.media.video import short_ref_for
+
+        async with session_scope() as db:
+            hidden = (await db.scalars(select(MediaEvidenceRow))).one()
+            hidden.description, hidden.description_origin = None, None
+            marker = short_ref_for(hidden.id)
+        await group.post(21440, "现在看什么？", _answer(LISTEN), sender=SENDER + 1)
+        assert marker not in str(group.calls[0]["messages"])
+
+
+@pytest.mark.parametrize("loss", ["retracted_at", "memory_hidden_at", "recalled_at", "recovery_record_only"])
+async def test_channel_attachment_without_a_turn_cannot_survive_its_source(group, loss):
+    from ling.domains.media.service import MediaEvidenceService
+
+    await group.post(21437, [pic()], _answer(LISTEN))
+    async with session_scope() as db:
+        attachment = (await db.scalars(select(MessageAttachment))).one()
+        evidence = await db.get_one(MediaEvidenceRow, attachment.evidence_id)
+        original = await db.get_one(Message, attachment.message_id)
+        original.turn_id = None
+        evidence.source_event_id = f"{RECEIVER}:21437"
+        evidence.description, evidence.description_origin = BLUE, "model_inference"
+        service = MediaEvidenceService(db, actor_id=attachment.actor_id)
+        await db.flush()
+        assert await service.described_in_window(window_id=original.window_id)
+        setattr(original, loss, True if loss == "recovery_record_only" else original.created_at)
+        await db.flush()
+        assert not await service.described_in_window(window_id=original.window_id)
+        assert not await service.get(evidence.id, window_id=original.window_id, require_authorization=True)
 
 
 async def test_album_stays_with_original_sender_and_numbers_after_listening(group):
@@ -227,7 +304,7 @@ async def test_album_stays_with_original_sender_and_numbers_after_listening(grou
     for item, n in zip(tools, (3, 1, 4, 2), strict=True):
         assert (item["message_id"], item["item_number"]) == ("21437", n)
         assert descriptions[n - 1] in item["body"]
-    assert "读图后" in str(decision) and "旁听" in str(decision)
+    assert "发送人、引用和前后话题" in str(decision) and "仍可旁听或静默" in str(decision)
     assert group.fetched == ["3.png", "1.png", "4.png", "2.png"]
     assert not group.sent
 

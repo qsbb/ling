@@ -1906,8 +1906,8 @@ class TurnCoordinator:
                         if group_view.advice_source:
                             compiled.context_sources.add(group_view.advice_source)
                         guidance = GROUP_OPTIONS
-                        if qq_browse.viewport.picture_attachments:
-                            guidance += "读图后结合发送人、引用和前后话题决定是否接话。仍可旁听或静默，无需复述画面。"
+                        if qq_browse.viewport.media_attachments:
+                            guidance += "查看附件后结合发送人、引用和前后话题决定是否接话。仍可旁听或静默，无需复述内容。"
                         if scene := participation_scenario(compiled, qq_browse.address):
                             guidance = hide_link_locations(scene) + "\n" + guidance
                         if audience and audience.mode is not IsolationMode.sealed:
@@ -1949,7 +1949,7 @@ class TurnCoordinator:
                                 })
                             kept_messages, kept_annotations = [], []
                             for request, annotation in zip(messages, compiled.annotated, strict=True):
-                                if annotation.source_attachment_id in qq_browse.viewport.picture_attachments:
+                                if annotation.source_attachment_id in qq_browse.viewport.media_attachments:
                                     continue
                                 local_id = annotation.source_message_id
                                 if annotation.lane == "history" and local_id in offscreen:
@@ -2626,7 +2626,7 @@ class TurnCoordinator:
                     def note_request(request: Sequence[ChatMessageIn]) -> None:
                         # A group picture can first become visible in a later qq_open result.
                         if qq_browse is not None:
-                            sources.update(qq_browse.viewport.picture_sources)
+                            sources.update(qq_browse.viewport.media_sources)
                         # Replace, never union: an abandoned model step is not the selected request.
                         settlement.draft = compiled.draft_in_request(request) if compiled is not None else None
 

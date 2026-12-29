@@ -27,6 +27,7 @@ from ling.infra.models import (
     MemoryPurgeTombstone,
     MemoryRow,
     Message,
+    MessageAttachment,
     QQAccountClaim,
     Subject,
     Turn,
@@ -43,13 +44,24 @@ def open_purge_exists(subject_id: str | SQLColumnExpression[str | None]) -> Colu
     ).correlate_except(MemoryPurgeTombstone).exists()
 
 
+def attached_media_source() -> ColumnElement[bool]:
+    """平台纯媒体可以没有 Turn。附件行才是原消息与证据之间的连接。"""
+    return select(MessageAttachment.id).where(
+        MessageAttachment.evidence_id == MediaEvidenceRow.id,
+        MessageAttachment.message_id == Message.id,
+        MessageAttachment.window_id == MediaEvidenceRow.window_id,
+        MessageAttachment.actor_id == MediaEvidenceRow.actor_id,
+    ).correlate(Message, MediaEvidenceRow).exists()
+
+
 def hidden_media_source() -> ColumnElement[bool]:
     source = MediaEvidenceRow.source_event_id
     hidden_message = select(Message.id).outerjoin(Turn, Turn.id == Message.turn_id).where(
         Message.window_id == MediaEvidenceRow.window_id, Message.role == "user",
         Message.sender_subject_id == MediaEvidenceRow.subject_id,
-        or_(func.concat("message:", Message.id) == source, Turn.client_turn_id == source),
-        or_(Message.memory_hidden_at.is_not(None), Message.retracted_at.is_not(None)),
+        or_(func.concat("message:", Message.id) == source, Turn.client_turn_id == source, attached_media_source()),
+        or_(Message.memory_hidden_at.is_not(None), Message.retracted_at.is_not(None),
+            Message.recalled_at.is_not(None), Message.recovery_record_only.is_(True)),
     ).correlate(MediaEvidenceRow).exists()
     return hidden_message | open_purge_exists(MediaEvidenceRow.subject_id)
 

@@ -27,22 +27,28 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, case, false, func, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.consent.service import ConsentService, ConsentView
-from ling.infra.memory_privacy import hidden_media_source
+from ling.infra.memory_privacy import attached_media_source, hidden_media_source
 from ling.infra.models import (
     ConsentRule,
+    IdempotencyKey,
     MediaEvidenceRow,
     MediaReadJob,
     Message,
     MessageAttachment,
+    OneBotRecoveryInput,
+    OneBotRecoveryReceiver,
+    OneBotRecoveryRoute,
     Turn,
     Window,
     utcnow,
 )
+from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+from ling.infra.platform_window import split_window_ref
 from ling.infra.security import new_id
 
 # 入站媒体能否被描述，取决于这个授权。默认关闭。
@@ -132,20 +138,66 @@ def _attached_evidence() -> ColumnElement[bool]:
     )
 
 
-def _chat_media_time():
-    """网页文件可先上传再移除。只有实际引用它的可见消息才提供发送时间。
-
-    同一文件会在窗口内去重，撤回最后一次发送时，之前仍可见的引用依然有效。
-    渠道证据沿用来源事件及授权检查，独立素材库与聊天历史分开。
-    """
+async def _chat_media_time(db: AsyncSession, window_id: str):
+    """取可见原件的发送时间，网页草稿按最近一次仍有效的引用，群聊按实际的入站事件。"""
     row = MediaEvidenceRow
-    sent = select(Message.created_at).where(
-        _visible_chat_message(), _attached_evidence(),
-    ).order_by(Message.sequence.desc()).limit(1).correlate(row).scalar_subquery()
-    return case(
-        (row.dedupe_key.startswith(dedupe_key_for("pending:upload:")), sent),
-        else_=row.created_at,
+    visible = select(Message.created_at).where(
+        _visible_chat_message(), Message.role == "user",
+    ).order_by(Message.sequence.desc()).limit(1).correlate(row)
+    window = await db.get(Window, window_id)
+    if not window or window.visibility != "group_scope" or window.channel not in {"onebot", "qqbot"}:
+        sent = visible.where(_attached_evidence()).scalar_subquery()
+        platform_sent = visible.where(
+            Message.sender_subject_id == row.subject_id, attached_media_source(),
+        ).scalar_subquery()
+        return case(
+            (row.dedupe_key.startswith(dedupe_key_for("pending:upload:")), sent),
+            else_=func.coalesce(platform_sent, row.created_at),
+        )
+
+    from ling.settings.connector_overrides import visible_group_sender
+
+    linked = visible.outerjoin(Turn, Turn.id == Message.turn_id).where(
+        Message.sender_subject_id == row.subject_id, Message.state == "completed",
+        await visible_group_sender(db, window_id),
     )
+    event = or_(Turn.client_turn_id == row.source_event_id, func.concat("message:", Message.id) == row.source_event_id)
+    if window.channel == "qqbot":
+        # QQ 官方通道的 media_refs 没有 OneBot 附件行，按消息所属的事件校验。
+        return linked.where(event).scalar_subquery()
+
+    parts = split_window_ref(window.platform_reference)
+    if not parts or parts[1] != "group" or window.archived or window.contact_unavailable:
+        return linked.where(false()).scalar_subquery()
+    instance, _, group_id = parts
+    a, mp = MessageAttachment, IdempotencyKey
+    receiver = a.platform_ref["receiver"].as_string()
+    linked = linked.join(a, a.message_id == Message.id).join(
+        mp, and_(mp.key == Message.id, mp.scope == PLATFORM_MESSAGE_ID_SCOPE),
+    ).where(
+        a.window_id == row.window_id, a.actor_id == row.actor_id, a.evidence_id == row.id, a.kind == row.kind,
+        a.platform_ref["media_ref"].as_string() == row.media_ref,
+        a.platform_ref["instance"].as_string() == instance,
+        or_(event, row.source_event_id == func.concat(receiver, ":", mp.result_ref)),
+    )
+    if window.platform_account_ref:
+        linked = linked.where(receiver == window.platform_account_ref)
+    bound = (await db.get(OneBotRecoveryReceiver, (window.actor_id, window.origin_instance_id), populate_existing=True)
+             if window.origin_instance_id else None)
+    if bound:
+        # 绑定接收端的群，旧账号、上一个接收周期或仅恢复的输入都不能提供上下文。
+        linked = linked.where(
+            func.encode(func.sha256(func.convert_to(func.concat("onebot-receiver:", receiver), "UTF8")), "hex")
+            == bound.account_digest,
+            select(OneBotRecoveryInput.id).join(OneBotRecoveryRoute).where(
+                OneBotRecoveryRoute.actor_id == window.actor_id,
+                OneBotRecoveryRoute.instance_id == window.origin_instance_id,
+                OneBotRecoveryRoute.epoch == bound.epoch, OneBotRecoveryRoute.group_id == group_id,
+                OneBotRecoveryInput.status == "ordinary_claimed", OneBotRecoveryInput.message_id == Message.id,
+                OneBotRecoveryInput.platform_id == mp.result_ref,
+            ).correlate(Message, mp).exists(),
+        )
+    return linked.scalar_subquery()
 
 
 def material_library_scope(*, actor_id: str, subject_id: str, now: datetime) -> ColumnElement[bool]:
@@ -168,6 +220,7 @@ ORIGIN_CAMERA = "camera"
 ORIGIN_GENERATED = "model_generated"
 
 DEFAULT_VISIBILITY = "window_private"
+CHAT_MEDIA_KINDS = frozenset({"image", "emoji", "audio", "video"})
 
 
 class MediaEvidenceError(Exception):
@@ -600,10 +653,7 @@ class MediaEvidenceService:
         first = select(func.min(Message.sequence)).where(
             Message.window_id == window_id, Message.turn_id == current_turn_id, Message.role == "user",
         ).correlate(None).scalar_subquery()
-        attachment = select(MessageAttachment.id).where(
-            MessageAttachment.message_id == Message.id, MessageAttachment.window_id == window_id,
-            MessageAttachment.evidence_id == row.id, MessageAttachment.actor_id == self._actor_id,
-        ).correlate(row, Message).exists()
+        attachment = attached_media_source()
         current = Message.turn_id == current_turn_id
         matches = await self._session.execute(
             select(row.id, func.bool_or(current)).join_from(row, Message, _visible_chat_message())
@@ -654,7 +704,7 @@ class MediaEvidenceService:
     ) -> list[EvidenceView]:
         """Apply the same consent and visibility checks to inputs and historical context."""
         row = MediaEvidenceRow
-        sent_at = _chat_media_time().label("sent_at")
+        sent_at = (await _chat_media_time(self._session, window_id)).label("sent_at")
         now = utcnow()
         statement = select(row, sent_at).where(
             row.actor_id == self._actor_id, row.window_id == window_id,

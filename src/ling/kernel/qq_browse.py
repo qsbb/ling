@@ -16,6 +16,7 @@ from sqlalchemy import select
 from ling.capabilities.tools import ToolHandler, ToolRisk, ToolSpec
 from ling.domains.conversation.service import ConversationService
 from ling.domains.media.routing import VISUAL_KINDS, use_dialogue_original
+from ling.domains.media.service import CHAT_MEDIA_KINDS
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Window
 from ling.kernel.decision import GroupAddress
@@ -293,8 +294,8 @@ class QQBrowse:
             )
         if not self.private_chat:
             guidance += "mentions 是明确的 @ 对象，quote 是引用的原发言人；标为「你」的是已确认送达的本人发言。"
-            if self.viewport.picture_attachments:
-                guidance += "按消息和附件编号对照图片，visual_inference 是已有的视觉推断，可能有误。"
+            if self.viewport.media_attachments:
+                guidance += "按消息和附件编号对照原件，visual_inference 和 audio_inference 是已有的视觉或语音推断，可能有误。"
                 if any(a.get("description_omitted") for m in view["messages"] for a in m.get("attachments", [])):
                     guidance += "description_omitted 表示已有描述未展开，可用 qq_open 重新查看。"
             if self.viewport.shown_reply_locator_ids:
@@ -441,9 +442,9 @@ class QQBrowse:
         data, excerpt = _open_page(
             result, offset, args.get("content_version"), item_number=None if self.private_chat else number,
         )
-        if (not self.private_chat and result.kind in {"image", "emoji"} and attachment.evidence_id
+        if (not self.private_chat and result.kind in CHAT_MEDIA_KINDS and attachment.evidence_id
                 and (excerpt or result.original is not None)):
-            self.viewport.picture_sources.update((f"message:{result.message_id}", f"media:{attachment.evidence_id}"))
+            self.viewport.media_sources.update((f"message:{result.message_id}", f"media:{attachment.evidence_id}"))
         if excerpt:
             # Observe exactly what crossed the tool boundary, not undisplayed pages.
             previous = self.opened.get(attachment.id)

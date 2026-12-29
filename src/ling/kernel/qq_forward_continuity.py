@@ -253,10 +253,11 @@ async def _visible_read(session: AsyncSession, window: Window, entry: ReadObserv
         if not evidence or evidence.kind != entry.kind or evidence.subject_id != source.sender_subject_id:
             return False
     if parts[1] == "group":
+        from ling.domains.media.service import CHAT_MEDIA_KINDS
         from ling.kernel.onebot_group_pilot import current_worker_source
-        from ling.kernel.qq_viewport import matches_picture_event
+        from ling.kernel.qq_viewport import matches_media_event
 
-        if entry.kind in {"image", "emoji"} and not await matches_picture_event(
+        if entry.kind in CHAT_MEDIA_KINDS and not await matches_media_event(
             session, attachment, entry.receiver, entry.platform_id,
         ):
             return False

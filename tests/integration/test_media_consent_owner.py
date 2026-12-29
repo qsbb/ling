@@ -219,14 +219,39 @@ async def test_description_cannot_switch_to_a_different_subject_with_same_revisi
 ) -> None:
     window_id = await _window(logged_in)
     assert await _grant(SPEAKER) == await _grant(OWNER)
+
+    async def share(db, subject, label, mid):
+        from ling.infra.models import IdempotencyKey, MessageAttachment
+        from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+        from ling.infra.security import new_id
+
+        service = MediaEvidenceService(db, actor_id=ACTOR)
+        ref = f"fixture/{mid}.png"
+        row = await service.record(
+            subject_id=subject, window_id=window_id, source_event_id=f"12345:{mid}",
+            media_ref=ref, consent_subjects=(OWNER,),
+        )
+        await service.describe(row.evidence_id, window_id=window_id, description=label)
+        assert not any(item.evidence_id == row.evidence_id for item in await service.described_in_window(
+            window_id=window_id,
+        ))
+        msg = await ConversationService(db, actor_id=ACTOR).add_message(
+            window_id, role="user", sender_subject_id=subject, text="[图片]",
+        )
+        db.add(IdempotencyKey(
+            id=new_id("idem"), scope=PLATFORM_MESSAGE_ID_SCOPE, key=msg.message_id, result_ref=str(mid),
+        ))
+        db.add(MessageAttachment(
+            id=new_id("att"), actor_id=ACTOR, window_id=window_id, message_id=msg.message_id,
+            ordinal=0, kind="image", evidence_id=row.evidence_id,
+            platform_ref={"media_ref": ref, "instance": "onebot-x", "receiver": "12345"},
+        ))
+        await db.flush()
+
     async with session_scope() as session:
         service = MediaEvidenceService(session, actor_id=ACTOR)
-        for subject, label in ((SPEAKER, "发言人的素材"), (OWNER, "主人的素材")):
-            row = await service.record(
-                subject_id=subject, window_id=window_id,
-                media_ref=f"fixture/{subject}.png", consent_subjects=(OWNER,),
-            )
-            await service.describe(row.evidence_id, window_id=window_id, description=label)
+        await share(session, SPEAKER, "发言人的素材", 1001)
+        await share(session, OWNER, "主人的素材", 1002)
         before = await service.described_in_window(window_id=window_id)
         assert {item.description for item in before} == {"发言人的素材", "主人的素材"}
 
@@ -235,11 +260,7 @@ async def test_description_cannot_switch_to_a_different_subject_with_same_revisi
         service = MediaEvidenceService(session, actor_id=ACTOR)
         after = await service.described_in_window(window_id=window_id)
         assert [item.description for item in after] == ["主人的素材"]
-        delegated = await service.record(
-            subject_id=SPEAKER, window_id=window_id,
-            media_ref="fixture/new.png", consent_subjects=(OWNER,),
-        )
-        await service.describe(delegated.evidence_id, window_id=window_id, description="主人授权的另一张")
+        await share(session, SPEAKER, "主人授权的另一张", 1003)
         visible = await service.described_in_window(window_id=window_id)
         assert {item.description for item in visible} == {"主人授权的另一张", "主人的素材"}
 
