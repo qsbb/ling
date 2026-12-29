@@ -23,6 +23,7 @@ from ling.api.deps import (
 from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerGuard
+from ling.api.routes.group_sessions import router as groups_router
 from ling.capabilities.channels import connector_for_instance, connector_for_namespace
 from ling.contracts.v1 import (
     AttachmentKind,
@@ -43,6 +44,7 @@ from ling.contracts.v1 import (
     PromptToolResult,
     SessionRecord,
 )
+from ling.domains.conversation import group_directory
 from ling.domains.conversation.service import (
     ConversationService,
     split_window_ref,
@@ -55,6 +57,7 @@ from ling.kernel.context import KEY_LABELS, KEY_ORDER, estimate_tokens
 from ling.ports.channel import ChannelConnector, OutboundMessage
 
 router = APIRouter(tags=["sessions"])
+router.include_router(groups_router)
 
 
 def _web_window_creator(request: Request, session: DbSession) -> ConversationService:
@@ -584,7 +587,8 @@ async def _session_records(
     if ids := [window.id for window in windows if window.channel != "web"]:
         for parent_id, child_id in await conversation.session.execute(
             select(Window.historical_parent_id, Window.id)
-            .where(Window.historical_parent_id.in_(ids), Window.actor_id == request.app.state.settings.actor_id)
+            .where(Window.historical_parent_id.in_(ids), Window.actor_id == request.app.state.settings.actor_id,
+                   Window.subject_id.in_({w.subject_id for w in windows}), Window.recovery_owner_subject_id.is_(None))
             .order_by(Window.created_at, Window.id)
         ):
             if parent_id:
@@ -616,6 +620,8 @@ async def _session_record(
 @router.get("/sessions", response_model=SessionListOut)
 async def list_sessions(
     request: Request, auth: CurrentAuth, conversation: ConversationDep, ensure_default: bool = True,
+    search: Annotated[str, Query(max_length=128)] = "", offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int | None, Query(ge=1, le=500)] = None,
 ) -> SessionListOut:
     """按置顶、手动顺序和最近收到的消息列出会话。纯浏览时可关闭默认会话创建。"""
     windows = await conversation.list_windows(
@@ -630,7 +636,13 @@ async def list_sessions(
                 auth.user.subject_id
             )
         windows = [window]
-    return SessionListOut(sessions=await _session_records(request, conversation, windows))
+    records = await group_directory.grouped(
+        conversation.session, auth.user.subject_id, await _session_records(request, conversation, windows), windows,
+    )
+    if term := search.strip().casefold():
+        records = [r for r in records if any(term in (value or "").casefold()
+                   for value in (r.display_name, r.title, r.peer_id, r.last_message_preview))]
+    return SessionListOut(sessions=records[offset:offset + limit if limit else None])
 
 
 class PinSessionBody(BaseModel):

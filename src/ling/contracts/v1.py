@@ -883,6 +883,10 @@ class SessionRecord(StrictModel):
     send_unavailable_reason: str | None = None
     sending_account: str | None = None
     historical_session_ids: list[IdStr] = Field(default_factory=list)
+    group_id: IdStr | None = None
+    group_source_count: int = Field(default=0, ge=0)
+    group_revision: int | None = None
+    group_paused: bool = False
     current_session_id: IdStr | None = None
     # 这个会话**叫什么**（群名 / 渠道侧昵称）。``title`` 不承担这个职责：
     # 渠道窗口的 title 里存的是平台窗口标识（``onebot-x:group:100…``），

@@ -335,6 +335,52 @@ class ActorEvent(Base):
 # ------------------------------------------------------------------ conversation
 
 
+class GroupIdentity(Base, TimestampMixin):
+    """The shared group survives receiver changes. No sender permission lives on this row."""
+
+    __tablename__ = "group_identities"
+    __table_args__ = (
+        Index("uq_group_external", "actor_id", "namespace", "external_id", unique=True,
+              postgresql_where=sa.text("ended_at IS NULL")),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    namespace: Mapped[str] = mapped_column(String(160))
+    external_id: Mapped[str] = mapped_column(String(128))
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    primary_window: Mapped[str | None] = mapped_column(String(64))
+    paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
+    settings: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}")
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class GroupSource(Base, TimestampMixin):
+    """Non-overlapping, inclusive intervals of one original conversation."""
+
+    __tablename__ = "group_sources"
+    __table_args__ = (
+        Index("uq_group_current_source", "window_id", unique=True,
+              postgresql_where=sa.text("through_sequence IS NULL")),
+        UniqueConstraint("window_id", "from_sequence", name="uq_group_source_start"),
+        CheckConstraint("from_sequence >= 0 AND (through_sequence IS NULL OR through_sequence >= from_sequence)",
+                        name="ck_group_source_interval"),
+        Index("ix_group_sources_group", "group_id", "window_id"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    group_id: Mapped[str] = mapped_column(ForeignKey("group_identities.id", ondelete="CASCADE"))
+    window_id: Mapped[str] = mapped_column(ForeignKey("windows.id", ondelete="CASCADE"))
+    receiver: Mapped[str] = mapped_column(String(128))
+    instance: Mapped[str | None] = mapped_column(String(16))
+    reference: Mapped[str] = mapped_column(String(256))
+    evidence: Mapped[str] = mapped_column(String(20))
+    generation: Mapped[int | None] = mapped_column(Integer)
+    excluded: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
+    from_sequence: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    through_sequence: Mapped[int | None] = mapped_column(BigInteger)
+    valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class Window(Base, TimestampMixin):
     """会话窗口：一个 subject 与角色的一段连续对话。"""
 
@@ -696,6 +742,7 @@ class Message(Base):
     )
     attachment_display: Mapped[str | None] = mapped_column(Text, nullable=True)
     platform_mentions: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    platform_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reply_to_message_id: Mapped[str | None] = mapped_column(
         String(64),
         ForeignKey("messages.id", ondelete="SET NULL", name="fk_messages_reply_to_message_id"),

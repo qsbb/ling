@@ -264,4 +264,8 @@ async def resolve_platform_window(
         preferred.origin_scope, preferred.origin_instance_id = instance_key
         preferred.origin_status = "known"
     await db.flush()
+    if kind == "group":
+        from ling.infra.group_identity import attach
+
+        await attach(db, preferred, native=preferred.origin_status == "known")
     return preferred, created

@@ -1,0 +1,188 @@
+"""Read groups through each original window's ACL. A group identifier grants no access."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+
+from sqlalchemy import and_, func, or_, select, tuple_
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.api.errors import not_found
+from ling.contracts.v1 import SessionRecord
+from ling.domains.conversation.service import (
+    RECALLED_PREVIEW_TEXT,
+    ConversationService,
+    _message_preview_text,
+    _platform_unread,
+)
+from ling.infra import group_identity as groups
+from ling.infra.memory_privacy import verified_archive
+from ling.infra.models import (
+    ConnectorConfigHead,
+    ConnectorInstance,
+    GroupIdentity,
+    GroupSource,
+    MemoryRow,
+    Message,
+    Window,
+)
+
+
+def _current_imports(subject: str):
+    return select(MemoryRow.source_window_id).where(
+        MemoryRow.subject_id == subject, MemoryRow.visibility == "group_scope",
+        MemoryRow.source_visibility == "group_scope", MemoryRow.import_key.is_not(None),
+        MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None), MemoryRow.superseded_by.is_(None),
+        verified_archive(subject),
+    ).correlate(None)
+
+
+def _authorized(subject: str):
+    return and_(
+        groups.same_route(), Window.subject_id == subject,
+        Window.archived.is_(False), GroupSource.excluded.is_(False),
+        or_(GroupSource.evidence != "import", GroupSource.window_id.in_(_current_imports(subject))),
+    )
+
+
+def _messages(subject: str):
+    return (select(Message, GroupSource).select_from(GroupSource)
+            .join(GroupIdentity, GroupIdentity.id == GroupSource.group_id)
+            .join(Window, Window.id == GroupSource.window_id)
+            .join(Message, groups.interval())
+            .where(_authorized(subject), Message.memory_hidden_at.is_(None)))
+
+
+def _sort():
+    # Sequence breaks ties exclusively inside the same original route.
+    return (func.coalesce(Message.platform_event_at, Message.created_at),
+            Message.window_id, Message.sequence, Message.id)
+
+
+async def grouped(
+    db: AsyncSession, subject: str, records: list[SessionRecord], windows: Sequence[Window],
+) -> list[SessionRecord]:
+    ids = [w.id for w in windows if w.visibility == "group_scope" and w.channel in {"onebot", "qqbot"}]
+    if not ids:
+        return records
+    by_id = {r.session_id: r for r in records}
+    slot = ConnectorInstance
+    head = ConnectorConfigHead
+    rows = await db.execute(
+        groups.current_sources().add_columns(slot.enabled, slot.deleted_at, head.generation)
+        .outerjoin(slot, and_(Window.channel == slot.scope, GroupSource.instance == slot.instance_id))
+        .outerjoin(head, and_(head.scope == Window.channel, head.instance_id == GroupSource.instance))
+        .where(Window.id.in_(ids), _authorized(subject))
+    )
+    identities = {}
+    members: dict[str, list[groups.Route]] = defaultdict(list)
+    for group, source, window, enabled, deleted, generation in rows:
+        identities[group.id] = group
+        members[group.id].append(groups.Route(source, window, bool(enabled and not deleted), generation))
+    if not members:
+        return records
+    active_ids = {r.window.id for sources in members.values() for r in sources if r.usable}
+    stmt = _messages(subject).where(GroupSource.group_id.in_(members.keys())).with_only_columns(
+        Message.id.label("mid"), GroupSource.group_id.label("gid"),
+        func.row_number().over(partition_by=GroupSource.group_id, order_by=[k.desc() for k in _sort()]).label("rank"),
+        func.count().over(partition_by=GroupSource.group_id).label("total"),
+        func.count().filter(_platform_unread(), Window.id.in_(active_ids)).over(
+            partition_by=GroupSource.group_id,
+        ).label("unread"),
+    ).subquery()
+    latest = {gid: (message, total, unread) for gid, message, total, unread in await db.execute(
+        select(stmt.c.gid, Message, stmt.c.total, stmt.c.unread)
+        .join(Message, Message.id == stmt.c.mid).where(stmt.c.rank == 1)
+    )}
+    positions = {r.session_id: i for i, r in enumerate(records)}
+    hidden: set[str] = set()
+    for gid, routes in members.items():
+        group = identities[gid]
+        first = min(routes, key=lambda r: positions[r.window.id]).window.id
+        chosen = groups.primary(group, routes)
+        selected = by_id[chosen.window.id if chosen else first]
+        updates = {
+            "group_id": gid, "group_revision": group.revision, "group_paused": group.paused,
+            "group_source_count": len(routes), "pinned": by_id[first].pinned,
+            "message_count": 0, "unread_count": 0, "last_message_at": None,
+            "last_message_preview": None, "last_message_role": None,
+        }
+        if gid in latest:
+            last, total, unread = latest[gid]
+            updates.update({
+                "message_count": total, "unread_count": unread,
+                "last_message_at": last.platform_event_at or last.created_at,
+                "last_message_preview": _message_preview_text(last, recalled_text=RECALLED_PREVIEW_TEXT) or None,
+                "last_message_role": last.role,
+            })
+        by_id[first] = selected.model_copy(update=updates)
+        hidden.update(r.window.id for r in routes if r.window.id != first)
+    return [by_id[r.session_id] for r in records if r.session_id not in hidden]
+
+
+async def directory(
+    db: AsyncSession, *, subject: str, group_id: str, actor: str, edit: bool = False,
+) -> tuple[GroupIdentity, list[groups.Route]]:
+    stmt = select(GroupIdentity).where(GroupIdentity.id == group_id, GroupIdentity.actor_id == actor)
+    group = await db.scalar((stmt.with_for_update() if edit else stmt).execution_options(populate_existing=True))
+    if not group:
+        raise not_found("未找到此群")
+    routes = await groups.routes(db, group.id, visible_to=subject, history=True)
+    imports = {r.window.id for r in routes if r.source.evidence == "import"}
+    accepted = set(await db.scalars(_current_imports(subject))) if imports else set()
+    visible = [r for r in routes if not r.window.archived and (r.window.id not in imports or r.window.id in accepted)]
+    if not visible:
+        raise not_found("未找到此群")
+    return group, visible
+
+
+async def timeline(
+    conversation: ConversationService, *, group_id: str, subject: str, actor: str, operator: bool,
+    limit: int, before: str | None, search: str, source: str | None,
+) -> dict:
+    db = conversation.session
+    base = _messages(subject).where(GroupSource.group_id == group_id, GroupIdentity.actor_id == actor)
+    if source:
+        base = base.where(GroupSource.window_id == source)
+    keys = _sort()
+    stmt = base
+    if before:
+        position = (await db.execute(base.with_only_columns(*keys).where(Message.id == before))).one_or_none()
+        if not position:
+            raise not_found("此页的群来源已变化，请刷新")
+        stmt = stmt.where(tuple_(*keys) < tuple(position))
+    if search:
+        stmt = stmt.where(Message.retracted_at.is_(None), Message.recalled_at.is_(None),
+                          Message.text.icontains(search, autoescape=True))
+    found = list(await db.execute(stmt.order_by(*(k.desc() for k in keys)).limit(limit + 1)))
+    if not found and not await db.scalar(select(GroupSource.id).join(
+        GroupIdentity, GroupIdentity.id == GroupSource.group_id,
+    ).join(Window, Window.id == GroupSource.window_id).where(
+        GroupSource.group_id == group_id, GroupIdentity.actor_id == actor, _authorized(subject),
+    ).limit(1)):
+        raise not_found("未找到此群")
+    selected = found[:limit]
+    buckets: dict[str, list[Message]] = defaultdict(list)
+    quoted = set()
+    for row, _ in selected:
+        buckets[row.window_id].append(row)
+        if row.reply_to_message_id:
+            quoted.add(row.reply_to_message_id)
+    allowed = set(await db.scalars(base.with_only_columns(Message.id).where(Message.id.in_(quoted)))) if quoted else set()
+    views = {}
+    for window_id, messages in buckets.items():
+        hydrated = await conversation._hydrate_message_views(window_id, messages, viewer_subject_id=subject)
+        for view in hydrated:
+            item = view.to_contract(operator=operator).model_dump()
+            if item.get("reply_to_message_id") not in allowed:
+                item.update(reply_preview=None, reply_to_message_id=None)
+            views[view.message_id] = item
+    return {
+        "messages": [{
+            **views[m.id], "window_id": m.window_id, "source_id": s.id, "receiver": s.receiver,
+            "occurred_at": m.platform_event_at or m.created_at,
+            "received_at": m.platform_received_at or m.created_at, "record_only": m.recovery_record_only,
+        } for m, s in reversed(selected)],
+        "next_before": selected[-1][0].id if len(found) > limit else None,
+    }
