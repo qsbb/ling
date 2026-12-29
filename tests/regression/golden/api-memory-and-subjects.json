@@ -21,6 +21,7 @@
   },
   "listCoreMemory": {
     "body": {
+      "char_budget": "integer",
       "items": [
         {
           "core_id": "string",

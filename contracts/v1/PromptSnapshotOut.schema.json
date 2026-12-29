@@ -326,7 +326,7 @@
   },
   "$id": "https://ling.local/contracts/v1/PromptSnapshotOut.schema.json",
   "additionalProperties": false,
-  "description": "`GET /v1/messages/{message_id}/prompt` 的响应。\n\n``token_total`` 是**这一轮实际发出去**的估算总量；截断时它仍包含没存进\n`sections` 的部分，所以**不必等于** `sum(section.tokens)`。",
+  "description": "`GET /v1/messages/{message_id}/prompt` 的响应。\n\n``token_total`` 是上下文编译稿的估算总量；截断时它仍包含没存进\n`sections` 的部分，所以**不必等于** `sum(section.tokens)`。",
   "properties": {
     "created_at": {
       "anyOf": [
@@ -418,7 +418,7 @@
     },
     "token_total": {
       "default": 0,
-      "description": "这一轮实际发出去的 token 估算总量（含因超限未存进 sections 的部分）",
+      "description": "模型窗口裁剪前的 token 估算总量（含因快照超限未存进 sections 的部分）",
       "minimum": 0,
       "title": "Token Total",
       "type": "integer"
