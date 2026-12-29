@@ -274,3 +274,51 @@ def test_handler_and_scheduler_agree_on_topic() -> None:
     from ling.worker import HANDLERS
 
     assert "window.summary" in HANDLERS
+
+
+@pytest.mark.parametrize("startup", [True, False])
+async def test_router_recovers_without_new_publish_or_restart(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, startup: bool,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from ling import worker
+    from ling.settings import refresh
+    from tests.integration.test_memory_policy import _publish
+
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", None)
+    monkeypatch.setattr(worker, "_SECRET_CACHE", {})
+    monkeypatch.setattr(worker, "_SECRET_CACHE_REVISION", None)
+    monkeypatch.setattr(worker, "_ROUTER_REFRESH_LOCK", asyncio.Lock())
+    monkeypatch.setattr(worker, "_probe_provider_reachability", AsyncMock())
+    rewrite = AsyncMock(return_value="重写后的摘要。" * 12)
+    monkeypatch.setattr(worker, "_rewrite_summary", rewrite)
+    await _seed("retry-window")
+    if not startup:
+        assert await worker.init_memory_router()
+        await _publish(logged_in, {"memory": {"max_retention_days": 120}})
+        worker._SECRET_CACHE["retired"] = "obsolete"
+
+    async def fail_once(session, *, cache, **kwargs):
+        cache["partial"] = "unfinished"
+        raise ConnectionError("unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(refresh, "refresh_secrets", fail_once)
+        if startup:
+            assert not await worker.init_memory_router()
+        else:
+            await worker.refresh_memory_router_if_stale()
+        assert worker._MEMORY_ROUTER is None
+        assert not worker._SECRET_CACHE
+
+    refresh_spy = AsyncMock(wraps=refresh.refresh_secrets)
+    monkeypatch.setattr(refresh, "refresh_secrets", refresh_spy)
+    await asyncio.gather(worker.drain_outbox(limit=0), worker.drain_outbox(limit=0))
+    await worker.drain_outbox(limit=0)
+    assert refresh_spy.await_count == 1
+    await worker.handle_window_summary({"window_id": "retry-window"})
+    assert (await _read("retry-window")).summary == rewrite.return_value
+    rewrite.assert_awaited_once()

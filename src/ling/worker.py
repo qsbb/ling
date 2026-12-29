@@ -135,8 +135,9 @@ logger = logging.getLogger("ling.worker")
 # 而数据库是异步的，所以启动时预热一次，之后从内存取。
 _SECRET_CACHE: dict[str, str] = {}
 _MEMORY_ROUTER: ModelRouter | None = None
-# 本进程加载到的配置修订号；变了就重载路由与密钥
-_SECRET_CACHE_REVISION: int = -1
+# None 表示本进程尚未启动模型路由，-1 表示加载失败，下一轮应当重试。
+_SECRET_CACHE_REVISION: int | None = None
+_ROUTER_REFRESH_LOCK = asyncio.Lock()
 
 
 async def init_memory_router() -> bool:
@@ -156,24 +157,26 @@ async def init_memory_router() -> bool:
         box = SecretBox(settings)
         # 用**已发布配置**而不是原始凭据表：按凭据表读的话，
         # 用户在设置里禁用的 provider，worker 仍会继续用。
+        staged = _SECRET_CACHE.copy()
         async with session_scope() as session:
+            # 先记版本。读凭据期间再有发布，下轮仍能看见变化。
+            revision = await current_revision(session)
             written = await refresh_secrets(
                 session,
-                cache=_SECRET_CACHE,
+                cache=staged,
                 box=box,
                 persona_id=settings.persona_id,
                 test_mode_default=settings.test_mode,
             )
-            revision = await current_revision(session)
             # 已下线的 provider 从缓存里清掉，避免继续被当候选
             svc = ConfigService(
                 session, box, test_mode_default=settings.test_mode,
                 persona_id=settings.persona_id,
             )
             enabled = set((await svc.effective()).providers)
-            for pid in list(_SECRET_CACHE):
+            for pid in list(staged):
                 if pid not in enabled:
-                    _SECRET_CACHE.pop(pid, None)
+                    staged.pop(pid, None)
             # token 额度按**本地日**清零，与总览/勿扰用同一份时区解析
             # （DB 偏好 > LING_USER_TIMEZONE > Asia/Shanghai）。继续写死
             # `settings.user_timezone` 的话，用户在设置页填的时区对额度日界
@@ -194,6 +197,8 @@ async def init_memory_router() -> bool:
         from ling.infra.db import get_session_factory
         from ling.models.quota import TokenQuotaStore
 
+        _SECRET_CACHE.clear()
+        _SECRET_CACHE.update(staged)
         _MEMORY_ROUTER = ModelRouter(
             ProviderRegistry(lambda pid: _SECRET_CACHE.get(pid)),
             TokenQuotaStore(get_session_factory(), timezone=quota_timezone),
@@ -202,16 +207,19 @@ async def init_memory_router() -> bool:
         logger.info(
             "记忆提炼模型路由已就绪（%d 个凭据，配置 rev=%d）", written, revision
         )
-        # **主动探一次出网**。凭据齐、路由就绪，不等于这个进程能连到模型：
-        # 实测踩过 worker 只挂 `internal`（无外网）而 api 正常——所有模型
-        # 调用静默失败、降级成正则，日志里只有一句"降级"，看起来毫无异常。
-        # 这里在启动时把"连不上"喊出来，而不是等人几天后觉得"她怎么记不住事"。
-        await _probe_provider_reachability()
-        return True
     except Exception as exc:  # noqa: BLE001
-        logger.info("模型路由预热失败，记忆提炼将走正则降级: %s", type(exc).__name__)
+        logger.info("模型路由预热失败，下一轮轮询将重试: %s", type(exc).__name__)
+        _SECRET_CACHE.clear()
+        _SECRET_CACHE_REVISION = -1
         _MEMORY_ROUTER = None
         return False
+
+    # 可达性只用于诊断。探测错误不能丢掉已经加载的路由。
+    try:
+        await _probe_provider_reachability()
+    except Exception as exc:  # noqa: BLE001
+        logger.info("供应商可达性探测跳过: %s", type(exc).__name__)
+    return True
 
 
 async def _published_config(session) -> EffectiveConfig | None:  # noqa: ANN001
@@ -2363,11 +2371,11 @@ async def run_media_worker_forever(poll_seconds: float = 2.0) -> None:
 
     settings = get_settings()
     init_engine(settings)
-    await init_memory_router()
     if not await wait_for_schema():
         logger.error("媒体 worker 等不到 schema，退出")
         await dispose_engine()
         raise SystemExit(1)
+    await init_memory_router()
 
     stop = asyncio.Event()
 
@@ -6153,21 +6161,22 @@ async def refresh_memory_router_if_stale() -> None:
     在网页里换了密钥后，记忆提炼会一直用旧密钥静默失败并退回正则——
     用户看到的是"换了模型它还是记不住话"。
     """
-    global _MEMORY_ROUTER, _SECRET_CACHE_REVISION
-    if _MEMORY_ROUTER is None:
+    if _MEMORY_ROUTER is None and _SECRET_CACHE_REVISION is None:
         return
-    try:
-        from ling.settings.refresh import current_revision
+    # 常规与媒体队列可以共用同一进程。先完成正在进行的刷新，再决定是否重载。
+    async with _ROUTER_REFRESH_LOCK:
+        if _MEMORY_ROUTER is not None:
+            try:
+                from ling.settings.refresh import current_revision
 
-        async with session_scope() as session:
-            latest = await current_revision(session)
-        if latest == _SECRET_CACHE_REVISION:
-            return
-    except Exception as exc:  # noqa: BLE001
-        logger.info("worker 配置版本检查失败: %s", type(exc).__name__)
-        return
-    # 走与 API 相同的重建路径
-    await init_memory_router()
+                async with session_scope() as session:
+                    latest = await current_revision(session)
+                if latest == _SECRET_CACHE_REVISION:
+                    return
+            except Exception as exc:  # noqa: BLE001
+                logger.info("worker 配置版本检查失败: %s", type(exc).__name__)
+                return
+        await init_memory_router()
 
 
 # ---------------------------------------------------------------- 生活调度（life.schedule）
@@ -7770,12 +7779,12 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
     init_engine(settings)
     last_maintenance = 0.0
     last_alert_check = 0.0
-    await init_memory_router()
     if not await wait_for_schema():
         diag.record("service", "worker", "failed", stage="startup", code="schema_unavailable")
         logger.error("数据库 schema 迟迟未就绪，worker 退出（由 Compose 重启策略重试）")
         await dispose_engine()
         raise SystemExit(1)
+    await init_memory_router()
     await recover_dangling_turns()
     stop = asyncio.Event()
     receipt_task: asyncio.Task[None] | None = None
