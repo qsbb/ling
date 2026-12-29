@@ -233,13 +233,68 @@ async def test_non_video_media_do_not_get_a_watch_style_short_ref(
     assert img_line != aud_line
 
 
-async def test_described_block_is_marked_as_history(logged_in: TestEnv) -> None:
-    """已描述块必须明说"这是之前收发过的、不是这一轮新发的"。"""
+@pytest.mark.parametrize("unified", [True, False])
+async def test_described_block_is_marked_as_history(logged_in: TestEnv, unified: bool) -> None:
+    """同一轮可有已描述和未描述的视频。看过的也可以刚发来，旧的也可能还没看。"""
+    from ling.domains.conversation.service import ConversationService
+
     await _grant_consent(logged_in)
     window_id = await _window(logged_in)
-    await _seed_media(logged_in, window_id, kind="video", description="旧视频画面")
-    await _seed_media(logged_in, window_id, kind="video", description=None)
+    old = await _seed_media(logged_in, window_id, kind="video", description="旧视频画面")
+    old_unread = await _seed_media(logged_in, window_id, kind="video", description=None)
+    recent = await _seed_media(logged_in, window_id, kind="video", description="这次的画面")
+    recent_unread = await _seed_media(logged_in, window_id, kind="video", description=None)
+    async with session_scope() as session:
+        conv = ConversationService(session, actor_id="actor_ling")
+        for key, attachments in [("old", [old, old_unread]), ("new", [recent, recent_unread])]:
+            turn = await conv.create_turn(window_id, client_turn_id=key, config_revision=1)
+            await conv.add_message(
+                window_id, role="user", text="看看视频", turn_id=turn.id, sender_subject_id=logged_in.subject_id,
+                attachments_json=[{"kind": "video", "evidence_id": eid} for eid in attachments],
+            )
+        compiled = await ContextCompiler(session, unified_actions=unified).compile(
+            subject_id=logged_in.subject_id, window_id=window_id, user_text="看看视频", current_turn_id=turn.id,
+        )
+    text = _media_text(compiled)
+    for eid, label in [(old, "之前"), (old_unread, "之前"), (recent, "本轮"), (recent_unread, "本轮")]:
+        line, = [line for line in text.splitlines() if short_ref_for(eid) in line]
+        assert label in line, line
+    assert "这些是新的" not in text and "那是你看过的旧视频" not in text
 
+
+async def test_unlinked_video_does_not_guess_when_it_was_sent(logged_in: TestEnv) -> None:
+    await _grant_consent(logged_in)
+    window_id = await _window(logged_in)
+    await _seed_media(logged_in, window_id, kind="video", description="无轮次的画面")
+    await _seed_media(logged_in, window_id, kind="video", description=None)
     text = _media_text(await _compile(logged_in, window_id))
-    assert "之前" in text, f"没标明这是历史：\n{text}"
-    assert "不是" in text and "这一轮" in text, f"没和新发的区分开：\n{text}"
+    assert "无轮次的画面" in text
+    assert all(label not in text for label in ("这些是新的", "旧视频", "之前收发过", "本轮附件"))
+
+
+@pytest.mark.parametrize("kind,described", [("image", True), ("video", False)])
+async def test_current_attachments_in_order_outside_recent_history(logged_in: TestEnv, kind: str, described: bool):
+    from ling.domains.conversation.service import ConversationService
+
+    await _grant_consent(logged_in)
+    window = await _window(logged_in)
+    # The user attached these files in a different order from upload, including an older file.
+    ids = [await _seed_media(
+        logged_in, window, kind=kind, description=f"画面{i}" if described else None,
+    ) for i in range(7)]
+    included = [6, 2, 4, 0]
+    async with session_scope() as session:
+        conv = ConversationService(session, actor_id="actor_ling")
+        turn = await conv.create_turn(window, client_turn_id="order", config_revision=1)
+        await conv.add_message(
+            window, role="user", text="按顺序看这四份附件", turn_id=turn.id, sender_subject_id=logged_in.subject_id,
+            attachments_json=[{"kind": kind, "evidence_id": ids[i]} for i in included],
+        )
+        result = await ContextCompiler(session, unified_actions=True).compile(
+            subject_id=logged_in.subject_id, window_id=window, user_text="按顺序看这四份附件", current_turn_id=turn.id,
+        )
+    lines = [line for line in _media_text(result).splitlines() if "【本轮】" in line]
+    assert len(lines) == len(included)
+    for line, index in zip(lines, included, strict=True):
+        expected = f"画面{index}" if described else short_ref_for(ids[index])
+        assert expected in line, line

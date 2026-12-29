@@ -1529,22 +1529,43 @@ class ContextCompiler:
         # **模型推断必须标注为不确定**——这是 fact_eligible 在上下文侧的对应物：
         # 库里已经把 model_inference 挡在事实之外，提示里也要挡一次，
         # 否则模型会把自己上一轮的猜测当成"用户告诉过我"继续说下去。
-        try:
-            from ling.domains.media.service import ORIGIN_MODEL, MediaEvidenceService
+        from ling.domains.media.service import ORIGIN_MODEL, MediaEvidenceService
+        from ling.domains.media.video import short_ref_for
+        from ling.infra.models import Subject as _Subject
 
-            # 最多列几条。这个上限要**写进提示里**：只列 3 条却不说，
-            # 提示读起来像"这个窗口里就这些图"，她会对着一堆没描述的
-            # `[image]` 假装自己都看过。
-            media_listing_limit = 3
-            media_items = await MediaEvidenceService(
-                self._session, actor_id=self._actor_id
-            ).described_in_window(window_id=window_id, limit=media_listing_limit)
+        media_service = MediaEvidenceService(self._session, actor_id=self._actor_id)
+        try:
+            attached_ids = await media_service.turn_attachments(window_id, current_turn_id)
+            media_items = await media_service.described_in_window(
+                window_id=window_id, limit=3, attached=attached_ids,
+            )
             if qq_group_screen:
                 # The QQ screen uses the actual message and attachment number, never recency rank.
                 media_items = [item for item in media_items if item.kind not in {"image", "emoji"}]
         except Exception as exc:  # noqa: BLE001 - 媒体失败不影响本轮
             media_items = []
+            attached_ids = []
             compiled_meta["media_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        try:
+            videos = await media_service.undescribed_videos(
+                window_id=window_id, limit=3, attached=attached_ids,
+            )
+        except Exception as exc:  # noqa: BLE001 - 视频提示失败不影响本轮
+            videos = []
+            compiled_meta["video_error"] = f"{type(exc).__name__}: {exc}"[:200]
+
+        # The read state and the time of receipt are independent. One file can
+        # also be sent again after a description was generated in an earlier turn.
+        media_turns = await media_service.chat_turns(
+            window_id=window_id, current_turn_id=current_turn_id,
+            evidence_ids=[item.evidence_id for item in (*media_items, *videos)],
+        )
+
+        def turn_label(eid: str) -> str:
+            if eid not in media_turns:
+                return ""
+            return "【本轮】" if media_turns[eid] else "【之前】"
+
         if media_items:
             # 每行都要带**谁发的、什么时候**。
             #
@@ -1556,8 +1577,6 @@ class ContextCompiler:
             names: dict[str, str] = {}
             wanted_senders = {item.subject_id for item in media_items if item.subject_id}
             if wanted_senders:
-                from ling.infra.models import Subject as _Subject
-
                 rows = (
                     await self._session.execute(
                         select(_Subject.id, _Subject.display_name).where(
@@ -1580,8 +1599,6 @@ class ContextCompiler:
             # - 图片/语音/表情：**不给短号**，只给序号。它们没有 `<<看视频>>`
             #   这种可执行标记；给了短号她会以为也能"看"，写出一个对不上
             #   任何视频的标记，白瞎一轮。
-            from ling.domains.media.video import short_ref_for
-
             # 文案按**实际存在的种类**生成。写死"图片/语音"而列表里全是视频，
             # 是在告诉她一件假事（`_MEDIA_KIND_LABELS` 早就有 video: "视频"，
             # 是模板没跟上 kind）。
@@ -1616,7 +1633,7 @@ class ContextCompiler:
                 else:
                     media_mark = f"（第 {index} 条）"
                 lines.append(
-                    f"- {who}{when}发的{label}{media_mark}：{item.description}{tag}"
+                    f"- {turn_label(item.evidence_id)}{who}{when}发的{label}{media_mark}：{item.description}{tag}"
                 )
             contributions.append(
                 ContextContribution(
@@ -1624,7 +1641,7 @@ class ContextCompiler:
                     # 混合时取**较弱**的保证：只要有一张是推断的，
                     # 整块就按推断标注，不能因为其余是人说的就放宽。
                     text=(
-                        f"这个窗口里最近的 {len(media_items)} 条{kinds_phrase}描述（可能包含本轮附件）：\n"
+                        f"这个窗口里可用的 {len(media_items)} 条{kinds_phrase}描述：\n"
                         + "\n".join(lines)
                         + "\n这里只列出部分可用描述，未列出的内容需要另行核对。"
                         "\n标注为推断的内容只是你的猜测，不要当成对方告诉过你的事实。"
@@ -1637,23 +1654,6 @@ class ContextCompiler:
             )
             compiled_meta["media_items"] = len(media_items)
 
-        # 没看过的视频：给她一行**可执行**的提示。
-        #
-        # 视频默认不自动读（白烧 token），所以这一行是她唯一知道"有个视频
-        # 可以看"的途径。三件事必须同时说清：是谁发的/什么时候、怎么表达
-        # "我想看"（标记语法）、以及这个标记不会发给对方——不写最后一句，
-        # 她会担心自己说了句人看不懂的话而不敢用。
-        try:
-            from ling.domains.media.service import MediaEvidenceService
-            from ling.domains.media.video import short_ref_for
-            from ling.infra.models import Subject as _Subject
-
-            videos = await MediaEvidenceService(
-                self._session, actor_id=self._actor_id
-            ).undescribed_videos(window_id=window_id, limit=3)
-        except Exception as exc:  # noqa: BLE001 - 视频提示失败不影响本轮
-            videos = []
-            compiled_meta["video_error"] = f"{type(exc).__name__}: {exc}"[:200]
         if videos:
             # 变量名带 `video_` 前缀：图片那块上面已经用过 `names`/`rows`
             # （同一函数作用域），重名会让后面这几行的类型取决于先绑的那次。
@@ -1670,7 +1670,7 @@ class ContextCompiler:
                 video_names = {sid: str(name or "").strip() for sid, name in rows}
             lines = []
             for video in videos:
-                sender = video_names.get(video.subject_id or "") or "有人"
+                sender = turn_label(video.evidence_id) + (video_names.get(video.subject_id or "") or "有人")
                 when = ""
                 if video.created_at is not None:
                     # 与「已看过」那块用**同一级精度**：两块里的时间长得不一样
@@ -1689,12 +1689,8 @@ class ContextCompiler:
                 ContextContribution(
                     lane="media",
                     text=("实际读取前不能声称看过。\n" + "\n".join(lines)) if self._unified_actions else (
-                        "这个窗口里有你**还没看过**的视频——这些是新的，"
-                        "不是上面那些已经知道内容的。旧式视频标记不会发出去：\n"
+                        "这个窗口里还没看过的视频（旧式视频标记不会发出去）：\n"
                         + "\n".join(lines)
-                        + "\n只有实际调用读取能力或发出旧式标记后才会去看；没读取就当没看见，别假装看过。"
-                        "\n上面那条「之前收发过、已经知道内容的」列表里如果有视频，"
-                        "那是你看过的旧视频，不要拿它的内容当成这一条。"
                     ),
                     # 这是**我们自己**的状态提示，不是对方说的话
                     origin=Origin.model_inference,

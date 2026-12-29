@@ -38,6 +38,7 @@ from ling.infra.models import (
     MediaEvidenceRow,
     MediaReadJob,
     Message,
+    MessageAttachment,
     Turn,
     Window,
     utcnow,
@@ -125,6 +126,23 @@ def hidden_media_source() -> ColumnElement[bool]:
     return hidden_message | open_purge_exists(MediaEvidenceRow.subject_id)
 
 
+def _visible_chat_message() -> ColumnElement[bool]:
+    return and_(
+        Message.window_id == MediaEvidenceRow.window_id,
+        Message.memory_hidden_at.is_(None), Message.retracted_at.is_(None),
+        Message.recalled_at.is_(None), Message.recovery_record_only.is_(False),
+    )
+
+
+def _attached_evidence() -> ColumnElement[bool]:
+    return and_(
+        Message.attachments_json.is_not(None),
+        Message.attachments_json.cast(JSONB).contains(
+            func.jsonb_build_array(func.jsonb_build_object("evidence_id", MediaEvidenceRow.id))
+        ),
+    )
+
+
 def _chat_media_time():
     """网页文件可先上传再移除。只有实际引用它的可见消息才提供发送时间。
 
@@ -133,13 +151,7 @@ def _chat_media_time():
     """
     row = MediaEvidenceRow
     sent = select(Message.created_at).where(
-        Message.window_id == row.window_id,
-        Message.memory_hidden_at.is_(None), Message.retracted_at.is_(None),
-        Message.recalled_at.is_(None), Message.recovery_record_only.is_(False),
-        Message.attachments_json.is_not(None),
-        Message.attachments_json.cast(JSONB).contains(
-            func.jsonb_build_array(func.jsonb_build_object("evidence_id", row.id))
-        ),
+        _visible_chat_message(), _attached_evidence(),
     ).order_by(Message.sequence.desc()).limit(1).correlate(row).scalar_subquery()
     return case(
         (row.dedupe_key.startswith(dedupe_key_for("pending:upload:")), sent),
@@ -589,65 +601,108 @@ class MediaEvidenceService:
         )
         return [_view(row) for row in rows if not _expired(row)]
 
-    async def described_in_window(
-        self, *, window_id: str, limit: int = 5
+    async def chat_turns(
+        self, *, window_id: str, current_turn_id: str | None, evidence_ids: Sequence[str],
+    ) -> dict[str, bool]:
+        """True for this input, False for earlier inputs. No entry means no verified link."""
+        if not current_turn_id or not evidence_ids:
+            return {}
+        row = MediaEvidenceRow
+        first = select(func.min(Message.sequence)).where(
+            Message.window_id == window_id, Message.turn_id == current_turn_id, Message.role == "user",
+        ).correlate(None).scalar_subquery()
+        attachment = select(MessageAttachment.id).where(
+            MessageAttachment.message_id == Message.id, MessageAttachment.window_id == window_id,
+            MessageAttachment.evidence_id == row.id, MessageAttachment.actor_id == self._actor_id,
+        ).correlate(row, Message).exists()
+        current = Message.turn_id == current_turn_id
+        matches = await self._session.execute(
+            select(row.id, func.bool_or(current)).join_from(row, Message, _visible_chat_message())
+            .outerjoin(Turn, Turn.id == Message.turn_id)
+            .where(
+                row.actor_id == self._actor_id, row.window_id == window_id, row.id.in_(evidence_ids),
+                Message.role == "user", or_(current, Message.sequence < first),
+                or_(
+                    _attached_evidence(), attachment,
+                    and_(Message.sender_subject_id == row.subject_id, or_(
+                        func.concat("message:", Message.id) == row.source_event_id,
+                        Turn.client_turn_id == row.source_event_id,
+                    )),
+                ),
+            )
+            .group_by(row.id)
+        )
+        return {eid: bool(in_turn) for eid, in_turn in matches}
+
+    async def turn_attachments(self, window_id: str, turn_id: str | None) -> list[str]:
+        """Input order comes from the submitted message, not the upload or description time."""
+        if not turn_id:
+            return []
+        rows = await self._session.execute(
+            select(Message.attachments_json, MessageAttachment.evidence_id)
+            .outerjoin(MessageAttachment, and_(
+                MessageAttachment.message_id == Message.id, MessageAttachment.window_id == window_id,
+                MessageAttachment.actor_id == self._actor_id, MessageAttachment.evidence_id.is_not(None),
+            ))
+            .where(
+                Message.turn_id == turn_id, Message.window_id == window_id, Message.role == "user",
+                Message.memory_hidden_at.is_(None), Message.retracted_at.is_(None),
+                Message.recalled_at.is_(None), Message.recovery_record_only.is_(False),
+            )
+            .order_by(Message.sequence, MessageAttachment.ordinal)
+        )
+        keys: dict[str, None] = {}
+        for attachments, key in rows:
+            for item in attachments or ():
+                if isinstance(item, dict) and isinstance(eid := item.get("evidence_id"), str):
+                    keys[eid] = None
+            if key:
+                keys[key] = None
+        return list(keys)
+
+    async def _chat_media(
+        self, window_id: str, *, described: bool, limit: int, attached: Sequence[str],
     ) -> list[EvidenceView]:
-        """本窗口里**已经有描述**且在有效期内的证据，最近的在前。
-
-        给上下文装配用。注意返回的是原始视图：调用方必须自己看
-        ``description_origin`` 决定怎么标注——**模型推断不能当事实写进提示**，
-        但可以作为"我看到的（不确定）"参与对话。
-        """
+        """Apply the same consent and visibility checks to inputs and historical context."""
+        row = MediaEvidenceRow
         sent_at = _chat_media_time().label("sent_at")
-        rows = (
-            (
-                await self._session.execute(
-                    select(MediaEvidenceRow, sent_at)
-                    .where(
-                        MediaEvidenceRow.actor_id == self._actor_id,
-                        MediaEvidenceRow.window_id == window_id,
-                        MediaEvidenceRow.description.is_not(None),
-                        MediaEvidenceRow.describe_failed_at.is_(None),
-                        or_(MediaEvidenceRow.expires_at.is_(None), MediaEvidenceRow.expires_at > utcnow()),
-                        readable_media_evidence(now=utcnow()),
-                        sent_at.is_not(None),
-                    )
-                    .order_by(sent_at.desc())
-                    .limit(limit)
-                )
-            )
-            .all()
+        now = utcnow()
+        statement = select(row, sent_at).where(
+            row.actor_id == self._actor_id, row.window_id == window_id,
+            or_(row.expires_at.is_(None), row.expires_at > now),
+            readable_media_evidence(now=now), sent_at.is_not(None),
         )
-        return [replace(_view(row), created_at=at) for row, at in rows if not _expired(row)]
+        if described:
+            statement = statement.where(row.description.is_not(None), row.describe_failed_at.is_(None))
+        else:
+            statement = statement.where(row.kind == "video", row.description.is_(None))
+        if attached:
+            statement = statement.order_by(row.id.in_(attached).desc())
+        statement = statement.order_by(sent_at.desc() if described else sent_at, row.id)
+        rows = await self._session.execute(statement.limit(limit + len(attached)))
+        current: dict[str, EvidenceView] = {}
+        history: list[EvidenceView] = []
+        for evidence, at in rows:
+            if _expired(evidence):
+                continue
+            item = replace(_view(evidence), created_at=at)
+            if item.evidence_id in attached:
+                current[item.evidence_id] = item
+            elif len(history) < limit:
+                history.append(item)
+        return [current[key] for key in attached if key in current] + history
 
-    async def undescribed_videos(self, *, window_id: str, limit: int = 5) -> list[EvidenceView]:
-        """本窗口里**还没看过**的视频（``description IS NULL``），最早的在前。
+    async def described_in_window(
+        self, *, window_id: str, limit: int = 5, attached: Sequence[str] = (),
+    ) -> list[EvidenceView]:
+        """本轮已描述的附件，随后是最近的历史描述。推断须按 description_origin 标注。"""
+        return await self._chat_media(window_id, described=True, limit=limit, attached=attached)
 
-        上下文要用它写「你还没看」那一行：视频默认不自动读，所以这条提示
-        是她**唯一**知道"有个视频可以看"的途径。已标永久失败的也列出来
-        （看不了 ≠ 不知道有这回事），但重复提示会被 ``describe_failed`` 的原因说明。
-        """
-        sent_at = _chat_media_time().label("sent_at")
-        rows = (
-            (
-                await self._session.execute(
-                    select(MediaEvidenceRow, sent_at)
-                    .where(
-                        MediaEvidenceRow.actor_id == self._actor_id,
-                        MediaEvidenceRow.window_id == window_id,
-                        MediaEvidenceRow.kind == "video",
-                        MediaEvidenceRow.description.is_(None),
-                        or_(MediaEvidenceRow.expires_at.is_(None), MediaEvidenceRow.expires_at > utcnow()),
-                        readable_media_evidence(now=utcnow()),
-                        sent_at.is_not(None),
-                    )
-                    .order_by(sent_at)
-                    .limit(limit)
-                )
-            )
-            .all()
-        )
-        return [replace(_view(row), created_at=at) for row, at in rows if not _expired(row)]
+    async def undescribed_videos(
+        self, *, window_id: str, limit: int = 5, attached: Sequence[str] = (),
+    ) -> list[EvidenceView]:
+        """本轮尚未观看的视频，随后按时间从早到晚列出历史待看视频。"""
+        return await self._chat_media(window_id, described=False, limit=limit, attached=attached)
 
     async def windows_with_pending(
         self, *, limit: int = 20, exclude_kinds: Sequence[str] = ()
