@@ -79,11 +79,34 @@ async def _save(env, path, args):
     return response.json()
 
 
+async def _owner_map(client, previous_snapshot=None):
+    graph = "/v1/memory/graph"
+    page = await client.get(graph, params={"part": "events"})
+    assert page.status_code == 200 and "no-store" in page.headers["cache-control"]
+    data = page.json()
+    events = data["events"]
+    assert data["total_events"] == len(events)
+    # The first page and the global title index are separate requests. An open
+    # map can still present its pre-withdrawal browsing position on the latter.
+    snapshot = data["snapshot"]
+    stamps = (snapshot,) if previous_snapshot is None else (snapshot, previous_snapshot)
+    for stamp in stamps:
+        index = await client.get(graph, params={"part": "themes", "atlas": True, "snapshot": stamp})
+        assert index.status_code == 200 and "no-store" in index.headers["cache-control"]
+        atlas = index.json()
+        assert atlas["points"] == [
+            [event["id"], event["occurred_start"], event["summary"]] for event in events
+        ]
+        assert not atlas["themes"]
+    return events, snapshot
+
+
 @pytest.mark.parametrize("end", ["approval", "login", "forget", "consent"])
 async def test_reconfirm_preserves_provenance_and_all_withdrawals_apply(logged_in, end):
     env = logged_in
     path, args, evidence = await _prepare(env)
     dest = args["target"]
+    assert not (await _owner_map(env.client))[0]
     record = await _save(env, path, {**args, "target": None})
     assert record["segments"] == 0
     async with session_scope() as db:
@@ -95,6 +118,11 @@ async def test_reconfirm_preserves_provenance_and_all_withdrawals_apply(logged_i
     visible, refs = await _inspect(env, dest)
     assert visible == (True, True)
     assert any(r.startswith("private_scope:") for r in refs)
+    events, snapshot = await _owner_map(env.client)
+    (event,) = events
+    assert "街景" in event["summary"]
+    detail = "/v1/memory/graph/events/" + event["id"]
+    assert (await env.client.get(detail)).status_code == 200
     async with session_scope() as db:
         assert await projections_current(db, subject_id=env.subject_id, window_id=dest, sources=refs)
         assert (await db.execute(select(
@@ -117,6 +145,12 @@ async def test_reconfirm_preserves_provenance_and_all_withdrawals_apply(logged_i
             "scope": "memory.cross_device", "granted": False,
         })).status_code == 200
     assert (await _inspect(env, dest))[0] == (False, False)
+    current, _ = await _owner_map(env.client, snapshot)
+    # Withdrawing sharing stops recall in the new chat. The owner still has
+    # the reviewed source unless its proof or the source itself was withdrawn.
+    owner_can_read = end == "consent"
+    assert current == (events if owner_can_read else [])
+    assert (await env.client.get(detail)).status_code == (200 if owner_can_read else 404)
     async with session_scope() as db:
         assert not await projections_current(db, subject_id=env.subject_id, window_id=dest, sources=refs)
 
