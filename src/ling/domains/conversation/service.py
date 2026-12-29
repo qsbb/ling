@@ -2222,6 +2222,12 @@ class ConversationService:
             return RetractOutcome(
                 status="unmatched", reason="这个窗口还没有任何消息"
             )
+        # A concurrent archive commit must either see the recall marker or make
+        # its newly written mapping visible to this transaction before lookup.
+        if exact_origin and trusted_instance_key and receiver and ":group:" in ref:
+            from ling.infra.group_identity import current_group
+
+            await current_group(self._session, window_id, lock=True, include_excluded=True)
         # 本地 message_id ↔ 平台 message_id 的映射在 `idempotency_keys`
         # （`bridge._remember_platform_message_id` 写的那条），不新增表。
         # 一个历史窗口可能由多个实例共用。查询时先限定窗口，再逐条核对来源，

@@ -218,6 +218,7 @@ async def timeline(
             "occurred_at": m.platform_event_at or m.created_at,
             "delivery_confirmed_at": m.delivery_confirmed_at,
             "received_at": m.platform_received_at or m.created_at, "record_only": m.recovery_record_only,
+            "history_only": m.recovery_record_only and m.handled_reason == "onebot_history",
         } for m, s in reversed(selected)],
         "revision": group.revision,
         "next_before": prefix + selected[-1][0].id if len(found) > limit else None,

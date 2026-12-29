@@ -228,7 +228,7 @@ def _receipt(user: str, gid: str, source: str, target: str, action: str, token: 
 
 
 async def transfer(db: AsyncSession, app: Any, user: Any, gid: str, source: str, target: str,
-                   *, action: str | None = None, token: str = "") -> dict:
+                   *, action: str | None = None, token: str = "", refresh: Any = None) -> dict:
     actor, subject = app.state.settings.actor_id, user.subject_id
     key = _receipt(user.id, gid, source, target, action or "", token)
     if action and (prior := await db.get(GroupTransfer, key)):
@@ -245,6 +245,12 @@ async def transfer(db: AsyncSession, app: Any, user: Any, gid: str, source: str,
         onebot_readiness.probe(app, key, number, worker=(not action or action in ("activate", "restore", "release")))
         for key in (source, target)
     ))
+    if refresh:
+        login = user.id
+        db.expire_all()
+        user = await refresh()
+        if user.id != login or user.subject_id != subject or user.role != "owner":
+            raise not_found("未找到此群")
     group, old, new, policy, current = await _state(db, app, user, gid, source, target, write=bool(action))
     if action and (prior := await db.get(GroupTransfer, key, populate_existing=True)):
         return prior.outcome
@@ -258,6 +264,9 @@ async def transfer(db: AsyncSession, app: Any, user: Any, gid: str, source: str,
     if pending and not same:
         raise conflict("此群有未完成的换接，请先回到原来选择的接入")
     if not action:
+        if pending and same and (not new["last_received"]
+                                 or new["last_received"] < datetime.fromisoformat(stored["began"])):
+            new.update(ready=False, issue=new["issue"] or "waiting")
         return {
             "group": gid, "number": number, "token": current, "policy": policy,
             "source": old, "target": new, "transition": stored if same else None, "paused": group.paused,
@@ -337,3 +346,28 @@ async def transfer(db: AsyncSession, app: Any, user: Any, gid: str, source: str,
     db.add(GroupTransfer(id=key, group_id=gid, user_id=user.id, action=action, at=now, outcome=result))
     await db.flush()
     return result
+
+
+async def ledger(db: AsyncSession, app: Any, user: Any, gid: str, instance: str) -> dict:
+    """A read-only way to resume an operation, including when there is only one route."""
+    actor = app.state.settings.actor_id
+    group, entries = await directory(db, subject=user.subject_id, group_id=gid, actor=actor)
+    entry = picked(entries, instance)
+    if group.namespace != "qq" or group.ended_at or not entry:
+        raise not_found("未找到可核对的群来源")
+    original = await receiver(db, app, user.subject_id, instance, entry, group)
+    history = await activity(db, actor, original, group)
+    transfer = (group.settings or {}).get("handover", {})
+    current = transfer if transfer.get("from") == _endpoint(original) else None
+    records = await db.scalars(select(GroupTransfer).where(
+        GroupTransfer.group_id == gid, GroupTransfer.user_id == user.id,
+        GroupTransfer.action.in_(("archive", "record")),
+        GroupTransfer.outcome["instance"].as_string() == instance,
+        GroupTransfer.outcome["receiver"].as_string() == original["receiver"],
+    ).order_by(GroupTransfer.at.desc(), GroupTransfer.id).limit(20))
+    return {
+        "group": gid, "number": group.external_id, "instance": instance, "receiver": original["receiver"],
+        "transition": current, "activity": history, "dedicated": original["dedicated"],
+        "partial": entry.source.from_sequence != 0, "held": original["held"],
+        "records": [dict(at=row.at, **row.outcome) for row in records],
+    }

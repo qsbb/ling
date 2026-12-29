@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import time
 from collections import OrderedDict, deque
@@ -953,6 +954,44 @@ class OneBotV11Connector(ChannelConnector):
         at = _from_ts(row.get("time"))
         return bool(delivery_text_digest(parsed.text) == query.text_digest and at and sent and
                     -HISTORY_MATCH_BEFORE_SECONDS <= (at - sent).total_seconds() <= HISTORY_MATCH_AFTER_SECONDS)
+
+    async def group_archive(self, group: str, since: int) -> tuple[list[dict], str]:
+        """Fetch native history only on the explicit operator path. Never infer messages from a log."""
+        from .ws_session import MAX_FRAME
+
+        if not group.isascii() or not group.isdecimal() or not int(group):
+            return [], "unsupported"
+        rows: list[dict] = []
+        cursor: int | None = None
+        remaining = MAX_FRAME
+        try:
+            async with asyncio.timeout(self._config.timeout_seconds):
+                while True:
+                    args = {"group_id": int(group), "count": HISTORY_LOOKBACK}
+                    if cursor is not None:
+                        args["message_seq"] = cursor
+                    data = await self._call("get_group_msg_history", args)
+                    page = data.get("messages") if isinstance(data, dict) else data
+                    if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+                        return rows, "partial" if rows else "unsupported"
+                    if not page:
+                        return rows, "partial" if rows else "empty"
+                    # Bound a single preview by the channel's existing frame and
+                    # action budgets. Some implementations ignore message_seq.
+                    remaining -= len(json.dumps(page, ensure_ascii=False).encode())
+                    if remaining < 0:
+                        return rows, "partial"
+                    rows.extend(page)
+                    relevant = [r for r in page if str(r.get("group_id", "")) == group]
+                    if any(type(r.get("time")) is int and 0 < r["time"] <= since for r in relevant):
+                        return rows, "reached_start"
+                    oldest = min((r["message_seq"] for r in relevant
+                                  if type(r.get("message_seq")) is int and r["message_seq"] > 0), default=None)
+                    if oldest is None or (cursor is not None and oldest >= cursor):
+                        return rows, "partial"
+                    cursor = oldest
+        except (ChannelError, TimeoutError):
+            return rows, "partial" if rows else "unavailable"
 
     async def _scan_history(self, query: ReceiptQuery) -> _HistoryScan:
         """在窗口历史里找"自己发的、同文的、时间窗内"的消息。"""
