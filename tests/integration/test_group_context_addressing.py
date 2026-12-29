@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from ling.infra.db import session_scope
-from ling.infra.models import Operation
+from ling.infra.models import Message, Operation
 from ling.kernel.qq_browse import QQBrowse
 from tests.integration.test_group_participation_acceptance import GROUP, PASS, _reply
 from tests.integration.test_group_participation_acceptance import room as room
@@ -37,6 +37,21 @@ async def _say(room, mid, user, parts, *, group=GROUP):
     result = response.json()
     assert result["accepted"], result
     return result
+
+
+async def test_separate_at_opens_native_choice_and_keeps_silence_available(room):
+    await room.configure(debug=False)
+    room.answer = PASS
+    first = await _say(room, 80501, SPEAKER, "[CQ:at,qq=10001]")
+    assert "补充" in first["reason"] and not room.payloads
+    answer = await _say(room, 80502, SPEAKER, "车站附近有什么展览？")
+    assert len(room.payloads) == 1 and not answer["delivered"] and not room.peer.attempts
+    shown = _extract(room.payloads[0]["messages"], "qq_viewport")["messages"]
+    assert [m["message_id"] for m in shown] == ["80501", "80502"]
+    assert shown[0]["mentions"][0]["target"] == "self" and not shown[1]["mentions"]
+    async with session_scope() as db:
+        states = list(await db.scalars(select(Message.attention_state).where(Message.role == "user")))
+        assert states == ["seen", "seen"]
 
 
 async def test_native_group_request_keeps_explicit_targets_separate_from_the_quoted_author(room):

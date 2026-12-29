@@ -1950,6 +1950,60 @@ async def test_group_at_without_text_waits_for_supplement(logged_in: TestEnv) ->
         assert cursor.focused_until is not None, "被 @ 应进入聚焦"
 
 
+@pytest.mark.parametrize("case", ["same", "another", "repeated", "expired", "withdrawn", "target_other"])
+async def test_bare_at_only_carries_over_to_its_senders_question(
+    logged_in: TestEnv, case: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ling.infra.models import AttentionCursorRow, utcnow
+    from tests.integration.test_log_denials_toggle import _publish
+
+    monkeypatch.setattr("ling.capabilities.chunking.PART_DELAY_SECONDS", 0.0)
+    fake = FakeOneBot()
+    _install(logged_in, fake)
+    await _bind(logged_in)
+    await _publish(logged_in, {"dialogue": {"group_turn_budget": 1}})
+
+    async def say(i: int, text: str, sender: int = int(QQ_USER)) -> dict:
+        r = await _post(logged_in, _event_body(
+            message_type="group", sub_type="normal", group_id=int(GROUP), user_id=sender,
+            message_id=i, message=text, raw_message=text,
+        ))
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    assert (await say(210, _AT_ONLY + "在吗？"))["delivered"]
+    sent = len(fake.sent)
+    pending = await say(211, _AT_ONLY)
+    assert "补充" in pending["reason"]
+    async with session_scope() as db:
+        at = await db.scalar(select(Message).join(Window, Message.window_id == Window.id).where(
+            Window.channel == "onebot", Message.attention_state == "unseen",
+        ))
+        assert at is not None
+        if case == "expired":
+            (await db.get_one(AttentionCursorRow, at.window_id)).mention_deadline = utcnow() - timedelta(seconds=1)
+        elif case == "withdrawn":
+            at.retracted_at = utcnow()
+    if case == "repeated":
+        assert "补充" in (await say(212, _AT_ONLY))["reason"]
+    if case == "another":
+        interloper = await say(212, "别人的话", int(QQ_USER) + 1)
+        assert not interloper.get("delivered")
+    prefix = "[CQ:at,qq=30003]" if case == "target_other" else ""
+    answer = await say(213, prefix + "车站附近有什么展览？")
+    if case in {"same", "another", "repeated"}:
+        assert answer.get("delivered"), answer
+        async with session_scope() as db:
+            assert (await db.get_one(Message, at.id)).attention_state == "seen"
+        # 同一次点名只补一次，后面的普通发言依然遵循本群设置。
+        assert len(fake.sent) > sent
+        after = len(fake.sent)
+        assert not (await say(214, "普通群消息")).get("delivered")
+        assert len(fake.sent) == after
+    else:
+        assert not answer.get("delivered") and len(fake.sent) == sent
+
+
 async def test_repeated_at_does_not_extend_forever(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:

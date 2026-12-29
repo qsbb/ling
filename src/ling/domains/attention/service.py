@@ -83,6 +83,8 @@ FOCUS_TTL_MINUTES = 15
 
 INTEREST_WATCH_REASON = "phase3_interest_watch"
 
+AWAITING_MENTION = "awaiting_mention_text"
+
 MENTION_WAIT_SECONDS = 8
 """群里被 @ 但没正文时，等多久看有没有补充。经验初值，需实测。"""
 
@@ -381,6 +383,44 @@ class GroupAttentionScheduler:
         row.updated_at = moment
         await self._session.flush()
         return row.next_due_at
+
+    async def claim_mention(
+        self, window_id: str, subject_id: str, *, selection_key: str, retry: bool,
+    ) -> tuple[str, ...]:
+        """只续接同一发言人还在等正文的协议点名。用原事件键关联重试。"""
+        from sqlalchemy import or_
+
+        moment = utcnow()
+        claim = selection_key + ":mention"
+        own = select(Message).where(
+            Message.window_id == window_id, Message.sender_subject_id == subject_id, Message.role == "user",
+        )
+        if retry:
+            return tuple(await self._session.scalars(own.with_only_columns(Message.id).where(
+                Message.handled_reason == claim, Message.retracted_at.is_(None),
+                Message.memory_hidden_at.is_(None), Message.recalled_at.is_(None),
+            )))
+        cursor = await self._session.scalar(select(AttentionCursorRow).where(
+            AttentionCursorRow.window_id == window_id, AttentionCursorRow.mention_deadline > moment,
+            or_(AttentionCursorRow.lease_until.is_(None), AttentionCursorRow.lease_until <= moment),
+        ).with_for_update().execution_options(populate_existing=True))
+        if not cursor or not cursor.mention_deadline:
+            return ()
+        # 其他群友可以穿插发言。同一人的连续点名只属于紧接着的那次发言。
+        start = cursor.mention_deadline - timedelta(seconds=MENTION_HARD_DEADLINE_SECONDS)
+        rows = await self._session.scalars(own.where(
+            Message.created_at >= start,
+        ).order_by(Message.sequence.desc()).with_for_update())
+        ids = []
+        for row in rows:
+            if (row.handled_reason != AWAITING_MENTION or row.attention_state != "unseen" or row.turn_id
+                    or row.retracted_at or row.memory_hidden_at or row.recalled_at):
+                break
+            row.handled_reason = claim
+            ids.append(row.id)
+        if ids:
+            await self._session.flush()
+        return tuple(reversed(ids))
 
     async def has_interest_watch(self, window_id: str, *, exclude_id: str | None = None) -> bool:
         pending = select(Message.id).where(

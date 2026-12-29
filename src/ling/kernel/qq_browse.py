@@ -93,6 +93,7 @@ class QQBrowse:
         self.participation: str | None = None
         self.poll_claim: datetime | None = None
         self.poll_sources: tuple[str, ...] = ()
+        self.mention_ids: tuple[str, ...] = ()
         self.poll_target: str | None = None
         self.chosen_source: tuple[str, str] | None = None
         self._read_group_ids: list[str] | None = None
@@ -450,7 +451,7 @@ class QQBrowse:
         from ling.infra.models import AttentionCursorRow
         from ling.settings.connector_overrides import visible_group_sender
 
-        seen = self.viewport.seen_message_ids
+        seen = self.viewport.seen_message_ids.union(self.mention_ids)
         if self.poll_claim is not None:
             cursor = await session.get(
                 AttentionCursorRow, self.window_id, with_for_update=True, populate_existing=True,
@@ -485,7 +486,7 @@ class QQBrowse:
                 return False
             self.chosen_source = (selected_id, author)
         conversation = ConversationService(session, actor_id=self.actor_id)
-        await conversation.mark_seen(self.window_id, message_ids=ids)
+        await conversation.mark_seen(self.window_id, message_ids=[*ids, *self.mention_ids])
         # Scrolling can show an independently claimed question. Preserve its chance
         # to be answered while recording that it really appeared on this screen.
         await conversation.mark_seen(self.window_id, message_ids=sorted(seen.difference(ids)), keep_pending=True)

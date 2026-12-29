@@ -70,7 +70,7 @@ async def test_native_read_owns_only_its_admitted_intersection(logged_in):
     view = SimpleNamespace(
         window_id=window, actor_id=logged_in.settings.actor_id,
         viewport=SimpleNamespace(seen_message_ids={first, third, last}),
-        poll_sources=(first, second, last), poll_target=first, poll_claim=now,
+        poll_sources=(first, second, last), poll_target=first, poll_claim=now, mention_ids=(),
     )
     async with session_scope() as session:
         assert not await QQBrowse.claim_group_read(view, session, "old")

@@ -800,6 +800,7 @@ class InboundBridge:
         # 票据续跑时这一段一起看的消息（最后一条之外的那些）。投递前的撤回
         # 检查要覆盖它们：对方撤回了其中一条，基于它写的回复也不该再发。
         self._merged_message_ids: tuple[str, ...] = ()
+        self._mention_ids: tuple[str, ...] = ()
         self._session = session
         self._coordinator = coordinator
         self._connector = connector
@@ -1231,6 +1232,7 @@ class InboundBridge:
             and not text.strip() and not media_ids and not has_new_audio
             and resume_message_id is None
         ):
+            from ling.domains.attention.service import AWAITING_MENTION
             from ling.infra.models import utcnow
             from ling.kernel.inbound_aggregator import InboundTurnItem
             from ling.kernel.inbound_intake import (
@@ -1272,7 +1274,8 @@ class InboundBridge:
                     Message.retracted_at.is_(None),
                     Message.memory_hidden_at.is_(None),
                 ).order_by(Message.sequence.desc()).limit(1).with_for_update())
-            if not reverse_woke and earlier is not None and _MEDIA_MARKERS.sub("", earlier.text).strip():
+            if (not reverse_woke and earlier is not None and earlier.handled_reason != AWAITING_MENTION
+                    and _MEDIA_MARKERS.sub("", earlier.text).strip()):
                 item = envelope_to_inbound_item(envelope, is_bare_at=True)
                 item = replace(item, timestamp_ms=int(moment.timestamp() * 1000))
                 prior = InboundTurnItem(
@@ -1298,8 +1301,10 @@ class InboundBridge:
         if bare_mention and self.direct_inbound_debug:
             text = readable = "（对方点名叫你，尚未说明来意。）"
         elif bare_mention:
-            from ling.domains.attention.service import GroupAttentionScheduler
+            from ling.domains.attention.service import AWAITING_MENTION, GroupAttentionScheduler
+            from ling.infra.models import utcnow
 
+            waiting_since = utcnow()
             conversation = ConversationService(
                 self._session, actor_id=self._actor_id, persona_id=self._persona_id
             )
@@ -1308,6 +1313,7 @@ class InboundBridge:
                 role="user",
                 text=display_text,
                 attention_state="unseen",
+                handled_reason=AWAITING_MENTION if envelope.mentions_actor else None,
                 # 群窗口是多个人的：不记谁说的，之后就没法回指"你刚问的"
                 sender_subject_id=subject_id,
             )
@@ -1316,7 +1322,7 @@ class InboundBridge:
             await self._remember_platform_message_id(pending_row.message_id, envelope)
             due_at = await GroupAttentionScheduler(
                 self._session, actor_id=self._actor_id
-            ).await_supplement(window.id)
+            ).await_supplement(window.id, now=waiting_since)
             await self._session.commit()
             return BridgeResult(
                 accepted=True,
@@ -1331,7 +1337,7 @@ class InboundBridge:
                 decision="deferred_attention",
                 media_evidence_ids=media_ids,
                 media_note=media_note,
-                processing_status="waiting", processing_reason="awaiting_mention_text",
+                processing_status="waiting", processing_reason=AWAITING_MENTION,
                 processing_next_check_at=due_at, processing_message_id=pending_row.message_id,
             )
 
@@ -1384,6 +1390,21 @@ class InboundBridge:
                 Turn.window_id == window.id, Turn.client_turn_id == client_turn_id[:128],
                 Turn.state == "completed",
             ))
+            if (address is GroupAddress.ordinary and command is None and text.strip()
+                    and (resume_message_id is None or retry_source)):
+                from ling.domains.attention.service import GroupAttentionScheduler
+
+                self._mention_ids = await GroupAttentionScheduler(
+                    self._session, actor_id=self._actor_id,
+                ).claim_mention(
+                    window.id, subject_id, selection_key=direct_selection_key(client_turn_id),
+                    retry=bool(retry_source or previous_turn),
+                )
+                if self._mention_ids:
+                    addressed = self.diagnostic_addressed = True
+                    if browse is not None:
+                        browse.address = GroupAddress.at_self
+                        browse.mention_ids = self._mention_ids
             if previous_turn is not None:
                 self.diagnostic_turn_id = previous_turn.id
                 source = await self._session.scalar(select(Message.id).where(
@@ -1587,7 +1608,9 @@ class InboundBridge:
         from ling.kernel.private_interaction import can_share_dialogue
 
         scene_note = ""
-        if targets_other:
+        if self._mention_ids:
+            scene_note = "这位发言人刚才在本群 @ 了你，这句是紧接着补充的正文。"
+        elif targets_other:
             scene_note = ("对方引用了你说的话，同时 @ 了其他群友。" if replied_to_actor
                           else "对方 @ 了其他群友，没 @ 你。")
         elif replied_to_actor:
@@ -1636,7 +1659,7 @@ class InboundBridge:
                         )
                     ),
                     observed_input=share_hint,
-                    channel_mentioned=envelope.mentions_actor,
+                    channel_mentioned=envelope.mentions_actor or bool(self._mention_ids),
                     replied_to_actor=replied_to_actor,
                     targets_other=targets_other,
                     group_source=resume_message_id,
@@ -1647,7 +1670,7 @@ class InboundBridge:
         if is_group and decision is not None and decision.model_status in (ModelStatus.error, ModelStatus.unbound):
             # 与后台一致，职责未绑定和供应商暂时不可用都保留原件，不能代替角色作答。
             if resume_message_id:
-                await decision_calls.save(resume_message_id, sources=self._merged_message_ids)
+                await decision_calls.save(resume_message_id, sources=self._merged_message_ids + self._mention_ids)
             return BridgeResult(
                 accepted=False, reason="本次群聊判断失败", subject_id=subject_id,
                 window_id=window.id, handled_as="failed", retry_choice=True,
@@ -1659,6 +1682,8 @@ class InboundBridge:
             decision_ids = set()
         else:
             await conversation.record_platform_open(window.id, through_sequence=opened_through)
+            if self._mention_ids:
+                await conversation.mark_seen(window.id, message_ids=list(self._mention_ids))
         viewed = decision_ids is None or resume_message_id in decision_ids
 
         async def finish_without_turn(view: MessageView) -> None:
@@ -1692,7 +1717,7 @@ class InboundBridge:
             # 票据里的消息在收下时已经记过平台 id，信封是最后一条的，不能再写。
             if not registered and wake_source is None and ticket is None:
                 await self._remember_platform_message_id(msg.message_id, envelope)
-            await decision_calls.save(msg.message_id, sources=self._merged_message_ids)
+            await decision_calls.save(msg.message_id, sources=self._merged_message_ids + self._mention_ids)
             await self._settle_merged_inputs(
                 handled_as="ignored", handled_reason=decision.reason, viewed_ids=decision_ids,
             )
@@ -1776,7 +1801,7 @@ class InboundBridge:
                 handled_as="ignored", handled_reason=reason,
                 sender_subject_id=subject_id, attention_state="seen" if viewed else "missed",
             )
-            await decision_calls.save(msg.message_id, sources=self._merged_message_ids)
+            await decision_calls.save(msg.message_id, sources=self._merged_message_ids + self._mention_ids)
             if not registered and wake_source is None:
                 await self._remember_platform_message_id(msg.message_id, envelope)
             if interest is not None:
@@ -1812,7 +1837,7 @@ class InboundBridge:
                 turn_id=turn.id, decision="reply", handled_as="pending", processing_status="waiting",
                 processing_reason="turn_checking", processing_pending_id=checking,
             )
-        await decision_calls.save(turn.id, attempt=int(turn.attempt or 1), sources=self._merged_message_ids)
+        await decision_calls.save(turn.id, attempt=int(turn.attempt or 1), sources=self._merged_message_ids + self._mention_ids)
         if interest is not None:
             turn.group_interest = interest.telemetry()
             record_group_interest(interest, window_id=window.id, turn_id=turn.id)
@@ -4336,9 +4361,9 @@ class InboundBridge:
                     ):
                         return False
                     source_match = Message.turn_id == turn_id
-                    if self._merged_message_ids:
+                    if self._merged_message_ids or self._mention_ids:
                         source_match = or_(
-                            source_match, Message.id.in_(self._merged_message_ids)
+                            source_match, Message.id.in_(self._merged_message_ids + self._mention_ids)
                         )
                     withdrawn = bool(await self._session.scalar(
                         select(Message.id).where(
