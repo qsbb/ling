@@ -171,7 +171,7 @@ async def test_window_choice_needs_its_actual_references_but_no_written_justific
 async def test_reconsideration_uses_the_chosen_time_without_suggesting_a_default(reason, minutes):
     requests = []
     persona = "我散步回来会先给自己一点时间。"
-    context = {"地点": "桂花巷", "最近的话题": "朋友说下次带一张明信片来。"}
+    context = {"地点": "桂花巷", "作者设定": "对方是新委托人。", "最近的话题": "朋友说下次带一张明信片来。"}
 
     async def stream(*args, messages, **kwargs):
         requests.extend(messages)
@@ -186,5 +186,7 @@ async def test_reconsideration_uses_the_chosen_time_without_suggesting_a_default
     assert choice == WindowDecision("later", NOW + timedelta(minutes=minutes))
     instruction, data = requests
     assert persona in instruction.content and json.loads(data.content) == context
+    # A quoted friend is not the relationship between the two speakers.
+    assert "朋友" not in instruction.content
     assert "after_minutes" in instruction.content
     assert not re.search(r'"after_minutes"\s*:\s*[0-9]+', instruction.content)
