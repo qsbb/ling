@@ -671,8 +671,8 @@ class ModelRouter:
                     exc.http_status,
                 )
                 outcome.error = exc
-                if exc.diagnostic_code in {"model_total_timeout", "model_first_response_timeout"}:
-                    step["timeout_phase"] = "total" if exc.diagnostic_code == "model_total_timeout" else "first_response"
+                if exc.deadline_phase:
+                    step["timeout_phase"] = exc.deadline_phase
                 evidence["result"] = step["result"] = "tool_stream_invalid" if isinstance(exc, ToolStreamError) else exc.kind.value
                 last_error = exc
                 if (

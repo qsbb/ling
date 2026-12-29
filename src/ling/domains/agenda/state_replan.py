@@ -20,7 +20,6 @@ from ling.domains.agenda.contacts import contact_cue
 from ling.domains.agenda.planning_projection import planning_title, private_booking_ids
 from ling.domains.agenda.replan import (
     REPLAN_KIND,
-    REPLAN_LEASE_SECONDS,
     REPLAN_RESERVED_INPUT_TOKENS,
     REPLAN_RESERVED_OUTPUT_TOKENS,
     claim_replan_lane,
@@ -29,18 +28,18 @@ from ling.domains.agenda.timeline import (
     MODEL_KINDS,
     StaleRevisionError,
     _aware,
-    _estimate_text_tokens,
     _parse_iso_minute,
     agenda_persona_summary,
-    behavior_model_ready,
     call_behavior_model,
     find_claim_marker,
     finish_behavior_call,
+    fits_planning_input,
     load_commitment_anchors,
     load_day_plan,
     overlaps,
     plan_day_for,
     plan_detail,
+    planning_request,
     reserve_behavior_call,
     resolve_plan_timezone,
     scope_movable,
@@ -502,7 +501,7 @@ async def replan_on_observation_change(
         return await observe_agenda(
             session, actor_id=actor_id, mode="replan", now=at, timezone=tz,
             scope_start=now, scope_end=end, audience="actor", target=target_hint,
-            budget=360, settings=settings,
+            budget=None, settings=settings,
         )
     facts = await observe(now)
     if facts.required_omitted:
@@ -530,21 +529,24 @@ async def replan_on_observation_change(
             # The continuously drifting body readout alone isn't a state event.
             # A later disappearance can still matter once a real state has been considered.
             return "no_observation_change"
-    if not await behavior_model_ready(router, config_reader):
+    request = await planning_request(router, config_reader)
+    if request is None:
         return "model_unavailable"
     cfg = FixedConfigReader(await config_reader.effective())
     persona = await agenda_persona_summary(session, actor_id=actor_id, now=now)
     sent = facts
     prompt = _render(sent, targets, now, end, tz, persona)
-    while _estimate_text_tokens(prompt) > REPLAN_RESERVED_INPUT_TOKENS:
+    while not fits_planning_input(prompt, request.input_budget):
         trimmed = sent.trim_one()
         if trimmed is not sent:
             sent = trimmed
         elif (drop := next((k for k, t in reversed(targets.items()) if t.editable), None)) is not None:
             del targets[drop]
         else:
-            # Do not clip active or confirmed constraints to make the request fit.
-            return "input_budget"
+            # A smaller output can still be useful. Never crop an active or confirmed constraint.
+            if request.over_window(prompt):
+                return "input_budget"
+            break
         prompt = _render(sent, targets, now, end, tz, persona)
     await session.execute(insert(AgendaObservationCheckpointRow).values(**key, generation=0).on_conflict_do_nothing())
     checkpoint = await session.get(
@@ -563,13 +565,13 @@ async def replan_on_observation_change(
         idempotency_key=f"observation:{day}:{generation}", attempt=1,
         lease_owner=lease_owner or new_id("lease"),
         reserved_input_tokens=REPLAN_RESERVED_INPUT_TOKENS,
-        reserved_output_tokens=REPLAN_RESERVED_OUTPUT_TOKENS, lease_seconds=REPLAN_LEASE_SECONDS,
+        reserved_output_tokens=REPLAN_RESERVED_OUTPUT_TOKENS, lease_seconds=request.lease_seconds,
     )
     if call is None:
         return "busy"
     checkpoint.generation = generation
     checkpoint.pending_stamp = facts.stamp
-    checkpoint.lease_until = now + timedelta(seconds=REPLAN_LEASE_SECONDS)
+    checkpoint.lease_until = now + timedelta(seconds=request.lease_seconds)
     await session.commit()
 
     try:
@@ -663,13 +665,14 @@ async def review_day(
             return Observation((), _EMPTY_STAMP)
         return await observe_agenda(
             session, actor_id=actor_id, mode="replan", now=at, timezone=timezone, scope_start=start,
-            scope_end=end, audience="actor", target=hint, budget=360, settings=settings,
+            scope_end=end, audience="actor", target=hint, budget=None, settings=settings,
         )
 
     facts = await observe(now)
     if facts.required_omitted:
         return "input_budget"
-    if not await behavior_model_ready(router, config_reader):
+    request = await planning_request(router, config_reader)
+    if request is None:
         return "model_unavailable"
     cfg = FixedConfigReader(await config_reader.effective())
     persona = await agenda_persona_summary(session, actor_id=actor_id, now=now)
@@ -682,11 +685,13 @@ async def review_day(
         context["previous_night"] = night_view.previous
     while True:
         prompt = _render(sent, targets, now, end, timezone, persona, review=context)
-        if _estimate_text_tokens(prompt) <= REPLAN_RESERVED_INPUT_TOKENS:
+        if fits_planning_input(prompt, request.input_budget):
             break
         trimmed = sent.trim_one()
         if trimmed is sent:
-            return "input_budget"
+            if request.over_window(prompt):
+                return "input_budget"
+            break
         sent = trimmed
     if not await claim_replan_lane(session, actor_id=actor_id, plan_day=day):
         return "busy"
@@ -694,7 +699,7 @@ async def review_day(
         session, actor_id=actor_id, plan_day=day, now=now, kind=REPLAN_KIND, attempt=1,
         idempotency_key=f"review:{job_id}", lease_owner=new_id("lease"),
         reserved_input_tokens=REPLAN_RESERVED_INPUT_TOKENS,
-        reserved_output_tokens=REPLAN_RESERVED_OUTPUT_TOKENS, lease_seconds=REPLAN_LEASE_SECONDS,
+        reserved_output_tokens=REPLAN_RESERVED_OUTPUT_TOKENS, lease_seconds=request.lease_seconds,
     )
     if call is None:
         return "busy"

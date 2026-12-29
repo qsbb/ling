@@ -682,7 +682,7 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
             db, actor_id=actor, mode="refine" if refining else "outline",
             now=now, timezone=timezone, scope_start=scope_start or start, scope_end=scope_end or end,
             subject_id=target_subject_id, target=target,
-            settings=settings, budget=350 if refining else 650,
+            settings=settings, budget=None,
         ) if settings.agenda_observation_enabled else None
         if not settings.agenda_observation_enabled:
             info, private = await _legacy_planning_situation(db, actor, day, now, refining, settings)

@@ -83,7 +83,7 @@ from ling.infra.models import (
 )
 from ling.infra.security import new_id
 from ling.models.behavior import BehaviorResponse
-from ling.ports.model import ChatMessageIn, ModelError, ModelErrorKind
+from ling.ports.model import ChatMessageIn, ModelError
 
 logger = logging.getLogger("ling.domains.dream.service")
 
@@ -1120,7 +1120,7 @@ async def _call_dream_model(
 
 
 def _model_error_code(exc: BaseException) -> str:
-    if isinstance(exc, TimeoutError) or isinstance(exc, ModelError) and exc.kind == ModelErrorKind.timeout:
+    if isinstance(exc, TimeoutError) or isinstance(exc, ModelError) and exc.deadline_phase:
         return REASON_MODEL_TIMEOUT
     kind = getattr(getattr(exc, "kind", None), "value", None)
     if isinstance(kind, str) and kind:

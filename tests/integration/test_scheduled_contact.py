@@ -30,10 +30,10 @@ from ling.infra.models import (
     Subject,
     Window,
 )
-from ling.kernel.context import estimate_tokens
 from ling.kernel.proactive import bound_draft, dispatch
+from ling.models.request_limits import limit_request
 from ling.models.router import StreamOutcome
-from ling.ports.model import ModelChunk
+from ling.ports.model import ModelChunk, ModelRequest
 from tests.integration.test_life_schedule_worker import (
     ACTOR,
     LOCAL_DAY,
@@ -89,6 +89,10 @@ class Router:
 
     async def stream(self, _config, *, profile, messages, **_kwargs):
         if profile == "life.plan":
+            target = _config.resolve_profile(profile)
+            request = ModelRequest(target.model_id, messages, profile=profile)
+            checked = limit_request(request, _config.providers[target.provider_id])
+            assert checked.messages == messages
             prompt = "\n".join(m.content for m in messages)
             self.plans.append(prompt)
             snapshot, _ = json.JSONDecoder().raw_decode(prompt.split("输入快照（JSON）：\n" if "输入快照" in prompt else "输入：\n")[-1])
@@ -189,7 +193,6 @@ async def test_day_plan_chooses_by_need_then_reconsiders_in_only_that_private_wi
         legacy.familiarity = 0.99
     await _plan()
     prompt, = router.plans
-    assert estimate_tokens(prompt) <= timeline.OUTLINE_RESERVED_INPUT_TOKENS
     for word in ("手冲咖啡", "给旅行挑个杯子", "去看候鸟", "期待旅行", "会挑杯子", "甲的特别印象"):
         assert word in prompt
     for word in ("甲私聊原文", "乙最近说杯子", "只对甲的心情", "群印象", "未授权印象", logged_in.subject_id):
@@ -285,7 +288,6 @@ async def test_refine_keeps_the_condition_in_the_persona_and_parent_plan(logged_
     job, = await _outbox("schedule.refine")
     await worker.handle_schedule_refine(job.payload)
     _, prompt = router.plans
-    assert estimate_tokens(prompt) <= timeline.REFINE_RESERVED_INPUT_TOKENS
     snapshot = json.loads(prompt.split("输入：\n")[-1])
     assert snapshot["parent"]["title"] == parent
     if observed:
@@ -328,7 +330,6 @@ async def test_refinement_considers_fresh_state_and_can_add_a_short_private_slot
     await worker.handle_schedule_refine(job.payload)
     await worker.handle_schedule_refine(job.payload)
     _, prompt = router.plans
-    assert estimate_tokens(prompt) <= timeline.REFINE_RESERVED_INPUT_TOKENS
     life = json.loads(prompt.split("输入：\n")[-1])["life"]
     assert life["模拟身体"]["energy"] == 33 and "去看候鸟" in str(life)
     assert "喜欢慢慢挑日用品" in str(life)

@@ -566,6 +566,16 @@ class ModelError(Exception):
         self.retriable = retriable
         self.http_status = http_status
 
+    @property
+    def deadline_phase(self) -> Literal["first_response", "total"] | None:
+        """仅标明路由实际触发的期限，供应商主动返回超时保持原始分类。"""
+        if self.kind == ModelErrorKind.timeout:
+            if self.diagnostic_code == "model_first_response_timeout":
+                return "first_response"
+            if self.diagnostic_code == "model_total_timeout":
+                return "total"
+        return None
+
 
 def media_request_error(status: int | None = None) -> ModelError:
     """Provider errors may quote the original media or signed URLs. Never surface their body."""

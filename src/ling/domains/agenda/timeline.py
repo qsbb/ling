@@ -126,9 +126,15 @@ from ling.infra.models import (
 )
 from ling.infra.security import new_id
 from ling.models.behavior import BehaviorResponse
+from ling.models.request_limits import estimate_input_tokens, input_capacity
 from ling.ports.agenda import PagePlanningScope
-from ling.ports.config import allows_model_fallback
-from ling.ports.model import ChatMessageIn, ModelError, ModelErrorKind
+from ling.ports.config import EffectiveConfig, allows_model_fallback
+from ling.ports.model import (
+    DEFAULT_MODEL_TIMEOUT_SECONDS,
+    ChatMessageIn,
+    ModelError,
+    ModelErrorKind,
+)
 
 if TYPE_CHECKING:
     from ling.domains.agenda.calendar_rules import Occurrence
@@ -156,11 +162,13 @@ OUTLINE_KIND = "outline"
 
 # 一份无效输出可纠正一次，独立的规划请求不共用次数或累计用量。
 OUTLINE_ATTEMPTS_PER_JOB = 2
+# 预留数用于调用账的估算。可发送容量从已发布的模型配置读取。
 OUTLINE_RESERVED_INPUT_TOKENS = 2500
 OUTLINE_RESERVED_OUTPUT_TOKENS = 1000
 
 # 领取窗口和模型请求是两份独立的时限。
-OUTLINE_LEASE_SECONDS = 120.0
+_PLAN_COMMIT_SECONDS = 60.0
+OUTLINE_LEASE_SECONDS = DEFAULT_MODEL_TIMEOUT_SECONDS + _PLAN_COMMIT_SECONDS
 
 # 目标 5–8 个大块；少一点也可以（"今天暂时没什么特别安排"是合法结果），
 # 多到 10 个以上就说明模型在写流水账，直接拒收。
@@ -2727,21 +2735,44 @@ async def _call_outline_model(
     return response.text()
 
 
-async def _outline_model_ready(
+@dataclass(frozen=True)
+class PlanningRequest:
+    """建议容量用于取舍可选材料。硬约束、授权和回执只按实际窗口判断能否提交。"""
+
+    lease_seconds: float = OUTLINE_LEASE_SECONDS
+    input_budget: int | None = None
+    window: int | None = None
+
+    def over_window(self, prompt: str) -> bool:
+        return self.window is not None and estimate_input_tokens(_planning_messages(prompt)) >= self.window
+
+
+def fits_planning_input(prompt: str, budget: int | None) -> bool:
+    return budget is None or estimate_input_tokens(_planning_messages(prompt)) <= budget
+
+
+async def planning_request(
     router: object | None, config_reader: object | None
-) -> bool:
+) -> PlanningRequest | None:
     """这个职责现在能不能调模型（未绑定 / 被停用 / 槽位没配都算不能）。
 
     配置不可用时不记调用，也不能自动改用其他职责。
     """
     if router is None or config_reader is None:
-        return False
+        return None
     try:
         effective = await config_reader.effective()  # type: ignore[attr-defined]
         resolved = effective.resolve_profile(OUTLINE_PROFILE)
     except Exception:  # noqa: BLE001 - 配置读不出来等于"现在不能调"
-        return False
-    return bool(resolved.usable and resolved.provider_id and resolved.model_id)
+        return None
+    if not resolved.usable or not resolved.provider_id or not resolved.model_id:
+        return None
+    if not isinstance(effective, EffectiveConfig):
+        return PlanningRequest()
+    provider = effective.providers[resolved.provider_id]
+    available, window = input_capacity(provider, resolved.model_id)
+    lease = effective.model_lease(OUTLINE_PROFILE, grace_seconds=_PLAN_COMMIT_SECONDS)
+    return PlanningRequest(lease.total_seconds(), available, window)
 
 
 # 阶段 3 的局部重排与大纲/细化**共用**同一个职责（``life.plan``）、同一次
@@ -2753,7 +2784,7 @@ async def behavior_model_ready(
     router: object | None, config_reader: object | None
 ) -> bool:
     """这个进程现在能不能调行为模型（口径与大纲完全一致）。"""
-    return await _outline_model_ready(router, config_reader)
+    return await planning_request(router, config_reader) is not None
 
 
 async def call_behavior_model(
@@ -2803,12 +2834,12 @@ async def _observation_current(
 
 
 def _fit_planning(
-    context: PlanningContext, render: Callable[[PlanningContext], str], budget: int,
+    context: PlanningContext, render: Callable[[PlanningContext], str], budget: int | None,
 ) -> tuple[str, PlanningContext]:
     """Validate against exactly the aliases that fit in the model input."""
     while True:
         prompt = render(context)
-        if _estimate_text_tokens(prompt) <= budget:
+        if fits_planning_input(prompt, budget):
             return prompt, context
         if len(context.people) > 2:
             context = replace(context, people=dict(list(context.people.items())[:-1]))
@@ -2820,7 +2851,7 @@ def _fit_planning(
                 if context.strict_contact and context.scoped_topics.get(alias) not in context.people:
                     continue
                 trial = replace(context, topics={**admitted, alias: topic})
-                if _estimate_text_tokens(render(trial)) <= budget:
+                if fits_planning_input(render(trial), budget):
                     admitted[alias] = topic
             context = replace(context, topics=admitted)
         elif len(context.people) > 1:
@@ -2882,6 +2913,7 @@ def build_outline_prompt(
     on_material: Callable[[FutureIntentZone, MemoryZone], None] | None = None,
     night_help: str = "",
     day: DayContext | None = None,
+    input_budget: int | None = None,
 ) -> str:
     """把大纲输入快照拼成提示词。
 
@@ -3021,11 +3053,12 @@ def build_outline_prompt(
         # Leave room for the day's actual memories and intentions before
         # adding extra contacts and optional conversation topics.
         return prompt
-    # 总输入预算是**硬**上限：两块各自没超，也可能和锚点/人设/地点叠加后超过
-    # `OUTLINE_RESERVED_INPUT_TOKENS`（调用记录按它预留，超了就等于拿"应该够"当
-    # 事实）。超了就对半压这两块——先砍低优先级内容，绝不砍锚点与人设。
-    for _round in range(4):
-        if _estimate_text_tokens(prompt) <= OUTLINE_RESERVED_INPUT_TOKENS:
+    # 有实际容量压力时再压缩可选材料，完整保留约定和硬约束。
+    while (
+        intent_zone.items or zone.evidenced_experiences or zone.relationship_notes
+        or zone.core_memories or zone.owner_summaries
+    ):
+        if fits_planning_input(prompt, input_budget):
             break
         intent_zone = fit_future_intents(
             list(intent_zone.items),
@@ -4161,7 +4194,9 @@ async def ensure_day_plan(
     choice: str | None = None
     focus: str | None = None
 
-    model_ready = await _outline_model_ready(router, config_reader)
+    request = await planning_request(router, config_reader)
+    model_ready = request is not None
+    input_budget = request.input_budget if request else None
     day = await day_context(
         session, actor_id=actor_id, start=window_start, end=window_end, timezone=timezone,
     ) if model_ready else None
@@ -4184,9 +4219,9 @@ async def ensure_day_plan(
             window_start=window_start, window_end=window_end, not_before=not_before,
             routine=routine, anchors=anchors, experiences=experiences, presence=presence,
             places=places, intents=intents, memory=memory, planning=context, on_material=retain_material,
-            night_help=night_view.help(), day=day,
+            night_help=night_view.help(), day=day, input_budget=input_budget,
         ),
-        OUTLINE_RESERVED_INPUT_TOKENS,
+        input_budget,
     )
     traced = tuple(dict.fromkeys((
         *_planning_authored_refs(planning), *(ref for intent in sent_intents.items for ref in intent.observation_refs),
@@ -4194,12 +4229,11 @@ async def ensure_day_plan(
     for _attempt in range(OUTLINE_ATTEMPTS_PER_JOB):
         if recovery_boundary is not None and utcnow() >= recovery_boundary:
             break
-        if not model_ready:
+        if request is None:
             reason_code = "model_unavailable"
             break
-        if planning.observation is not None and (
-            _estimate_text_tokens(prompt) > OUTLINE_RESERVED_INPUT_TOKENS
-            or isinstance(planning.observation, Observation) and planning.observation.required_omitted
+        if request.over_window(prompt) or (
+            isinstance(planning.observation, Observation) and planning.observation.required_omitted
         ):
             reason_code = "observation_budget_exhausted"
             break
@@ -4210,6 +4244,7 @@ async def ensure_day_plan(
             idempotency_key=idempotency_key,
             now=now,
             lease_owner=owner,
+            lease_seconds=request.lease_seconds,
         )
         if reservation is None:
             # A concurrent owner may be writing the same outline. Never replace it with a fallback.
@@ -4297,7 +4332,7 @@ async def ensure_day_plan(
             )
             break
         else:
-            # ``_outline_model_ready`` 已返回 True ⇒ ``config_reader`` 必非 ``None``；
+            # ``planning_request`` 已返回请求配置 ⇒ ``config_reader`` 必非 ``None``；
             # 公开入口把它标成 ``object``（本模块不 import 设置域），这里在"已确认
             # 可用"的位置把它收窄回端口协议，只是给类型看的，运行期是同一个对象。
             # ``ConfigReader`` 只在 ``TYPE_CHECKING`` 里导入，所以必须用**字符串**
@@ -4806,7 +4841,6 @@ REFINE_TRIGGER_MINUTES = 60
 REFINE_LOOKAHEAD_HOURS = 3
 REFINE_RESERVED_INPUT_TOKENS = 1000
 REFINE_RESERVED_OUTPUT_TOKENS = 800
-REFINE_LEASE_SECONDS = 120.0
 
 # 单个父段的硬上限：一次最多 4 个子段，每段至少 5 分钟（"5–15 分钟叶段"的下界），
 # 最长不超过 3 小时。递归层级也在这里封死：block → hour → minute，
@@ -5318,8 +5352,10 @@ def build_refine_prompt(
     now: datetime,
     persona_name: str = "她",
     planning: PlanningContext | None = None,
+    input_budget: int | None = None,
+    on_places: Callable[[frozenset[str]], None] | None = None,
 ) -> str:
-    """拼一次细化的提示词（设计 §0：输入 ≤ 1,000 token）。
+    """拼一次细化的提示词。
 
     只给**单个父块、近窗与锚点**：不塞人设全文、不塞聊天原文、不塞梦。
     超预算时先砍地点、再砍锚点标题长度——**绝不**砍窗口边界与硬约束。
@@ -5365,6 +5401,8 @@ def build_refine_prompt(
             ],
         }
         include_places = with_places and bool(target.place_ids)
+        if on_places is not None:
+            on_places(target.place_ids if include_places else frozenset())
         if include_places:
             snapshot["valid_places"] = sorted(target.place_ids)
         if planning and planning.snapshot():
@@ -5401,10 +5439,10 @@ def build_refine_prompt(
         )
 
     prompt = render(with_places=True, anchor_title_chars=24)
-    if _estimate_text_tokens(prompt) <= REFINE_RESERVED_INPUT_TOKENS:
+    if fits_planning_input(prompt, input_budget):
         return prompt
     prompt = render(with_places=False, anchor_title_chars=16)
-    if _estimate_text_tokens(prompt) <= REFINE_RESERVED_INPUT_TOKENS:
+    if fits_planning_input(prompt, input_budget):
         return prompt
     # 还超：连锚点标题也省略（约束仍在，模型可保守不压任何时间）。
     return render(with_places=False, anchor_title_chars=4)
@@ -5580,7 +5618,8 @@ async def refine_work(
     attempts = await _refine_attempts_for_key(session, actor_id=actor_id, key=key)
     if attempts >= REFINE_MAX_ATTEMPTS_PER_WINDOW:
         return replace(base, reason_code=REASON_REFINE_ATTEMPTED)
-    if not await _outline_model_ready(router, config_reader):
+    request = await planning_request(router, config_reader)
+    if request is None:
         return replace(base, state="blocked", reason_code=REASON_MODEL_UNAVAILABLE)
 
     owner = lease_owner or f"refine:{new_id('lease')}"
@@ -5594,7 +5633,7 @@ async def refine_work(
         kind=REFINE_KIND,
         reserved_input_tokens=REFINE_RESERVED_INPUT_TOKENS,
         reserved_output_tokens=REFINE_RESERVED_OUTPUT_TOKENS,
-        lease_seconds=REFINE_LEASE_SECONDS,
+        lease_seconds=request.lease_seconds,
         attempt=attempts + 1,
     )
     if reservation is None:
@@ -5607,13 +5646,20 @@ async def refine_work(
         )
         if planning_reader else PlanningContext()
     )
+    sent_places: frozenset[str] = frozenset()
+
+    def retain_places(places: frozenset[str]) -> None:
+        nonlocal sent_places
+        sent_places = places
+
     prompt, planning = _fit_planning(
-        planning, lambda context: build_refine_prompt(target=target, now=moment, planning=context),
-        REFINE_RESERVED_INPUT_TOKENS,
+        planning, lambda context: build_refine_prompt(
+            target=target, now=moment, planning=context, input_budget=request.input_budget, on_places=retain_places,
+        ),
+        request.input_budget,
     )
-    if planning.observation is not None and (
-        _estimate_text_tokens(prompt) > REFINE_RESERVED_INPUT_TOKENS
-        or isinstance(planning.observation, Observation) and planning.observation.required_omitted
+    if request.over_window(prompt) or (
+        isinstance(planning.observation, Observation) and planning.observation.required_omitted
     ):
         await finish_behavior_call(session, call_id=reservation.call_id, state="failed", error_code="input_budget")
         return replace(base, state="blocked", reason_code="input_budget")
@@ -5652,7 +5698,7 @@ async def refine_work(
             window_start=target.window_start,
             window_end=target.window_end,
             anchors=target.anchors,
-            valid_place_ids=target.place_ids,
+            valid_place_ids=sent_places,
             planning=planning,
         )
         if not children:
@@ -5713,7 +5759,7 @@ async def refine_work(
             base, state="busy", calls=1, reason_code=REASON_REFINE_STALE
         )
 
-    # 同 ``outline_work``：走到这里说明 ``_outline_model_ready`` 已放行、
+    # 同 ``outline_work``：走到这里说明 ``planning_request`` 已放行、
     # ``config_reader`` 必非 ``None``，收窄只为类型，运行期对象不变。
     # 必须用字符串形式：``ConfigReader`` 在 ``TYPE_CHECKING`` 里，而 ``cast`` 的
     # 第一个参数运行期会被求值，写裸名字会 NameError。
@@ -6618,7 +6664,7 @@ def _estimate_tokens(prompt: str, reply: str) -> int:
 
 
 def _model_error_code(exc: BaseException) -> str:
-    if isinstance(exc, TimeoutError) or isinstance(exc, ModelError) and exc.kind == ModelErrorKind.timeout:
+    if isinstance(exc, TimeoutError) or isinstance(exc, ModelError) and exc.deadline_phase:
         return "model_timeout"
     kind = getattr(getattr(exc, "kind", None), "value", None)
     if isinstance(kind, str) and kind:

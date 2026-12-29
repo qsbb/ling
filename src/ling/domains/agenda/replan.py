@@ -80,15 +80,16 @@ from ling.domains.agenda.timeline import (
     _aware,
     _parse_iso_minute,
     agenda_persona_summary,
-    behavior_model_ready,
     call_behavior_model,
     find_claim_marker,
     finish_behavior_call,
+    fits_planning_input,
     load_commitment_anchors,
     load_day_plan,
     overlaps,
     plan_day_for,
     plan_day_window,
+    planning_request,
     replace_scope_multi,
     reserve_behavior_call,
     resolve_plan_timezone,
@@ -113,7 +114,6 @@ REPLAN_KIND = "replan"
 REPLAN_PROFILE = OUTLINE_PROFILE
 REPLAN_RESERVED_INPUT_TOKENS = 1500
 REPLAN_RESERVED_OUTPUT_TOKENS = 800
-REPLAN_LEASE_SECONDS = 120.0
 
 # 日程协议精确到分钟。短暂空档是否值得使用由角色结合活动决定。
 REPLAN_MIN_SCOPE_MINUTES = 1
@@ -1217,8 +1217,8 @@ def build_replan_prompt(
         lines.append("- （这一带没有已确认的约定）")
     lines.append("")
     if valid_places:
-        names = "、".join(str(item["name"]) for item in valid_places[:12])
-        lines.append(f"## 可用地点\n- {names}")
+        lines.append("## 可用地点（可选 place_id，只能用本次提供的 id）")
+        lines.append(json.dumps(valid_places, ensure_ascii=False, separators=(",", ":")))
         lines.append("")
     lines.extend(
         [
@@ -1662,29 +1662,21 @@ async def replan_work(
             signal=signal,
         )
 
-    if not await behavior_model_ready(router, config_reader):
+    def defer(reason: str) -> ReplanOutcome:
         _record(
-            row,
-            decision="defer",
-            reason_code=REASON_MODEL_UNAVAILABLE,
-            now=moment,
-            plan_id=verdict.plan_id,
-            range_start=verdict.scope_start,
-            range_end=verdict.scope_end,
+            row, decision="defer", reason_code=reason, now=moment, plan_id=verdict.plan_id,
+            range_start=verdict.scope_start, range_end=verdict.scope_end,
         )
         return ReplanOutcome(
-            state="deferred",
-            turn_id=turn_id,
-            decision="defer",
-            reason_code=REASON_MODEL_UNAVAILABLE,
-            plan_day=verdict.plan_day or plan_day,
-            plan_id=verdict.plan_id,
-            scope_start=verdict.scope_start,
-            scope_end=verdict.scope_end,
-            calls=0,
-            notice=_notice("defer", REASON_MODEL_UNAVAILABLE),
-            signal=signal,
+            state="deferred", turn_id=turn_id, decision="defer", reason_code=reason,
+            plan_day=verdict.plan_day or plan_day, plan_id=verdict.plan_id,
+            scope_start=verdict.scope_start, scope_end=verdict.scope_end,
+            calls=0, notice=_notice("defer", reason), signal=signal,
         )
+
+    request = await planning_request(router, config_reader)
+    if request is None:
+        return defer(REASON_MODEL_UNAVAILABLE)
 
     reservation = None
     if await claim_replan_lane(session, actor_id=actor_id, plan_day=verdict.plan_day or plan_day):
@@ -1699,32 +1691,11 @@ async def replan_work(
             attempt=1,
             reserved_input_tokens=REPLAN_RESERVED_INPUT_TOKENS,
             reserved_output_tokens=REPLAN_RESERVED_OUTPUT_TOKENS,
-            lease_seconds=REPLAN_LEASE_SECONDS,
+            lease_seconds=request.lease_seconds,
             window_id=window_id or "",
         )
     if reservation is None:
-        _record(
-            row,
-            decision="defer",
-            reason_code=REASON_IN_PROGRESS,
-            now=moment,
-            plan_id=verdict.plan_id,
-            range_start=verdict.scope_start,
-            range_end=verdict.scope_end,
-        )
-        return ReplanOutcome(
-            state="deferred",
-            turn_id=turn_id,
-            decision="defer",
-            reason_code=REASON_IN_PROGRESS,
-            plan_day=verdict.plan_day or plan_day,
-            plan_id=verdict.plan_id,
-            scope_start=verdict.scope_start,
-            scope_end=verdict.scope_end,
-            calls=0,
-            notice=_notice("defer", REASON_IN_PROGRESS),
-            signal=signal,
-        )
+        return defer(REASON_IN_PROGRESS)
     call_id = str(getattr(reservation, "call_id", ""))
 
     from ling.config import get_settings
@@ -1734,24 +1705,31 @@ async def replan_work(
         return await observe_agenda(
             session, actor_id=actor_id, mode="replan", now=moment,
             timezone=verdict.plan_timezone or timezone, scope_start=verdict.scope_start,
-            scope_end=verdict.scope_end, audience="actor", target=signal.phrase, budget=300,
+            scope_end=verdict.scope_end, audience="actor", target=signal.phrase, budget=None,
             settings=get_settings(),
         )
 
     observed = await read_observation()
     persona = await agenda_persona_summary(session, actor_id=actor_id, now=moment)
     places = await _valid_places(session, actor_id=actor_id)
-    prompt = build_replan_prompt(
-        signal=signal,
-        verdict=verdict,
-        now=moment,
-        timezone=timezone,
-        facts=observed.model_facts(),
-        persona=persona,
-        user_text=user_text,
-        delivered_text=delivered_text,
-        valid_places=places,
-    )
+    while True:
+        prompt = build_replan_prompt(
+            signal=signal, verdict=verdict, now=moment, timezone=timezone,
+            facts=observed.model_facts(), persona=persona, user_text=user_text,
+            delivered_text=delivered_text, valid_places=places,
+        )
+        if fits_planning_input(prompt, request.input_budget):
+            break
+        if places:
+            places = []
+            continue
+        trimmed = observed.trim_one()
+        if trimmed is observed:
+            break
+        observed = trimmed
+    if observed.required_omitted or request.over_window(prompt):
+        await finish_behavior_call(session, call_id=call_id, state="failed", error_code="input_budget")
+        return defer("input_budget")
     try:
         raw = await call_behavior_model(
             router=router, config_reader=config_reader, prompt=prompt
@@ -1795,7 +1773,9 @@ async def replan_work(
             proposal.segments,
             scope_start=verdict.scope_start or moment,
             scope_end=verdict.scope_end or moment,
-            valid_place_ids=await _valid_place_ids(session, actor_id=actor_id),
+            valid_place_ids=(
+                await _valid_place_ids(session, actor_id=actor_id)
+            ).intersection(place["id"] for place in places),
             decision=proposal.decision,
         )
     except ReplanValidationError:

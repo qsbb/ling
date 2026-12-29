@@ -223,7 +223,7 @@ async def observe_agenda(
     subject_id: str | None = None,
     audience: Audience = "actor",
     target: str | None = None,
-    budget: int = 420,
+    budget: int | None = 420,
     settings: Settings | None = None,
 ) -> Observation:
     request = ObserveRequest(

@@ -132,14 +132,23 @@ def _output_limits(
     return window, output, reserve
 
 
+def input_capacity(provider: ProviderConfig, model_id: str) -> tuple[int | None, int | None]:
+    """预留生成空间后的建议输入量与整个窗口。未知时由供应商决定。"""
+    window, _, reserve = _output_limits(provider, model_id)
+    return (window - reserve, window) if window is not None else (None, None)
+
+
+def estimate_input_tokens(messages: Sequence[ChatMessageIn]) -> int:
+    """与发送时一致的纯消息费用，不含工具声明。"""
+    return _MESSAGE_OVERHEAD + sum(map(_message_tokens, messages))
+
+
 def tool_headroom(
     provider: ProviderConfig, model_id: str, messages: Sequence[ChatMessageIn],
 ) -> int | None:
     """Definition budget before sacrificing any history. The send boundary still has final say."""
-    window, _, reserve = _output_limits(provider, model_id)
-    if window is None:
-        return None
-    return max(0, window - reserve - _MESSAGE_OVERHEAD - sum(map(_message_tokens, messages)))
+    available, _ = input_capacity(provider, model_id)
+    return None if available is None else max(0, available - estimate_input_tokens(messages))
 
 
 def _turn_starts(messages: list[ChatMessageIn]) -> Iterator[int]:
