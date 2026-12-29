@@ -11,7 +11,7 @@ depends_on = None
 def upgrade() -> None:
     op.execute("""
         UPDATE message_attachments
-        SET platform_ref = (platform_ref::jsonb || '{"evidence_bound":true}'::jsonb)::json
+        SET platform_ref = (platform_ref::jsonb || jsonb_build_object('evidence_bound', true))::json
         WHERE evidence_id IS NOT NULL AND kind IN ('image', 'emoji')
           AND (platform_ref ->> 'evidence_bound') IS DISTINCT FROM 'true'
     """)

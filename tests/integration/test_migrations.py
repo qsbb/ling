@@ -1908,3 +1908,41 @@ def test_upgrade_freezes_only_existing_grants_and_keeps_the_local_source() -> No
         ]
         with pytest.raises(RuntimeError, match="已有按来源限定"):
             _run_alembic("downgrade", url, "0188_qq_claims")
+
+
+def test_attachment_retention_migration_preserves_reference_and_remembers_deleted_evidence() -> None:
+    with _fresh_db_at("0193_group_evidence") as url:
+        for statement in (
+            """INSERT INTO windows (id, actor_id, persona_id, subject_id, title, channel, visibility,
+                 archived, message_count, created_at, updated_at)
+                 VALUES ('w', 'actor', 'p', 'me', '读书群', 'onebot', 'group_scope', false, 1, now(), now())""",
+            """INSERT INTO messages (id, window_id, role, text, sequence, state, origin,
+                 attempt, attention_state, created_at) VALUES
+                 ('msg', 'w', 'user', '图片', 1, 'completed', 'user_statement', 1, 'seen', now())""",
+            """INSERT INTO media_evidence (id, actor_id, window_id, media_ref, dedupe_key, created_at, updated_at)
+                 VALUES ('e', 'actor', 'w', 'image.png', 'key', now(), now())""",
+            """INSERT INTO message_attachments (id, message_id, window_id, actor_id, ordinal, kind,
+                 display_name, platform_ref, read_state, created_at, evidence_id)
+                 VALUES ('photo','msg','w','actor',0,'image','图片',json_build_object('receiver','30001'),
+                  'not_requested',now(),'e'), ('other','msg','w','actor',1,'image','图片',
+                  json_build_object('receiver','30001'),'not_requested',now(),NULL)""",
+        ):
+            asyncio.run(_execute(url, statement))
+        query = """SELECT id, platform_ref ->> 'receiver', platform_ref ->> 'evidence_bound', evidence_id
+                   FROM message_attachments ORDER BY id"""
+        stamp = "SELECT id, xmin::text FROM message_attachments ORDER BY id"
+        before = asyncio.run(_fetch(url, stamp))
+        _run_alembic("upgrade", url, "0194_attachment_retention")
+        after = asyncio.run(_fetch(url, stamp))
+        assert before[0] == after[0] and before[1] != after[1]
+        assert asyncio.run(_fetch(url, query)) == [
+            ("other", "30001", None, None), ("photo", "30001", "true", "e"),
+        ]
+        _run_alembic("downgrade", url, "0193_group_evidence")
+        _run_alembic("upgrade", url, "0194_attachment_retention")
+        assert asyncio.run(_fetch(url, stamp)) == after
+        asyncio.run(_execute(url, "DELETE FROM media_evidence WHERE id='e'"))
+        assert asyncio.run(_fetch(url, query))[-1] == ("photo", "30001", "true", None)
+        with pytest.raises(RuntimeError, match="原图证据已清理"):
+            _run_alembic("downgrade", url, "0193_group_evidence")
+        assert _current_version(url) == "0194_attachment_retention"
