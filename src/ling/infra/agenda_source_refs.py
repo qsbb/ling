@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -69,6 +69,20 @@ def authored_version(row: AgendaObservationItemRow) -> str:
     return f"{source_timestamp(row.created_at)}:{row.revision}:{source_timestamp(row.updated_at)}"
 
 
+async def available_authored_items(
+    db: AsyncSession, actor_id: str, now: datetime, *, scope_start: datetime | None = None,
+) -> Sequence[AgendaObservationItemRow]:
+    """A private label is part of the offer. Never bind a day to an already invalid placeholder."""
+    at = max(now, scope_start) if scope_start else now
+    return (await db.scalars(select(AgendaObservationItemRow).where(
+        AgendaObservationItemRow.actor_id == actor_id,
+        AgendaObservationItemRow.enabled.is_(True),
+        or_(AgendaObservationItemRow.valid_from.is_(None), AgendaObservationItemRow.valid_from <= now),
+        or_(AgendaObservationItemRow.valid_until.is_(None), AgendaObservationItemRow.valid_until > at),
+    ).order_by(AgendaObservationItemRow.updated_at.desc(), AgendaObservationItemRow.key)
+    .limit(ACTOR_FACT_LIMIT).execution_options(populate_existing=True))).all()
+
+
 async def current_authored_references(
     db: AsyncSession, actor_id: str, now: datetime, references: Iterable[str] | None = None,
 ) -> frozenset[str]:
@@ -81,13 +95,7 @@ async def current_authored_references(
             modules = await _resolve_modules(db, actor_id, now, requested)
         if links == requested:
             return modules
-    rows = (await db.scalars(select(AgendaObservationItemRow).where(
-        AgendaObservationItemRow.actor_id == actor_id,
-        AgendaObservationItemRow.enabled.is_(True),
-        or_(AgendaObservationItemRow.valid_from.is_(None), AgendaObservationItemRow.valid_from <= now),
-        or_(AgendaObservationItemRow.valid_until.is_(None), AgendaObservationItemRow.valid_until > now),
-    ).order_by(AgendaObservationItemRow.updated_at.desc(), AgendaObservationItemRow.key)
-    .limit(ACTOR_FACT_LIMIT).execution_options(populate_existing=True))).all()
+    rows = await available_authored_items(db, actor_id, now)
     return modules | frozenset(
         authored_reference_token(actor_id, row.key, authored_version(row), str(row.content.get("status") or "known"))
         for row in rows if isinstance(row.content, dict) and row.content.get("status") in {None, "known", "unknown", "missing"}

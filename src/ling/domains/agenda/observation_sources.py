@@ -10,7 +10,6 @@ from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from ling.domains.agenda.intents import IntentService
@@ -25,9 +24,9 @@ from ling.domains.agenda.observation import (
     Resolver,
 )
 from ling.infra.agenda_source_refs import (
-    ACTOR_FACT_LIMIT,
     MODULE_REFERENCE_PREFIX,
     authored_version,
+    available_authored_items,
     install_plan_resolver,
 )
 from ling.infra.agenda_source_refs import (
@@ -39,7 +38,6 @@ from ling.infra.agenda_source_refs import (
 from ling.infra.models import (
     AgendaObservationCheckpointRow,
     AgendaObservationControlRow,
-    AgendaObservationItemRow,
 )
 
 if TYPE_CHECKING:
@@ -159,13 +157,10 @@ def guarded_source(
 def _registry(db: AsyncSession, settings: Settings | None) -> ObservationRegistry:
     async def authored(q: ObserveRequest) -> Iterable[OfferedFact]:
         # This is the explicitly offered collection, not the settings or memory store.
-        rows = (await db.scalars(
-            select(AgendaObservationItemRow).where(
-                AgendaObservationItemRow.actor_id == q.actor_id,
-                AgendaObservationItemRow.enabled.is_(True),
-            ).order_by(AgendaObservationItemRow.updated_at.desc(), AgendaObservationItemRow.key)
-            .limit(ACTOR_FACT_LIMIT).execution_options(populate_existing=True)
-        )).all()
+        scheduled = q.mode in {"outline", "replan", "refine"}
+        rows = await available_authored_items(
+            db, q.actor_id, q.now, scope_start=q.scope_start if scheduled or q.strict_time else None,
+        )
         for_row: list[OfferedFact] = []
         for row in rows:
             c = row.content

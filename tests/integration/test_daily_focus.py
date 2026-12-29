@@ -111,6 +111,42 @@ async def test_regular_day_first_person_focus_is_optional_private_and_withdrawab
     assert not page.get("day_focus") and FOCUS not in str(page) and OTHER not in str(page)
 
 
+@pytest.mark.parametrize("unavailable", ["expired", "not_yet", "ends_before_plan"])
+@pytest.mark.parametrize("autonomous", [False, True])
+async def test_out_of_window_author_notes_do_not_poison_an_independent_plan(
+    logged_in, monkeypatch, unavailable, autonomous,
+):
+    from tests.integration.test_timeline_rest import freeze
+
+    env = logged_in
+    await _seed()
+    moment = timeline.local_minute_instant(MON, 510, ZONE)
+    freeze(monkeypatch, moment)
+    env = replace(env, settings=replace(env.settings, autonomous_life_enabled=autonomous))
+    monkeypatch.setattr("ling.config.get_settings", lambda: env.settings)
+    midnight = timeline.local_minute_instant(MON, 0, ZONE)
+    async with session_scope() as db:
+        db.add(AgendaObservationItemRow(
+            actor_id=ACTOR, key="visible_today", content={"text": "可以看这份铅笔稿"},
+            valid_from=NOW, valid_until=moment + DAY,
+        ))
+        db.add(AgendaObservationItemRow(
+            actor_id=ACTOR, key="outside", content={"label": "有时效的私人标签", "text": "有时效的正文"},
+            valid_from=moment if unavailable == "not_yet" else None,
+            valid_until={"expired": NOW, "not_yet": None, "ends_before_plan": midnight}[unavailable],
+        ))
+    result, prompts = await _outline(env, _request(_item(MON)))
+    assert result.state == "ready" and len(prompts) == 1
+    assert "可以看这份铅笔稿" in prompts[0]
+    page = await _page(env.client)
+    assert page["day_focus"] == FOCUS and OTHER in str(page)
+    assert "有时效的" not in prompts[0]
+    async with session_scope() as db:
+        (await db.get_one(AgendaObservationItemRow, (ACTOR, "visible_today"))).enabled = False
+    page = await _page(env.client)
+    assert not page.get("day_focus") and OTHER not in str(page)
+
+
 async def _review(payload, *, while_waiting=None, job="morning", day=MON, minute=540):
     async def current(_):
         return True
