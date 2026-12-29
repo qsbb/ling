@@ -273,6 +273,24 @@ async def test_enabled_sends_and_marks_sent(logged_in: TestEnv) -> None:  # noqa
     )
 
 
+async def test_blocked_candidate_leaves_room_for_another_target(logged_in: TestEnv) -> None:
+    target = await _window()
+    conn = _Connector()
+    await _candidate(oid="earlier")
+    await _candidate(oid="ready")
+    async with session_scope() as db:
+        (await db.get_one(ProactiveOpportunity, "earlier")).target_window_id = target
+    for minute in (0, 1):
+        async with session_scope() as db:
+            await dispatch_pending(
+                db, actor_id=ACTOR, connector=conn, config_reader=_Config(enabled=True),
+                subject_timezone=TZ, now=SAFE_NOW + timedelta(minutes=minute), limit=1,
+            )
+        assert len(conn.sent) == minute
+    assert (await _state("earlier"))[0] == "candidate"
+    assert (await _state("ready"))[0] == "sent"
+
+
 async def test_candidate_without_draft_is_not_sent(logged_in: TestEnv) -> None:  # noqa: ARG001
     """没草稿不发——那是"还没想好说什么"，不是"有话要说"。"""
     await _window()

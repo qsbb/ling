@@ -528,6 +528,25 @@ async def test_pinned_channel_failure_does_not_start_a_turn_or_move_to_web(logge
         assert row.last_gate_allowed is False and reason in row.last_gate_reasons[0]
 
 
+async def test_archived_target_does_not_monopolize_drafting(logged_in):
+    from unittest.mock import Mock
+
+    target = await create_window(logged_in)
+    assert (await logged_in.client.delete("/v1/sessions/" + target)).status_code == 200
+    for oid in ("first", "second"):
+        await _seed(logged_in, oid)
+        async with session_scope() as db:
+            (await db.get_one(ProactiveOpportunity, oid)).target_window_id = target
+    model = Mock()
+    for _ in range(2):
+        await worker.handle_proactive_draft({"limit": 1}, model_router=model)
+    model.stream.assert_not_called()
+    async with session_scope() as db:
+        for oid in ("first", "second"):
+            row = await db.get_one(ProactiveOpportunity, oid)
+            assert row.state == "candidate" and row.last_gate_at and row.last_gate_allowed is False
+
+
 async def test_uncertain_draft_is_visible_and_not_generated_again(logged_in, monkeypatch):
     import ling.worker as worker
     from ling.models.router import StreamOutcome

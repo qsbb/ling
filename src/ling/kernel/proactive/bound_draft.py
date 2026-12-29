@@ -10,7 +10,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
-from sqlalchemy import and_, or_, select, true
+from sqlalchemy import and_, func, or_, select, true
 
 from ling.capabilities.channel_status import delivery_blocker
 from ling.contracts.v1 import Modality
@@ -319,7 +319,8 @@ async def _generate(
     )
     writing = choice is not None and choice.decision in {"draft", "recent"}
     block = await blocked(check_activity=True) if writing or guard else None
-    if personal and not block and choice is None:
+    choosing = personal or opportunity.reason_code in RECONSIDER_AT_DUE
+    if choosing and not block and choice is None:
         # This decision has no tools, wording or external side effects.
         block = ShareDecision("暂未取得有效的联系决定，稍后重新考虑")
     if not block and not writing:
@@ -338,7 +339,7 @@ async def _generate(
     terminal = ""
     voice_allowed = True
     if not block:
-        if personal:
+        if choosing:
             async with session_scope() as db:
                 if not await begin_followup_turn(db, claim=claim):
                     return "lost"
@@ -425,7 +426,11 @@ async def draft_bound_pending(
                     ),
                 ),
             )
-            .order_by(ProactiveOpportunity.created_at, ProactiveOpportunity.id)
+            .order_by(
+                func.coalesce(ProactiveOpportunity.last_gate_at, ProactiveOpportunity.created_at),
+                ProactiveOpportunity.last_gate_at.is_not(None),
+                ProactiveOpportunity.created_at, ProactiveOpportunity.id,
+            )
             .limit(limit)
         )).all())
     drafted = failed = 0

@@ -122,13 +122,14 @@ async def revisit(
         rows = await db.scalars(admitted.where(Message.id.in_(newer)).order_by(Message.sequence.desc())
                                 .with_for_update(read=True).execution_options(populate_existing=True))
         recent = [msg for msg in rows if plain_text(msg)]
-        if recent and recent[0].id != newer[0]:
-            recent = []
+    # An unavailable latest turn must neither erase a readable correction
+    # nor turn an earlier remark into the new subject of a follow-up.
+    latest = said(recent[0]) if recent and recent[0].id == newer[0] else None
     if not recent or budget > 1:
         context["当初对方说"] = said(source)
-    if len(recent) > 1:
-        context["这期间对方说"] = [said(m) for m in reversed(recent[1:])]
-    latest = said(recent[0]) if recent else None
+    intervening = recent[1:] if latest else recent
+    if intervening:
+        context["这期间对方说"] = [said(m) for m in reversed(intervening)]
     if latest:
         context["后来对方说"] = latest
     revision = digest([intent.id, row.reason, persona, audience.revision, source.id, [m.id for m in recent], context])
@@ -140,6 +141,6 @@ async def revisit(
         context["上回我的决定"] = {
             "我决定先等一等": f"{(row.not_before - since).total_seconds() / 60:.0f} 分钟",
             "实际已等": f"{(now - since).total_seconds() / 60:.0f} 分钟",
-            **({"最新这句话是在我决定等待之前说的": recent[0].created_at <= since} if recent else {}),
+            **({"最新这句话是在我决定等待之前说的": recent[0].created_at <= since} if latest else {}),
         }
     return Followup({"现在": now.astimezone(zone).isoformat(), **context}, revision, latest)

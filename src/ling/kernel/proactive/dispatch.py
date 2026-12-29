@@ -1015,7 +1015,11 @@ async def dispatch_pending(
                     (ProactiveOpportunity.not_before.is_(None) | (ProactiveOpportunity.not_before <= moment)),
                     ProactiveOpportunity.expires_at > moment,  # type: ignore[arg-type]
                 )
-                .order_by(ProactiveOpportunity.created_at)
+                .order_by(
+                    func.coalesce(ProactiveOpportunity.last_gate_at, ProactiveOpportunity.created_at),
+                    ProactiveOpportunity.last_gate_at.is_not(None),
+                    ProactiveOpportunity.created_at, ProactiveOpportunity.id,
+                )
                 .limit(limit)
             )
         )

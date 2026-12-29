@@ -549,7 +549,42 @@ async def test_ambiguous_action_does_not_authorize_contact(logged_in, monkeypatc
     _clock(monkeypatch, START)
     await worker.handle_scheduled_contact({})
     assert router.drafts and not router.expressions
-    assert (await _rows())[0].state == "rejected" and not await _sent()
+    row = (await _rows())[0]
+    assert row.state == "candidate" and row.not_before > START and not await _sent()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "partial", "decline", "expression"])
+async def test_only_unfinished_tool_free_decisions_can_be_reconsidered(logged_in, monkeypatch, failure):
+    router = await _prepare(logged_in, monkeypatch)
+    await _plan()
+    original = router.stream
+    stages = []
+    if failure == "partial":
+        router.actions.insert(0, '{"action":')
+    if failure == "decline":
+        router.actions.insert(0, {"action": "keep"})
+
+    async def stream(*args, **kwargs):
+        speaking = contact_material(kwargs["messages"]) is not None
+        stages.append("expression" if speaking else "choice")
+        if failure == "timeout" and len(stages) == 1 or failure == "expression" and speaking:
+            raise TimeoutError
+        async for item in original(*args, **kwargs):
+            yield item
+
+    monkeypatch.setattr(router, "stream", stream)
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert not await _sent()
+    for minutes in (0, 5, 10, 24, 26):
+        _clock(monkeypatch, START + timedelta(minutes=minutes))
+        await worker.handle_scheduled_contact({})
+    if failure in ("timeout", "partial"):
+        assert stages == ["choice", "choice", "expression"]
+        assert len(await _sent()) == 1
+    else:
+        assert stages == (["choice"] if failure == "decline" else ["choice", "expression"])
+        assert not await _sent()
 
 
 async def test_forgotten_source_and_extra_delivery_target_are_not_usable(logged_in, monkeypatch):

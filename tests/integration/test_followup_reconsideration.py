@@ -345,7 +345,11 @@ async def test_the_choice_cannot_expand_recall_or_relabel_an_earlier_message(cha
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
     [decision] = model.decisions
-    assert OLD in decision and UPDATE not in decision and OTHER not in decision
+    assert OLD in decision and OTHER not in decision
+    unavailable = mode in ("quoted", "withdrawn", "attachment")
+    assert (UPDATE in decision) == unavailable
+    assert ("这期间对方说" in decision) == unavailable
+    assert ("后来对方说" in decision) == (mode == "latest")
     assert (LATEST in decision) == (mode == "latest")
     assert (SOURCE in decision) == (mode in ("quoted", "withdrawn", "attachment"))
     assert ("输出 recent" in decision) == (mode == "latest")

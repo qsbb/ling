@@ -146,7 +146,7 @@ async def claim_draft(
         if binding.state == "generating":
             # An abandoned tool-free choice is safe to resume. Once a
             # speaking turn could have acted, keep the original uncertainty.
-            if private_followup(opportunity) and (binding.snapshot or {}).get("choosing") is True:
+            if (binding.snapshot or {}).get("choosing") is True:
                 binding.state = "preparing"
             else:
                 binding.state = "uncertain"
@@ -204,7 +204,7 @@ async def begin_generation(
     binding.state = "generating"
     binding.target_window_id = target.id
     binding.snapshot = {**snapshot_metadata(snapshot), "target_fingerprint": expected_target}
-    if private_followup(opportunity):
+    if private_followup(opportunity) or opportunity.reason_code in RECONSIDER_AT_DUE:
         binding.snapshot["choosing"] = True
     if activity_context is not None:
         binding.snapshot["activity_context"] = activity_context

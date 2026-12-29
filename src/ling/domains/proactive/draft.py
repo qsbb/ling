@@ -285,7 +285,7 @@ async def decide_activity_contact(
         context=activity.context, purpose="schedule_contact_decision" if scheduled else "contact_choice",
         recheck_authorization=recheck_authorization,
     )
-    if choice is None:
+    if not choice:
         return None
     match choice:
         case {"action": "share"} if len(choice) == 1:
