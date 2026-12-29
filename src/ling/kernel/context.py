@@ -46,6 +46,7 @@ from ling.domains.deferred.markers import defer_marker_prefix
 from ling.domains.deferred.state import MAX_DELAY_SECONDS
 from ling.domains.memory.evidence import evidence_excerpt
 from ling.domains.memory.experience import (
+    LOCAL_LOOKUP,
     OriginalSearch,
     asks_for_earliest,
     asks_for_originals,
@@ -2131,7 +2132,9 @@ class ContextCompiler:
                     text=_hint,
                     origin=Origin.verified_source,
                     visibility=Visibility.subject_private,
-                    source_event_ids=sorted({ref for _, refs in recent_actor for ref in refs or ()}),
+                    source_event_ids=sorted({
+                        ref for _, refs in recent_actor for ref in refs or () if not ref.startswith(LOCAL_LOOKUP)
+                    }),
                     token_budget=DEFAULT_BUDGETS["constraints"],
                 )
             )
@@ -2817,6 +2820,7 @@ class ContextCompiler:
                     else:
                         experience = replace(experience, items=visible_items)
                 compiled_meta["experience_recall"] = experience.state
+                compiled_meta["experience_source_ids"] = []
                 sources = [
                     f"message:{item['message_id']}" for item in experience.items if "message_id" in item
                 ]
@@ -2831,10 +2835,12 @@ class ContextCompiler:
                     ]
                     selected = []
                     memory_sources = {}
+                heading = "历史核对结果。\n"
                 contributions.append(ContextContribution(
                     lane="evidence",
-                    text="核对结果。保留说话人和时间顺序，按问题区分原话与有效事实。\n"
-                    + render_experience(experience),
+                    text=heading + render_experience(
+                        experience, budget_chars=DEFAULT_BUDGETS["evidence"] * 2 - len(heading),
+                    ),
                     origin=Origin.external_observation,
                     visibility=Visibility.group_scope if is_group else Visibility.subject_private,
                     source_event_ids=sources,
@@ -3498,10 +3504,11 @@ class ContextCompiler:
             experience and experience.fact_source and experience.projection
             and compiled_meta.get("experience_recall") == "injected"
         ):
-            context_sources.update((experience.fact_source, experience.projection))
-        if records_on_request and experience is not None and experience.items:
+            context_sources.update((experience.fact_source, experience.projection, *experience.additional_fact_sources))
+        if experience is not None and experience.items:
             visible_refs = experience_refs & injected
             context_sources.update(visible_refs)
+            context_sources.update(experience.receipts(visible_refs))
             if visible_refs and experience.projection:
                 context_sources.add(experience.projection)
         for contribution in contributions:
@@ -3531,7 +3538,7 @@ class ContextCompiler:
         for message in usable:
             # Keep prior evidence, never replay a one-delivery grant.
             inherited.update(
-                ref for ref in message.context_sources if not ref.startswith((SPEECH_PREFIX, ACTION_PREFIX))
+                ref for ref in message.context_sources if not ref.startswith((SPEECH_PREFIX, ACTION_PREFIX, LOCAL_LOOKUP))
             )
             if (message.role == "user" and message.retracted_at is None) or message.message_id in group_own:
                 context_sources.add(f"message:{message.message_id}")
@@ -3541,7 +3548,7 @@ class ContextCompiler:
             # Quoting an already delivered answer does not grant another
             # automatic history lookup. Its original receipts still apply.
             context_sources.update(
-                ref for ref in quoted.context_sources if not ref.startswith(SPEECH_PREFIX)
+                ref for ref in quoted.context_sources if not ref.startswith((SPEECH_PREFIX, LOCAL_LOOKUP))
             )
             context_sources.add(f"message:{quoted.message_id}")
         if wants_earlier and window_ctx is not None and window_ctx.summary:
@@ -3600,7 +3607,7 @@ class ContextCompiler:
         if "gist_candidates" in compiled_meta:
             # Count what survived both budgets. A transcript is distinct from
             # facts derived from it. These lengths describe compiled text,
-            # not provider tokens or what a direct answer eventually sends.
+            # independently of how the model chooses to answer.
             compiled_meta["context_chars"] = sum(len(m.content) for m in annotated)
             compiled_meta["history_chars"] = sum(len(m.content) for m in annotated if m.key == "history")
             compiled_meta["record_chars"] = sum(

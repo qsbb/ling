@@ -472,7 +472,7 @@ async def test_final_request_and_revision_change_before_delivery(
         assert bool(await db.scalar(select(Message.id).where(Message.text == reply))) is not invalidate
 
 
-async def test_direct_quote_keeps_dependency_after_reply(
+async def test_requested_quote_keeps_dependency_after_reply(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from datetime import timedelta
@@ -497,6 +497,9 @@ async def test_direct_quote_keeps_dependency_after_reply(
         assert compiled.experience and any(it["text"] == RAW for it in compiled.experience.items)
         assert f"message:{source}" in compiled.context_sources
         assert compiled.experience.projection and compiled.experience.projection in compiled.context_sources
+    from tests.integration.test_conversation_choices import model_outputs
+
+    model_outputs(monkeypatch, logged_in, [f"你当时说「{RAW}」"])
     response = await logged_in.client.post(f"/v1/sessions/{window}/turns", json={
         "client_turn_id": uuid.uuid4().hex, "text": "我最早说路灯的原话是什么？",
     })

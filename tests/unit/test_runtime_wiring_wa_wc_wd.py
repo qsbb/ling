@@ -318,7 +318,7 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, post_turn, monk
             window_id=WINDOW, subject_id=SUBJECT, turn_id=turn_id,
             settlement=turn.TurnSettlement(turn.ReplyReceiptTarget(WINDOW, turn_id, 1, None), asyncio.Queue()),
             delivered=reply_text, target_label=None, stopped=False, error=None,
-            user_text=user_text, literal_reply=True, recalled_keys=recalled_keys,
+            user_text=user_text, recalled_keys=recalled_keys,
         )
 
     reply = "还记得那次航海展吗？我比较喜欢喝拿铁。"

@@ -112,15 +112,7 @@ from ling.domains.media.video import (
     finalize_reply_text,
     parse_watch_markers,
 )
-from ling.domains.memory.experience import (
-    active_message,
-    fact_query,
-    needs_direct_original,
-    original_answer,
-    search_facts,
-    single_preference_answer,
-    user_in,
-)
+from ling.domains.memory.experience import active_message, fact_query
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaSnapshot
 from ling.domains.speech.natural_voice import (
@@ -1369,10 +1361,7 @@ class TurnCoordinator:
                         generation=source_generation, poll_target=self._poll_target_message_id,
                     )
                 channel = window.channel or ""
-                from ling.domains.relationship.continuity import (
-                    reply_boundaries,
-                    respect_boundaries,
-                )
+                from ling.domains.relationship.continuity import reply_boundaries
 
                 private_reply = window.visibility == "subject_private" and window.subject_id == subject_id
                 rules = await reply_boundaries(session, window=window, subject_id=subject_id) if (
@@ -1750,83 +1739,6 @@ class TurnCoordinator:
                         source_account=source_account,
                         replyable_ids=replyable_ids,
                         expression_env=expression_env,
-                    )
-                    return
-
-                lookup = compiled.experience
-                preference = fact_query(user_text) if lookup is not None else None
-                if lookup is not None and reply_reference is None and (
-                    needs_direct_original(lookup, user_text)
-                    or (preference and single_preference_answer(lookup, user_text))
-                ):
-                    if not held_by_me:
-                        held_by_me = await wait_for_floor()
-                        floor.held = held_by_me
-                    source_ids: list[str] = []
-                    if held_by_me and not token.stopped:
-                        current = await AudienceSnapshot.freeze(
-                            session, subject_id=subject_id, window_id=window_id,
-                            window_visibility=window.visibility,
-                            whole_group_source_ids=audience.whole_group_source_ids if audience else frozenset(),
-                        )
-                        visible = current.allows_long_term_memory()
-                        state = "no_match"
-                        if preference:
-                            slot, mode = preference
-                            fresh = await search_facts(
-                                session, window=window, subject_id=subject_id, slot=slot, mode=mode,
-                                retention_days=config.memory.max_retention_days,
-                                group_source_ids=current.whole_group_source_ids,
-                            ) if visible else None
-                            answer = single_preference_answer(fresh, user_text) if fresh is not None else None
-                            boundaries = await reply_boundaries(session, window=window, subject_id=subject_id)
-                            if fresh is not None and answer and respect_boundaries(answer, boundaries) == answer:
-                                delivered = answer
-                                source_ids = [f"message:{fresh.items[0]['message_id']}"]
-                            else:
-                                delivered = "我暂时没找到一条能确认这个偏好的记录。"
-                                state = "not_visible" if not visible or (fresh and fresh.state == "not_visible") else "no_match"
-                        elif lookup.first_message_id is None:
-                            delivered = original_answer(None)
-                        else:
-                            source_query = select(Message.text).join(Window).where(
-                                Message.id == lookup.first_message_id, Message.window_id == window_id,
-                                Window.visibility == window.visibility, Window.archived.is_(False),
-                                active_message(), user_in(window, subject_id),
-                            )
-                            if not is_group_window:
-                                source_query = source_query.where(Window.subject_id == subject_id)
-                            original = None
-                            if visible and not await has_open_purge(session, subject_id=subject_id):
-                                original = await session.scalar(source_query.with_for_update(of=Message))
-                            boundaries = await reply_boundaries(session, window=window, subject_id=subject_id)
-                            if original is not None and respect_boundaries(original, boundaries) != original:
-                                original = None
-                            delivered = original_answer(original)
-                            if original is not None:
-                                source_ids = [f"message:{lookup.first_message_id}"]
-                            state = "not_visible"
-                        await self._capture_prompt_snapshot(
-                            window_id=window_id, turn_id=turn_id, compiled=compiled, messages=[],
-                            config=config, profile=profile, attempt=attempt,
-                            direct_recall={
-                                "experience_recall": "used_source" if source_ids else state,
-                                "experience_source_ids": source_ids,
-                            },
-                        )
-                    await self._finalize(
-                        config=config,
-                        derive_input_facts=not quoted_external_content and not focus_only,
-                        conversation=conversation, persona_id=persona_id, window_id=window_id,
-                        subject_id=subject_id, turn_id=turn_id,
-                        delivered="" if token.stopped else delivered, target_label=None,
-                        stopped=token.stopped, error=None, settlement=settlement, attempt=attempt, user_text=user_text,
-                        floor_held=held_by_me, source_account=source_account, literal_reply=True,
-                        context_sources=(
-                            [*source_ids, lookup.projection] if source_ids and lookup.projection
-                            else source_ids if not is_group_window else ()
-                        ),
-                        group_history=group_history,
                     )
                     return
 
@@ -3433,7 +3345,6 @@ class TurnCoordinator:
         config: EffectiveConfig,
         profile: str,
         attempt: int,
-        direct_recall: dict[str, object] | None = None,
         extra_input_tokens: int = 0,
         tools_gate: str = "",
     ) -> None:
@@ -3447,7 +3358,7 @@ class TurnCoordinator:
         标注长度对不上时直接从实际消息生成快照。
         """
         try:
-            annotated = [] if direct_recall is not None else list(getattr(compiled, "annotated", None) or [])
+            annotated = list(getattr(compiled, "annotated", None) or [])
             if len(annotated) != len(messages):
                 logger.info(
                     "提示词快照的来源与标注不一致，退回未标注版本 turn=%s "
@@ -3490,9 +3401,7 @@ class TurnCoordinator:
             ):
                 if key in compiled.meta:
                     context[key] = compiled.meta[key]
-            if direct_recall is not None:
-                context = {**direct_recall, "experience_direct_reply": True}
-            model = None if direct_recall is not None else _snapshot_model_info(config, profile)
+            model = _snapshot_model_info(config, profile)
             private_blocks = tuple(
                 c.text for c in compiled.contributions
                 if c.text and any(ref.startswith("relationship_setting:") for ref in c.source_event_ids)
@@ -4058,7 +3967,6 @@ class TurnCoordinator:
         group_history: GroupHistoryAccess | None = None,
         recalled_keys: Sequence[str] = (),
         recall_result: dict[str, str | None] | None = None,
-        literal_reply: bool = False,
         expression_selection: Selection | None = None,
         pressure: PressureReview | None = None,
         group_seen: frozenset[str] = frozenset(),
@@ -4131,7 +4039,7 @@ class TurnCoordinator:
         chosen = expression_selection if may_deliver and state is TurnState.completed else None
         if self._unified_actions and chosen is None:
             chosen = Selection()
-        verbatim = literal_reply or bool(chosen and chosen.literal)
+        verbatim = bool(chosen and chosen.literal)
         if not verbatim:
             delivered, inline_speech = extract_dual_reply_and_speech(delivered)
             speech_text = speech_text or inline_speech
@@ -4324,7 +4232,7 @@ class TurnCoordinator:
                 phrase, guard=guard_call, allowed=can_play,
                 context=SpokenContext(
                     source_ids=settlement.source_ids, generation=settlement.source_generation,
-                    context_sources=tuple(context_sources), literal=bool(literal_reply),
+                    context_sources=tuple(context_sources),
                     hidden=private_reference, model_label=target_label,
                 ),
             )
@@ -4393,7 +4301,7 @@ class TurnCoordinator:
                 text=delivered,
                 turn_id=turn_id,
                 state=state,
-                origin=Origin.tool_receipt if literal_reply else Origin.model_inference,
+                origin=Origin.model_inference,
                 error_code=code,
                 model_label=target_label,
                 attempt=attempt,
@@ -4864,7 +4772,7 @@ class TurnCoordinator:
         if stage_delivery and state is TurnState.completed and (delivered or actions) and not suppressed:
             staged_reply = StagedReply(
                 text=delivered, attempt=attempt, model_label=target_label,
-                origin=Origin.tool_receipt if literal_reply else Origin.model_inference,
+                origin=Origin.model_inference,
                 context_sources=tuple(context_sources), chose_voice=chose_voice,
             )
         saved_event = await sequencer.commit_event(
@@ -4913,7 +4821,7 @@ class TurnCoordinator:
 
         # 随轮次提交事件任务，由 worker 在请求事务之外发送。
         if state is TurnState.completed and not private_reference:
-            if settlement.device_options and self._settings and delivered and not suppressed and not literal_reply:
+            if settlement.device_options and self._settings and delivered and not suppressed:
                 from ling.universal.dialogue import mirror
 
                 try:

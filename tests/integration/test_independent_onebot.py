@@ -222,12 +222,15 @@ async def test_cross_day_recall_uses_visible_original_and_group_has_own_topic(
     assert "松针藏票" not in _prompt_lines(small_talk, lanes={"memory", "evidence", "summary"})
 
     question = "之前青桐街那件事，我最初关于旧书店的原话是什么？"
+    from tests.integration.test_reply_pressure import _reply
+
     before = len(transport.sent)
+    _reply(logged_in, monkeypatch, f"那回你说「{OLD_PRIVATE}」", None)
     result = await _qq(logged_in, 681003, question)
     private = await _completed_prompt(result)
-    assert private["context"]["experience_recall"] == "used_source", private["context"]
-    assert private["context"]["experience_source_ids"] == [f"message:{original.id}"]
-    assert private["model"] == {} and private["messages"] == []
+    assert private["context"]["experience_recall"] == "injected", private["context"]
+    assert f"message:{original.id}" in private["context"]["experience_source_ids"]
+    assert private["model"] and OLD_PRIVATE in _prompt_lines(private, lanes={"evidence"})
     sent_text = str(transport.sent[before:])
     assert OLD_PRIVATE in sent_text and CORRECTION not in sent_text
     async with session_scope() as session:
@@ -237,16 +240,25 @@ async def test_cross_day_recall_uses_visible_original_and_group_has_own_topic(
     response = await logged_in.client.get(f"/v1/messages/{message_id}/prompt")
     assert response.status_code == 200, response.text
     prompt_out = response.json()
-    assert prompt_out["memory_recall"]["state"] == "used_source"
-    assert prompt_out["memory_recall"]["source_message_ids"] == [original.id]
-    assert prompt_out["model"] is None and prompt_out["token_total"] == 0
+    assert prompt_out["memory_recall"]["state"] == "injected"
+    assert original.id in prompt_out["memory_recall"]["source_message_ids"]
+    assert prompt_out["model"] and prompt_out["token_total"] > 0
 
     before = len(transport.sent)
+    _reply(logged_in, monkeypatch, "是青桐街呀。", None)
     current = await _completed_prompt(await _qq(logged_in, 681009, "你记得我现在喜欢的是哪条街吗？"))
-    assert current["context"]["experience_recall"] == "used_source"
+    assert current["context"]["experience_recall"] == "injected"
     assert current["context"]["experience_source_ids"] == [f"message:{correction.id}"]
     sent_text = str(transport.sent[before:])
-    assert "你现在喜欢的是青桐街。" in sent_text and OLD_PRIVATE not in sent_text
+    assert "青桐街" in _prompt_lines(current, lanes={"evidence"})
+    assert "是青桐街呀。" in sent_text and OLD_PRIVATE not in sent_text
+
+    request = "请把这句话翻译成英文：你记得我现在喜欢什么吗？"
+    answer = "Do you remember what I like now?"
+    _reply(logged_in, monkeypatch, answer, None)
+    translated = await _completed_prompt(await _qq(logged_in, 681010, request))
+    assert request in _prompt_lines(translated, lanes={"input"})
+    assert answer in str(transport.sent) and not translated["context"].get("experience_recall")
 
     public = await _qq(logged_in, 681004, f"[CQ:at,qq=10001] {PUBLIC_GROUP}", group=True)
     await _completed_prompt(public)
@@ -269,11 +281,14 @@ async def test_original_lookup_distinguishes_absent_and_unindexed_history(
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", None)
 
     missing_question = "还记得我上次在月蚀胡同说过的原话吗？"
+    from tests.integration.test_reply_pressure import _reply
+
+    _reply(logged_in, monkeypatch, "我想不起来啦。", None)
     missing = await _completed_prompt(await _qq(logged_in, 681011, missing_question))
     assert missing["context"]["experience_recall"] == "no_match"
     assert missing["context"]["experience_source_ids"] == []
-    assert missing["model"] == {} and missing["messages"] == []
-    assert "我没找到能核对的那句原话" in str(transport.sent)
+    assert missing["model"] and missing["messages"]
+    assert "我想不起来啦。" in str(transport.sent)
 
     original = "昨天我在月蚀胡同挑了一个木鸟摆件。"
     await _completed_prompt(await _qq(logged_in, 681012, original))

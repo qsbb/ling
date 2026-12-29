@@ -119,7 +119,7 @@ def context_sources_available(
         (kind.in_(("gist", "gist_recent")), gist_available),
         # A past utterance has explicit references to both the speaker's
         # message and its inputs. Exact wording is rechecked at delivery.
-        (kind.in_(("message", "past_speech")), message_available),
+        (kind.in_(("message", "past_speech", "lookup")), message_available),
         (kind.in_(("experience", "past_action")), experience_available),
         (kind == "shared", message_available & source_id.in_(group_sources)),
         (kind == "media", media_available),

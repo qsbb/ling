@@ -66,7 +66,16 @@ async def _lookups(audience, slot="likes"):
 
 async def test_qq_correction_in_authorized_web_lookups_without_a_quote_handle(logged_in, monkeypatch):
     env = logged_in
-    provider = ScriptedProvider(_reply)
+    async def reply(request):
+        local = any(CURRENT in m.content for m in request.messages if m.role == "system")
+        if local and request.profile == "dialogue.fast" and QUESTION in request.messages[-1].content:
+            yield ModelChunk(delta=f"我记得，是{CURRENT}呀。")
+            yield ModelChunk(done=True, finish_reason="stop")
+        else:
+            async for chunk in _reply(request):
+                yield chunk
+
+    provider = ScriptedProvider(reply)
     install_provider(env, provider)
     remote = qq.FakeOneBot()
     await qq._install(env, remote)

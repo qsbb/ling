@@ -26,6 +26,7 @@ from ling.ports.tool_ids import (
     KNOWLEDGE_SEARCH_TOOL_ID,
     MEDIA_WATCH_VIDEO_TOOL_ID,
     MEMORY_CURRENT_FACT_TOOL_ID,
+    MEMORY_EXPERIENCE_RESULT_CHARS,
     MEMORY_EXPERIENCE_TOOL_ID,
     MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
     MEMORY_SOURCE_TOOL_ID,
@@ -792,7 +793,7 @@ def build_default_registry(
                 requires_confirmation=False,
                 reversible=True,
                 model_callable=True,
-                model_result_chars=1_200,
+                model_result_chars=MEMORY_EXPERIENCE_RESULT_CHARS,
                 input_schema={
                     "type": "object",
                     "properties": {

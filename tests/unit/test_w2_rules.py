@@ -415,13 +415,16 @@ def test_origin_enum_has_six_sources() -> None:
 
 
 def test_verbatim_recall_distinguishes_history_from_another_request() -> None:
-    from ling.domains.memory.experience import OriginalSearch, needs_direct_original
+    from ling.domains.memory.experience import asks_for_originals, lookup_cue, requests_wording
 
-    no_match = OriginalSearch("no_match", [])
-    assert needs_direct_original(no_match, "我上次讲旧书店的原话是什么？")
-    assert not needs_direct_original(no_match, "昨天我说过什么")
-    assert not needs_direct_original(no_match, "这段原文能翻译吗？")
-    assert not needs_direct_original(no_match, "你最初说的原话是什么？")
+    question = "我上次讲旧书店的原话是什么？"
+    assert requests_wording(question)
+    assert lookup_cue(question + "再给我英文版。") == question
+    assert not requests_wording("这段原文能翻译吗？")
+    assert not requests_wording("你最初说的原话是什么？")
+    for request in ("请复述这段原文，再给我一个英文版：院里的蓝铃花开了。", f"请翻译「{question}」"):
+        assert not requests_wording(request)
+        assert not asks_for_originals(request)
 
 
 def test_preference_lookup_requires_a_question_about_the_user() -> None:
@@ -430,6 +433,7 @@ def test_preference_lookup_requires_a_question_about_the_user() -> None:
     assert fact_query("你记得我现在喜欢的是哪条街吗？") == ("likes", "current")
     assert fact_query("我以前喜欢的是哪条街？") == ("likes", "past")
     assert fact_query("你现在喜欢的是哪条街？") is None
+    assert fact_query("请把这句话翻译成英文：你记得我现在喜欢什么吗？") is None
 
 
 # ------------------------------------------------------------------ 发言仲裁

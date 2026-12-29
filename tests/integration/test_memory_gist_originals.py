@@ -96,9 +96,10 @@ async def test_preselected_ref_rechecks_published_limits(logged_in: TestEnv) -> 
             assert messages[0]["text"] == RAW and refs == {f"message:{mid}"}
 
 
+@pytest.mark.parametrize("mode", ["off", "active"])
 @pytest.mark.parametrize("change", ["none", "retract", "replace", "budget"])
 async def test_quote_generation_rechecks_the_exact_source_before_streaming(
-    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, change: str,
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, change: str, mode: str,
 ) -> None:
     from datetime import timedelta
 
@@ -109,7 +110,7 @@ async def test_quote_generation_rechecks_the_exact_source_before_streaming(
     from tests.integration.test_memory_gists import RAW as source
     from tests.integration.test_memory_gists import start
 
-    window = await start(logged_in)
+    window = await start(logged_in, mode=mode)
     async with session_scope() as db:
         await db.execute(update(Message).where(Message.window_id == window).values(
             created_at=Message.created_at - timedelta(days=7),
@@ -143,7 +144,8 @@ async def test_quote_generation_rechecks_the_exact_source_before_streaming(
     async with session_scope() as db:
         actor = await db.scalar(select(Message).where(Message.text == answer))
         if change == "none":
-            assert actor and any(ref.startswith("gist_original:") for ref in actor.context_sources)
+            prefix = "gist_original:" if mode == "active" else "lookup:"
+            assert actor and any(ref.startswith(prefix) for ref in actor.context_sources)
         else:
             assert actor is None
 
@@ -243,3 +245,76 @@ async def test_replacement_reply_rechecks_after_initial_silence(
     assert len(requests) == (1 if withdraw else 2)
     assert all(source in item for item in requests)
     assert (answer in json.dumps(events, ensure_ascii=False)) == (not withdraw)
+
+
+@pytest.mark.parametrize("mode", ["active", "records", "off"])
+@pytest.mark.parametrize("n", [301, 1301])
+async def test_long_original_keeps_matched_passage_and_the_whole_request(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, mode: str, n: int,
+) -> None:
+    from ling import worker
+    from ling.kernel.memory_tools import recall_experience
+    from ling.ports.tool_ids import MEMORY_EXPERIENCE_RESULT_CHARS
+    from tests.integration.test_conversation_choices import model_outputs
+    from tests.integration.test_memory_gists import submit
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", None)
+    await _publish(logged_in, {"memory": {"gist_mode": mode}})
+    window = await _window(logged_in)
+    tail = "旧书店门前的路灯亮了。"
+    source = "甲" * (n - len(tail)) + tail
+    await submit(logged_in, window, source)
+    async with session_scope() as db:
+        audience = await AudienceSnapshot.freeze(
+            db, subject_id=logged_in.subject_id, window_id=window, window_visibility="subject_private",
+        )
+    request = "我最初关于旧书店的原话是什么？再翻译。"
+    tool = await recall_experience({"query": request}, audience=audience, requested_text=request)
+    assert tail in tool and len(tool) <= MEMORY_EXPERIENCE_RESULT_CHARS
+    if n <= MEMORY_EXPERIENCE_RESULT_CHARS:
+        assert source in tool and "节选" not in tool
+    else:
+        assert "节选" in tool and f"共{n}字" in tool
+    answer = f"你写的是「{tail}」 The light outside the old bookstore came on."
+    model_outputs(monkeypatch, logged_in, [answer])
+    live = logged_in.app.state.router
+    stream = live.stream
+    prompts = []
+
+    async def inspect(config, *, profile, messages, **kwargs):
+        if profile == "dialogue.fast":
+            prompts.append(messages)
+        async for event in stream(config, profile=profile, messages=messages, **kwargs):
+            yield event
+
+    monkeypatch.setattr(live, "stream", inspect)
+    response = await logged_in.client.post(f"/v1/sessions/{window}/turns", json={
+        "client_turn_id": "mixed", "text": request,
+    })
+    events = await read_sse(response)
+    assert request in prompts[-1][-1].content
+    assert any(source in m.content for m in prompts[-1] if m.role == "system")
+    assert "The light outside" in json.dumps(events, ensure_ascii=False)
+
+
+async def test_supplied_material_is_not_a_failed_archive_lookup(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ling.infra.models import PromptSnapshot
+    from tests.integration.test_conversation_choices import model_outputs
+
+    window = await _window(logged_in)
+    text = "请复述这段原文，再给我一个英文版：院里的蓝铃花开了。"
+    answer = "院里的蓝铃花开了。The bluebells in the courtyard are in bloom."
+    model_outputs(monkeypatch, logged_in, [answer])
+    reply = await logged_in.client.post(f"/v1/sessions/{window}/turns", json={
+        "client_turn_id": "translation", "text": text,
+    })
+    events = await read_sse(reply)
+    assert "The bluebells" in json.dumps(events, ensure_ascii=False)
+    async with session_scope() as db:
+        from sqlalchemy import select
+
+        prompt = await db.scalar(select(PromptSnapshot).where(PromptSnapshot.window_id == window))
+        assert prompt and not prompt.payload["context"].get("experience_recall")
+        assert text in prompt.payload["messages"][-1]["content"]

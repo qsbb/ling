@@ -9,6 +9,7 @@ KNOWLEDGE_SEARCH_TOOL_ID = "knowledge.search"
 MEDIA_WATCH_VIDEO_TOOL_ID = "media.watch_video"
 MEMORY_CURRENT_FACT_TOOL_ID = "memory_current_fact"
 MEMORY_EXPERIENCE_TOOL_ID = "memory.experience"
+MEMORY_EXPERIENCE_RESULT_CHARS = 1_200
 MEMORY_SHARED_ARRANGEMENT_TOOL_ID = "memory.shared_arrangement"
 MEMORY_SOURCE_TOOL_ID = "memory_source"
 RECALL_TOOL_ID = "message.recall"

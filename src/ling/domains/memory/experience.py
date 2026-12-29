@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 from collections.abc import Collection
@@ -44,6 +45,7 @@ from ling.ports.config import MemoryPolicy
 
 PINNED_SLOT = "pinned_message"
 CURRENT_FACT_PREFIX = "current_fact:"
+LOCAL_LOOKUP = "lookup:"
 _MULTI_FACT_SLOTS = {"has_pet", "ongoing_project"}
 EXTERNAL_READ_LABELS = {
     "forward": "合并转发", "link": "网页", "file": "文件",
@@ -51,7 +53,6 @@ EXTERNAL_READ_LABELS = {
 }
 PRIVATE_VISIBILITIES = ("subject_private", "window_private")
 MAX_SOURCE_TURNS = 5
-MAX_ORIGINAL_CHARS = 300
 _PREFERENCE_REVISION = re.compile(r"(?:其实|更正一下[，, ]*|说错了[，, ]*|我)*(?:更?喜欢的?是|不再喜欢)")
 _REPAIR = re.compile(r"^(?:我)?(?:刚才|之前|上次)?(?:我)?(?:说错了|更正一下|纠正一下)")
 _QUOTE_WORD = re.compile(r"原话|原文(?!字)")
@@ -69,13 +70,35 @@ _OTHER_SPEAKER = re.compile(
     re.IGNORECASE,
 )
 _SELF_PREFERENCE = re.compile(r"我(?:现在|目前|最后|以前|过去|曾经|原来|确认|最|更)*喜欢")
-_PREFERENCE_QUESTION = re.compile(
-    r"喜欢(?:的?是)?(?:什么|哪(?:一)?[个条本部位首家种份套餐座只道杯朵])"
-    r"(?P<category>[^？?。；;，,]{0,8})[？?。]?\s*$"
-)
+
+# A question inside supplied material belongs to the material, not to the
+# speaker. The complete input still goes to the dialogue model.
+_SUPPLIED = re.compile(r"(?:这|以下|下面|下)(?:一)?(?:段|句|篇|条)(?:原文|文字|话|内容|材料)?")
+_QUOTED = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"')
+
+
+def _request_frame(text: str) -> str:
+    frame = _QUOTED.sub(" ", text)
+    parts = re.split(r"[：:\n]", frame, maxsplit=1)
+    if len(parts) > 1 and _SUPPLIED.search(parts[0]) and not _ORIGINALS.search(parts[0]):
+        return ""
+    return frame
+
+
+def lookup_cue(text: str) -> str:
+    """Keep preceding topic context, excluding tasks after the wording question."""
+    marker = _VERBATIM.search(text)
+    if marker and (end := re.search(r"[。！？!?；;\n，,]", text[marker.end():])):
+        head = text[:marker.end() + end.end()]
+        if requests_wording(head):
+            return head
+    return text
 
 
 def asks_for_originals(text: str) -> bool:
+    text = _request_frame(text)
+    if _DECLINE_WORDING.search(text) or _OTHER_SPEAKER.search(text):
+        return False
     if _ORIGINALS.search(text) or (_QUOTE_WORD.search(text) and _QUOTE_REQUEST.search(text)):
         return True
     return any(_QUOTE_QUESTION.match(text, match.end()) for match in _QUOTE_WORD.finditer(text))
@@ -100,6 +123,7 @@ _QUOTE_INSTRUCTIONS = re.compile(
 
 def requests_wording(text: str) -> bool:
     """Keep outcome questions separate from explicit requests for original wording."""
+    text = _request_frame(text)
     if _DECLINE_WORDING.search(text) or _OTHER_SPEAKER.search(text):
         return False
     if _SHOW_ORIGINAL.search(text):
@@ -349,10 +373,10 @@ async def related_evidence(
 def evidence_items(rows: list[Message], commitments: list[CommitmentRow]) -> list[dict[str, str]]:
     items = [{
         "message_id": row.id, "window_id": row.window_id, "role": row.role,
-        "text": row.text[:MAX_ORIGINAL_CHARS], "created_at": row.created_at.isoformat(),
+        "text": row.text, "created_at": row.created_at.isoformat(),
     } for row in rows]
     items.extend({
-        "commitment_id": row.id, "role": "commitment", "text": row.text[:160],
+        "commitment_id": row.id, "role": "commitment", "text": row.text,
         "state": row.state, "created_at": row.due_at.isoformat(),
     } for row in commitments)
     return items
@@ -367,26 +391,66 @@ class OriginalSearch:
     # Internal withdrawal dependency only. Never a handle for quoting the source.
     fact_source: str | None = None
     additional_fact_sources: tuple[str, ...] = ()
+    cues: tuple[str, ...] = ()
+    local_receipts: tuple[str, ...] = ()
+
+    def receipts(self, visible: set[str]) -> set[str]:
+        return {r for r in self.local_receipts if f"message:{r.split(':')[1]}" in visible}
 
 
-def needs_direct_original(result: OriginalSearch, question: str) -> bool:
-    """Reserve an evidence-only reply for a single, explicit question about wording."""
-    return bool(
-        not question.lstrip().startswith(("/", "／"))
-        and requests_wording(question)
-        and not _FOLLOWUP.search(question)
-        and (result.first_message_id or (
-            result.state == "no_match" and (_QUOTE_WORD.search(question) or asks_for_earliest(question))
-        ))
+def _receipt(source: Message, fact: MemoryRow | None = None) -> str:
+    # An in-flight reply depends on the exact words, including any correction.
+    basis = (
+        source.role, source.sender_subject_id, source.created_at, source.text,
+        (fact.id, fact.text, fact.valid_from, fact.valid_until) if fact else None,
     )
+    # A source reference also travels through the 128-character event ID field.
+    digest = base64.urlsafe_b64encode(hashlib.sha256(repr(basis).encode()).digest()).decode("ascii")
+    return f"{LOCAL_LOOKUP}{source.id}:{'fact' if fact else 'text'}:{digest}"
 
 
-def original_answer(text: str | None) -> str:
-    if text is None:
-        return "我没找到能核对的那句原话。你还记得当时提过哪个词吗？"
-    if len(text) > MAX_ORIGINAL_CHARS:
-        return f"我查到最早那句的开头是「{text[:MAX_ORIGINAL_CHARS]}…」"
-    return f"我查到你最早说的是「{text}」"
+async def local_lookups_current(
+    session: AsyncSession, *, sources: set[str], subject_id: str, window_id: str,
+    group_sources: frozenset[str] | None, policy: MemoryPolicy,
+) -> bool:
+    window = await session.get(Window, window_id, populate_existing=True)
+    if not window or window.archived or policy.max_injected_memories <= 0:
+        return False
+    audience = await AudienceSnapshot.freeze(
+        session, subject_id=subject_id, window_id=window_id, window_visibility=window.visibility,
+        whole_group_source_ids=group_sources or frozenset(),
+    )
+    if not audience.allows_long_term_memory() or await has_open_purge(session, subject_id=subject_id):
+        return False
+    messages = {ref.split(":")[1] for ref in sources}
+    facts = {ref.split(":")[1] for ref in sources if ":fact:" in ref}
+    if window.visibility == "group_scope":
+        if not messages.issubset(group_sources or ()) or (policy.records_on_request and policy.shared_events != "enabled"):
+            return False
+    elif window.subject_id != subject_id or window.visibility not in PRIVATE_VISIBILITIES:
+        return False
+    cutoff = utcnow() - timedelta(days=policy.max_retention_days)
+    visible = select(Message).where(
+        Message.id.in_(messages), Message.window_id == window_id, active_message(),
+        or_(user_in(window, subject_id), actor_delivered(window)),
+    ).execution_options(populate_existing=True)
+    checked = set()
+    if not policy.records_on_request and any(":text:" in ref for ref in sources):
+        rows = await session.scalars(visible.where(Message.created_at >= cutoff))
+        checked.update(_receipt(row) for row in rows)
+    if facts:
+        pairs = await session.execute(visible.add_columns(MemoryRow).join(
+            MemoryRow, MemoryRow.source_message_id == Message.id,
+        ).where(
+            MemoryRow.source_message_id.in_(facts), MemoryRow.subject_id == subject_id,
+            MemoryRow.source_window_id == window_id, MemoryRow.source_visibility == window.visibility,
+            MemoryRow.visibility == window.visibility, MemoryRow.origin == Origin.user_statement.value,
+            MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
+            MemoryRow.created_at >= cutoff,
+            MemoryRow.created_at >= utcnow() - func.make_interval(0, 0, 0, MemoryRow.retention_days),
+        ))
+        checked.update(_receipt(row, fact) for row, fact in pairs)
+    return sources.issubset(checked)
 
 
 def recall_topic(text: str) -> str:
@@ -400,6 +464,7 @@ def recall_topic(text: str) -> str:
 
 
 def fact_query(text: str) -> tuple[str, Literal["current", "past"]] | None:
+    text = _request_frame(text)
     if asks_for_originals(text):
         return None
     if _SELF_PREFERENCE.search(text) and ("什么" in text or "哪" in text):
@@ -602,14 +667,18 @@ async def search_facts(
         limit = min(limit, policy.max_injected_memories)
         if limit <= 0:
             return OriginalSearch("not_visible", [])
+    rows = (await session.execute(
+        query.order_by(Message.created_at.desc(), Message.id).limit(limit)
+    )).all()
     items = [{
         "memory_id": row.id, "message_id": source.id, "window_id": window.id,
         "role": "past_fact" if mode == "past" else "current_fact",
-        "text": row.text[:200], "value": row.value or "", "created_at": source.created_at.isoformat(),
-    } for row, source in await session.execute(
-        query.order_by(Message.created_at.desc(), Message.id).limit(limit)
-    )]
-    local = OriginalSearch("hit" if items else "no_match", items)
+        "text": row.text, "value": row.value or "", "created_at": source.created_at.isoformat(),
+    } for row, source in rows]
+    local = OriginalSearch(
+        "hit" if items else "no_match", items,
+        local_receipts=tuple(_receipt(source, row) for row, source in rows),
+    )
     # The turn must have authorized a current fact. A fresh grant alone cannot widen it.
     if (
         items or mode != "current" or window.visibility != "subject_private"
@@ -642,25 +711,24 @@ async def search_facts(
     )
 
 
-def single_preference_answer(result: OriginalSearch, question: str) -> str | None:
-    if len(result.items) != 1 or not (value := result.items[0].get("value")):
-        return None
-    match = _PREFERENCE_QUESTION.search(question)
-    if match is None or match["category"].strip().rstrip("吗呢") not in value:
-        return None
-    if result.items[0]["role"] == "current_fact":
-        return f"你现在喜欢的是{value}。"
-    if result.items[0]["role"] == "past_fact":
-        return f"我查到你以前喜欢的是{value}。"
-    return None
+def _passage(text: str, cues: tuple[str, ...], available: int) -> str:
+    """Render an exact, marked span around a matching cue when a source cannot fit."""
+    if len(text) <= available:
+        return text
+    folded = text.lower()
+    position = next((pos for cue in cues if (pos := folded.find(cue.lower())) >= 0), 0)
+    # Reserve space for the largest possible range label before choosing a span.
+    total = len(text)
+    width = available - len(f"（节选第{total}至{total}字，共{total}字）")
+    if width <= 0:
+        return "（原文未展开）"[:max(0, available)]
+    start = max(0, min(position - width // 2, total - width))
+    return f"（节选第{start + 1}至{start + width}字，共{total}字）{text[start:start + width]}"
 
 
-def render_experience(result: OriginalSearch) -> str:
+def render_experience(result: OriginalSearch, *, budget_chars: int) -> str:
     if not result.items:
-        return (
-            "没有找到这项问题的可用证据。对未确认的细节保留判断。"
-            "请告诉对方你暂时没找到能核对的记录，可以请对方补充一条线索。其他话题的记录不能作为这件事的原话。"
-        )
+        return "本次回查没有可核对的记录。这不代表事情没有发生。"
     labels = {
         "user": "用户原话", "actor": "Ling 已发出的回复", "commitment": "承诺",
         "past_fact": "曾经有效的本人陈述", "current_fact": "目前有效的本人陈述",
@@ -671,9 +739,13 @@ def render_experience(result: OriginalSearch) -> str:
         label = "查到的最早本人原话" if first else labels[item["role"]]
         state = f"（状态 {item['state']}）" if "state" in item else ""
         when = f"{item['created_at']} " if "created_at" in item else ""
-        lines.append(f"- {when}{label}{state}：{item['text']}")
-    if result.first_message_id is not None:
-        lines.insert(0, "询问最初怎么说时，逐字引用标为「查到的最早本人原话」的那一条。以后补充或更正的话单独说明。")
+        lines.append(f"- {when}{label}{state}：")
+    # Share the caller's actual budget. Short records leave room for long ones.
+    remaining = budget_chars - len("\n".join(lines))
+    for count, i in enumerate(sorted(range(len(lines)), key=lambda i: len(result.items[i]["text"]))):
+        part = _passage(result.items[i]["text"], result.cues, remaining // (len(lines) - count))
+        lines[i] += part
+        remaining -= len(part)
     return "\n".join(lines)
 
 
@@ -708,7 +780,7 @@ async def original_projection(
             select(Subject.id).where(Subject.id == subject_id, Subject.merged_into.is_(None)).exists(),
         ).execution_options(populate_existing=True)
     )
-    if not source or len(source.text) > MAX_ORIGINAL_CHARS or await has_forward_preview(session, window, source):
+    if not source or await has_forward_preview(session, window, source):
         return None
     basis = (
         subject_id, window.id, window.actor_id, window.persona_id, window.visibility, window.channel,
@@ -790,7 +862,7 @@ async def search_originals(
         base = base.where(Message.id.in_(group_source_ids))
     if current_turn_id is not None:
         base = base.where(Message.turn_id.is_distinct_from(current_turn_id))
-    topic = recall_topic(query)
+    topic = recall_topic(lookup_cue(query))
     private_quote = anchor_only and window.visibility in PRIVATE_VISIBILITIES
     pair = _paired_cues(topic) if private_quote else None
     if anchor_only:
@@ -835,8 +907,8 @@ async def search_originals(
     else:
         anchor = await session.scalar(indexed.order_by(*ordering).limit(1))
     if anchor_only:
-        # An imprecise cue, forwarded preview or truncated source cannot support a verbatim quote.
-        if not terms or not anchor or len(anchor.text) > MAX_ORIGINAL_CHARS or anchor.recovery_record_only:
+        # Require an indexed, verifiable source even when only a passage fits.
+        if not terms or not anchor or anchor.recovery_record_only:
             return OriginalSearch("no_match", [])
         matched_text = anchor.text
         projection = await original_projection(
@@ -846,20 +918,22 @@ async def search_originals(
         )
         if not projection or anchor.text != matched_text:
             return OriginalSearch("not_visible", [])
-        return OriginalSearch("hit", evidence_items([anchor], []), anchor.id if earliest else None, projection)
+        return OriginalSearch(
+            "hit", evidence_items([anchor], []), anchor.id if earliest else None, projection,
+            cues=tuple(terms),
+        )
+    indexed_anchor = anchor is not None
     if anchor is None:
         anchor = await session.scalar(base.order_by(*ordering).limit(1))
         if anchor is None:
             return OriginalSearch("no_match", [])
-        rows, commitments = await related_evidence(
-            session, subject_id=subject_id, window=window, anchor=anchor, cutoff=cutoff,
-            group_source_ids=group_source_ids,
-        )
-        if not commitments:
-            return OriginalSearch("not_extracted", [])
-        return OriginalSearch("hit", evidence_items(rows, commitments), anchor.id if earliest else None)
     rows, commitments = await related_evidence(
         session, subject_id=subject_id, window=window, anchor=anchor, cutoff=cutoff,
         group_source_ids=group_source_ids,
     )
-    return OriginalSearch("hit", evidence_items(rows, commitments), anchor.id if earliest else None)
+    if not indexed_anchor and not commitments:
+        return OriginalSearch("not_extracted", [])
+    return OriginalSearch(
+        "hit", evidence_items(rows, commitments), anchor.id if earliest else None,
+        cues=tuple(terms), local_receipts=tuple(_receipt(row) for row in rows),
+    )

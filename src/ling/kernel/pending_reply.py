@@ -8,7 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.context_sources import context_sources_available
-from ling.domains.memory.experience import CURRENT_FACT_PREFIX, fact_projections_current
+from ling.domains.memory.experience import (
+    CURRENT_FACT_PREFIX,
+    LOCAL_LOOKUP,
+    fact_projections_current,
+    local_lookups_current,
+)
 from ling.domains.memory.gist_store import projections_current as gists_current
 from ling.domains.memory.gist_store import uses_projection as uses_gist
 from ling.infra.models import Message, Window
@@ -28,7 +33,7 @@ from ling.settings.service import published_memory_policy
 
 def uses_projection(sources: Collection[str]) -> bool:
     return uses_gist(sources) or any(
-        ref.startswith(("archive:", "handoff:", "video_review:", CURRENT_FACT_PREFIX,
+        ref.startswith(("archive:", "handoff:", "video_review:", CURRENT_FACT_PREFIX, LOCAL_LOOKUP,
                         PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
         for ref in sources
     )
@@ -43,6 +48,12 @@ async def projections_current(
     session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
     group_sources: frozenset[str] | None = None,
 ) -> bool:
+    local = {ref for ref in sources if ref.startswith(LOCAL_LOOKUP)}
+    if local and not await local_lookups_current(
+        session, sources=local, subject_id=subject_id, window_id=window_id,
+        group_sources=group_sources, policy=await published_memory_policy(session),
+    ):
+        return False
     video = any(ref.startswith("video_review:") for ref in sources)
     if video:
         from ling.kernel.video_review import current
@@ -98,7 +109,7 @@ async def projections_current(
     ):
         return False
     if not uses_gist(sources):
-        return bool(authored or handoffs or archives) or facts or speech or actions or video
+        return bool(authored or handoffs or archives or local) or facts or speech or actions or video
     return await gists_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=group_sources,
     )

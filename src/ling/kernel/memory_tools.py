@@ -12,6 +12,7 @@ from ling.domains.memory.service import MemoryService, render_evidence
 from ling.infra.db import session_scope
 from ling.infra.models import Window
 from ling.kernel.audience import AudienceSnapshot, visibility_set
+from ling.ports.tool_ids import MEMORY_EXPERIENCE_RESULT_CHARS
 from ling.settings.service import published_memory_policy
 
 
@@ -188,10 +189,11 @@ async def recall_experience(
             context_sources.add(result.fact_source)
         if result.projection:
             context_sources.add(result.projection)
+        context_sources.update(result.local_receipts)
         context_sources.update(
             f"message:{item['message_id']}" for item in result.items if "message_id" in item
         )
-    return render_experience(result)
+    return render_experience(result, budget_chars=MEMORY_EXPERIENCE_RESULT_CHARS)
 
 
 async def recall_memory_lookup(
