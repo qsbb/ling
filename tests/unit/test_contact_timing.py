@@ -92,6 +92,11 @@ async def test_ambiguous_or_extended_choices_do_not_authorize_a_turn(answer):
     assert await _decision(answer) is None
 
 
+async def test_oversized_numbers_and_nested_data_cannot_turn_into_contact():
+    assert await _decision("wait " + "9" * 5000) is None
+    assert await _decision("[" * 1500 + "0" + "]" * 1500) is None
+
+
 async def test_only_a_single_known_message_can_anchor_the_interval():
     assert await _decision("draft 2小时", conversation=None) is None
     assert await _decision("draft 2小时", conversation=None, reader={"原话": "好啊"}) is None
@@ -159,6 +164,29 @@ async def test_window_choice_needs_its_actual_references_but_no_written_justific
     activity = ActivityDraftInput({}, {"topic": "可以来问我"}, decision_context={
         "target": "c1", "now": NOW.isoformat(), "facts": [{"id": "f1"}],
         "releasable_topic": {"id": "s1", "text": "可以来问我"},
+    })
+    assert await decide_window_contact(
+        opportunity=SimpleNamespace(id="test", expires_at=END), activity=activity,
+        router=SimpleNamespace(stream=stream), config=None,
+    ) == expected
+
+
+@pytest.mark.parametrize(("tail", "expected"), [
+    ('"based_on":["f1"]}', WindowDecision("pass")),
+    ('"based_on":["unknown"]}', None),
+    ('"decision":"draft"}', None),
+    ('"text":"another message"}', None),
+])
+async def test_read_the_complete_choice_before_considering_a_legacy_explanation(tail, expected):
+    # The older format allowed a rationale. A valid decline still ends
+    # this opportunity. A late conflicting field invalidates the choice.
+    async def stream(*args, **kwargs):
+        yield ModelChunk(delta='{"decision":"pass","reason":"' + "回想当时的交流。" * 320 + '",'), StreamOutcome()
+        yield ModelChunk(delta=tail), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+
+    activity = ActivityDraftInput({}, {"topic": "明信片"}, decision_context={
+        "target": "c1", "now": NOW.isoformat(), "facts": [{"id": "f1"}],
     })
     assert await decide_window_contact(
         opportunity=SimpleNamespace(id="test", expires_at=END), activity=activity,

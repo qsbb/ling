@@ -416,10 +416,11 @@ async def test_revisit_unsent_draft_after_new_message_once(chat, monkeypatch, ch
             assert sent[0].window_id == "here" and sent[0].text == model.words
 
 
-async def test_choose_a_time_then_rethink_using_the_newest_information(chat, monkeypatch):
+@pytest.mark.parametrize("indent", [None, 12])
+async def test_choose_a_time_then_rethink_using_the_newest_information(chat, monkeypatch, indent):
     await _say(chat, UPDATE, "update")
     later = chat.now + timedelta(minutes=27)
-    model = Model(json.dumps({"decision": "wait", "after_minutes": 27}))
+    model = Model(json.dumps({"decision": "wait", "after_minutes": 27}, indent=indent))
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
     assert len(model.decisions) == 1 and UPDATE in model.decisions[0] and not model.expressions

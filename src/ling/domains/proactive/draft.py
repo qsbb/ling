@@ -20,6 +20,7 @@ from ling.contracts.model_output import parse_model_json
 from ling.domains.proactive.contact_time import interval_choice, single_remark, wait_until
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
 from ling.infra.models import ProactiveOpportunity, utcnow
+from ling.models.behavior import BehaviorResponse
 from ling.models.call_evidence import track_calls
 from ling.ports.model import ChatMessageIn
 
@@ -122,8 +123,7 @@ async def _window_json(
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
 ) -> dict | None:
     async def collect():
-        parts: list[str] = []
-        ended = False
+        response = BehaviorResponse(allow_fallback=False, limit=None)
         checks = {"recheck_authorization": recheck_authorization} if recheck_authorization else {}
         if recheck_authorization:
             await recheck_authorization()
@@ -136,26 +136,8 @@ async def _window_json(
                 ],
                 **checks,
             ):
-                if (ended or outcome.error is not None or outcome.fallback_used or outcome.tool_call_proposed
-                        or chunk.is_tool_event() or chunk.kind == "tool_call" or chunk.provider_call_id is not None):
-                    return None
-                if chunk.done:
-                    if chunk.finish_reason not in {"stop", "end_turn"}:
-                        return None
-                    ended = True
-                elif chunk.finish_reason is not None:
-                    return None
-                if chunk.delta:
-                    parts.append(chunk.delta)
-                    if sum(map(len, parts)) > 2400:
-                        return None
-        if not ended:
-            return None
-        try:
-            parsed = parse_model_json("".join(parts))
-        except (ValueError, RecursionError):
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
+                response.feed(chunk, outcome)
+        return response.decision()
 
     try:
         return await asyncio.wait_for(collect(), timeout=25)
@@ -379,8 +361,7 @@ async def choose_contact(
     if attention:
         system += "\n只在决定能否切换时参考眼前的占用、等待和停点。正在等设备时也可以做别的事。"
         occasion += "\n" + json.dumps(attention, ensure_ascii=False)
-    parts: list[str] = []
-    ended = False
+    response = BehaviorResponse(allow_fallback=False, limit=None)
     try:
         async with track_calls("contact_choice", getattr(opportunity, "id", "")):
             if recheck:
@@ -393,25 +374,11 @@ async def choose_contact(
                 ],
                 **({"recheck_authorization": recheck} if recheck else {}),
             ):
-                if (ended or outcome.error is not None or outcome.fallback_used or outcome.tool_call_proposed
-                        or chunk.is_tool_event() or chunk.kind == "tool_call" or chunk.provider_call_id is not None):
-                    return None
-                if chunk.done:
-                    if chunk.finish_reason not in {"stop", "end_turn"}:
-                        return None
-                    ended = True
-                elif chunk.finish_reason is not None:
-                    return None
-                if chunk.delta:
-                    parts.append(chunk.delta)
-                    if sum(map(len, parts)) > 64:
-                        return None
+                response.feed(chunk, outcome)
+        raw = response.text().strip()
     except Exception as exc:  # noqa: BLE001 - the opportunity stays unsent on a model error
         logger.info("主动联系意愿读取失败 type=%s", type(exc).__name__)
         return None
-    if not ended:
-        return None
-    raw = "".join(parts).strip()
     match raw.lower():
         case "draft":
             return "draft"
@@ -422,14 +389,14 @@ async def choose_contact(
         case "skip":
             return "skip"
         case _ if conversation:
-            if said_at is not None and raw.lower().startswith(("draft ", "wait ")):
-                return interval_choice(
-                    raw.lower(), said_at=said_at, now=datetime.fromisoformat(str(conversation["现在"])),
-                    expires_at=opportunity.expires_at,
-                )
             try:
+                if said_at is not None and raw.lower().startswith(("draft ", "wait ")):
+                    return interval_choice(
+                        raw.lower(), said_at=said_at, now=datetime.fromisoformat(str(conversation["现在"])),
+                        expires_at=opportunity.expires_at,
+                    )
                 choice = parse_model_json(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return None
             if isinstance(choice, dict) and set(choice) == {"decision", "after_minutes"} and choice["decision"] == "wait":
                 now = datetime.fromisoformat(str(conversation["现在"]))
@@ -450,8 +417,6 @@ async def draft_for(
     voice_help_for: Callable[[ProactiveOpportunity, object], Awaitable[str]] | None = None,
 ) -> str | None:
     """为一条机会生成开场白。失败返回 None，不写占位符。"""
-    from ling.models.behavior import BehaviorResponse
-
     moment = now or utcnow()
     expires = opportunity.expires_at
     if expires is not None and expires.tzinfo is None:
