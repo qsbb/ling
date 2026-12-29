@@ -496,7 +496,7 @@ async def collect_independent_contact_opportunities(
 def _seen_carrier(window_id: str, subject_id: str, now: datetime):
     return select(Message).where(
         *_visible_inbound(window_id, subject_id, now),
-        or_(Message.seen_at.is_not(None), Message.attention_state == "seen"),
+        or_(Message.seen_at <= now, and_(Message.seen_at.is_(None), Message.attention_state == "seen")),
     ).execution_options(populate_existing=True)
 
 
@@ -507,8 +507,9 @@ def _message_topic(message: Message) -> str:
 
 
 async def _scoped_topics(
-    db: AsyncSession, window: Window, subject: Subject, now: datetime, *, reference: str | None = None,
-) -> dict[str, str]:
+    db: AsyncSession, window: Window, subject: Subject, now: datetime, *,
+    reference: str | None = None, after: Message | None = None,
+) -> dict[str, Message]:
     # The independently available basis must already be known in this exact private
     # conversation. Mere actor intent or public-looking paraphrase is not an invitation.
     policy = await published_memory_policy(db)
@@ -523,18 +524,23 @@ async def _scoped_topics(
         if kind != "message" or not sep or not source_id:
             return {}
         query = query.where(Message.id == source_id)
-    known = list(await db.scalars(query.order_by(Message.sequence.desc()).limit(3)))
+    if after is not None:
+        query = query.where(Message.sequence > after.sequence)
+    limit = policy.max_injected_memories - int(after is not None)
+    if not limit:
+        return {}
+    known = await db.scalars(query.order_by(Message.sequence.desc()).limit(limit))
     result = {}
     for item in known:
         if (
             not item.text.strip() or item.context_sources
-            or item.attachments_json or item.attachment_display
+            or item.attachments_json or item.attachment_display or item.audio_asset_id
             or item.reply_to_message_id or await has_forward_preview(db, window, item)
         ):
             continue
         token = _message_topic(item)
         if reference is None or token == reference:
-            result[token] = item.text[:160]
+            result[token] = item
     return result
 
 
@@ -770,9 +776,9 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
                 person = await db.get(Subject, allowed.subject)
                 if window is None or person is None:
                     continue
-                for token, title in (await _scoped_topics(db, window, person, now)).items():
+                for token, message in (await _scoped_topics(db, window, person, now)).items():
                     name = f"t{len(aliases) + 1}"
-                    aliases[name] = (token, title)
+                    aliases[name] = (token, message.text)
                     scoped[name] = alias
         else:
             topics = await _topics(db, actor, day, now) if people else {}
@@ -868,7 +874,8 @@ async def scheduled_input(
     if person.trust_level != "stranger" and policy.max_injected_memories > 0 and not policy.records_on_request:
         latest = await _latest_contact_text(db, window, person, now, policy.max_retention_days)
         if latest and not latest.context_sources and not await has_forward_preview(db, window, latest):
-            context["对方上次说"] = latest.text[:240]
+            context["对方上次说"] = latest.text
+            context["当时"] = latest.created_at.isoformat()
     # Existing stored windows keep their legacy response format, not the old
     # practice of giving a wording prompt the actor's private impressions.
     topics = await _topics(db, row.actor_id, plan_day_for(now, timezone), now)
@@ -1031,6 +1038,7 @@ async def _window_input(
         return None
     topic_ref = metadata["topic"]
     topic = None
+    updates: list[dict[str, str]] = []
     inbound_version = None
     purpose_revision = None
     is_original = life and metadata.get("v") == 3 and bool(original_need(topic_ref))
@@ -1079,7 +1087,16 @@ async def _window_input(
             )
             topic = granted[0].approved_text if granted else None
         else:
-            topic = (await _scoped_topics(db, window, person, now, reference=topic_ref)).get(topic_ref)
+            source = (await _scoped_topics(db, window, person, now, reference=topic_ref)).get(topic_ref)
+            if source:
+                topic = source.text
+                # The original topic is the only independent basis for writing.
+                # Later remarks inform the choice, never a second invitation.
+                heard = await _scoped_topics(db, window, person, now, after=source)
+                updates = [
+                    {"当时": message.created_at.isoformat(), "原话": message.text}
+                    for message in reversed(heard.values())
+                ]
         if topic is None:
             return None
     elif topic_ref:
@@ -1122,8 +1139,9 @@ async def _window_input(
     ):
         latest = await _latest_contact_text(db, window, person, now, policy.max_retention_days)
         if latest and not latest.context_sources and not await has_forward_preview(db, window, latest):
-            recipient_context["recent"] = latest.text[:240]
-            decision_context["recent"] = latest.text[:240]
+            recipient_context["recent"] = latest.text
+            decision_context["recent"] = latest.text
+            decision_context["recent_at"] = latest.created_at.isoformat()
     setting = None
     if not clean_basis:
         from ling.kernel.relationship_setting import background
@@ -1141,6 +1159,8 @@ async def _window_input(
             decision_context["relationship"] = notes
     if life:
         decision_context["releasable_topic"] = {"id": "s1", "text": topic}
+    if updates:
+        decision_context["这之后对方在这里说过"] = updates
     if clean_basis:
         topic_kind = "verified_public_result" if is_public_result else "new_original_expression"
         recipient_context["topic_kind"] = topic_kind
@@ -1155,6 +1175,8 @@ async def _window_input(
         binding.append(setting.source)
     if "relationship" in decision_context:
         binding.append(decision_context["relationship"])
+    if updates:
+        binding.append(updates)
     if life:
         binding += [topic_ref, inbound_version, purpose_revision, row.not_before.isoformat(), row.expires_at.isoformat()]
     context_hash = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

@@ -587,6 +587,53 @@ async def test_only_unfinished_tool_free_decisions_can_be_reconsidered(logged_in
         assert not await _sent()
 
 
+@pytest.mark.parametrize("minutes", [1, 20])
+async def test_finished_chat_can_inform_a_new_decision_in_the_same_window(logged_in, monkeypatch, minutes):
+    router = await _prepare(logged_in, monkeypatch)
+    await _plan()
+    words = "刚才提到的杯子。" * 36 + "补充一句，只有周日早上才在店里。"
+    async with session_scope() as db:
+        view = await ConversationService(db, actor_id=ACTOR).add_message(
+            "b", role="user", sender_subject_id="friend", text=words,
+        )
+        seen = await db.get_one(Message, view.message_id)
+        seen.created_at = seen.seen_at = START - timedelta(minutes=minutes)
+        seen.attention_state = "seen"
+    router.actions = [{"action": "keep"}]
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert len(router.drafts) == 1
+    assert words in str(router.drafts[0]) and "甲私聊原文" not in str(router.drafts[0])
+    assert not router.expressions and not await _sent()
+
+
+async def test_scheduled_contact_waits_for_the_actual_turn_without_a_speaking_lease(logged_in, monkeypatch):
+    from ling.infra.models import Turn
+
+    router = await _prepare(logged_in, monkeypatch)
+    await _plan()
+    async with session_scope() as db:
+        turn = Turn(id="incoming", window_id="b", client_turn_id="waiting", state="pending")
+        db.add(turn)
+        await db.flush()
+        view = await ConversationService(db, actor_id=ACTOR).add_message(
+            "b", role="user", sender_subject_id="friend", text="我正在写挑杯子的要点。", turn_id=turn.id,
+        )
+        message = await db.get_one(Message, view.message_id)
+        message.created_at = START - timedelta(minutes=12)
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert not router.drafts and not router.expressions and not await _sent()
+    async with session_scope() as db:
+        turn = await db.get_one(Turn, "incoming")
+        turn.state = "completed"
+        message = await db.get_one(Message, view.message_id)
+        message.attention_state, message.seen_at = "seen", START
+    _clock(monkeypatch, START + timedelta(minutes=5))
+    await worker.handle_scheduled_contact({})
+    assert len(router.drafts) == 1 and await _sent() == [("b", ASK)]
+
+
 async def test_forgotten_source_and_extra_delivery_target_are_not_usable(logged_in, monkeypatch):
     router = await _prepare(logged_in, monkeypatch)
     await _plan()

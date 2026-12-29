@@ -137,6 +137,80 @@ async def test_same_recipient_same_time_two_needs_and_revision_stable(logged_in,
         assert row_a.not_before == START + timedelta(hours=1) and row_b.not_before == START
 
 
+async def test_contact_uses_the_whole_offered_topic_through_both_model_calls(logged_in, monkeypatch):
+    offer = OFFER + "，" + "旧工具留在工作室。" * 34 + "最后说一下，只聊漆针，不聊价格。"
+    monkeypatch.setitem(globals(), "OFFER", offer)
+    settings, _ = await _request_env(logged_in, monkeypatch)
+    async with session_scope() as db:
+        await _register(db, settings)
+    router = ContactRouter()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    decision, wording = router.requests
+    assert decision["releasable_topic"]["text"] == offer and offer in str(wording)
+    assert MOTIVE not in str(wording) and len(await _sent()) == 1
+
+
+@pytest.mark.parametrize("change", ["visible", "forgotten", "withdrawn", "edited"])
+async def test_contact_reconsiders_the_offer_after_an_update_in_that_chat(logged_in, monkeypatch, change):
+    settings, source_id = await _request_env(logged_in, monkeypatch)
+    correction = "先前我说今晚可以。" * 32 + "刚拿到排班表，漆器改天再说。"
+    async with session_scope() as db:
+        action = await _register(db, settings)
+        chat = ConversationService(db, actor_id=ACTOR)
+        view = await chat.add_message("b", role="user", sender_subject_id="friend", text=correction)
+        later = await db.get_one(Message, view.message_id)
+        later.created_at = later.seen_at = START - timedelta(minutes=12)
+        later.attention_state = "seen"
+        if change == "forgotten":
+            later.memory_hidden_at = START - timedelta(minutes=11)
+        elif change == "withdrawn":
+            later.recalled_at = START - timedelta(minutes=11)
+        tail = await chat.add_message("b", role="user", sender_subject_id="friend", text="我找到最初的那句了")
+        quoted = await db.get_one(Message, tail.message_id)
+        quoted.reply_to_message_id = source_id
+        quoted.created_at = quoted.seen_at = START - timedelta(minutes=10)
+        quoted.attention_state = "seen"
+    _clock(monkeypatch, START)
+    if change == "edited":
+        async with session_scope() as db:
+            row = await db.get_one(ProactiveOpportunity, action)
+            first = await scheduled_contact.scheduled_input(db, row, START)
+            later = await db.get_one(Message, view.message_id)
+            later.text = "刚拿到新排班表，今晚能聊了。"
+            await db.flush()
+            current = await scheduled_contact.scheduled_input(db, row, START)
+            assert current.references != first.references
+            assert later.text in str(current.decision_context)
+            assert correction not in str(current.decision_context)
+        return
+
+    class CheckChangedPlans(ContactRouter):
+        async def stream(self, *args, messages, **kwargs):
+            if correction in messages[-1].content:
+                self.requests.append(json.loads(messages[-1].content))
+                text = json.dumps({"decision": "pass"})
+                yield ModelChunk(delta=text), StreamOutcome()
+                yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
+                return
+            async for chunk in super().stream(*args, messages=messages, **kwargs):
+                yield chunk
+
+    router = CheckChangedPlans()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    await worker.handle_scheduled_contact({})
+    assert router.requests and "我找到最初的那句了" not in str(router.requests[0])
+    assert router.requests[0]["releasable_topic"]["text"] == OFFER
+    assert "甲私聊原文" not in str(router.requests)
+    if change == "visible":
+        assert correction in str(router.requests[0])
+        assert len(router.requests) == 1 and not await _sent()
+    else:
+        assert correction not in str(router.requests)
+        assert len(router.requests) == 2 and len(await _sent()) == 1
+
+
 async def test_same_worker_checks_recipient_source_and_metadata_only_unread(logged_in, monkeypatch):
     settings, _ = await _request_env(logged_in, monkeypatch)
     async with session_scope() as db:

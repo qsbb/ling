@@ -663,6 +663,27 @@ async def test_a_different_outing_after_silence_is_a_new_choice(logged_in, monke
         assert row.not_before > datetime.now(UTC)
 
 
+async def test_activity_choice_can_see_the_end_of_a_recently_finished_exchange(logged_in, monkeypatch):
+    transport, _ = await _base(logged_in, monkeypatch)
+    note = FACT + "街边有店铺和旧书摊。" * 31 + "我刚说的那条街下周才开放。"
+    async with session_scope() as db:
+        source = await db.scalar(select(Message).where(Message.text == FACT, Message.role == "user"))
+        source.text = note
+        source.created_at = datetime.now(UTC) - timedelta(minutes=1)
+    await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+    before = len(transport.sent)
+    model = _SharingModel("keep")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    assert len(model.prompts) == 1
+    context = json.loads(model.prompts[0])
+    assert context["最近的话题"] == note
+    assert context["最近交谈时间"] == source.created_at.isoformat()
+    assert not model.expressions and len(transport.sent) == before
+
+
 async def test_stale_choice_requires_another_decision_before_contact(logged_in, monkeypatch):
     transport, oid = await _accepted_share(logged_in, monkeypatch)
     before = len(transport.sent)

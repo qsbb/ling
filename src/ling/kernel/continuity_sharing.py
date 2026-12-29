@@ -75,7 +75,7 @@ if TYPE_CHECKING:
     from ling.kernel.turn_settlement import StagedReply
 
 SHARE_LIFETIME = timedelta(hours=16)
-ACTIVE_CONVERSATION = timedelta(minutes=8)
+DRAFT_FRESHNESS = timedelta(minutes=8)
 _PLACE_ACTIVITY = re.compile(r"散步|走走|经过|路过|去一趟|逛|街景|外出|^walking$|^outing$")
 _REFERENTIAL_PLACE = re.compile(r"(?:这|那)(?:条街|个地方|一带|里)")
 
@@ -340,7 +340,7 @@ async def _share_context_now(
     if previous:
         refs["previous_share"] = digest(previous)
     if latest:
-        refs["remark"] = digest([latest.id, latest.text])
+        refs["remark"] = digest([latest.id, latest.created_at.isoformat(), latest.text])
     if item.experience:
         refs["experience"] = item.experience
     from ling.kernel.relationship_setting import background
@@ -358,8 +358,9 @@ async def _share_context_now(
             "模拟活动": simulation_text(item.activity, ended=True) if item.activity.schedule_segment_id else item.activity.kind,
             "地点": item.place.name,
             "结束时间": str(item.activity.ended_at),
-            "当时聊过": item.conversation[:240],
-            "最近的话题": latest.text[:240] if latest else None,
+            "当时聊过": item.conversation,
+            "最近的话题": latest.text if latest else None,
+            **({"最近交谈时间": latest.created_at.isoformat()} if latest else {}),
             "当前活动": current.attention.render() if current else None,
         },
     )
@@ -536,10 +537,11 @@ async def share_decision(
         return ShareDecision("用户已暂停主动分享")
     if (
         (not in_conversation or evidence is not None)
-        and (row.reason_code == REASON_ACTIVITY_DONE or private_followup(row))
+        and (row.reason_code == REASON_ACTIVITY_DONE or private_followup(row)
+             or (row.reason_code == REASON_SCHEDULE_CONTACT and continuation is None))
         and await pending_input(session, row.target_window_id or "", row.subject_id, now)
     ):
-        return ShareDecision("原私聊有未读来信，暂缓联系")
+        return ShareDecision("原私聊有待处理的来信，暂缓联系")
     rules = await preferences(
         session, actor_id=row.actor_id, subject_id=row.subject_id, scope="private", active_only=True,
     )
@@ -592,17 +594,14 @@ async def share_decision(
         binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
         if (binding is None or binding.state != "ready" or binding.target_window_id != row.target_window_id
                 or (binding.snapshot or {}).get("activity_context") != expected
-                or binding.updated_at + ACTIVE_CONVERSATION <= now):
+                or binding.updated_at + DRAFT_FRESHNESS <= now):
             return ShareDecision("分享时机或话题已变化，重新考虑")
-    recent = await session.scalar(select(Message.created_at).join(Window, Window.id == Message.window_id).where(
-        Window.actor_id == row.actor_id, Window.subject_id == row.subject_id,
-        Window.visibility == "subject_private", Message.role == "user",
-        Message.created_at > now - ACTIVE_CONVERSATION, Message.retracted_at.is_(None),
-    ).order_by(Message.created_at.desc()).limit(1))
+    # A finished conversation is context. Only an active speaker or
+    # unprocessed input holds the floor, except for its own continuation.
     busy = await session.scalar(select(SpeakLeaseRow.window_id).join(Window, Window.id == SpeakLeaseRow.window_id).where(
         SpeakLeaseRow.actor_id == row.actor_id, Window.subject_id == row.subject_id, SpeakLeaseRow.expires_at > now,
     ).limit(1))
-    if (recent or busy) and continuation is None:
+    if busy and continuation is None:
         return ShareDecision("用户正在对话，稍后复核")
     return None
 
