@@ -334,6 +334,41 @@ async def test_agenda_keeps_unreplaced_motives_and_only_background_material(logg
     assert any("周末跟朋友散步" in item and "有空时" in item for item in projection.relationships)
 
 
+@pytest.mark.parametrize("inherit", [False, True])
+async def test_inherited_prose_reaches_preview_dialogue_and_planning_beside_short_topics(logged_in, inherit):
+    from ling.domains.agenda.timeline import build_persona_projection
+    from ling.domains.persona.service import active_persona_view
+    from ling.infra.db import session_scope
+
+    client = logged_in.client
+    prose = "去河畔采风时，" + "我会找一处能看清小船和芦苇的地方，慢慢画水彩。" * 4 + "但眼睛累了就改听故事。"
+    assert len(prose) > 80
+    base = await client.post("/v1/personas", json={
+        "display_name": "青芜", "traits": {"interests": ["散步", prose, "吹笛子", "航拍", "看戏"]},
+    })
+    assert base.status_code == 201
+    path, draft = await _draft(client, persona_id=base.json()["persona_id"])
+    draft["profile"]["inherit_interests"] = inherit
+    draft = await _save(client, path, draft, [
+        {"id": "water", "section": "interests", "text": "喜欢喝茶，临睡前只喝温水。", "topic": {"name": "茶"}},
+        {"id": "secret", "audience": "private", "text": "给朋友准备的惊喜"},
+    ])
+    preview = await client.post(path + "/preview", json={
+        "expected_revision": draft["revision"], "purpose": "media", "audience": "background",
+    })
+    assert preview.status_code == 200
+    data = preview.json()
+    assert prose not in str(data["topics"])
+    await _activate(client, await _publish(client, path, draft))
+    async with session_scope() as session:
+        persona = await active_persona_view(session)
+        projection = await build_persona_projection(session, persona.persona_id)
+    for value in (data["profile_text"], persona.decision_context("private"), str(projection.interests)):
+        assert "临睡前只喝温水" in value
+        assert (prose in value) is inherit and ("吹笛子" in value) is inherit
+    assert "给朋友准备的惊喜" not in str(projection.as_dict()) + data["profile_text"]
+
+
 async def test_agenda_keeps_complete_conditions_that_fit_the_persona_budget(logged_in):
     from ling.domains.agenda.timeline import PERSONA_TOKEN_LIMIT, build_persona_projection
     from ling.infra.db import session_scope

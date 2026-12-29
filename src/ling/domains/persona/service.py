@@ -112,9 +112,9 @@ class PersonaView:
             return self.traits
         traits = dict(self.traits)
         legacy = traits.pop("interests")
-        if isinstance(legacy, list):
+        if isinstance(legacy, (list, str)):
             if remaining := inherited_interests(self.profile, legacy, entries):
-                traits["interests"] = list(remaining)
+                traits["interests"] = list(remaining) if isinstance(legacy, list) else remaining[0]
         elif self.profile.inherit_interests:
             traits["interests"] = legacy
         return traits

@@ -27,7 +27,8 @@ SECTION_LABELS: dict[Section, str] = {
 }
 
 EntryId = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
-TopicName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+_TOPIC_NAME_LIMIT = 80
+TopicName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=_TOPIC_NAME_LIMIT)]
 EntryText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12_000)]
 
 
@@ -184,12 +185,14 @@ def inherited_interests(
     profile: PersonaProfile | None, legacy: object, entries: Iterable[ProfileEntry],
 ) -> tuple[str, ...]:
     """Resolve legacy interests against this audience's authored preferences, including conditions."""
+    if isinstance(legacy, str):
+        legacy = [legacy]
     if (profile and not profile.inherit_interests) or not isinstance(legacy, list):
         return ()
     covered = {term for entry in entries if entry.topic and not entry.expression_only for term in entry.topic.terms}
     result: list[str] = []
     for value in legacy:
-        if not isinstance(value, str) or not 0 < len(value.strip()) <= 80:
+        if not isinstance(value, str) or not value.strip():
             continue
         term = normalize_topic(value)
         if term not in covered:
@@ -227,6 +230,10 @@ def topic_preferences(
             aliases = tuple(dict.fromkeys((*prior.aliases, *item.aliases)))
             item = prior.model_copy(update={"aliases": aliases[:12]})
         unique[key] = item
-    for name in inherited_interests(profile, legacy, entries):
-        unique[(normalize_topic(name), "like")] = TopicPreference(name=name)
+    # Only legacy lists supplied short labels for ranking. A description
+    # or a long entry is still available to the model as authored material.
+    if isinstance(legacy, list):
+        for name in inherited_interests(profile, legacy, entries):
+            if len(name) <= _TOPIC_NAME_LIMIT:
+                unique[(normalize_topic(name), "like")] = TopicPreference(name=name)
     return tuple(unique.values())

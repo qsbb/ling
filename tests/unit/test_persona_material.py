@@ -113,6 +113,29 @@ def test_scoped_and_conditional_preferences_replace_old_aliases_only_where_visib
     assert view.traits["interests"] == ["底片", "陶艺", "陶艺"]
 
 
+@pytest.mark.parametrize("long_list", [False, True])
+def test_prose_interest_inheritance_does_not_create_a_ranking_keyword(long_list):
+    from ling.domains.persona.profile import media_material
+
+    prose = "我喜欢在河边坐坐。" + "把沿途见到的木船画下来，留意水面泛起的波纹。" * 4 + "下雨就留在家里看书。"
+    assert len(prose) > 80
+    legacy = ["旧地图", prose, "陶艺", prose] if long_list else prose
+    maps = ProfileEntry(id="map", section="interests", text="地图一般", topic=TopicPreference(
+        name="地图", aliases=("旧地图",), preference="neutral",
+    ))
+    for inherit in (False, True):
+        profile = PersonaProfile(entries=(maps,), inherit_interests=inherit)
+        source = replace(empty_persona_view(), traits={"interests": legacy}, profile=profile)
+        text, _ = media_material(profile, legacy, audience="background")
+        for material in (source.decision_context("private"), text):
+            assert material.count(prose) == int(inherit)
+            assert "旧地图" not in material
+            assert material.count("陶艺") == int(inherit and long_list)
+        topics = topic_preferences(profile, legacy, audience="background")
+        assert [topic.name for topic in topics] == (["地图", "陶艺"] if inherit and long_list else ["地图"])
+        assert source.traits["interests"] == legacy
+
+
 def test_video_request_carries_only_applicable_interests():
     from ling.domains.persona.profile import media_material
 

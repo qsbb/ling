@@ -2073,7 +2073,6 @@ async def build_persona_projection(
         PersonaService,
         legacy_narrative,
         render_entries,
-        topic_preferences,
         visible_entries,
     )
 
@@ -2112,7 +2111,7 @@ async def build_persona_projection(
             if str(item).strip():
                 include("boundaries", str(item).strip())
         for entry in entries:
-            if entry.expression_only or (entry.topic and not entry.condition):
+            if entry.expression_only:
                 continue
             bucket = {
                 "values": "values", "interests": "interests", "relationships": "relationships", "action": "habits",
@@ -2123,16 +2122,14 @@ async def build_persona_projection(
         for motive in motivation_excerpts(narrative):
             include("personality", motive)
         traits = persona.traits_for(entries)
-        preferences = topic_preferences(
-            profile, traits.get("interests"), audience="background", purpose="agenda",
-        )
-        labels = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}
-        for topic in preferences:
-            include("interests", f"{labels[topic.preference]}：{topic.name}")
         for key in sorted(traits):
-            if key == "interests" and preferences:
-                continue
             value = traits[key]
+            if key == "interests" and isinstance(value, list) and all(isinstance(v, str) for v in value):
+                # Keep authored order. Ranking labels cannot replace prose or its exceptions.
+                for interest in value:
+                    if interest.strip():
+                        include("interests", interest.strip())
+                continue
             if value is not None and str(value).strip():
                 include(_trait_bucket(key), f"{key}：{str(value).strip()}")
 
