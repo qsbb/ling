@@ -119,6 +119,7 @@ export interface ChatMessage {
   schema_version: string;
   message_id: string;
   turn_id: string | null;
+  client_turn_id?: string | null;
   role: 'user' | 'actor' | 'system';
   text: string;
   output_modality?: 'text' | 'voice';

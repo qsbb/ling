@@ -88,7 +88,7 @@ function sseBody(frames: Array<{ event: string; data: unknown }>): Response {
 }
 
 interface Routes {
-  frames: () => Response;
+  frames: (request?: RequestInit) => Response;
   messagesAfter?: () => unknown[];
   /**
    * 模拟"列表比写库早一拍"：服务端**还没有**这一轮的用户消息。
@@ -121,7 +121,7 @@ function installRoutes(routes: Routes): string[] {
       });
     }
     if (url.includes('/turns') && (url.includes('/resume') || method === 'POST')) {
-      return routes.frames();
+      return routes.frames(init);
     }
     if (url.includes('/recall-proposals')) {
       return new Response(JSON.stringify({ schema_version: 'v1', proposals: [] }), {
@@ -154,6 +154,31 @@ async function mountChat() {
   });
   return view;
 }
+
+it('首帧前断流按请求号核对本人的历史，主动连发同文仍有两条', async () => {
+  const saved: object[] = [];
+  const calls = installRoutes({
+    frames: (request) => {
+      const body = JSON.parse(String(request?.body));
+      const sequence = saved.length + 1;
+      saved.push({
+        ...USER_MESSAGE, message_id: 'm' + sequence, turn_id: 't' + sequence,
+        client_turn_id: body.client_turn_id, sequence,
+      });
+      return sseBody([]);
+    },
+    messagesAfter: () => saved,
+  });
+  const view = await mountChat();
+  for (const count of [1, 2]) {
+    act(() => view.result.current.send('在吗'));
+    await waitFor(() => expect(view.result.current.messages.filter(m => m.messageId)).toHaveLength(count));
+    expect(view.result.current.messages).toHaveLength(count);
+    expect(view.result.current.messages.every(m => !m.local && !m.checking)).toBe(true);
+    expect(view.result.current.notice).toBeNull();
+  }
+  expect(calls.filter(url => url.includes('POST') && url.includes('/turns'))).toHaveLength(2);
+});
 
 describe('Web 实时回复的打字节奏', () => {
   afterEach(() => { vi.useRealTimers(); });

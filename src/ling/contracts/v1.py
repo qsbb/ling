@@ -962,6 +962,8 @@ class ChatMessage(StrictModel):
     schema_version: Literal["v1"] = SCHEMA_VERSION
     message_id: IdStr
     turn_id: IdStr | None = None
+    # 历史回读时核对本人提交的网页输入，首帧丢失也能对上原请求。
+    client_turn_id: IdStr | None = None
     role: Literal["user", "actor", "system"]
     text: str
     output_modality: Literal["text", "voice"] = "text"

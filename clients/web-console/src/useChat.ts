@@ -259,6 +259,7 @@ export interface Notice {
   kind: 'error' | 'info';
   text: string;
   detail?: string;
+  awaitingInput?: string;
 }
 
 /**
@@ -289,7 +290,7 @@ function buildServerMessage(message: ChatMessage): UiMessage {
     proactive: message.role === 'actor' && message.origin === 'simulated',
     messageId: message.message_id,
     turnId: message.turn_id,
-    clientTurnId: null,
+    clientTurnId: message.role === 'user' && message.turn_id ? message.client_turn_id ?? null : null,
     role: message.role === 'user' ? 'user' : 'actor',
     system: message.role === 'system',
     text: message.text,
@@ -517,8 +518,12 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[], recalls?
    */
   const byKey = new Map(latest.map((message) => [message.key, message]));
   const byId = new Map<string, UiMessage>();
+  const byRequest = new Map<string, UiMessage>();
   for (const message of latest) {
     if (message.messageId) byId.set(message.messageId, message);
+    if (message.role === 'user' && message.messageId && message.turnId && message.clientTurnId) {
+      byRequest.set(message.clientTurnId, message);
+    }
   }
   const sequences = latest
     .map((message) => message.sequence)
@@ -532,6 +537,9 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[], recalls?
     const fresh =
       byKey.get(message.key)
       ?? (message.messageId ? byId.get(message.messageId) : undefined)
+      // 首帧前连接中断时本地尚无服务端轮次号。同文可能是两次独立发送。
+      ?? (message.local && message.checking && message.role === 'user' && !message.messageId
+          && !message.turnId && message.clientTurnId ? byRequest.get(message.clientTurnId) : undefined)
       // 同请求重放可能不给 user_message，终态也可能只带正文。
       ?? (!message.messageId && message.turnId ? latest.find((item) =>
         item.turnId === message.turnId && item.role === message.role && !item.system
@@ -540,8 +548,7 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[], recalls?
     if (fresh) {
       /*
        * 服务端说了算。`key` 用服务端那条的：本地 key 只是"还没落库"时的临时
-       * 身份，保留它会让下一条消息再走一遍同样的错配。`clientTurnId` 是前端
-       * 独有的事实（重发要用），留着。
+       * 身份，保留它会让下一条消息再走一遍同样的错配。旧服务端未带请求号时保留本地记录。
        */
       claimed.add(fresh.key);
       merged.set(fresh.key, {
@@ -911,7 +918,7 @@ export function useChat(
        * 边界就会被静默地判错。ref 是同步的，这一帧读到什么就是什么。
        */
       const viewWasEmpty = messagesRef.current.length === 0;
-      setMessages((prev) => (viewWasEmpty ? latest : mergeLatestPage(prev, latest)));
+      setMessages((prev) => (prev.length ? mergeLatestPage(prev, latest) : latest));
       setActiveTurn(data.active_turn);
       // 只有整体替换时才重算边界。合并时视野边界由 `loadOlder` 维护——
       // 拿"最新一页有没有取满"去改它，会把"还有更早的"误判成"到头了"。
@@ -1793,7 +1800,7 @@ export function useChat(
         else if (kind === 'send') updateUser({ checking: true, retriable: false });
         setNotice({ kind: 'info', text: superseded
           ? '本次尝试已被替换，正在读取最新消息。'
-          : unresolved });
+          : unresolved, awaitingInput: !accepted && kind === 'send' && clientTurnId ? clientTurnId : undefined });
         await loadMessages(sessionId);
       } finally {
         window.clearTimeout(stopTimer);
@@ -2326,7 +2333,9 @@ export function useChat(
     typing,
     activeTurn,
     live,
-    notice,
+    notice: notice?.awaitingInput && messages.some(message =>
+      !message.local && message.role === 'user' && message.clientTurnId === notice.awaitingInput,
+    ) ? null : notice,
     bootstrapping,
     loadingMessages,
     loadingOlder,

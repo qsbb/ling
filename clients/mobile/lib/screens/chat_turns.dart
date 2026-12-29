@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -44,7 +46,11 @@ class ChatTurns extends ChangeNotifier {
   final Set<String> _recalled = {};
   // 消息页可能晚于终帧更新，避免把同一次尝试重新接回。
   final Map<String, int?> _settled = {};
-  String? notice;
+  String? _notice;
+  bool get _awaitingInput => messages.any((message) =>
+      message.messageId.startsWith('local-user-') &&
+      message.state == 'unknown');
+  String? get notice => _notice ?? (_awaitingInput ? '尚未确认请求结果，请核对消息。' : null);
   TurnView? _retry;
   _Turn? _turn;
   StreamSubscription<ChatEvent>? _subscription;
@@ -55,7 +61,7 @@ class ChatTurns extends ChangeNotifier {
 
   bool get busy => _turn != null;
   bool get canRetry => !busy && _retry != null;
-  bool get canCheck => _turn?.paused == true;
+  bool get canCheck => _turn?.paused == true || (!busy && _awaitingInput);
   bool get canStop =>
       _turn?.accepted == true && !_turn!.stopRequested && !_turn!.stopping;
   String get partial => _turn?.text ?? '';
@@ -87,7 +93,7 @@ class ChatTurns extends ChangeNotifier {
 
   void dismiss() {
     _retry = null;
-    notice = null;
+    _notice = null;
     notifyListeners();
   }
 
@@ -95,6 +101,13 @@ class ChatTurns extends ChangeNotifier {
     if (message.recalled) _recalled.add(message.messageId);
     final index = messages.indexWhere((item) =>
         item.messageId == message.messageId ||
+        (item.messageId.startsWith('local-user-') &&
+            item.turnId == null &&
+            item.state == 'unknown' &&
+            message.role == 'user' &&
+            message.turnId?.isNotEmpty == true &&
+            message.clientTurnId != null &&
+            item.clientTurnId == message.clientTurnId) ||
         (item.messageId.startsWith('local-') &&
             message.turnId != null &&
             item.turnId == message.turnId &&
@@ -127,7 +140,7 @@ class ChatTurns extends ChangeNotifier {
           // 续传不可用时，只有精确匹配的已保存回复能替换本地半句。
           _settled[pending.id!] = pending.attempt;
           _turn = null;
-          notice = null;
+          _notice = null;
         }
         if (_retry != null &&
             message.turnId == _retry!.turnId &&
@@ -157,7 +170,7 @@ class ChatTurns extends ChangeNotifier {
       }
     } catch (_) {
       if (_disposed || revision != _pageRevision) return;
-      notice ??= '暂时无法读取消息，请稍后核对。';
+      _notice ??= '暂时无法读取消息，请稍后核对。';
     }
     notifyListeners();
   }
@@ -165,10 +178,12 @@ class ChatTurns extends ChangeNotifier {
   void send(String text) {
     if (readOnly || busy || text.isEmpty) return;
     final now = DateTime.now();
-    final key = now.microsecondsSinceEpoch.toString();
+    final random = Random.secure();
+    final key = base64UrlEncode(List.generate(16, (_) => random.nextInt(256)));
     final turn = _Turn(inputId: 'local-user-$key');
     messages.add(ChatMessage(
         messageId: turn.inputId!,
+        clientTurnId: key,
         turnId: null,
         role: 'user',
         text: text,
@@ -188,7 +203,7 @@ class ChatTurns extends ChangeNotifier {
   void _start(_Turn turn, Stream<ChatEvent> stream) {
     _pageRevision++;
     _retry = null;
-    notice = null;
+    _notice = null;
     _turn = turn;
     _listen(turn, stream, resuming: false);
     notifyListeners();
@@ -208,9 +223,11 @@ class ChatTurns extends ChangeNotifier {
               messages[input].withState(denied ? 'rejected' : 'unknown');
         }
         _turn = null;
-        notice = denied
+        _notice = denied
             ? '${turn.inputId == null ? "重试" : "发送"}请求被拒绝。${error.message}'
-            : '尚未确认请求结果，请核对消息。';
+            : input < 0
+                ? '尚未确认请求结果，请核对消息。'
+                : null;
         unawaited(load());
       } else if (!resuming) {
         _resume(turn);
@@ -223,7 +240,7 @@ class ChatTurns extends ChangeNotifier {
             const Duration(minutes: 10);
         if (rejected || turn.failures >= 3 || expired) {
           turn.paused = true;
-          notice = switch (error) {
+          _notice = switch (error) {
             LingApiException(statusCode: 409) => '无法核对这次尝试，正在读取最新消息。',
             LingApiException(rejected: true) => '${error.message}。尚未确认本轮结果。',
             _ => '本轮结果待核对。',
@@ -275,7 +292,7 @@ class ChatTurns extends ChangeNotifier {
       _cancelStream();
       _settled[turn.id!] = turn.attempt;
       _turn = null;
-      notice = '本次尝试已被替换，正在读取最新消息。';
+      _notice = '本次尝试已被替换，正在读取最新消息。';
       unawaited(load());
     } else if (event.isTerminal) {
       final message = event.message;
@@ -348,8 +365,13 @@ class ChatTurns extends ChangeNotifier {
 
   void check() {
     final turn = _turn;
+    if (turn == null && _awaitingInput) {
+      _notice = null;
+      unawaited(load());
+      return;
+    }
     if (turn == null || !turn.paused) return;
-    notice = null;
+    _notice = null;
     turn.paused = false;
     turn.failures = 0;
     turn.checkingSince = null;
@@ -367,7 +389,7 @@ class ChatTurns extends ChangeNotifier {
       turn.stopRequested = false;
       if ((turn.attempt != null && receipt.attempt == null) ||
           !turn.matches(receipt.turnId, receipt.attempt)) {
-        notice = '停止回执与本次请求不符，尚未确认停止。';
+        _notice = '停止回执与本次请求不符，尚未确认停止。';
       } else if (isTerminalState(receipt.state)) {
         turn.attempt ??= receipt.attempt;
         _finish(turn, receipt.state, retriable: receipt.retriable);
@@ -379,12 +401,12 @@ class ChatTurns extends ChangeNotifier {
           _timer = Timer(const Duration(seconds: 5), () => _resume(turn));
         }
       } else {
-        notice = '尚未确认停止，继续接收本轮结果。';
+        _notice = '尚未确认停止，继续接收本轮结果。';
       }
     } catch (error) {
       if (!_owns(turn)) return;
       turn.stopRequested = false;
-      notice = switch (error) {
+      _notice = switch (error) {
         LingApiException(statusCode: 409) => '停止请求被拒绝，本次尝试已失效。',
         LingApiException(rejected: true) => '停止请求被拒绝。${error.message}',
         _ => '未能确认停止结果。',
@@ -402,7 +424,7 @@ class ChatTurns extends ChangeNotifier {
     final message = event?.message;
     final partial = turn.replay?.isNotEmpty == true ? turn.replay! : turn.text;
     final text = (event?.delta.isNotEmpty == true ? event!.delta : partial);
-    notice = null;
+    _notice = null;
     if (state == 'completed' && decision == 'recall') {
       final receipt = data?['recall_result'];
       if (receipt is Map<String, dynamic> &&
@@ -415,7 +437,7 @@ class ChatTurns extends ChangeNotifier {
             messages.indexWhere((m) => m.isActor && m.messageId == id);
         if (target >= 0) _upsert(messages[target].asRecalled());
       } else {
-        notice = '尚未确认撤回结果。';
+        _notice = '尚未确认撤回结果。';
       }
     } else if (message != null) {
       _upsert(message);
@@ -423,8 +445,8 @@ class ChatTurns extends ChangeNotifier {
         (turn.deferred ||
             decision == 'silence' ||
             decision == 'deferred_by_floor')) {
-      if (turn.deferred) notice = '她说等会儿再回。';
-      if (decision == 'silence' && !turn.deferred) notice = '她这次没有开口。';
+      if (turn.deferred) _notice = '她说等会儿再回。';
+      if (decision == 'silence' && !turn.deferred) _notice = '她这次没有开口。';
     } else if (text.isNotEmpty) {
       _upsert(ChatMessage(
           messageId: 'local-actor-${messages.length}',
@@ -437,7 +459,7 @@ class ChatTurns extends ChangeNotifier {
           attempt: turn.attempt));
     }
     if (state != 'completed') {
-      notice = state == 'stopped'
+      _notice = state == 'stopped'
           ? '已停止'
           : event?.errorMessage ?? message?.failureReason ?? '生成失败';
       if (message?.recalled != true &&

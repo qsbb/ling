@@ -383,6 +383,56 @@ void main() {
     expect(server.inputs, hasLength(1));
   });
 
+  for (final broken in [true, false]) {
+    testWidgets('首帧前断开只按本次请求号与真实历史合并，断流=$broken', (tester) async {
+      final server = ChatServer();
+      server.sendTurn = () {
+        server.messages = [
+          {...user, 'client_turn_id': server.inputs.single['client_turn_id']},
+        ];
+        return broken
+            ? http.StreamedResponse(
+                Stream<List<int>>.error(Exception('连接中断')), 200)
+            : stream('');
+      };
+      await openChat(tester, server);
+      await send(tester);
+      await tester.pumpAndSettle();
+      expect(find.text('在吗'), findsOneWidget);
+      expect(find.text('待核对'), findsNothing);
+      expect(find.textContaining('尚未确认'), findsNothing);
+      expect(find.text('已完成'), findsOneWidget);
+      expect(server.inputs, hasLength(1));
+    });
+  }
+
+  testWidgets('同文不同请求分别保留，稍后核对只回读不重发', (tester) async {
+    final server = ChatServer();
+    server.sendTurn = () => stream('');
+    await openChat(tester, server);
+    await send(tester);
+    server.messages = [
+      {...user, 'client_turn_id': 'other'}
+    ];
+    await tester.tap(find.text('核对'));
+    await tester.pumpAndSettle();
+    expect(find.text('在吗'), findsNWidgets(2));
+    expect(find.text('待核对'), findsOneWidget);
+    server.messages.add({
+      ...user,
+      'turn_id': 't2',
+      'message_id': 'm2',
+      'client_turn_id': server.inputs.single['client_turn_id'],
+      'sequence': 2,
+    });
+    await tester.tap(find.text('核对'));
+    await tester.pumpAndSettle();
+    expect(find.text('在吗'), findsNWidgets(2));
+    expect(find.text('已完成'), findsNWidgets(2));
+    expect(find.text('核对'), findsNothing);
+    expect(server.inputs, hasLength(1));
+  });
+
   testWidgets('续传 409 有消息证据时按原尝试核对，禁重试仍生效', (tester) async {
     final server = ChatServer();
     server.sendTurn = () {

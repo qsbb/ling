@@ -49,7 +49,7 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.group_audience import GROUP_CHANNELS, UNVERIFIED_GROUP_BINDING, speech_binding
 from ling.infra.db import independent_session_scope
-from ling.infra.models import Message, ModelCallEvidence, PromptSnapshot, Window
+from ling.infra.models import Message, ModelCallEvidence, PromptSnapshot, Turn, Window
 from ling.kernel.context import KEY_LABELS, KEY_ORDER, estimate_tokens
 from ling.ports.channel import ChannelConnector, OutboundMessage
 
@@ -759,7 +759,7 @@ async def list_messages(
     view: str = "participant",
 ) -> MessagesOut:
     operator = authorize_message_view(auth, view)
-    await conversation.get_window(
+    window = await conversation.get_window(
         session_id, subject_id=auth.user.subject_id, recovery_owner=auth.user.role == "owner",
     )
     views = await conversation.list_messages(
@@ -780,10 +780,25 @@ async def list_messages(
             if voice_message is not None:
                 partial = ""
         active_view = (await conversation.turn_view(active, partial_text=partial)).to_dict()
-    result = MessagesOut(
-        messages=[v.to_contract(operator=operator).model_dump(mode="json") for v in views],
-        active_turn=active_view,
-    )
+    messages = [v.to_contract(operator=operator).model_dump(mode="json") for v in views]
+    # Only the sender's own Web input can acknowledge a local pending message.
+    # Never project connector deduplication keys or internal device references.
+    if window.channel == "web" and window.subject_id == auth.user.subject_id:
+        inputs = [
+            item for view, item in zip(views, messages, strict=True)
+            if view.turn_id and view.role == "user" and view.sender_subject_id == auth.user.subject_id
+        ]
+        if inputs:
+            keys = dict((await conversation.session.execute(
+                select(Turn.id, Turn.client_turn_id).where(
+                    Turn.window_id == session_id, Turn.id.in_({item["turn_id"] for item in inputs}),
+                )
+            )).tuples().all())
+            for item in inputs:
+                key = keys.get(item["turn_id"])
+                if key and not key.startswith(("call:", "asr:", "device:")):
+                    item["client_turn_id"] = key
+    result = MessagesOut(messages=messages, active_turn=active_view)
     if recall_from_sequence is not None:
         result.recalls = [
             RecallMark(message_id=mid, retracted_at=inbound, recalled_at=outbound)

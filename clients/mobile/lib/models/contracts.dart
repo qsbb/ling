@@ -113,6 +113,7 @@ class ChatMessage {
   const ChatMessage({
     required this.messageId,
     required this.turnId,
+    this.clientTurnId,
     required this.role,
     required this.text,
     required this.state,
@@ -127,6 +128,7 @@ class ChatMessage {
   });
 
   final String messageId;
+  final String? clientTurnId;
   final String? turnId;
   final String role;
   final String text;
@@ -152,6 +154,7 @@ class ChatMessage {
   ChatMessage withState(String next, {String? turnId, bool hide = false}) =>
       ChatMessage(
           messageId: messageId,
+          clientTurnId: clientTurnId,
           turnId: turnId ?? this.turnId,
           role: role,
           text: hide ? '' : text,
@@ -182,6 +185,7 @@ class ChatMessage {
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) => ChatMessage(
         messageId: json['message_id'] as String,
+        clientTurnId: json['client_turn_id'] as String?,
         turnId: json['turn_id'] as String?,
         role: json['role'] as String,
         text: json['text'] as String? ?? '',

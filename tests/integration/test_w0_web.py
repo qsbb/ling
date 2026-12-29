@@ -133,6 +133,36 @@ async def test_idempotent_client_turn_id(logged_in: TestEnv) -> None:
     listing = await logged_in.client.get(f"/v1/sessions/{session_id}/messages")
     user_messages = [m for m in listing.json()["messages"] if m["role"] == "user"]
     assert len(user_messages) == 1, "重复提交不得产生第二条用户消息"
+    assert user_messages[0]["client_turn_id"] == turn_id
+    assert all(not row.get("client_turn_id") for row in listing.json()["messages"] if row["role"] != "user")
+
+
+async def test_input_receipt_is_limited_to_the_senders_web_history(logged_in: TestEnv) -> None:
+    from ling.domains.conversation.service import ConversationService
+    from ling.infra.models import Message
+    from tests.integration.test_session_display_fields import _private_window
+
+    session_id = await _new_session(logged_in.client)
+    path = f"/v1/sessions/{session_id}/messages"
+    keys = [str(uuid.uuid4()), str(uuid.uuid4())]
+    for key in keys:
+        await _send(logged_in.client, session_id, "相同两句话", client_turn_id=key)
+    rows = (await logged_in.client.get(path)).json()["messages"]
+    assert [row["client_turn_id"] for row in rows if row["role"] == "user"] == keys
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.id == rows[0]["message_id"]).values(sender_subject_id=None))
+    rows = (await logged_in.client.get(path)).json()["messages"]
+    assert not rows[0].get("client_turn_id")
+    assert rows[2]["client_turn_id"] == keys[1]
+    platform = await _private_window(logged_in)
+    async with session_scope() as db:
+        service = ConversationService(db)
+        turn = await service.create_turn(platform, client_turn_id="platform-dedup-key", config_revision=1)
+        await service.add_message(
+            platform, role="user", text="平台消息", turn_id=turn.id, sender_subject_id=logged_in.subject_id,
+        )
+    rows = (await logged_in.client.get(f"/v1/sessions/{platform}/messages")).json()["messages"]
+    assert rows and all(not row.get("client_turn_id") for row in rows)
 
 
 async def test_multiple_sessions_are_switchable(logged_in: TestEnv) -> None:
