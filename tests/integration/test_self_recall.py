@@ -28,7 +28,7 @@ from tests.integration.test_message_recall import _bind, _FakeOneBot, _install, 
 from tests.regression.chat_fixture import new_window
 
 pytestmark = pytest.mark.w0_web
-BEHAVIOR = "你正在决定是否撤回"
+BEHAVIOR = self_recall.RECALL_PROMPT.splitlines()[0]
 QUESTION = "你记得上次那片树叶是什么颜色吗？"
 CONTINUE = '{"action":"continue"}'
 RECALL = '{"action":"recall","code":"{code}","target":"r1"}'
@@ -225,6 +225,26 @@ async def test_reply_to_older_message_is_visible_and_not_the_newest(logged_in, d
     await _untouched(second)
 
 
+async def test_quoting_the_other_speakers_own_message_does_not_substitute_an_actor_reply(
+    logged_in, dialogue,
+):
+    dialogue.replies.extend(["在南门。", "你说的是自己发的那条吗？"])
+    dialogue.decisions.append((CONTINUE, "stop"))
+    wid = await new_window(logged_in)
+    first = (await _web(logged_in, wid, "place", text="十点见。"))[-1][1]["message"]["message_id"]
+    async with session_scope() as session:
+        quoted = (await session.scalars(select(Message.id).where(
+            Message.window_id == wid, Message.role == "user",
+        ))).one()
+    events = await _web(logged_in, wid, "quote", text="我说错了，撤回我的那句。", reply_to_message_id=quoted)
+    dialogue.check_behavior()
+    request = dialogue.behavior_inputs[-1]
+    assert request["candidates"] == {"r1": "在南门。"} and request["reply_to"] == "outside_candidates"
+    assert "parts" not in request and "part" not in dialogue.behavior_prompts[-1]
+    assert events[-1][1]["message"]["text"] == "你说的是自己发的那条吗？"
+    await _untouched(first)
+
+
 async def test_hidden_tail_of_history_is_not_sent_to_behavior(logged_in, dialogue, monkeypatch):
     from ling.kernel import context
 
@@ -251,6 +271,7 @@ async def _untouched(mid):
     (RECALL.replace("r1", "r3"), "stop"),
     (RECALL.replace("{code}", "{other}"), "stop"),
     (RECALL[:-1] + ',"other":true}', "stop"),
+    (RECALL[:-1] + ',"part":"all"}', "stop"),
     (RECALL, "length"), (RECALL, None), (RECALL, "mixed_tool"), ("", "timeout"),
 ])
 async def test_invalid_behavior_continues_language_without_recall(logged_in, dialogue, raw, finish):
@@ -500,7 +521,9 @@ async def test_split_reply_recall_checks_each_platform_receipt(logged_in, dialog
         assert not deleted
         assert bool(dialogue.behavior_inputs) == (mode == "missing_part")
         return
-    assert dialogue.behavior_inputs[0]["parts"]["r1"] == ["第一条。", "第二条。", "第三条。"]
+    assert dialogue.behavior_inputs[0]["parts"]["r1"] == [
+        {"part": 1, "text": "第一条。"}, {"part": 2, "text": "第二条。"}, {"part": 3, "text": "第三条。"},
+    ]
     assert deleted == (["9002"] if mode == "second" else ["9001", "9002", "9003"])
     async with session_scope() as db:
         row = (await db.scalars(select(Message).where(Message.role == "actor"))).one()

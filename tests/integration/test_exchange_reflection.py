@@ -25,6 +25,7 @@ from ling.infra.models import (
 from ling.kernel import exchange_reflection as job
 from ling.kernel.autonomy import AutonomyTurnService, make_situation_reader
 from ling.kernel.relationship_review import current
+from ling.kernel.self_recall import RECALL_PROMPT
 from ling.models.router import StreamOutcome
 from ling.ports.config import MemoryPolicy
 from ling.ports.model import ModelChunk
@@ -482,7 +483,7 @@ async def test_real_claim_to_next_web_decision_keeps_audience_and_sources(exchan
         await _send(env.client, wid, text)
         calls = []
         for name, data in model.prompts[start:]:
-            if name == "life.action" and "决定是否撤回" in data:
+            if name == "life.action" and RECALL_PROMPT in data:
                 assert VIEW not in data
                 continue
             calls.append((name, VIEW in data))
