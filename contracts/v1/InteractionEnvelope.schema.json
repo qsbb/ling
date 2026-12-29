@@ -454,6 +454,11 @@
       "default": null,
       "title": "Platform Mention Refs"
     },
+    "platform_mentions_complete": {
+      "default": true,
+      "title": "Platform Mentions Complete",
+      "type": "boolean"
+    },
     "platform_mentions_people": {
       "anyOf": [
         {

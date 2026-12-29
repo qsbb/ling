@@ -25,6 +25,18 @@
       "additionalProperties": false,
       "description": "消息内的结构化附件展示项（图片/表情包/语音/视频/文件）。",
       "properties": {
+        "attachment_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attachment Id"
+        },
         "description": {
           "anyOf": [
             {
@@ -97,6 +109,36 @@
           "default": null,
           "title": "Mime"
         },
+        "preview_expires_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preview Expires At"
+        },
+        "preview_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "expired",
+                "missing",
+                "evidence_lost"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preview Status"
+        },
         "preview_url": {
           "anyOf": [
             {
@@ -108,6 +150,18 @@
           ],
           "default": null,
           "title": "Preview Url"
+        },
+        "preview_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preview Version"
         },
         "segment_type": {
           "anyOf": [

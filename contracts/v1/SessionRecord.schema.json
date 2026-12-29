@@ -109,6 +109,25 @@
       "default": null,
       "title": "Familiarity"
     },
+    "group_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Group Id"
+    },
+    "group_paused": {
+      "default": false,
+      "title": "Group Paused",
+      "type": "boolean"
+    },
     "group_reply_max_parts": {
       "anyOf": [
         {
@@ -120,6 +139,24 @@
       ],
       "default": null,
       "title": "Group Reply Max Parts"
+    },
+    "group_revision": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Group Revision"
+    },
+    "group_source_count": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Group Source Count",
+      "type": "integer"
     },
     "historical_session_ids": {
       "items": {

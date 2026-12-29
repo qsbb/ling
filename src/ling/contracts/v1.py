@@ -22,10 +22,12 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StrictBool,
     StrictInt,
     StrictStr,
     field_validator,
+    model_serializer,
 )
 
 from ling.infra.group_limits import GroupLimit
@@ -957,6 +959,16 @@ class MessageAttachment(StrictModel):
     label: str | None = None
     mime: str | None = None
     description: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        # Older clients consume the original attachment shape for ordinary web
+        # uploads and stickers. Add platform preview metadata only when present.
+        data = handler(self)
+        for key in ("attachment_id", "preview_version", "preview_status", "preview_expires_at"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class MessageReactionSummary(StrictModel):
