@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE, ConversationService
 from ling.infra.db import session_scope
+from ling.infra.group_identity import current_group
 from ling.infra.models import IdempotencyKey, Message, Window
 from tests.integration.test_connector_runtime_multi_acceptance import (
     SELF_ID,
@@ -23,6 +24,7 @@ from tests.integration.test_connector_runtime_multi_acceptance import (
 from tests.integration.test_connector_runtime_multi_acceptance import (
     protocol_wire as protocol_wire,
 )
+from tests.integration.test_group_routing import _change
 from tests.integration.test_instance_policy_runtime import _publish_global_policy
 
 pytestmark = [pytest.mark.w0_web, pytest.mark.usefixtures("enabled_group_replies")]
@@ -139,16 +141,34 @@ async def test_native_group_view_requires_a_matching_instance(
         "rest_may_skip": False,
     })
     results = [await _send(logged_in, name, _message(name, mention=True)) for name in ("alpha", "bravo")]
-    turns = [data.get("turn_id") for data in results]
-    assert all(turns) and turns[0] != turns[1], results
+    if not shared:
+        # Both authenticated routes have the same bot number. A mention of
+        # that single number chooses just one handler, even with two receipts.
+        assert results[0]["delivered"] and results[1]["decision"] == "record_only", results
+        assert not results[1].get("turn_id") and len(chat.requests) == 1
+        async with session_scope() as db:
+            alternate = (await db.scalars(select(Window).filter_by(
+                visibility="group_scope", origin_instance_id="bravo",
+            ))).one()
+            group = await current_group(db, alternate.id)
+            assert group
+            gid, target = group.id, alternate.id
+        await _change(logged_in, gid, target)
+        # A fresh mention after the handoff must use the new route's own
+        # connector and native tools. It cannot replay the stored mirror.
+        body = json.loads(_message("bravo", mention=True))
+        body.update(time=int(time.time()) + 1, message_id=MID + 1)
+        next_turn = await _send(logged_in, "bravo", json.dumps(body).encode())
+        assert next_turn["delivered"] and next_turn.get("turn_id") != results[0].get("turn_id")
     sent = [call for call in protocol_wire.calls if call["path"] == "/send_group_msg"]
     assert not protocol_wire.sends()
     if shared:
+        turns = [data.get("turn_id") for data in results]
+        assert all(turns) and turns[0] != turns[1], results
         # 不允许从另一个命名空间借用同号消息、降级读取历史或在无来源时发出回复。
         assert all(data["handled_as"] == "failed" and not data["delivered"] for data in results)
         assert not chat.requests and not sent
     else:
-        assert all(data["delivered"] for data in results), results
         assert len(chat.requests) == 2
         for request in chat.requests:
             assert any(t["function"]["name"] == "qq_view" for t in request["tools"])
