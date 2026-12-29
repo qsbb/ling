@@ -24,7 +24,9 @@ from ling.infra.models import (
 )
 
 _DATE = r"(?:本周|这周|下周|周|星期)[一二三四五六日天](?:上午|下午|晚上)?(?:[0-9一二三四五六七八九十]{1,3}点(?:半)?)?"
-_PLACE = r"[\u4e00-\u9fffA-Za-z0-9]{1,16}(?:图书馆|咖啡馆|公园|广场|车站|书店|东门|西门|南门|北门)"
+# “在 … 见面/集合”界定地点，不靠场所名录。上限与 SharedArrangementEvidence.place 一致。
+_PLACE = r"[\w·\-（）()]+(?:[ \t]+[\w·\-（）()]+)*"
+_AMBIGUOUS_PLACE = re.compile(r"见面|集合|(?:不|别|不用|不要|不能|不必|能否|是否|可以吗|取消|再说)$")
 _PROPOSE = re.compile(
     rf"(?:提议|建议|我们)[：: ]?(?P<when>{_DATE})[，, ]?在(?P<place>{_PLACE})(?:见面|集合)[。！!？?]?"
 )
@@ -48,14 +50,13 @@ class Contribution:
 
 def read_contribution(text: str, *, linked: bool) -> Contribution | None:
     text = text.strip()
+    match = (_RESCHEDULE if linked else _PROPOSE).fullmatch(text)
+    if match and not text.endswith(("?", "？")):
+        place = match["place"]
+        if len(place) <= 48 and not _AMBIGUOUS_PLACE.search(place):
+            return Contribution("rescheduled" if linked else "proposed", match["when"], place)
     if not linked:
-        match = _PROPOSE.fullmatch(text)
-        if match and not text.endswith(("?", "？")):
-            return Contribution("proposed", match["when"], match["place"])
         return None
-    match = _RESCHEDULE.fullmatch(text)
-    if match:
-        return Contribution("rescheduled", match["when"], match["place"])
     for pattern, action in (
         (_CONFIRM, "confirmed"), (_CANCEL, "cancelled"), (_COMPLETE, "completed"),
     ):

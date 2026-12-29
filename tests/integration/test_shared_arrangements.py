@@ -71,7 +71,7 @@ async def test_shared_arrangement_uses_linked_sources_and_whole_group_access(
     _install(env, _FakeOneBot())
     await _bind(env)
     person_a, person_b = int(QQ_USER), 20004
-    old_place, new_place = "星桥图书馆", "云帆公园"
+    old_place, new_place = "星桥图书馆", "中央地铁站 B2 出口"
     hidden = "私人信物北冕钥匙"
     original = f"提议周六在{old_place}见面"
     changed = f"改到周日在{new_place}见面"
