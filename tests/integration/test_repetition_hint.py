@@ -157,6 +157,26 @@ def test_hint_is_not_in_a_protected_lane() -> None:
     assert "capabilities" in SACRIFICE_ORDER
 
 
+def test_shared_phrase_keeps_first_tie_and_handles_long_replies() -> None:
+    from itertools import product
+
+    from ling.capabilities.repetition import MAX_PHRASE_CHARS, _lcs, repeated_phrase
+
+    def exhaustive(left, right):
+        return max((
+            left[i:j] for i in range(len(left)) for j in range(i + 1, len(left) + 1)
+            if left[i:j] in right
+        ), key=len, default="")
+
+    words = ["".join(x) for n in range(6) for x in product("甲🌙", repeat=n)]
+    for a in words:
+        for b in words:
+            assert _lcs(a, b) == exhaustive(a, b)
+    phrase = "春来青山几重远" * 3000
+    lines = [str(i) + phrase + str(10 - i) for i in range(5)]
+    assert repeated_phrase(lines) == phrase[:MAX_PHRASE_CHARS]
+
+
 def test_lcs_runs_at_most_once_per_carrier_set(monkeypatch) -> None:
     """同一组载体消息只算一次最长公共子串。
 

@@ -62,30 +62,53 @@ def _tail_sentences(texts: list[str]) -> list[str]:
     return out
 
 
-def _shingles(text: str) -> set[str]:
-    """一条消息里的所有 4 字片段（去掉空白）。"""
-    cleaned = "".join((text or "").split())
-    if len(cleaned) < SHINGLE_CHARS:
-        return set()
-    return {
-        cleaned[i : i + SHINGLE_CHARS]
-        for i in range(len(cleaned) - SHINGLE_CHARS + 1)
-    }
-
-
 def _lcs(a: str, b: str) -> str:
-    """最长公共子串（动态规划）。字符串都很短，不需要更复杂的算法。"""
-    best = ""
-    prev = [0] * (len(b) + 1)
-    for i in range(1, len(a) + 1):
-        cur = [0] * (len(b) + 1)
-        for j in range(1, len(b) + 1):
-            if a[i - 1] == b[j - 1]:
-                cur[j] = prev[j - 1] + 1
-                if cur[j] > len(best):
-                    best = a[i - cur[j] : i]
-        prev = cur
-    return best
+    """扫描 a，与 b 的后缀自动机匹配。并列仍取 a 里最早出现的片段。"""
+    if not a or not b:
+        return ""
+    if a in b:
+        return a
+    if b in a:
+        return b
+    transitions: list[dict[str, int]] = [{}]
+    links = [-1]
+    lengths = [0]
+    last = 0
+    for ch in b:
+        current = len(links)
+        transitions.append({})
+        links.append(0)
+        lengths.append(lengths[last] + 1)
+        state = last
+        while state >= 0 and ch not in transitions[state]:
+            transitions[state][ch] = current
+            state = links[state]
+        if state >= 0:
+            target = transitions[state][ch]
+            if lengths[state] + 1 == lengths[target]:
+                links[current] = target
+            else:
+                # 目标还代表更长的子串。分出相同后缀的短状态，以免跨过不匹配的字符。
+                clone = len(links)
+                transitions.append(transitions[target].copy())
+                lengths.append(lengths[state] + 1)
+                links.append(links[target])
+                while state >= 0 and transitions[state].get(ch) == target:
+                    transitions[state][ch] = clone
+                    state = links[state]
+                links[current] = links[target] = clone
+        last = current
+
+    state = size = best = end = 0
+    for stop, ch in enumerate(a, 1):
+        while state and ch not in transitions[state]:
+            state = links[state]
+            size = lengths[state]
+        state = transitions[state].get(ch, 0)
+        size = size + 1 if state else 0
+        if size > best:
+            best, end = size, stop
+    return a[end - best:end]
 
 
 def _longest_shared(texts: list[str]) -> str:
@@ -106,31 +129,19 @@ def repeated_phrase(texts: list[str]) -> str | None:
     if len(recent) < SHINGLE_MIN_MESSAGES:
         return None
 
-    counts: dict[str, int] = {}
-    for text in recent:
-        for shingle in _shingles(text):
-            counts[shingle] = counts.get(shingle, 0) + 1
-
-    hits = [sh for sh, n in counts.items() if n >= SHINGLE_MIN_MESSAGES]
-    if not hits:
-        return None
-
-    # 命中一个 4 字片段后，把**包含它的那些消息**拿出来求最长公共子串，
-    # 报出来的才是完整那句口头禅（"朋友就是" → "朋友的朋友就是我的朋友"），
-    # 而不是一个碎片。
-    #
-    # **按载体集合去重**：一段文字里的几十个片段往往落在同样那 3 条消息上，
-    # 逐个求 LCS 会把同一份计算重复几十遍（实测 126 字×5 要 60ms）。
-    # 同一组载体只算一次，最坏降到个位数毫秒——这个函数在每轮对话里都跑。
-    best = ""
-    done: set[frozenset[int]] = set()
+    # 直接记录每个片段出现在最近哪几条消息。消息再长，也无需为
+    # 每段命中的短语重新扫一遍全文。同一组消息只计算一次。
     normalized = ["".join(t.split()) for t in recent]
-    for shingle in hits:
-        carriers = frozenset(i for i, text in enumerate(normalized) if shingle in text)
-        if carriers in done:
+    occurrences: dict[str, int] = {}
+    for index, text in enumerate(normalized):
+        for start in range(len(text) - SHINGLE_CHARS + 1):
+            key = text[start:start + SHINGLE_CHARS]
+            occurrences[key] = occurrences.get(key, 0) | (1 << index)
+    best = ""
+    for mask in dict.fromkeys(occurrences.values()):
+        if mask.bit_count() < SHINGLE_MIN_MESSAGES:
             continue
-        done.add(carriers)
-        shared = _longest_shared([normalized[i] for i in sorted(carriers)])
+        shared = _longest_shared([t for i, t in enumerate(normalized) if (1 << i) & mask])
         if len(shared) > len(best):
             best = shared
     # 公共子串常以句号/逗号开头结尾，原样展示会变成「。朋友的朋友就是」。
