@@ -147,6 +147,7 @@ export interface MessageListProps {
   onInspectMessage?: (id: string) => void;
   onShareMessage?: (message: UiMessage) => void;
   renderInvitation?: (message: UiMessage) => React.ReactNode;
+  renderSource?: (message: UiMessage) => React.ReactNode;
   onReplyMessage?: (quote: QuoteReference) => void;
   /** 点击气泡内引用块跳转原消息。 */
   onJumpToMessage?: (messageId: string) => void;
@@ -1002,6 +1003,7 @@ export function buildQuoteExcerpt(text: string): string {
 }
 
 export function MessageList({
+  renderSource,
   typing,
   onTypingProgress,
   onTypingChange,
@@ -1540,6 +1542,7 @@ export function MessageList({
                   </span>
                 )}
                 <div className="message__body">
+                  {renderSource?.(message)}
                   {row.speaker && row.showSpeaker ? (
                     <div className="message__sender">
                       <span className="message__sender-name" title={row.speaker.name}>

@@ -767,12 +767,14 @@ export function SessionSidebar({
                               // 免得「已退群」还带着群聊那块暖色底看起来像在用的群。
                               data-kind={unavailable ? 'unavailable' : heading.kind}
                             >
-                              {badge}
+                              {session.group_paused ? '已暂停' : badge}
                             </span>
                             <span className="session__time">{formatSessionTime(activityTime)}</span>
                           </span>
                           {/* 主行第二行：优先展示权威/本地摘要，否则回退消息条数；右侧展示未读计数。 */}
                           <span className="session__meta">
+                            {(session.group_source_count ?? 0) > 1 &&
+                              <span className="session__count">{session.group_source_count} 个来源</span>}
                             {previewText ? (
                               <span className="session__preview" title={previewText}>
                                 {previewText}

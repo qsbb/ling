@@ -17,6 +17,10 @@ export interface SessionRecord {
   send_unavailable_reason?: string | null;
   sending_account?: string | null;
   historical_session_ids?: string[];
+  group_id?: string | null;
+  group_source_count?: number;
+  group_revision?: number | null;
+  group_paused?: boolean;
   current_session_id?: string | null;
   /**
    * 群名 / 对方昵称。**读不到就是 null**：渠道窗口的 `title` 是

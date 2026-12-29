@@ -9,6 +9,8 @@ import { usePersonaName } from '../personaName';
 import { navigate, routePath, sessionMode, useLocationHref } from '../route';
 import type { SendTurnOptions, UserInfo } from '../types';
 import { useChat, type UiMessage } from '../useChat';
+import { groupPath } from '../groupSessions';
+import { GroupTimeline } from './chat/GroupTimeline';
 import { SavedResults, useInvitations } from './SavedResults';
 import { Composer, type ComposerHandle } from './Composer';
 import { AlertIcon, EyeIcon, MoreIcon, PhoneIcon, SearchIcon, SettingsIcon } from './Icons';
@@ -86,15 +88,16 @@ export function ChatPage({
   onTestMode,
   onOpenSettings,
 }: ChatPageProps) {
-  const chat = useChat(sessionId, onTestMode, mode);
   const platform = mode === 'platform';
+  const locationHref = useLocationHref();
+  const params = new URLSearchParams(locationHref.split('?')[1] ?? '');
+  const groupId = platform && !params.has('message') ? params.get('group') : null;
+  const chat = useChat(sessionId, onTestMode, mode, groupId);
   const [clientMounted, setClientMounted] = useState(false);
   const [personaName, setPersonaName] = useState('她');
   useEffect(() => {
     setClientMounted(true);
   }, []);
-  const locationHref = useLocationHref();
-
   const urlTargetMessageId = useMemo(() => {
     const query = locationHref.split('?')[1] ?? '';
     const value = new URLSearchParams(query).get('message')?.trim();
@@ -186,6 +189,10 @@ export function ChatPage({
 
   const session = chat.sessions.find((item) => item.session_id === chat.currentId) ?? null;
   const noPlatformSession = platform && !chat.currentId;
+  const summary = groupId && session?.group_id === groupId ? session : null;
+  const sidebarRows = chat.sessions.filter(row => !row.group_id || row !== session ||
+    !chat.sessions.some(other => other !== row && other.group_id === row.group_id));
+  const selectedGroup = session?.group_id ? sidebarRows.find(row => row.group_id === session.group_id) : null;
   const readerSession = !platform && session?.channel === 'web' && !session.archived && !session.receive_only
     ? session.session_id : undefined;
   const videoReview = useVideoReview(user.role === 'owner' && mode === 'agent' ? sessionId : null, readerSession);
@@ -259,7 +266,7 @@ export function ChatPage({
     setShareMessage(null);
     locatedMessageRef.current = null;
     locatePagesRef.current = 0;
-  }, [chat.currentId, urlTargetMessageId]);
+  }, [chat.currentId, urlTargetMessageId, groupId]);
 
   const targetFoundInList = useMemo(
     () => Boolean(activeTargetMessageId && chat.messages.some((m) => m.messageId === activeTargetMessageId)),
@@ -617,7 +624,7 @@ export function ChatPage({
 
   const meta = [
     heading ? heading.badge : null,
-    session ? `${session.message_count} 条消息` : null,
+    summary ? '群汇总' : session?.group_id ? '原窗口' : session ? `${session.message_count} 条消息` : null,
   ].filter(Boolean);
 
   const showScrollPill =
@@ -637,8 +644,8 @@ export function ChatPage({
     <div className="chat-layout">
       {clientMounted ? <PersonaNameSync onChange={setPersonaName} /> : null}
       <SessionSidebar
-        sessions={chat.sessions}
-        currentId={chat.currentId}
+        sessions={sidebarRows}
+        currentId={selectedGroup?.session_id ?? chat.currentId}
         open={sidebarOpen}
         user={user}
         onClose={onCloseSidebar}
@@ -712,9 +719,9 @@ export function ChatPage({
                   {heading?.title ?? (platform ? '平台会话' : '和 Ling 聊')}
                 </h1>
                 <p className="chat-titlebar__sub">
-                  {platform && session?.sending_account && chat.sessions.some((item) =>
+                  {!summary && platform && session?.sending_account && (session.group_id || chat.sessions.some((item) =>
                     item.session_id !== session.session_id && item.sending_account &&
-                    item.sending_account !== session.sending_account) ? (
+                    item.sending_account !== session.sending_account)) ? (
                     <span className="chat-titlebar__stat">账号 {session.sending_account}</span>
                   ) : null}
                   {meta.map((item) => (
@@ -752,10 +759,10 @@ export function ChatPage({
                   <PhoneIcon />
                 </button>
               )}
-              {session && inspectorButton('search', 'chat-search-toggle', <SearchIcon />)}
-              {promptEnabled && !noPlatformSession && inspectorButton('pov', 'chat-pov-toggle', <EyeIcon />)}
-              {canEditPolicy && inspectorButton('settings', 'session-settings-toggle', <SettingsIcon size={19} />)}
-              {heading && inspectorButton('overview', 'chat-overview-toggle', <MoreIcon />)}
+              {!summary && session && inspectorButton('search', 'chat-search-toggle', <SearchIcon />)}
+              {!summary && promptEnabled && !noPlatformSession && inspectorButton('pov', 'chat-pov-toggle', <EyeIcon />)}
+              {!summary && canEditPolicy && inspectorButton('settings', 'session-settings-toggle', <SettingsIcon size={19} />)}
+              {!summary && heading && inspectorButton('overview', 'chat-overview-toggle', <MoreIcon />)}
             </div>
           )}
         </header>
@@ -786,6 +793,20 @@ export function ChatPage({
             </div>
           ) : null}
 
+          {summary && groupId ? (
+            <GroupTimeline key={groupId} id={groupId} session={summary} operator={operator} owner={user.role === 'owner'}
+              density={density} onRefresh={chat.reloadSessions} openSettings={onOpenSettings}
+              preview={(src, alt) => setLightboxImage({ src, alt })} />
+          ) : <>
+          {!groupId && session?.group_id && (
+            <div className="group-line__info">
+              <button type="button" className="ghost-button" onClick={() =>
+                navigate(groupPath(selectedGroup?.session_id ?? session.session_id, session.group_id!))}>
+                查看全群记录与来源
+              </button>
+              {session.group_paused && <span>本群已暂停自动参与</span>}
+            </div>
+          )}
           {activeTargetMessageId && chat.currentId ? (
             <div className="chat-locate-bar" role="status" data-testid="chat-locate-bar">
               <span>
@@ -999,6 +1020,7 @@ export function ChatPage({
             />
           )}
 
+          </>}
           {voiceEligible && voiceCallOpen && session && <RoleCallDialog
             key={session.session_id}
             session={session.session_id}

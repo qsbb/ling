@@ -52,7 +52,7 @@ import type {
 /** 无新数据多久算超时（服务端会先给 provider_timeout，这里只兜底网络静默）。 */
 const STREAM_IDLE_MS = 45_000;
 const POLL_MS = 2_000;
-const SESSION_LIST_POLL_MS = 5_000;
+export const SESSION_LIST_POLL_MS = 5_000;
 /** 一页历史条数。与后端 `list_messages` 的上限（500）留出余量。 */
 const PAGE_SIZE = 100;
 const STOP_FALLBACK_MS = 5_000;
@@ -280,7 +280,7 @@ function rejected(error: unknown): error is ApiError {
   return error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408;
 }
 
-function buildServerMessage(message: ChatMessage): UiMessage {
+export function buildServerMessage(message: ChatMessage): UiMessage {
   const failed = message.state === 'failed';
   const explained = failed
     ? explainTurnError({ code: message.error_code ?? 'internal' })
@@ -618,6 +618,7 @@ export function useChat(
   routeSessionId: string | null,
   onTestMode: (value: boolean) => void,
   mode?: 'platform' | 'agent',
+  groupId?: string | null,
 ): ChatState {
   const routeName = mode === 'agent' ? 'agentChat' : 'chat';
   const sending = useRef(false);
@@ -826,8 +827,10 @@ export function useChat(
     });
     const unique = mode ? all.filter((item) => sessionMode(item) === mode) : all;
     const focused = sessionsRef.current.find((item) => item.session_id === currentIdRef.current);
-    if (focused?.current_session_id && !unique.some((item) => item.session_id === focused.session_id)) {
-      unique.push(focused);
+    if (focused && !unique.some((item) => item.session_id === focused.session_id)) {
+      if (focused.current_session_id || (focused.group_id && unique.some(item => item.group_id === focused.group_id))) {
+        unique.push(focused);
+      }
     }
     sessionsRef.current = unique;
     setSessions(unique);
@@ -1136,12 +1139,20 @@ export function useChat(
             setBootstrapping(false);
             return;
           }
+          const first = visible[0];
+          const query = mode === 'platform' && first?.group_id && (first.group_source_count ?? 0) > 1
+            ? '?group=' + encodeURIComponent(first.group_id) : '';
+          navigate(routePath({ name: routeName, sessionId: target }) + query, { replace: true });
+          return;
+        }
+        if (groupId && selected?.group_id !== groupId) {
           navigate(routePath({ name: routeName, sessionId: target }), { replace: true });
           return;
         }
         currentIdRef.current = target;
         setCurrentId(target);
         setBootstrapping(false);
+        if (groupId) return;
         await Promise.all([
           loadMessages(target),
           loadRecallProposals(target),
@@ -1158,7 +1169,7 @@ export function useChat(
     return () => {
       cancelled = true;
     };
-  }, [routeSessionId, mode, routeName, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive]);
+  }, [routeSessionId, mode, routeName, groupId, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive]);
 
   useEffect(() => {
     if (!currentId && (mode !== 'platform' || bootstrapping)) return;
@@ -1194,7 +1205,7 @@ export function useChat(
     : sessions.find(s => s.session_id === currentId && !s.archived)?.latest_sequence ?? 0;
   const webBehind = liveSequence > 0 && liveSequence > maxSequenceFromMessages(messages);
   useEffect(() => {
-    if (!currentId || loadingMessages || hasLocalStream || (!watchPlatform && !activeTurnId && !webBehind)) return;
+    if (groupId || !currentId || loadingMessages || hasLocalStream || (!watchPlatform && !activeTurnId && !webBehind)) return;
     let cancelled = false;
     let busy = false;
     let legacyPlatform = false;
@@ -1245,7 +1256,7 @@ export function useChat(
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [watchPlatform, webBehind, activeTurnId, hasLocalStream, currentId, loadingMessages]);
+  }, [groupId, watchPlatform, webBehind, activeTurnId, hasLocalStream, currentId, loadingMessages]);
 
   /* ------------------------------------------------------------ 流处理 */
   const pump = useCallback(
@@ -2205,10 +2216,12 @@ export function useChat(
 
   const selectSession = useCallback(
     (sessionId: string) => {
-      if (sessionId === currentIdRef.current) return;
-      navigate(routePath({ name: routeName, sessionId }));
+      const row = sessionsRef.current.find(item => item.session_id === sessionId);
+      const group = mode === 'platform' && row?.group_id && (row.group_source_count ?? 0) > 1 ? row.group_id : null;
+      if (sessionId === currentIdRef.current && (groupId ?? null) === group) return;
+      navigate(routePath({ name: routeName, sessionId }) + (group ? '?group=' + encodeURIComponent(group) : ''));
     },
-    [routeName],
+    [routeName, mode, groupId],
   );
 
   const reloadRecallProposals = useCallback(() => {

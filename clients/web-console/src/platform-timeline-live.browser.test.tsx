@@ -445,3 +445,122 @@ it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，�
     await context.close();
   }
 }, 30_000);
+
+
+it.each([[375, true], [375, false], [1280, true], [1280, false]] as const)(
+  '群汇总在真实聊天页检索、切换和回到原接收号（宽 %i 深色 %s）', async (width, dark) => {
+    const context = await browser.newContext({ viewport: { width, height: width === 375 ? 812 : 850 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.setDefaultTimeout(5000);
+    if (dark) await page.addInitScript(() => localStorage.setItem('ling.theme', 'dark'));
+    const sources = ['here', 'other'].map((window_id, i) => ({
+      window_id, receiver: String(100001 + i), instance: i ? 'garden' : 'default', id: 's' + i,
+      generation: 2, evidence: 'native', start: 0, end: null, can_participate: true, enabled: true,
+      send_unavailable_reason: null, imports: i ? 0 : 24, excluded: false,
+    }));
+    const group = { id: 'orchard', external_id: '95556', namespace: 'qq', primary: 'here',
+      revision: 1, preferred: '', paused: false, sources };
+    const record = (id: string) => ({
+      session_id: id, window_id: id, channel: 'onebot', title: 'qq:group:95556',
+      display_name: '周末种植小组', archived: false, created_at: DATE, updated_at: DATE,
+      message_count: 3, group_id: group.id, group_revision: group.revision,
+      sending_account: sources.find(s => s.window_id === id)?.receiver, latest_sequence: 2,
+    });
+    const events = [
+      { ...msg(1, 'user', '明早去花市吗？'), sender_name: '橘子' },
+      { ...msg(2, 'actor', '我想挑两盆薄荷。'), sender_name: 'Ling' },
+      { ...msg(3, 'user', '桥边碰头！'), sender_name: '橘子' },
+    ].map((m, i) => ({ ...m, ...sources[i === 2 ? 1 : 0], received_at: DATE, occurred_at: DATE,
+      source_id: i === 2 ? 's1' : 's0', record_only: i === 2 }));
+    const actions: string[] = [];
+    const paths = '/v1/groups/orchard';
+    try {
+      await page.route('**/*', async route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        const key = url.pathname;
+        const respond = (json: unknown) => route.fulfill({ json });
+        if (key === '/v1/auth/me') return respond({ user: {
+          id: 'owner', username: 'fixture', role: 'owner', subject_id: 'self',
+        }, config_revision: 1, csrf_token: 'fixture', test_mode: false });
+        if (key === '/v1/sessions') return respond({ sessions: [{ ...record(group.primary), group_source_count: 2 }] });
+        if (key === paths) return respond(group);
+        if (key === paths + '/messages') {
+          const term = url.searchParams.get('search');
+          const source = url.searchParams.get('source');
+          const before = url.searchParams.get('before');
+          const rows = events.filter(row => (!term || row.text.includes(term)) && (!source || row.window_id === source));
+          return respond({ revision: group.revision, next_before: before || source || term ? null : 'page2',
+            messages: before ? rows.slice(0, 1) : source || term ? rows : rows.slice(1) });
+        }
+        if (key === paths + '/participation') {
+          const body = route.request().postDataJSON();
+          actions.push(key);
+          if (body.revision !== group.revision) return route.fulfill({ status: 409, json: {} });
+          group.revision++; group.paused = body.paused; group.primary = body.primary || 'here'; group.preferred = body.primary;
+          return respond(group);
+        }
+        if (key === paths + '/sources/s0') {
+          const body = route.request().postDataJSON();
+          actions.push(body.start + '-' + body.end);
+          group.revision++;
+          return respond(group);
+        }
+        if (key === '/v1/sessions/here' || key === '/v1/sessions/other') return respond(record(key.split('/').pop()!));
+        if (key.endsWith('/messages')) return respond({ active_turn: null, messages: events.filter(row => key.includes('/' + row.window_id + '/')) });
+        if (key.endsWith('/send')) actions.push('unexpected-send');
+        if (key.startsWith('/v1/')) return respond({ unread_count: 0, voices: [], proposals: [] });
+        return route.continue();
+      });
+      await page.goto(origin + '/');
+      const line = page.getByLabel('群汇总记录');
+      await line.getByText('桥边碰头！').waitFor();
+      const screenshot = async (name: string) => {
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+        if (process.env.LING_WEB_SCREENSHOTS) await page.screenshot({
+          path: process.env.LING_WEB_SCREENSHOTS + '/' + name + '-' + width + '-' + dark + '.png', animations: 'disabled',
+        });
+      };
+      await screenshot('group');
+      await line.getByText('读取更早的消息').click();
+      await line.getByText('明早去花市吗？').waitFor();
+      await page.getByLabel('筛选接收账号').selectOption('other');
+      await expect.poll(() => line.locator('li[data-role]').count()).toBe(1);
+      await page.getByLabel('筛选接收账号').selectOption('');
+      await page.getByLabel('搜索本群').fill('薄荷');
+      await page.getByLabel('搜索本群').press('Enter');
+      await line.getByText('我想挑两盆薄荷。').waitFor();
+      await expect.poll(() => line.getByText('桥边碰头！').count()).toBe(0);
+      await page.getByLabel('搜索本群').fill('');
+      await line.getByText('桥边碰头！').waitFor();
+      const go = page.getByRole('button', { name: '前往发言' });
+      expect(await go.isDisabled()).toBe(true);
+      await page.getByRole('button', { name: '群来源与参与' }).click();
+      const modal = page.getByRole('dialog', {name: '群来源与参与'});
+      await modal.getByLabel('普通消息入口').selectOption('other');
+      await modal.getByText('保存入口').click();
+      await modal.getByText(/普通入口已保存/).waitFor();
+      await screenshot('group-settings');
+      await modal.getByText('纠正范围').first().click();
+      await modal.getByRole('radio', { name: '部分消息' }).check();
+      await modal.getByLabel('起始序号').fill('1');
+      await modal.getByLabel('结束序号').fill('2');
+      await modal.getByText('预览排除').click();
+      expect(actions).toEqual([paths + '/participation']);
+      await modal.getByText('确认排除').click();
+      await modal.getByText(/来源已更新/).waitFor();
+      await modal.getByText('完成', { exact: true }).click();
+      await page.getByLabel('本次手动发言账号').selectOption('here');
+      await go.click();
+      await page.getByTestId('message-scroll').getByText('我想挑两盆薄荷。').waitFor();
+      expect(new URL(page.url()).pathname).toBe('/s/here');
+      await page.getByText('查看全群记录与来源').click();
+      await line.getByRole('button', { name: /100002.*仅留档/ }).click();
+      await page.getByTestId('message-scroll').getByText('桥边碰头！').waitFor();
+      expect(new URL(page.url()).searchParams.get('message')).toBe('m3');
+      expect(actions).toEqual([paths + '/participation', '1-2']);
+      expect(errors).toEqual([]);
+    } finally { await context.close(); }
+  }, 30000);
