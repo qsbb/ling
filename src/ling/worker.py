@@ -7025,6 +7025,14 @@ async def handle_schedule_replan(payload: dict) -> None:
     """
     from ling.audit import behavior_event
     from ling.domains.agenda.replan import replan_work, turn_user_text
+    from ling.domains.conversation.context_sources import (
+        delivered_reply,
+        other_persona_reply,
+        visible_to_model,
+    )
+    from ling.domains.persona.service import active_persona_id
+    from ling.infra.models import Message, Window
+    from ling.settings.connector_overrides import visible_group_sender
 
     settings = get_settings()
     actor_id = str(payload.get("actor_id") or settings.actor_id)
@@ -7035,12 +7043,35 @@ async def handle_schedule_replan(payload: dict) -> None:
     window_id = str(payload.get("window_id") or "").strip() or None
     now = utcnow()
     async with session_scope() as session:
-        user_text = await turn_user_text(session, turn_id=turn_id)
+        async def read_exchange() -> tuple[str, str]:
+            if not window_id:
+                return "", ""
+            allowed = (
+                Message.window_id == window_id,
+                select(Window.id).where(
+                    Window.id == window_id, Window.actor_id == actor_id, Window.archived.is_(False)
+                ).exists(),
+                visible_to_model(),
+            )
+            incoming = await turn_user_text(
+                session, turn_id=turn_id,
+                filters=(*allowed, await visible_group_sender(session, window_id)),
+            )
+            if not incoming:
+                return "", ""
+            replies = await session.scalars(
+                select(Message.text).where(
+                    Message.turn_id == turn_id, *allowed, delivered_reply(),
+                    ~other_persona_reply(await active_persona_id(session)),
+                ).order_by(Message.sequence)
+            )
+            return incoming, "\n".join(text for text in replies if text)
+
         outcome = await replan_work(
             session,
             actor_id=actor_id,
             turn_id=turn_id,
-            user_text=user_text,
+            read_exchange=read_exchange,
             window_id=window_id,
             now=now,
             router=_MEMORY_ROUTER,

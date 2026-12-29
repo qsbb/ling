@@ -71,6 +71,15 @@ def test_invitation_is_only_a_candidate() -> None:
     assert signal.outdoor is True
 
 
+@pytest.mark.parametrize("size", [199, 200, 201, 510])
+def test_proposal_keeps_earlier_claims_and_real_question_endings(size: int) -> None:
+    assert detect_proposal("不去电影院了。" + "嗯" * size + "我这里只是举例说明看电影。").negated
+    assert detect_proposal("今晚一起去看电影吧。" + "嗯" * size).kind == "movie"
+    assert detect_proposal("电影票这么便宜，今晚19点一起去看电影吧。").ambiguity is None
+    assert detect_proposal("听说了吗？这么定了，今晚19点一起去看电影吧。").ambiguity is None
+    assert detect_proposal("今晚去看电影么").interrogative
+
+
 def test_ambiguity_precedence_question_before_negation() -> None:
     """"去不去"里含"不去"：必须先判问句，否则会把邀请记成她的拒绝。"""
     signal = detect_proposal("去不去看电影？")
@@ -115,6 +124,13 @@ def test_requested_window_from_clock_forms() -> None:
 
     oclock = parse_requested_window("19点去看电影吧", plan_day=DAY, timezone="Asia/Shanghai")
     assert oclock is not None and oclock[0] == _local(19)
+
+
+@pytest.mark.parametrize(
+    "text", ["22:00去散步，22:30回来", "22点到22点半去散步", "晚上10点去散步半小时", "22:00去散步30分钟"],
+)
+def test_explicit_end_or_duration_narrows_the_proposal(text: str) -> None:
+    assert parse_requested_window(text, plan_day=DAY, timezone=SHANGHAI.key) == (_local(22), _local(22, 30))
 
 
 def test_requested_window_is_none_when_unparseable() -> None:

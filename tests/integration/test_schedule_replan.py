@@ -658,6 +658,46 @@ async def test_replan_today_enqueued_before_local_midnight_does_not_move_to_next
     assert (await _plan_row(ids["plan"])).revision == 1
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("这么定了，今晚22:00去散步吧，22:30回来", "accepted"),
+        ("今晚22:00去散步吧，23:30回来", "rest_window"),
+        ("今晚22:00去散步半小时，22:45回来", "ambiguous_time"),
+        ("今晚22:00我自己去散步。", "no_proposal"),
+        ("今晚22:00去散步么？", "ambiguous_question"),
+        ("不去电影院了。" + "举例。" * 80 + "我这里只是举例说明看电影。", "ambiguous_negation"),
+    ],
+)
+async def test_only_an_actual_invitation_with_available_time_can_reschedule(web_env, text, expected):
+    await _seed_routine()
+    ids = await _seed_day()
+    outcome, stub = await _replan(
+        _at(18 * 60), text, turn_id="turn-walk",
+        responses=[_reply(spans=[(22 * 60, 22 * 60 + 30)], title="散步")],
+    )
+    if expected == "accepted":
+        assert outcome.state == "accepted" and stub.calls == 1
+        assert outcome.scope_end == _at(22 * 60 + 30)
+        assert text in stub.prompts[0]
+    else:
+        assert outcome.reason_code == expected and stub.calls == 0
+    assert (await _plan_row(ids["plan"])).revision == (2 if expected == "accepted" else 1)
+
+
+@pytest.mark.parametrize("ending,limit", [("吧", 23 * 60), ("十分钟，到22:50回来", 22 * 60 + 50)])
+async def test_short_opening_before_sleep_is_an_option(web_env, ending, limit):
+    await _seed_routine()
+    await _seed_day()
+    start = 22 * 60 + 40
+    outcome, stub = await _replan(
+        _at(18 * 60), "今晚22:40一起去散步" + ending, turn_id="short-walk",
+        responses=[_reply(spans=[(start, start + 10)], title="绕着院子走一圈")],
+    )
+    assert outcome.state == "accepted" and stub.calls == 1
+    assert outcome.scope_end == _at(limit)
+
+
 async def test_replan_explicit_current_local_day_still_works(web_env: TestEnv) -> None:  # noqa: ARG001
     await _seed_routine()
     ids = await _seed_day()
@@ -1692,6 +1732,46 @@ async def test_worker_accepts_new_invitation_despite_previous_usage(web_env, mon
     assert not await _actor_messages(window_id)
     request, = await _change_requests()
     assert request.source_turn_id == "new-invite" and request.decision == "accept"
+
+
+async def test_web_invitation_includes_what_was_said_and_rechecks_withdrawal(
+    logged_in, monkeypatch,
+):
+    from ling.domains.agenda import replan
+    from tests.integration.test_reply_pressure import _reply as chat_reply
+    from tests.integration.test_w0_web import _new_session, _send
+
+    now = _at(18 * 60)
+    monkeypatch.setattr(replan, "utcnow", lambda: now)
+    await _seed_routine()
+    ids = await _seed_day()
+    sid = await _new_session(logged_in.client)
+    reply = "今晚我只想在家赶稿。"
+    incoming = "电影票这么便宜，今晚19点一起去看电影吧。" + "嗯" * 220 + "只在有字幕时才去。"
+    chat_reply(logged_in, monkeypatch, reply, None)
+    await _send(logged_in.client, sid, incoming)
+    async with session_scope() as session:
+        event = (await session.scalars(select(OutboxEvent).where(OutboxEvent.topic == "schedule.replan"))).one()
+        assert incoming not in str(event.payload) and reply not in str(event.payload)
+        turn = event.payload["turn_id"]
+
+    async def withdraw():
+        async with session_scope() as session:
+            source = (await session.scalars(select(Message).where(
+                Message.turn_id == turn, Message.role == "user",
+            ))).one()
+            source.retracted_at = now
+
+    stub = _StubRouter([_reply(spans=[(19 * 60, 21 * 60)])])
+    stub.on_call = withdraw
+    from ling import worker
+
+    monkeypatch.setattr(worker, "utcnow", lambda: now)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", stub)
+    monkeypatch.setattr(worker, "_config_reader", lambda session: _StubConfig(_config()))
+    await worker.handle_schedule_replan(event.payload)
+    assert stub.calls == 1 and incoming in stub.prompts[0] and reply in stub.prompts[0]
+    assert (await _plan_row(ids["plan"])).revision == 1
 
 
 async def test_plain_chat_and_accepted_turns_get_no_reply(
