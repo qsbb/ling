@@ -2833,7 +2833,15 @@ class InboundBridge:
                 arrival_id=self._group_arrival.id if self._group_arrival else None,
             ):
                 return None
-        reason = "群聊人设或接收实例已变化" if changed else "群聊发言达到上限"
+        # A withdrawal during generation invalidates the reply, but the model did
+        # decide to answer. Keep this distinct from a changed receiving account.
+        withdrawn = changed and bool(await self._session.scalar(select(Message.id).where(
+            Message.window_id == window.id, Message.turn_id == turn.id, Message.role == "user",
+            or_(Message.recalled_at.is_not(None), Message.retracted_at.is_not(None),
+                Message.memory_hidden_at.is_not(None)),
+        ).limit(1)))
+        reason = ("原消息已撤回或不可用" if withdrawn else
+                  "群聊人设或接收实例已变化" if changed else "群聊发言达到上限")
         row = await self._actor_reply(receipt)
         if row:
             row.pending_group_delivery = None
@@ -2845,9 +2853,10 @@ class InboundBridge:
         await conversation.correct_handled_for_turn(turn.id, outcome="ignored", reason=reason)
         return BridgeResult(
             accepted=True, reason=reason, subject_id=subject_id, window_id=window.id,
-            turn_id=turn.id, decision="silence", handled_as="ignored",
-            processing_status="ignored", processing_hard_rule=True,
-            processing_reason="group_identity_changed" if changed else "group_budget_exceeded",
+            turn_id=turn.id, decision="reply" if withdrawn and not resuming and text else "silence",
+            handled_as="ignored", processing_status="ignored", processing_hard_rule=True,
+            processing_reason=("wake_source_unavailable" if withdrawn else
+                               "group_identity_changed" if changed else "group_budget_exceeded"),
             processing_setting=None if changed else {
                 "key": "dialogue.group_turn_budget", "source": budget.source, "value": budget.value,
             },

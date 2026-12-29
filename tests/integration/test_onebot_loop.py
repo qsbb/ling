@@ -1044,6 +1044,8 @@ async def test_bare_mention_wakes_recent_group_text_for_the_same_sender(
     wake = await _post(logged_in, event)
     assert wake.json()["decision"] == "reply", wake.text
     assert wake.json()["delivered"] is (not recall_before_send)
+    if recall_before_send:
+        assert "撤回" in wake.json()["reason"]
     assert bool(fake.sent) is (not recall_before_send)
     async with session_scope() as session:
         rows = (await session.scalars(select(Message).where(Message.text == previous))).all()
@@ -1053,6 +1055,7 @@ async def test_bare_mention_wakes_recent_group_text_for_the_same_sender(
     if recall_before_send:
         retried = await _post(logged_in, event)
         assert retried.json()["decision"] == "silence", retried.text
+        assert retried.json()["duplicate"] is True and not retried.json()["delivered"]
         assert not fake.sent
 
 

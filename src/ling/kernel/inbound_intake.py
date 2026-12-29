@@ -640,6 +640,9 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
         if has_audio and not _resume and not preclaimed:
             audio = MixedAudioClaim(session, event_scope, envelope.external_event_id, claimed)
         if claimed is not None:
+            if claimed == "wake_source_unavailable":
+                return {"accepted": True, "duplicate": True, "decision": "silence", "delivered": False,
+                        "reason": "原消息已撤回或不可用"}
             if claimed.startswith(MixedAudioClaim.UNCERTAIN):
                 return {"accepted": False, "state": "uncertain", "reason": "上次处理结果未确认，已停止重复处理"}
             if not audio or not claimed.startswith(MixedAudioClaim.PENDING):
@@ -806,6 +809,18 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             )
             if not _resume and not preclaimed and (retry_choice or retry_delivery):
                 await conversation.release_event(scope=event_scope, key=envelope.external_event_id)
+            elif (not _resume and not preclaimed and not audio
+                  and result.processing_reason == "wake_source_unavailable"):
+                # Keep the terminal outcome on the event. A later bare mention replay
+                # cannot wake another text or reacquire the abandoned delivery plan.
+                from sqlalchemy import update
+
+                from ling.infra.models import IdempotencyKey
+
+                await session.execute(update(IdempotencyKey).where(
+                    IdempotencyKey.scope == event_scope, IdempotencyKey.key == envelope.external_event_id,
+                    IdempotencyKey.result_ref.is_(None),
+                ).values(result_ref="wake_source_unavailable"))
             # Pure media leaves the write pending in this session. Commit before reporting
             # success, inside the same retry boundary as the rest of inbound processing.
             await session.commit()
