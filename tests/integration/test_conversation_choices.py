@@ -303,6 +303,51 @@ async def test_previous_automatic_boundaries_follow_their_sources(logged_in, mon
         ) == ["这个"]
 
 
+async def test_new_explicit_topic_scope_replaces_old_scope_in_both_directions(logged_in, monkeypatch):
+    from tests.integration.test_w0_web import _new_session, _send
+
+    client = logged_in.client
+    author, reader = await _new_session(client), await _new_session(client)
+    model_outputs(monkeypatch, logged_in, [
+        "好，先聊点别的。", "知道了。", "考试在周五。", "好。", "考试在周五。",
+    ])
+    path = "/v1/relationship/preferences"
+    await _send(client, author, "别再提考试了。")
+    [original] = (await client.get(path)).json()["preferences"]
+    await _send(client, author, "以后别主动提考试。")
+    [scoped] = (await client.get(path)).json()["preferences"]
+    assert scoped["id"] == original["id"] and scoped["proactive_only"]
+    answer = await _send(client, reader, "我的考试是哪天？")
+    assert answer[-1][1]["message"]["text"] == "考试在周五。"
+
+    await _send(client, author, "别再提考试了。")
+    [absolute] = (await client.get(path)).json()["preferences"]
+    assert absolute["id"] == original["id"] and not absolute["proactive_only"]
+    blocked = await _send(client, reader, "我的考试是哪天？")
+    assert blocked[-1][1]["decision"] == "boundary_blocked"
+
+
+async def test_renamed_topic_keeps_its_scope_and_is_independent_of_the_old_name(logged_in):
+    client = logged_in.client
+    path = "/v1/relationship/preferences"
+    created = await client.post(path + "/boundary", json={"text": "考试", "proactive_only": True})
+    assert created.is_success and created.json()["proactive_only"]
+    row = created.json()["id"]
+    edited = await client.patch(f"{path}/{row}", json={"text": "新学校", "state": "active"})
+    assert edited.is_success and edited.json()["proactive_only"]
+    assert (await client.post(path + "/boundary", json={"text": "考试"})).is_success
+    saved = (await client.get(path)).json()["preferences"]
+    assert {x["text"]: x["proactive_only"] for x in saved} == {"考试": False, "新学校": True}
+    collision = await client.patch(f"{path}/{row}", json={"text": "考试", "state": "active"})
+    assert collision.status_code == 409
+    assert (await client.get(path)).json()["preferences"] == saved
+    edited = await client.patch(f"{path}/{row}", json={"state": "active", "proactive_only": False})
+    assert edited.is_success and not edited.json()["proactive_only"]
+    assert (await client.patch(f"{path}/{row}", json={"state": "disabled"})).is_success
+    assert (await client.patch(f"{path}/{row}", json={"state": "active"})).is_success
+    assert all(not item["proactive_only"] for item in (await client.get(path)).json()["preferences"])
+
+
 async def test_all_active_boundaries_reach_the_dialogue_context(logged_in):
     from ling.kernel.context import ContextCompiler
     from tests.integration.test_w0_web import _new_session

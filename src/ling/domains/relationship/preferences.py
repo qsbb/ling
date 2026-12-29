@@ -23,7 +23,7 @@ from ling.infra.models import (
 from ling.infra.security import new_id
 
 PreferenceState = Literal["pending", "active", "disabled"]
-PreferenceKind = Literal["boundary", "expression", "avoid_start"]
+PreferenceKind = Literal["boundary", "expression"]
 
 _BOUNDARY = re.compile(
     r"^(?P<request>(?:请|麻烦)?(?:以后)?(?:请|麻烦)?(?:不(?:要|想)|别|停止)(?:再|跟我|主动)*"
@@ -121,15 +121,18 @@ async def save_preference(
     text: str,
     state: PreferenceState,
     source_message_id: str | None = None,
+    proactive_only: bool | None = None,
 ) -> RelationshipPreference:
     key = normalize_key(text)
-    if len(key) < 2 or len(text) > 160:
+    if not 2 <= len(key) <= 160 or len(text) > 160:
         raise ValueError("请输入具体的话题或表达。")
+    if kind != "boundary" and proactive_only is not None:
+        raise ValueError("只有话题设置可以选择适用范围。")
     now = utcnow()
     insert_row = insert(RelationshipPreference).values(
         id=new_id("pref"), actor_id=actor_id, subject_id=subject_id, scope=scope,
         kind=kind, key=key, text=text, state=state, source_message_id=source_message_id,
-        created_at=now, updated_at=now,
+        proactive_only=proactive_only, created_at=now, updated_at=now,
     )
     # A learned suggestion cannot reactivate a dismissed or approved item.
     if state == "pending":
@@ -138,7 +141,8 @@ async def save_preference(
         await session.execute(insert_row.on_conflict_do_update(
             constraint="uq_relationship_preference",
             set_={
-                "text": text, "state": state, "source_message_id": source_message_id, "updated_at": now,
+                "text": text, "state": state, "source_message_id": source_message_id,
+                "proactive_only": proactive_only, "updated_at": now,
             },
         ))
     return (await session.scalars(select(RelationshipPreference).where(
@@ -173,19 +177,18 @@ class PreferenceView:
 
 
 def preference_view(row: RelationshipPreference, source: str | None = None) -> PreferenceView:
-    kind = "boundary" if row.kind == "avoid_start" else row.kind
-    proactive = row.kind == "avoid_start"
+    proactive = bool(row.proactive_only)
     state = row.state
     # Old automatic entries kept only the topic. Recover scope solely from
     # the participant's still-visible source. Never infer it for a manual edit.
-    if row.kind == "boundary" and source:
+    if row.kind == "boundary" and row.proactive_only is None and source:
         request = boundary_request(source)
-        if request and normalize_key(request.topic) == row.key:
+        if request and normalize_key(request.topic) == normalize_key(row.text):
             proactive = request.proactive_only
         elif (state == "active" and row.created_at == row.updated_at and _unresolved(row.text)
               and _BOUNDARY.fullmatch(source.strip())):
             state = "pending"
-    return PreferenceView(row.id, kind, row.text, row.scope, state, row.source_message_id, proactive)
+    return PreferenceView(row.id, row.kind, row.text, row.scope, state, row.source_message_id, proactive)
 
 
 async def preferences(

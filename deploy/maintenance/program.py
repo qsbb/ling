@@ -89,19 +89,19 @@ def migration_plan(
     start: str, target: dict, previous: Path, versions: Path
 ) -> tuple[list, dict | None]:
     """Same revision needs no migration. Modified history needs independent evidence."""
-    profile = json.loads(git_chain.PROFILE.read_bytes())
-    paths = profile.pop("paths")
     steps = target["steps"]
     digest = git_schema.graph_digest(versions)
+    profile = next((p for p in git_chain.reviewed_profiles() if p["digest"] == digest), None)
+    paths = profile.pop("paths") if profile else {}
     if not steps and target["migration"] == start:
         if git_schema.graph_digest(previous) == digest:
             return [], None
-        if digest == profile["digest"] and start == profile["head"]:
+        if profile and start == profile["head"]:
             return [], profile
         raise BackupError("同名修订的迁移历史发生变化，需核实目标结构")
     if not steps or steps[-1] != target["migration"]:
         raise BackupError("目标迁移路径与数据库起点不一致")
-    if digest == profile["digest"] and paths.get(start) == steps:
+    if profile and paths.get(start) == steps:
         chain = [{"revision": r} for r in steps]
         chain[0]["previous"] = start
         return chain, profile

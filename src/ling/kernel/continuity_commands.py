@@ -95,7 +95,7 @@ async def execute_command(
         try:
             rule = await save_preference(
                 session, actor_id=window.actor_id, subject_id=subject_id, scope=preference_scope(window),
-                kind="avoid_start" if command.proactive_only else "boundary",
+                kind="boundary", proactive_only=command.proactive_only,
                 text=command.argument, state="active", source_message_id=source.id,
             )
         except ValueError as exc:

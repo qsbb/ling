@@ -287,7 +287,7 @@ async def test_a_vague_draft_does_not_bypass_a_boundary_on_the_original_topic(co
 
             await save_preference(
                 db, actor_id=chat.env.settings.actor_id, subject_id=chat.env.subject_id, scope="private",
-                kind="avoid_start", text=DETAIL, state="active",
+                kind="boundary", proactive_only=True, text=DETAIL, state="active",
             )
         linked = await db.get_one(IntentRow, chat.intent)
         row = await db.get_one(ProactiveOpportunity, linked.handoff_ref.removeprefix("opportunity:"))

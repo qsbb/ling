@@ -1804,3 +1804,35 @@ def test_voice_video_merge_keeps_existing_records(start: str) -> None:
             assert asyncio.run(_fetch(url, query)) == [("清晨",)]
             tables = asyncio.run(_fetch(url, "SELECT to_regclass('call_voice_versions'), to_regclass('video_reviews')"))
             assert tuple(tables[0]) == ("call_voice_versions", "video_reviews")
+
+
+def test_topic_scope_upgrade_preserves_old_choices_and_guards_a_lossy_downgrade() -> None:
+    before, current = "0186_merge_voice_video", "0187_topic_scope"
+    with _fresh_db_at(before) as url:
+        asyncio.run(_execute(url, """
+            INSERT INTO relationship_preferences
+                (id, actor_id, subject_id, scope, kind, key, text, state, created_at, updated_at)
+            VALUES ('topic', 'actor', 'owner', 'private', 'boundary', '旧话题', '旅行', 'active', now(), now()),
+                   ('word', 'actor', 'guest', 'group', 'expression', '晚安', '晚安', 'pending', now(), now()),
+                   ('named', 'actor', 'owner', 'group', 'boundary', '旅行', '旅行', 'active', now(), now()),
+                   ('same', 'actor', 'owner', 'group', 'boundary', '旧名', '旅行', 'disabled', now(), now())
+        """))
+        query = "SELECT id, text, state FROM relationship_preferences ORDER BY id"
+        original = asyncio.run(_fetch(url, query))
+        _run_alembic("upgrade", url, current)
+        assert asyncio.run(_fetch(url, query)) == original
+        keys = "SELECT key FROM relationship_preferences WHERE id='topic'"
+        assert asyncio.run(_fetch(url, keys)) == [("旅行",)]
+        conflict = "SELECT key FROM relationship_preferences WHERE scope='group' ORDER BY id"
+        assert asyncio.run(_fetch(url, conflict)) == [("旅行",), ("旧名",), ("晚安",)]
+        scope = "SELECT proactive_only FROM relationship_preferences WHERE id='topic'"
+        assert asyncio.run(_fetch(url, scope)) == [(None,)]
+        _run_alembic("downgrade", url, before)
+        assert asyncio.run(_fetch(url, query)) == original
+        _run_alembic("upgrade", url, current)
+        asyncio.run(_execute(url, "UPDATE relationship_preferences SET proactive_only=true WHERE id='topic'"))
+        with pytest.raises(RuntimeError, match="仅限主动提起"):
+            _run_alembic("downgrade", url, before)
+        assert _current_version(url) == current
+        assert asyncio.run(_fetch(url, scope)) == [(True,)]
+        assert asyncio.run(_fetch(url, query)) == original

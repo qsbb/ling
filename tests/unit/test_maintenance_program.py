@@ -133,7 +133,8 @@ def test_source_build_cannot_overwrite_a_newer_web_release(site, tmp_path, monke
 
 
 @pytest.mark.parametrize(
-    "start,n", [("0173_intention_window", 13), ("0175_voice_calls", 11), ("0185_video_review", 2)]
+    "start,n",
+    [("0173_intention_window", 14), ("0175_voice_calls", 12), ("0185_video_review", 3), ("0186_merge_voice_video", 1)],
 )
 def test_image_migrations_use_installed_graph_and_branch_steps(tmp_path, start, n):
     data = json.loads(git_chain.PROFILE.read_bytes())
@@ -144,6 +145,26 @@ def test_image_migrations_use_installed_graph_and_branch_steps(tmp_path, start, 
     assert profile["shape"] == data["shape"]
     with pytest.raises(BackupError):
         program.migration_plan(start, {**target, "steps": target["steps"][1:]}, tmp_path, versions)
+
+
+def test_previous_release_keeps_its_reviewed_source_and_image_upgrades(tmp_path):
+    from shutil import copyfile
+
+    current, previous = git_chain.reviewed_profiles()
+    start = "0185_video_review"
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    for path in (portable.ROOT / "migrations/versions").glob("*.py"):
+        if path.stem != current["head"]:
+            copyfile(path, versions / path.name)
+    target = dict(steps=previous["paths"][start], migration=previous["head"])
+    chain, profile = program.migration_plan(start, target, tmp_path, versions)
+    assert profile and profile["head"] == previous["head"]
+    source = SimpleNamespace(git=lambda *_args: f"040000 tree {previous['versions']}\tmigrations/versions")
+    assert git_chain.reviewed_graph(source, NEW, start) == (chain, profile)
+    assert git_chain.reviewed_graph(source, NEW, previous["head"]) is None
+    source.git = lambda *_args: "040000 tree " + "0" * 40 + "\tmigrations/versions"
+    assert git_chain.reviewed_graph(source, NEW, start) is None
 
 
 def test_unmodified_revision_skips_backup_and_rejects_unknown_history(tmp_path):

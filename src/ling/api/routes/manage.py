@@ -26,6 +26,7 @@ from pydantic import (
     model_validator,
 )
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
 from ling.api.error_handlers import PublicValidationError
@@ -1302,10 +1303,12 @@ class SharePauseBody(BaseModel):
 
 class TopicBoundaryBody(BaseModel):
     text: str = Field(min_length=2, max_length=160)
+    proactive_only: StrictBool = False
 
 
 class RelationshipPreferenceEdit(BaseModel):
     state: Literal["active", "disabled"]
+    proactive_only: StrictBool | None = None
     text: str | None = Field(default=None, min_length=2, max_length=160)
 
 
@@ -1365,6 +1368,7 @@ async def add_topic_boundary(
         row = await save_preference(
             session, actor_id=_actor_id(settings), subject_id=auth.user.subject_id,
             scope="private", kind="boundary", text=body.text.strip(), state="active",
+            proactive_only=body.proactive_only,
         )
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
@@ -1398,15 +1402,32 @@ async def edit_relationship_preference(
                 or row.scope not in ("private", source.window_id)):
             raise LingError(ErrorCode.not_found, "关系设置不可用", status_code=404)
     previous = preference_view(row, source.text if source else None)
+    if row.kind == "boundary":
+        row.proactive_only = previous.proactive_only if body.proactive_only is None else body.proactive_only
+    elif body.proactive_only is not None:
+        raise LingError(ErrorCode.invalid_request, "只有话题设置可以选择适用范围", status_code=422)
     if body.text is not None:
         replacement = body.text.strip()
-        if len(normalize_key(replacement)) < 2:
+        key = normalize_key(replacement)
+        if not 2 <= len(key) <= 160:
             raise LingError(ErrorCode.invalid_request, "请输入具体的话题或表达", status_code=422)
+        if row.kind == "boundary":
+            row.key = key
         row.text = replacement
     row.state = body.state
     if previous.state == "pending" and body.state == "active":
         row.updated_at = datetime.now(UTC)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        constraint = (
+            getattr(exc.orig, "constraint_name", None)
+            or getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+            or getattr(exc.orig.__cause__, "constraint_name", None)
+        )
+        if constraint != "uq_relationship_preference":
+            raise
+        raise LingError(ErrorCode.conflict, "这个话题已有设置，请直接修改已有条目", status_code=409) from exc
     return preference_record(preference_view(row, source.text if source else None))
 
 

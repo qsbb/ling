@@ -218,3 +218,60 @@ async def test_relationship_clarification_updates_only_sourced_understanding(
         assert original.startswith("message:")
         source = await session.get(Message, original.removeprefix("message:"))
         assert source is not None and source.text == reply_text
+
+
+async def test_scope_edits_respect_withdrawal_and_never_change_expressions(logged_in, monkeypatch):
+    from ling.infra.models import utcnow
+    from tests.integration.test_conversation_choices import model_outputs
+
+    env = logged_in
+    path = "/v1/relationship/preferences"
+    window = await _new_session(env.client)
+    model_outputs(monkeypatch, env, ["好。", "知道了。"])
+    await _send(env.client, window, "以后别主动提夏令营。")
+    await _send(env.client, window, "我们把青桐街叫作「石榴灯」。")
+    saved = {r["kind"]: r for r in await _settings(env)}
+    topic, word = saved["boundary"], saved["expression"]
+    edit = dict(state="active", proactive_only=False)
+    result = await env.client.patch(f"{path}/{word['id']}", json=edit)
+    assert result.status_code == 422
+    assert (await env.client.patch(f"{path}/{topic['id']}", json=edit)).is_success
+    revised = {r["kind"]: r for r in await _settings(env)}
+    assert revised["expression"] == word and not revised["boundary"]["proactive_only"]
+    async with session_scope() as db:
+        message = await db.get_one(Message, topic["source_message_id"])
+        message.recalled_at = utcnow()
+    assert await _settings(env) == [word]
+    assert (await env.client.patch(f"{path}/{topic['id']}", json=edit)).status_code == 404
+
+
+async def test_concurrent_scope_changes_preserve_the_topic_identity_and_audience(logged_in):
+    import asyncio
+
+    from ling.domains.relationship.preferences import save_preference
+
+    env = logged_in
+    actor, owner = env.settings.actor_id, env.subject_id
+
+    async def write(scope, proactive, *, subject=owner):
+        async with session_scope() as db:
+            rule = await save_preference(
+                db, actor_id=actor, subject_id=subject, scope=scope, kind="boundary",
+                text="音乐节", state="active", proactive_only=proactive,
+            )
+            return rule.id
+
+    a, b = await asyncio.gather(write("private", False), write("private", True))
+    assert a == b
+    g1 = await write("group-1", False)
+    g2 = await write("group-2", True)
+    other = await write("private", True, subject="other")
+    assert len({a, g1, g2, other}) == 4
+    assert await write("private", True) == a
+    rules = await _settings(env)
+    assert len(rules) == 3
+    assert {r["scope"]: r["proactive_only"] for r in rules} == {
+        "private": True, "group-1": False, "group-2": True,
+    }
+    result = await env.client.patch(f"/v1/relationship/preferences/{other}", json={"state": "disabled"})
+    assert result.status_code == 404
