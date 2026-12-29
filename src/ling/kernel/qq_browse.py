@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -212,10 +213,22 @@ class QQBrowse:
             # 群聊首屏可能停在较早的原件，旧消息也可能缺少平台 ID。角标按进入时的整窗计算。
             entering = not self._opened_through or action == "latest"
             snapshot = await conversation.latest_sequence(self.window_id) if entering else 0
-            view = await self.viewport.navigate(
-                session, action=action, message_id=message_id, anchor_id=anchor_id,
-                picture_context=entering and self.native_tools and not self.private_chat and action == "current",
-            )
+            # Only the page that fits goes into the seen set and attachment
+            # whitelist. Count the encoded JSON, including escaped user text.
+            size = self.viewport.size
+            while True:
+                candidate = deepcopy(self.viewport)
+                candidate.size = size
+                view = await candidate.navigate(
+                    session, action=action, message_id=message_id, anchor_id=anchor_id,
+                    picture_context=entering and self.native_tools and not self.private_chat and action == "current",
+                )
+                length = len(json.dumps(view, ensure_ascii=False))
+                if not self.native_tools or length <= _VIEW.model_result_chars or size == 1:
+                    candidate.size = self.viewport.size
+                    self.viewport = candidate
+                    break
+                size = max(1, size * _VIEW.model_result_chars // length)
             if anchor_id is not None and (view.get("state") != "ok" or anchor_id not in self.viewport.seen_message_ids):
                 from ling.ports.model import ModelError, ModelErrorKind
 

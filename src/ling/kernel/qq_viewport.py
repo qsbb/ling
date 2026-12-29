@@ -399,8 +399,10 @@ class QQViewport:
                 pivot = own_pivot.message.sequence
             else:
                 return unavailable
-            before = await get(q.where(Message.sequence <= pivot), reverse=True, limit=self.size // 2)
-            rows = before + await get(q.where(Message.sequence > pivot), limit=self.size - len(before))
+            before = await get(q.where(Message.sequence <= pivot), reverse=True, limit=max(1, self.size // 2))
+            rows = before
+            if len(before) < self.size:
+                rows += await get(q.where(Message.sequence > pivot), limit=self.size - len(before))
             if at:
                 self._back.append(at)
         else:
@@ -412,9 +414,15 @@ class QQViewport:
                 rows = await get(q, reverse=True)
             elif action in {"up", "down"}:
                 up = action == "up"
-                rows = await get(q.where(Message.sequence <= at[0] if up else Message.sequence >= at[1]),
-                                 reverse=up)
-                if len(rows) <= 1:
+                # Normally one overlapping row gives orientation. A page that fits
+                # just one message must advance past that row, even after a recall.
+                boundary = at[0] if up else at[1]
+                if self.size == 1:
+                    edge = Message.sequence < boundary if up else Message.sequence > boundary
+                else:
+                    edge = Message.sequence <= boundary if up else Message.sequence >= boundary
+                rows = await get(q.where(edge), reverse=up)
+                if not rows or (len(rows) == 1 and rows[0][0].sequence == boundary):
                     rows = await get(q.where(Message.sequence.between(*at)))
             else:
                 rows = await get(q.where(Message.sequence.between(*at)))
@@ -527,7 +535,7 @@ class QQViewport:
             name, account = members[row.id]
             entry = {
                 "message_id": mid, "sender": name, "sender_account": account,
-                "text": _label(row.attachment_display if row.id in digested else row.text, 480),
+                "text": hide_link_locations((row.attachment_display if row.id in digested else row.text) or ""),
                 "time": row.created_at.isoformat(),
                 "unread": row.attention_state in UNREAD_ATTENTION_STATES and row.seen_at is None,
                 "quote_message_id": quote or None, "attachments": chips,
@@ -573,7 +581,7 @@ class QQViewport:
             rendered.append((spoken.sequence, {
                 "role": "assistant", "sender": "你", "sender_account": None,
                 "message_id": next((mid for mid in speech.platform_ids if mid in self_by_mid), None),
-                "text": _label(spoken.text, 480), "time": speech.confirmed_at.isoformat(), "unread": False,
+                "text": hide_link_locations(spoken.text or ""), "time": speech.confirmed_at.isoformat(), "unread": False,
                 "quote_message_id": None, "attachments": [],
             }))
         rendered.sort(key=lambda item: item[0])

@@ -6184,7 +6184,10 @@ def _tool_result_payload(
     pending = state == "awaiting_confirmation" and spec.action_receipt and tool_id.startswith("mcp_")
     limit = int(spec.model_result_chars or TOOL_RESULT_MAX_CHARS)
     data = result.output if success and not pending else ""
-    truncated = success and len(data) > limit
+    # qq_view pages are packed by encoded size. A single large message
+    # stays intact and is subject to the target model's actual input limit.
+    # Cutting its JSON here would also invalidate the page's read evidence.
+    truncated = success and tool_id != "qq_view" and len(data) > limit
     if truncated:
         data = data[:limit]
     error = None

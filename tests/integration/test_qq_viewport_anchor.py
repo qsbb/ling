@@ -157,3 +157,38 @@ async def test_anchor_cannot_fall_back_to_unrelated_messages_or_open_a_private_p
         assert (await reader.navigate(db, anchor_id=dm.id))["state"] == "unavailable"
         assert not reader.seen_message_ids
         assert (await reader.navigate(db))["messages"][0]["text"] == dm.text
+
+
+async def test_encoded_page_only_records_shown_rows_and_always_advances(postgres_session_factory, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from ling.kernel.qq_browse import QQBrowse, _VIEW
+
+    monkeypatch.setattr("ling.kernel.qq_browse.session_scope", postgres_session_factory)
+
+    async with postgres_session_factory() as db:
+        group = _window("100200311")
+        db.add(group)
+        await db.flush()
+        rows = [await _post(db, group, n + 1) for n in range(16)]
+        for n, row in enumerate(rows):
+            row.text = f"开头{n}" + '"' * (4500 if n == 4 else 480) + f"结尾{n}"
+        await db.commit()
+        reader = QQBrowse(group, RECEIVER, SimpleNamespace(instance_id=INSTANCE), None, None)
+        shown = set()
+        for step in range(len(rows)):
+            raw = await reader.navigate({"action": "up" if step else "current"})
+            view = json.loads(raw)
+            page = view["messages"]
+            assert len(raw) <= _VIEW.model_result_chars or len(page) == 1
+            previous = len(shown)
+            for entry in page:
+                n = int(entry["message_id"]) - 91001
+                assert entry["text"] == rows[n].text
+                shown.add(rows[n].id)
+            assert len(shown) > previous
+            assert reader.viewport.seen_message_ids == shown
+            if not view["has_older"]:
+                break
+        assert len(shown) == len(rows)
