@@ -81,7 +81,7 @@ from sqlalchemy import and_, false, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.contracts.model_output import parse_model_json
+from ling.contracts.model_output import parse_model_json, unwrap_json_fence
 from ling.contracts.v1 import Visibility
 from ling.domains import behavior_calls
 from ling.domains.agenda.contacts import (
@@ -1240,7 +1240,10 @@ def _observation_proposal(
         if not isinstance(refs, list) or any(
             not isinstance(ref, str) or ref not in planning.fact_aliases for ref in refs
         ):
-            raise OutlineValidationError(["只能引用这一轮实际送入的观察代号"], issue="based_on")
+            hint = "based_on 只能引用本轮 life.facts 的 id，未引用事实的活动填 []。"
+            if future_intents and future_intents.items and item.get("op") == "reserve_time":
+                hint += "若要关联 future_intents 中的意向，另用 for。候选只是打算，未满足准备条件的确认目标不能关联。"
+            raise OutlineValidationError([hint], issue="based_on")
         window = item.get("window")
         if not isinstance(window, list) or len(window) != 2:
             raise OutlineValidationError(["操作需要两个时间边界"], issue="window")
@@ -2992,7 +2995,7 @@ def build_outline_prompt(
             snapshot.pop("current_energy_satiety", None)
             output = (
                 _OBSERVED_DECISION_FORMAT
-                + "items 每项用 op 指定操作，window 填起止时间，based_on 填本轮事实代号数组。"
+                + "items 每项用 op 指定操作，window 填起止时间，based_on 填引用的 life.facts 代号，没有填 []。"
                 f"最多 {OUTLINE_MAX_BLOCKS} 项。"
                 '安排时间用 {"op":"reserve_time","title":"活动名称","kind":"活动类型","window":["开始","结束"],"based_on":[]}。'
             )
@@ -4230,7 +4233,7 @@ async def ensure_day_plan(
             raw = await _call_outline_model(
                 router=router, config_reader=config_reader, prompt=prompt
             )
-            output = parse_outline_output(raw, planning=planning, future_intents=sent_intents)
+            output = parse_outline_output(unwrap_json_fence(raw), planning=planning, future_intents=sent_intents)
             if output.choice == "need_info":
                 choice = output.choice
                 reason_code = "agenda_observation_incomplete"
@@ -5630,8 +5633,9 @@ async def refine_work(
         raw = await _call_outline_model(
             router=router, config_reader=config_reader, prompt=prompt
         )
+        body = unwrap_json_fence(raw)
         try:
-            observed = _observation_proposal(raw, planning, parent=target.parent.segment_id)
+            observed = _observation_proposal(body, planning, parent=target.parent.segment_id)
         except OutlineValidationError as exc:
             raise RefineValidationError(exc.problems) from exc
         if observed is not None:
@@ -5647,7 +5651,7 @@ async def refine_work(
             parent_id = target.parent.segment_id
             raw_children: list[object] = [{"layer": target.child_layer, **child} for child in observed.segments]
         else:
-            parent_id, raw_children = parse_refine_output(raw)
+            parent_id, raw_children = parse_refine_output(body)
         if parent_id != target.parent.segment_id:
             raise RefineValidationError(
                 [f"parent_id 必须是本次给出的父段 id {target.parent.segment_id}"]

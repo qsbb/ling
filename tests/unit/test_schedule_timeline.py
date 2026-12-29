@@ -1120,6 +1120,27 @@ def test_observed_outline_explains_choice_values_and_only_offers_available_actio
         assert "decision" in str(error.value.problems) and "revise" in str(error.value.problems)
 
 
+def test_observation_repair_distinguishes_a_future_idea_from_a_current_fact():
+    from ling.domains.agenda.contacts import PlanningContext
+    from ling.domains.agenda.observation import Observation
+
+    planning = PlanningContext(observation=Observation((), "empty"))
+    goal = _intent(title="私下计划的旅行")
+    segment = {
+        "op": "reserve_time", "title": "也许可以选个水杯", "kind": "errand",
+        "window": [_at(9 * 60).isoformat(), _at(10 * 60).isoformat()], "based_on": [goal.short_id],
+    }
+    body = {"decision": "revise", "items": [segment]}
+    with pytest.raises(OutlineValidationError) as error:
+        parse_outline_output(json.dumps(body), planning=planning, future_intents=_zone(goal))
+    feedback = str(error.value.problems)
+    assert "based_on" in feedback and "facts" in feedback and "for" in feedback
+    assert "私下计划的旅行" not in feedback and goal.short_id not in feedback
+    segment.update(based_on=[], **{"for": goal.short_id})
+    result = parse_outline_output(json.dumps(body), planning=planning, future_intents=_zone(goal))
+    assert result.segments[0]["intention_id"] == goal.short_id
+
+
 @pytest.mark.parametrize("form", ["items", "window", "full"])
 def test_retaining_an_outline_with_a_read_only_echo_does_not_recreate_an_intention(form):
     from ling.domains.agenda.contacts import PlanningContext

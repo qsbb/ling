@@ -604,6 +604,21 @@ async def test_minor_layer_and_min_duration_are_enforced(web_env: TestEnv) -> No
     assert await _children_of(ids["work"]) == []
 
 
+@pytest.mark.parametrize("extra", ["", "示例：", "second"])
+async def test_refine_accepts_a_single_fenced_plan_without_other_content(web_env: TestEnv, extra: str) -> None:
+    await _seed_routine()
+    ids = await _seed_day()
+    result = _children(ids["work"], spans=[(9 * 60, 9 * 60 + 35)])
+    answer = f"```json\n{result}\n```"
+    raw = (answer * 2) if extra == "second" else extra + answer
+    outcome, router = await _refine(_at(8 * 60), responses=[raw])
+    assert router.calls == 1
+    if extra:
+        assert outcome.state == "failed" and not await _children_of(ids["work"])
+    else:
+        assert outcome.state == "refined" and len(await _children_of(ids["work"])) == 1
+
+
 async def test_empty_children_is_a_failure_not_a_noop(web_env: TestEnv) -> None:  # noqa: ARG001
     """空结果按失败处理：不重试、不写段。"""
     await _seed_routine()

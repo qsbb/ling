@@ -517,6 +517,26 @@ async def test_repeated_routine_keeps_independent_daytime_choices(web_env: TestE
     assert sum(row.anchor_kind == "sleep" for row in rows) == 2
 
 
+@pytest.mark.parametrize("extra", ["", "这是例子：", "duplicate", "partial"])
+async def test_only_a_complete_fenced_json_outline_is_an_answer(web_env: TestEnv, extra: str) -> None:
+    await _seed()
+    body = _valid_outline()
+    wrapped = f"```json\n{body}\n```"
+    if extra == "duplicate":
+        wrapped = wrapped.replace('{"segments"', '{"segments": [], "segments"')
+    elif extra == "partial":
+        wrapped = wrapped[:-3]
+    else:
+        wrapped = extra + wrapped
+    result, router = await _outline(responses=[wrapped, wrapped])
+    if extra:
+        assert result.state == "degraded" and result.source == "rule"
+        assert not [r for r in await _segments() if r.source == "model"]
+    else:
+        assert result.source == "model" and len(router.prompts) == 1
+        assert [r.title for r in await _segments() if r.source == "model"] == ["吃早饭", "写代码"]
+
+
 async def test_invalid_then_repaired_outline_is_ready(web_env: TestEnv) -> None:  # noqa: ARG001
     """第一次越界/重叠，第二次修好 → ready（仍然只花 2 次预算）。"""
     bad = json.dumps(
