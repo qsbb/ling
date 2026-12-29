@@ -167,6 +167,58 @@ async def _proactive_history(env: TestEnv, candidate_id: str) -> dict:
     return next(row for row in rows if row["opportunity_id"] == candidate_id)
 
 
+@pytest.mark.parametrize("context", ["one", "several", "changed", "direct", "unrelated", "other_preference"])
+async def test_a_place_reference_is_a_clue_and_does_not_change_the_preference(logged_in, monkeypatch, context):
+    from ling.infra.models import MemoryRow
+    from ling.kernel.continuity_sharing import _share_context_now, share_evidence
+    from tests.integration.test_w0_web import _new_session, _send
+
+    env = logged_in
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", None)
+    monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
+    await _consent(env, "proactive_contact")
+    window = await _new_session(env.client)
+    earlier = "上次去青桐街的白鲸旧书店，拿到一张蓝绣球书签。"
+    if context == "several":
+        earlier = "上次走过青桐街和琉璃街，拿到一张蓝绣球书签。"
+    await _send(env.client, window, earlier)
+    if context == "changed":
+        await _send(env.client, window, "换个话题吧。")
+    elif context == "unrelated":
+        await _send(env.client, window, "我今天喝了两杯热茶。")
+    elif context == "other_preference":
+        await _send(env.client, window, "我喜欢乌龙茶。")
+    preference = "青桐街" if context == "direct" else "那条街"
+    await _send(env.client, window, f"我喜欢的是{preference}，书店是哪家我其实记不清。")
+    await worker.drain_outbox(limit=4, only_topic="memory.extract")
+    async with session_scope() as db:
+        likes = list(await db.scalars(select(MemoryRow.value).where(
+            MemoryRow.slot == "likes", MemoryRow.retracted.is_(False), MemoryRow.superseded_by.is_(None),
+        )))
+        assert sorted(likes) == sorted([preference, "乌龙茶"] if context == "other_preference" else [preference])
+        db.add(WorldPlace(id="qa-qingtong", actor_id=env.settings.actor_id, name="青桐街"))
+        db.add(WorldPlace(id="qa-liuli", actor_id=env.settings.actor_id, name="琉璃街"))
+    await _activity(env, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+    if context in {"changed", "unrelated", "other_preference"}:
+        assert not await _candidates()
+        return
+    share, = await _candidates()
+    now = datetime.now(UTC)
+    async with session_scope() as db:
+        item = await share_evidence(db, share, now=now)
+        assert item and item.window.id == window
+        decision = await _share_context_now(db, share, item, persona=None, now=now)
+        clue = decision.context["当时聊过"]
+        assert preference in clue and "蓝绣球" not in clue and "旧书店" not in clue
+        assert ("指代" in clue and "未确认" in clue) == (context != "direct")
+        # A withdrawal affects only the associations that actually used this source.
+        previous = await db.scalar(select(Message).where(Message.window_id == window, Message.text == earlier))
+        previous.retracted_at = now
+        await db.flush()
+        assert bool(await share_evidence(db, share, now=now)) == (context == "direct")
+
+
 async def test_only_related_completed_activity_enters_shares(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

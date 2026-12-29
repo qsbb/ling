@@ -997,6 +997,10 @@ async def handle_memory_extract(payload: dict) -> None:
                 completed_reply=usable_reply,
             )
 
+        gated = gate(
+            [item for item in candidates if isinstance(item, Candidate)],
+            user_text=source_text, is_group=is_group,
+        )
         # The long-term index keeps the user's account of the conversation.
         # Ling's previous reply remains available from the retained transcript on
         # explicit source lookup, where it is labeled as her own speech.
@@ -1005,7 +1009,7 @@ async def handle_memory_extract(payload: dict) -> None:
             from ling.domains.memory.experience import preceding_message
 
             previous = await preceding_message(
-                session, window=window, subject_id=subject_id, source=source,
+                session, window=window, subject_id=subject_id, source=source, assertions=gated.accepted,
             )
         if source_text.strip():
             episode_id = await service.record_episode(
@@ -1066,10 +1070,6 @@ async def handle_memory_extract(payload: dict) -> None:
                     turn_id=turn_id, slot=ACTOR_IMPRESSION_SLOT, value=reply.id, occurred_at=reply.created_at,
                 )
 
-        gated = gate(
-            [item for item in candidates if isinstance(item, Candidate)],
-            user_text=source_text, is_group=is_group,
-        )
         if gated.rejected:
             # 拒绝原因要可查：不然"为什么这条没记住"无从排查
             logger.info(

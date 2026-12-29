@@ -53,6 +53,7 @@ EXTERNAL_READ_LABELS = {
 }
 PRIVATE_VISIBILITIES = ("subject_private", "window_private")
 MAX_SOURCE_TURNS = 5
+PLACE_REFERENCE = re.compile(r"(?:这|那)(?:条街|个地方|一带|里)")
 _PREFERENCE_REVISION = re.compile(r"(?:其实|更正一下[，, ]*|说错了[，, ]*|我)*(?:更?喜欢的?是|不再喜欢)")
 _REPAIR = re.compile(r"^(?:我)?(?:刚才|之前|上次)?(?:我)?(?:说错了|更正一下|纠正一下)")
 _QUOTE_WORD = re.compile(r"原话|原文(?!字)")
@@ -175,10 +176,16 @@ async def preceding_message(
     window: Window,
     subject_id: str,
     source: Message,
+    assertions: Collection[Candidate],
 ) -> Message | None:
     """Link only earlier, related statements in the same conversation."""
     if should_skip_automatic_recall(source.text) or opens_new_topic(source.text):
         return None
+    # A validated “那条街” refers back to the conversation. Keep the
+    # neighbouring evidence, never turn its place name into a stated fact.
+    place_reference = window.visibility == "subject_private" and any(
+        item.slot == "likes" and PLACE_REFERENCE.search(item.value) for item in assertions
+    )
     preference = preference_revision(source.text)
     correction = _REPAIR.match(source.text.strip()) is not None
     since = source.created_at - (timedelta(days=3) if preference or correction else timedelta(minutes=45))
@@ -193,6 +200,8 @@ async def preceding_message(
             break
         if should_skip_automatic_recall(previous.text):
             continue
+        if place_reference:
+            return previous
         if preference and re.search(r"我(?:其实|真的|很|更|以前|曾经)?喜欢", previous.text):
             return previous
         if needs_recent_topic(source.text) or shares_topic(source.text, previous.text):

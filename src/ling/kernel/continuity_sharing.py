@@ -20,7 +20,7 @@ from ling.domains.consent.service import ConsentService
 from ling.domains.delivery_keys import digest
 from ling.domains.evidence import EvidenceKind, activity_evidence_kind
 from ling.domains.identity.service import IdentityService
-from ling.domains.memory.experience import active_message
+from ling.domains.memory.experience import PLACE_REFERENCE, active_message
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.proactive.binding import target_fingerprint
 from ling.domains.proactive.draft import ActivityDraftInput
@@ -80,7 +80,6 @@ if TYPE_CHECKING:
 
 SHARE_LIFETIME = timedelta(hours=16)
 DRAFT_FRESHNESS = timedelta(minutes=8)
-_REFERENTIAL_PLACE = re.compile(r"(?:这|那)(?:条街|个地方|一带|里)")
 
 
 @dataclass(frozen=True)
@@ -93,6 +92,7 @@ class ShareEvidence:
     conversation: str
     boundary_text: str
     experience: str | None = None
+    place_reference: str | None = None
 
 
 def _recollection(retention: int):
@@ -122,6 +122,7 @@ def _place_sources(now: datetime, retention: int, experiences: bool):
             event.id, event.subject_id, event.window_id, event.at, event.gist.label("text"),
             (event.title + " " + event.gist).label("boundary_text"),
             event.experience, (event.title + " " + event.gist).label("cue"),
+            literal(None, type_=String).label("prior"), literal(None, type_=String).label("prior_id"),
         ).subquery()
 
     previous = aliased(Message)
@@ -129,14 +130,25 @@ def _place_sources(now: datetime, retention: int, experiences: bool):
         MemoryRow.id, MemoryRow.subject_id, MemoryRow.source_window_id.label("window_id"),
         MemoryRow.valid_from.label("at"), MemoryRow.text, Message.text.label("boundary_text"),
         literal(None, type_=String).label("experience"),
-        (MemoryRow.value + " " + case((
-            MemoryRow.value.op("~")(_REFERENTIAL_PLACE.pattern)
+        MemoryRow.value.label("cue"), previous.id.label("prior_id"),
+        case((
+            MemoryRow.value.op("~")(PLACE_REFERENCE.pattern)
             & (previous.window_id == Message.window_id) & (previous.sender_subject_id == MemoryRow.subject_id)
             & (previous.role == "user") & previous.retracted_at.is_(None)
-            & previous.memory_hidden_at.is_(None), previous.text,
-        ), else_="")).label("cue"),
+            & previous.memory_hidden_at.is_(None) & previous.recalled_at.is_(None)
+            & (previous.state == "completed") & (previous.sequence < Message.sequence)
+            & (previous.created_at >= now - timedelta(days=retention))
+            & (previous.created_at >= now - func.make_interval(0, 0, 0, MemoryRow.retention_days)),
+            previous.text,
+        )).label("prior"),
     ).join(Message, Message.id == MemoryRow.source_message_id).outerjoin(
-        MemoryEpisode, MemoryEpisode.source_message_id == Message.id,
+        MemoryEpisode,
+        (MemoryEpisode.source_message_id == Message.id)
+        & (MemoryEpisode.window_id == Message.window_id)
+        & (MemoryEpisode.subject_id == MemoryRow.subject_id)
+        & (MemoryEpisode.visibility == MemoryRow.visibility)
+        & (MemoryEpisode.source_visibility == MemoryRow.source_visibility)
+        & MemoryEpisode.archived_at.is_(None),
     ).outerjoin(previous, previous.id == MemoryEpisode.previous_message_id).where(
         MemoryRow.slot == "likes", MemoryRow.kind == "assertion",
         MemoryRow.visibility == "subject_private", MemoryRow.source_visibility == "subject_private",
@@ -159,14 +171,16 @@ async def _source(
     # activity's place, not a verb in its title, connects it to a memory.
     places = _place_sources(now, retention, experiences)
     memory = places.c
+    location = func.lower(WorldPlace.name)
+    direct = func.strpos(func.lower(memory.cue), location) > 0
     query = (
         select(
             ActivityRow, WorldPlace, Window, memory.subject_id, memory.id,
-            memory.text, memory.boundary_text, memory.experience,
+            memory.text, memory.boundary_text, memory.experience, case((~direct, memory.prior_id)),
         )
         .select_from(ActivityRow)
         .join(WorldPlace, WorldPlace.id == ActivityRow.place_id)
-        .join(places, func.strpos(func.lower(memory.cue), func.lower(WorldPlace.name)) > 0)
+        .join(places, or_(direct, func.strpos(func.lower(memory.prior), location) > 0))
         .join(Window, Window.id == memory.window_id)
         .where(
             ActivityRow.actor_id == actor_id, WorldPlace.actor_id == actor_id,
@@ -355,6 +369,10 @@ async def _share_context_now(
         refs["remark"] = digest([latest.id, latest.created_at.isoformat(), latest.text])
     if item.experience:
         refs["experience"] = item.experience
+    conversation = item.conversation
+    if item.place_reference:
+        refs["place_reference"] = item.place_reference
+        conversation = f"前文提到了{item.place.name}。后文的地点指代未确认。{conversation}"
     from ling.kernel.relationship_setting import background
 
     setting = await background(
@@ -370,7 +388,7 @@ async def _share_context_now(
             "模拟活动": simulation_text(item.activity, ended=True) if item.activity.schedule_segment_id else item.activity.kind,
             "地点": item.place.name,
             "结束时间": item.activity.ended_at.astimezone(local).isoformat() if item.activity.ended_at else None,
-            "当时聊过": item.conversation,
+            "当时聊过": conversation,
             "最近的话题": latest.text if latest else None,
             **({"最近交谈时间": latest.created_at.astimezone(local).isoformat()} if latest else {}),
             "当前活动": current.attention.render() if current else None,
