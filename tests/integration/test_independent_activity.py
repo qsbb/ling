@@ -43,6 +43,8 @@ class _SharingModel:
         if any("此刻自己的意愿" in message.content for message in messages):
             self.expressions.append("\n".join(message.content for message in messages))
             text = "青桐街让我想起了你。" if len(self.prompts) == 1 else "又想起了青桐街的梧桐。"
+            if self.prompts and json.loads(self.prompts[-1]).get("地点") == "房间":
+                text = "刚在房间走了一圈。"
         else:
             self.prompts.append(messages[-1].content)
             result = {"action": self.action}
@@ -607,6 +609,58 @@ async def test_activity_can_remain_private_or_wait_for_conversation(logged_in, m
         assert row.state == "candidate"
     else:
         assert row.state == "rejected"
+
+
+@pytest.mark.parametrize("choice", ["share", "keep", "later", "limit", "unconfirmed"])
+async def test_a_different_outing_after_silence_is_a_new_choice(logged_in, monkeypatch, choice):
+    transport, _ = await _base(logged_in, monkeypatch, fact="我喜欢青桐街和房间。")
+    model = _SharingModel()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    first, = await _candidates()
+    assert first.state == "sent" and first.sent_at and not first.acknowledged_message_id
+    before = len(transport.sent)
+    if choice == "limit":
+        await _publish_dialogue(logged_in, {"proactive_daily_limit": 1})
+    elif choice == "unconfirmed":
+        async with session_scope() as db:
+            prior = await db.get_one(ProactiveOpportunity, first.id)
+            prior.delivery_operation_id = None
+        model.action = "keep"
+    else:
+        model.action = choice
+    second = await _activity(logged_in, place_id="qa-room", state="completed", evidence_kind="simulated_outcome")
+    for _ in range(2):
+        await worker.handle_proactive_collect({})
+        await worker.handle_proactive_draft({})
+        await worker.handle_proactive_dispatch({})
+    rows = await _candidates()
+    assert len(rows) == 2
+    row, = [r for r in rows if r.source_event_id == f"activity:{second}"]
+    if choice == "limit":
+        assert len(model.prompts) == 1 and len(transport.sent) == before and not row.sent_at
+        return
+    assert len(model.prompts) == 2
+    prompt = json.loads(model.prompts[1])
+    assert prompt["地点"] == "房间"
+    if choice == "unconfirmed":
+        assert "上次在这里分享活动" not in prompt and row.state == "rejected"
+        assert len(transport.sent) == before
+        return
+    previous = prompt["上次在这里分享活动"]
+    assert previous["发出时间"] == first.sent_at.isoformat()
+    assert "阅读、理解或认可仍未知" in previous["回应"]
+    assert first.draft_text not in model.prompts[1]
+    assert len(transport.sent) == before + int(choice == "share")
+    assert row.state == {"share": "sent", "keep": "rejected", "later": "candidate"}[choice]
+    if choice == "share":
+        assert "刚在房间走了一圈" in str(transport.sent[-1]["body"])
+        assert "上次在这里分享活动" not in model.expressions[-1]
+    if choice == "later":
+        assert row.not_before > datetime.now(UTC)
 
 
 async def test_stale_choice_requires_another_decision_before_contact(logged_in, monkeypatch):

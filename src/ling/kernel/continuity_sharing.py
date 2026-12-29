@@ -288,6 +288,23 @@ async def share_evidence(
     return item
 
 
+async def _share_status(session: AsyncSession, row: ProactiveOpportunity, window: Window) -> str | None:
+    web_saved = row.state == "sent" and window.channel == "web" and row.rejected_reason == "web"
+    if not web_saved and await _receipt(session, row, window=window) is None:
+        return None
+    if row.acknowledged_message_id and await session.scalar(select(Message.id).where(
+        Message.id == row.acknowledged_message_id, Message.window_id == window.id,
+        Message.sender_subject_id == row.subject_id, Message.role == "user", active_message(),
+    )):
+        return {
+            "received": "对方说已收到",
+            "understood": "对方表示理解，是否认可仍未知",
+            "misunderstood": "对方描述了与分享理由不同的理解",
+            "agreed": "对方明确认可了本次分享",
+        }.get(row.acknowledgement or "", "对方是否阅读、理解或认可仍未知")
+    return "对方是否阅读、理解或认可仍未知"
+
+
 async def _share_context_now(
     session: AsyncSession, row: ProactiveOpportunity, item: ShareEvidence, *, persona: str | None, now: datetime,
 ) -> ActivityDraftInput:
@@ -305,8 +322,23 @@ async def _share_context_now(
             _, heard = readable(item.window, person, persona, now, policy)
             latest = await words(session, unquoted(heard).where(Message.id == position))
 
+    # Silence carries no read receipt or refusal. Only the choice gets
+    # timing and acknowledgement, never the other draft or its topic.
+    previous = None
+    last = await session.scalar(select(ProactiveOpportunity).where(
+        ProactiveOpportunity.actor_id == row.actor_id, ProactiveOpportunity.subject_id == row.subject_id,
+        ProactiveOpportunity.target_window_id == item.window.id, ProactiveOpportunity.id != row.id,
+        ProactiveOpportunity.reason_code == REASON_ACTIVITY_DONE,
+        ProactiveOpportunity.state == "sent", ProactiveOpportunity.sent_at <= now,
+    ).order_by(ProactiveOpportunity.sent_at.desc(), ProactiveOpportunity.id).limit(1))
+    if (last and last.sent_at and (status := await _share_status(session, last, item.window))
+            and await share_evidence(session, last, now=now)):
+        previous = {"发出时间": last.sent_at.isoformat(), "回应": status}
+
     current = await current_view(session, actor=row.actor_id, window=item.window)
     refs = {"message_id": latest.id if latest else None, "activity_id": current.activity_id if current else None}
+    if previous:
+        refs["previous_share"] = digest(previous)
     if latest:
         refs["remark"] = digest([latest.id, latest.text])
     if item.experience:
@@ -322,6 +354,7 @@ async def _share_context_now(
         refs,
         {
             **({"作者设定": setting.text} if setting else {}),
+            **({"上次在这里分享活动": previous} if previous else {}),
             "模拟活动": simulation_text(item.activity, ended=True) if item.activity.schedule_segment_id else item.activity.kind,
             "地点": item.place.name,
             "结束时间": str(item.activity.ended_at),
@@ -571,15 +604,6 @@ async def share_decision(
     ).limit(1))
     if (recent or busy) and continuation is None:
         return ShareDecision("用户正在对话，稍后复核")
-    if row.reason_code == REASON_SCHEDULE_CONTACT:
-        return None
-    last = await session.scalar(select(ProactiveOpportunity).where(
-        ProactiveOpportunity.actor_id == row.actor_id, ProactiveOpportunity.subject_id == row.subject_id,
-        ProactiveOpportunity.id != row.id, ProactiveOpportunity.reason_code == REASON_ACTIVITY_DONE,
-        ProactiveOpportunity.state == "sent", ProactiveOpportunity.sent_at > now - timedelta(hours=20),
-    ).order_by(ProactiveOpportunity.sent_at.desc()).limit(1))
-    if last is not None and last.acknowledged_message_id is None:
-        return ShareDecision("上次分享尚无回应，稍后复核")
     return None
 
 
@@ -637,22 +661,7 @@ async def share_context(
                 dependencies.append(reference)
             return text
 
-        web_saved = row.state == "sent" and window.channel == "web" and row.rejected_reason == "web"
-        if web_saved or await _receipt(session, row, window=window) is not None:
-            acknowledgement = None
-            if row.acknowledged_message_id:
-                acknowledgement = await session.scalar(select(Message.id).where(
-                    Message.id == row.acknowledged_message_id, Message.window_id == window.id,
-                    Message.sender_subject_id == subject_id, Message.role == "user", active_message(),
-                ))
-            status = {
-                "received": "对方说已收到",
-                "understood": "对方表示理解，是否认可仍未知",
-                "misunderstood": "对方描述了与分享理由不同的理解",
-                "agreed": "对方明确认可了本次分享",
-            }.get(row.acknowledgement or "", "对方是否阅读、理解或认可仍未知") if acknowledgement else (
-                "对方是否阅读、理解或认可仍未知"
-            )
+        if status := await _share_status(session, row, window):
             return linked(f"关于{item.place.name}的分享已确认发出。{status}。")
         if row.state in {"failed", "uncertain"}:
             status = "未送达" if row.state == "failed" else "投递结果未知"
