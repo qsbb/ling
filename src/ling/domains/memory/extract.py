@@ -119,7 +119,10 @@ def own_fact_text(text: str) -> str:
 
 def fact_operation(candidate: Candidate, user_text: str) -> FactOperation:
     user_text = own_fact_text(user_text)
-    clause = _value_clause(candidate.value, user_text).strip()
+    # A joined boundary contains requests from just one phase. Look up the
+    # first request rather than falling back to a different part of the turn.
+    value = _CLAUSE_SPLIT.split(candidate.value, 1)[0] if candidate.slot == "boundary" else candidate.value
+    clause = _value_clause(value, user_text).strip()
     if _CORRECTION.search(user_text):
         return "correct"
     if _PAST.match(clause):
@@ -373,7 +376,9 @@ def _one_time_choice(text: str) -> bool:
 
 _LITERAL_TERM = re.compile(r"[\w· -]+")
 _ADDRESS_SCOPE = r"(?:以后|平时|私下|当众|请|只|就|别|不要|可以|再)*"
-_ADDRESS_INTRO = re.compile(rf"({_ADDRESS_SCOPE})(?:(?:叫|喊|称呼)我|称呼为)(?=.)")
+# Model summaries can refer to the speaker in the third person. Only the
+# speaker's own first-person statement below can support that summary.
+_ADDRESS_INTRO = re.compile(rf"({_ADDRESS_SCOPE})(?:称呼(?:用户)?为|(?:叫|喊|称呼)(?:我|用户))(?=.)")
 _TERM_INTRO = {
     "name": re.compile(r"我叫|我的名字[叫是]"),
     "likes": re.compile(r"我(?:很|更)?喜欢"),
@@ -485,6 +490,29 @@ def _checked_candidate(cand: Candidate, text: str, masked: str, is_group: bool) 
     return replace(cand, value=combined)
 
 
+def _join_boundaries(result: GateResult, user_text: str) -> None:
+    """The store has one boundary row per turn and phase, even for separate proposals."""
+    limits = [c for c in result.accepted if c.slot == "boundary"]
+    if len(limits) < 2:
+        return
+    by_phase: dict[bool, list[Candidate]] = {}
+    for limit in limits:
+        by_phase.setdefault(fact_operation(limit, user_text) == "historical", []).append(limit)
+    for members in by_phase.values():
+        if len(members) < 2:
+            continue
+        parts = dict.fromkeys(part for item in members for part in item.value.split("，"))
+        combined = "，".join(parts)
+        index = result.accepted.index(members[0])
+        result.accepted = [c for c in result.accepted if c not in members]
+        if len(combined) > MAX_VALUE_CHARS:
+            result.rejected.extend((item, "不能省略限定语来缩短边界") for item in members)
+            continue
+        result.accepted.insert(index, replace(
+            members[0], value=combined, confidence=min(c.confidence for c in members),
+        ))
+
+
 def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False) -> GateResult:
     """代码闸门：拦住不该进长期记忆的候选。
 
@@ -501,6 +529,7 @@ def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False)
         result.accepted.append(grounded)
         if len(result.accepted) >= MAX_CANDIDATES:
             break
+    _join_boundaries(result, user_text)
     return result
 
 

@@ -151,6 +151,31 @@ async def test_extraction_separates_a_script_and_two_real_uses_of_the_same_name(
         assert view and "私下和公开的称呼" in view.note
 
 
+@pytest.mark.parametrize("claims", [
+    ["平时私下称呼用户为「阿宁」", "不要称呼用户为「宝贝」"],
+    ["私下叫我阿宁", "不要叫我宝贝"],
+])
+async def test_separate_address_requests_share_one_turn_without_losing_the_second(
+    logged_in: TestEnv, extractor: Router, claims: list[str],
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={})).json()["session_id"]
+    packet = await _packet(env, window, "我叫周宁。平时私下就叫我「阿宁」吧，不要叫我“宝贝”。")
+    extractor.answer = json.dumps([
+        {"slot": "name", "value": "周宁", "attribution": "user"},
+        *({"slot": "boundary", "value": phrase, "attribution": "user"} for phrase in claims),
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    await worker.handle_memory_extract(packet)
+    async with session_scope() as db:
+        facts = await db.scalars(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        ))
+        assert sorted((row.slot, row.value) for row in facts) == [
+            ("boundary", "平时私下就叫我阿宁，不要叫我宝贝"), ("name", "周宁"),
+        ]
+
+
 @pytest.mark.parametrize("fenced", [False, True])
 async def test_revision_reuses_extraction_without_changing_trust_or_crossing_windows(
     logged_in: TestEnv,

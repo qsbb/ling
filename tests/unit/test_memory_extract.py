@@ -333,6 +333,34 @@ def test_opposing_limits_cannot_fit_by_dropping_one_of_them() -> None:
     assert [c.value for c in result.accepted] == ["白芷"]
 
 
+def test_independently_extracted_requests_keep_their_phase_and_evidence() -> None:
+    text = "以前只叫我星星。私下叫我阿宁，当众别叫我阿宁。"
+    claims = [
+        Candidate("boundary", "以前只叫我星星"),
+        Candidate("boundary", "私下称呼用户为「阿宁」", confidence=0.99),
+        Candidate("boundary", "当众别叫用户阿宁", confidence=0.82),
+        Candidate("boundary", "当众别叫我阿宁", confidence=0.9),
+        Candidate("boundary", "不要称呼用户为「小禾」"),
+    ]
+    result = gate(claims, user_text=text)
+    assert result.accepted == [
+        claims[0], Candidate("boundary", "私下叫我阿宁，当众别叫我阿宁", confidence=0.82),
+    ]
+    assert [fact_operation(c, text) for c in result.accepted] == ["historical", "assert"]
+    assert [c for c, _ in result.rejected] == [claims[-1]]
+    assert not gate(claims, user_text=text, is_group=True).accepted
+
+
+def test_multiple_requests_too_long_for_one_row_do_not_hide_an_exception() -> None:
+    place = "平时在我们两个人单独吃饭或者一起安静看书的时候"
+    exception = "当朋友或者同事也在场的时候"
+    source = f"我叫周宁。{place}叫我阿宁，{exception}别叫我小周。"
+    name = Candidate("name", "周宁")
+    result = gate([Candidate("boundary", "叫我阿宁"), name, Candidate("boundary", "别叫我小周")], user_text=source)
+    assert result.accepted == [name]
+    assert len(result.rejected) == 2
+
+
 @pytest.mark.parametrize(("source", "value", "expected"), [
     ("我叫周宁。戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。",
      "私下可以叫我“阿宁”；当众别叫我“阿宁”。", "私下可以叫我阿宁，当众别叫我阿宁"),
@@ -349,6 +377,7 @@ def test_opposing_limits_cannot_fit_by_dropping_one_of_them() -> None:
     ("寄件写全名，私下就叫我“阿宁”吧。", "寄件写全名，私下叫我阿宁", "寄件写全名，私下就叫我阿宁"),
     ("私下就叫我“阿宁”吧，寄件写全名。", "私下叫我阿宁，寄件写全名", "私下就叫我阿宁，寄件写全名"),
     ("以后别叫我。", "以后别叫我", "以后别叫我"),
+    ("平时叫我为民。", "叫我为民", "平时叫我为民"),
     ("私下喊我『小宁』。当众别称呼我“小宁”。",
      "私下称呼为“小宁”，当众别称呼为“小宁”", "私下喊我小宁，当众别称呼我小宁"),
     ("私下可以叫我阿宁，当众别叫我阿宁。", "叫我“阿宁”", "私下可以叫我阿宁，当众别叫我阿宁"),
@@ -382,6 +411,8 @@ def test_quoted_names_in_the_extraction_preserve_each_condition(source, value, e
     ("私下就别叫我阿宁。", "私下叫我“阿宁”"),
     ("寄件写全名，当众别叫我阿宁。", "寄件写全名，当众叫我阿宁"),
     ("私下叫我阿宁，寄件写全名。", "私下叫我阿宁，寄件写小名"),
+    ("她说，不要称呼我“宝贝”。", "不要称呼用户为「宝贝」"),
+    ("不要称呼用户为“宝贝”。", "不要称呼用户为「宝贝」"),
 ])
 def test_quoted_name_extraction_needs_independent_support_for_every_clause(source, value):
     result = gate([Candidate("boundary", value)], user_text=source)
