@@ -113,7 +113,7 @@ class EntityService:
         display_name: str = "",
         aliases: list[str] | None = None,
     ) -> EntityRow:
-        """Use the resolved group window as identity, including its connector instance."""
+        """Preserve physical evidence. The object directory projects trusted intervals onto the group."""
         source_key = f"group:{window_id}"
         target = await self._session.scalar(
             select(EntityRow).where(EntityRow.subject_id == subject_id, EntityRow.source_key == source_key)
@@ -129,7 +129,7 @@ class EntityService:
                 )
             )
             # Reuse previous imports when their links identify one exact group.
-            # The same QQ number on a different instance is a separate object.
+            # A different receiver gets its own raw links so a correction is reversible.
             target = await self._session.scalar(select(EntityRow).where(
                 EntityRow.subject_id == subject_id,
                 EntityRow.source_key.is_(None),

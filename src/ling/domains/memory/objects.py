@@ -12,10 +12,65 @@ from ling.domains.memory.entities import EntityService, ObjectKind, RecordType
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.memory.service import active_source
-from ling.infra.models import EntityRow, MemoryEntityRow, MemoryEpisode, MemoryRow, Message, Subject
+from ling.infra.group_identity import same_route
+from ling.infra.models import (
+    EntityRow,
+    GroupIdentity,
+    GroupSource,
+    MemoryEntityRow,
+    MemoryEpisode,
+    MemoryRow,
+    Message,
+    Subject,
+    Window,
+)
+
+
+def _group_routes(subject_id: str):
+    """A link with no native sequence belongs together only for an unsplit, trusted source."""
+    return select(
+        GroupSource.group_id.label("gid"), Window.id.label("wid"),
+        GroupSource.from_sequence.label("start"), GroupSource.through_sequence.label("end"),
+        GroupSource.excluded.label("excluded"),
+        func.count().over(partition_by=Window.id).label("sections"),
+    ).select_from(GroupSource).join(
+        Window, Window.id == GroupSource.window_id,
+    ).join(GroupIdentity, GroupIdentity.id == GroupSource.group_id).where(
+        same_route(), Window.subject_id == subject_id, GroupIdentity.ended_at.is_(None),
+    ).subquery()
+
+
+def _projected(query, routes, wid, mid, audience):
+    """Join by original evidence only. Never resolve a title, manual label or member by name."""
+    return query.outerjoin(Message, and_(
+        EntityRow.kind == "group", Message.id == mid, Message.window_id == wid,
+    )).outerjoin(routes, and_(
+        EntityRow.kind == "group", audience == "group_scope",
+        EntityRow.source_key == literal("group:") + wid, wid == routes.c.wid,
+        routes.c.excluded.is_(False),
+        or_(
+            and_(mid.is_(None), routes.c.sections == 1, routes.c.start == 0, routes.c.end.is_(None)),
+            and_(Message.sequence >= routes.c.start, or_(routes.c.end.is_(None), Message.sequence <= routes.c.end)),
+        ),
+    ))
 
 
 def linked_record_ids(subject_id: str, object_id: str, record_type: RecordType):
+    if object_id.startswith(("grp_", "part_ent_")):
+        model = MemoryRow if record_type == "memory" else MemoryEpisode
+        wid = MemoryRow.source_window_id if record_type == "memory" else MemoryEpisode.window_id
+        routes = _group_routes(subject_id)
+        # Old physical IDs keep their original meaning, including after a correction.
+        joined = (select(MemoryEntityRow.memory_id).select_from(MemoryEntityRow)
+                  .join(EntityRow, EntityRow.id == MemoryEntityRow.entity_id)
+                  .join(model, model.id == MemoryEntityRow.memory_id).where(
+                      EntityRow.subject_id == subject_id, EntityRow.kind == "group",
+                      model.subject_id == subject_id, MemoryEntityRow.record_type == record_type,
+                  ).correlate(None))
+        scoped = _projected(joined, routes, wid, model.source_message_id, model.source_visibility)
+        if object_id.startswith("part_"):
+            return scoped.where(routes.c.gid.is_(None), EntityRow.id == object_id.removeprefix("part_"))
+        return scoped.where(routes.c.gid == object_id)
     query = (
         select(MemoryEntityRow.memory_id)
         .join(EntityRow, EntityRow.id == MemoryEntityRow.entity_id)
@@ -47,9 +102,11 @@ async def list_memory_objects(
         return []
     records = _usable_records(MemoryRow, subject_id).with_only_columns(
         MemoryRow.id, MemoryRow.created_at, literal("memory").label("record_type"),
+        MemoryRow.source_window_id.label("wid"), MemoryRow.source_message_id, MemoryRow.source_visibility,
     ).union_all(
         _usable_records(MemoryEpisode, subject_id).with_only_columns(
             MemoryEpisode.id, MemoryEpisode.created_at, literal("experience").label("record_type"),
+            MemoryEpisode.window_id, MemoryEpisode.source_message_id, MemoryEpisode.source_visibility,
         )
     ).cte("object_records")
     linked_records = func.count()
@@ -58,44 +115,38 @@ async def list_memory_objects(
     )).filter(
         MemoryEntityRow.role == "speaker", MemoryEntityRow.source_label.is_not(None),
     ).label("speaker_labels")
-    # Collapse the many-to-many links before joining the small object directory.
-    # Joining entities first can rescan a materialized history once per object.
-    # Both sides remain scoped: records by their owner above, entities below.
-    by_entity = (
-        select(
-            MemoryEntityRow.entity_id,
-            speaker_labels,
-            linked_records.label("record_count"),
-            func.max(records.c.created_at).label("last_recorded_at"),
-        )
-        .select_from(MemoryEntityRow)
-        .join(records, and_(
-            records.c.id == MemoryEntityRow.memory_id,
-            records.c.record_type == MemoryEntityRow.record_type,
-        ))
-        .group_by(MemoryEntityRow.entity_id)
-    ).subquery("object_totals")
-    rows = (await session.execute(
-        select(
-            EntityRow.id, EntityRow.name, EntityRow.kind, EntityRow.aliases,
-            by_entity.c.speaker_labels, by_entity.c.record_count, by_entity.c.last_recorded_at,
-        )
-        .select_from(EntityRow)
-        .join(by_entity, by_entity.c.entity_id == EntityRow.id)
-        .where(EntityRow.subject_id == subject_id)
-        .order_by(by_entity.c.record_count.desc(), EntityRow.name, EntityRow.id)
-    )).all()
-    objects = []
+    routes = _group_routes(subject_id)
+    links = select(
+        EntityRow.id, EntityRow.name, EntityRow.kind, EntityRow.aliases, routes.c.gid,
+        speaker_labels, linked_records.label("record_count"), func.max(records.c.created_at).label("last_recorded_at"),
+    ).select_from(MemoryEntityRow).join(
+        records, and_(records.c.id == MemoryEntityRow.memory_id, records.c.record_type == MemoryEntityRow.record_type),
+    ).join(EntityRow, EntityRow.id == MemoryEntityRow.entity_id).where(EntityRow.subject_id == subject_id)
+    rows = (await session.execute(_projected(
+        links, routes, records.c.wid, records.c.source_message_id, records.c.source_visibility,
+    ).group_by(EntityRow.id, routes.c.gid).order_by(
+        func.max(records.c.created_at).desc(), EntityRow.id,
+    ))).all()
+    projected = {row.id for row in rows if row.gid}
+    directory: dict[str, dict] = {}
     for row in rows:
+        # A record has one original window and its owner has at most one entity
+        # with that source key. Counts from separate windows cannot overlap.
+        key = row.gid or ("part_" + row.id if row.id in projected else row.id)
         labels = list(dict.fromkeys(row.speaker_labels or []))
-        objects.append({
-            "entity_id": row.id,
-            "name": labels[0] if labels else row.name,
-            "kind": row.kind,
-            "aliases": labels[1:] if labels else row.aliases or [],
-            "count": int(row.record_count),
-            "last_recorded_at": row.last_recorded_at.isoformat(),
-        })
+        label = labels[0] if labels else row.name
+        aliases = labels[1:] if labels else row.aliases or []
+        if key not in directory:
+            directory[key] = {
+                "entity_id": key, "name": label, "kind": row.kind,
+                "aliases": aliases, "count": int(row.record_count),
+                "last_recorded_at": row.last_recorded_at.isoformat(),
+            }
+        else:
+            item = directory[key]
+            item["aliases"] = list(dict.fromkeys([*item["aliases"], label, *aliases]))
+            item["count"] += int(row.record_count)
+    objects = sorted(directory.values(), key=lambda item: (-item["count"], item["name"], item["entity_id"]))
     self_records = await SelfTimelineService(session, actor_id=actor_id).library_records(
         allow_actor_private=allow_actor_private,
     )
@@ -146,8 +197,20 @@ async def annotate_memory_object(
             subject_id=subject_id, memory_id=memory_id, record_type=record_type, name=name, kind=kind,
         )
     else:
+        # A shared browse key is never a write target. Bind annotations back to
+        # the actual member entity after proving the record belongs to that group.
+        identity = EntityRow.id == object_id.removeprefix("part_")
+        if object_id.startswith("grp_"):
+            if kind != "group" or not window_id or record.source_visibility != "group_scope":
+                raise ObjectAnnotationError("object_unavailable")
+            from ling.infra.group_identity import current_group
+
+            group = await current_group(session, window_id)
+            if group is None or group.id != object_id:
+                raise ObjectAnnotationError("object_unavailable")
+            identity = EntityRow.source_key == f"group:{window_id}"
         entity = await session.scalar(select(EntityRow).where(
-            EntityRow.subject_id == subject_id, EntityRow.id == object_id,
+            EntityRow.subject_id == subject_id, identity,
             EntityRow.name == name, EntityRow.kind == kind,
         ))
         if entity is None:
