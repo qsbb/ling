@@ -29,6 +29,7 @@ from ling.contracts.v1 import (
 )
 from ling.infra.group_limits import GroupLimit
 from ling.infra.models import DEFAULT_INSTANCE_ID, utcnow
+from ling.models.quota import total_tokens
 from ling.ports.config import (
     MAX_INJECTED_MEMORIES,
     PROFILE_FOLLOWS,
@@ -40,6 +41,8 @@ from ling.ports.config import (
     VoiceWillingness,
 )
 from ling.ports.model import (
+    DEFAULT_FIRST_RESPONSE_SECONDS,
+    DEFAULT_MODEL_TIMEOUT_SECONDS,
     SLOT_HINTS,
     SLOT_LABELS,
     SLOT_ORDER,
@@ -103,7 +106,14 @@ class ModelIn(BaseModel):
     max_output_tokens: int | None = Field(default=None, strict=True, gt=0)
 
 
-class ProviderIn(BaseModel):
+class RequestPolicyIn(BaseModel):
+    first_response_seconds: float = Field(default=DEFAULT_FIRST_RESPONSE_SECONDS, strict=True, ge=1, le=600)
+    timeout_seconds: float = Field(default=DEFAULT_MODEL_TIMEOUT_SECONDS, strict=True, ge=1, le=600)
+    max_output_tokens: int | None = Field(default=None, strict=True)
+    daily_token_limit: int | None = Field(default=None, strict=True)
+
+
+class ProviderIn(RequestPolicyIn):
     provider_id: str = Field(min_length=1, max_length=64)
     kind: str = "fake"
     base_url: str | None = None
@@ -111,11 +121,7 @@ class ProviderIn(BaseModel):
     extra: dict = Field(default_factory=dict)
     # 不传 = 不改动已有清单（见 `save_draft` 路由的 exclude_unset）。
     models: list[ModelIn] = Field(default_factory=list)
-    # 传输与额度属于**供应商**：同一家下面所有职责共用一份超时和额度。
-    # -1 = 不限制（前端留空时也提交 -1，见 ProvidersPanel）。
-    timeout_seconds: float = 60.0
-    max_output_tokens: int | None = None
-    daily_token_limit: int | None = None
+    request_mode: Literal["inherit", "custom"] = "inherit"
 
 
 class ProviderModelProbeIn(BaseModel):
@@ -237,6 +243,7 @@ class DialoguePolicyIn(BaseModel):
 
 
 class DraftBody(BaseModel):
+    request_policy: RequestPolicyIn | None = None
     providers: list[ProviderIn] | None = None
     profiles: list[ProfileIn] | None = None
     slots: list[SlotIn] | None = None
@@ -259,6 +266,7 @@ class ResolveBody(BaseModel):
     **只算不写**：这个 body 不会产生修订，也不会碰数据库。
     """
 
+    request_policy: RequestPolicyIn | None = None
     providers: list[ProviderIn] | None = None
     profiles: list[ProfileIn] | None = None
     slots: list[SlotIn] | None = None
@@ -471,9 +479,9 @@ async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -
                 "secret_fingerprint": status["fingerprint"],
                 "extra": p.extra,
                 "models": [m.to_dict() for m in p.models],
-                "timeout_seconds": p.timeout_seconds,
-                "max_output_tokens": p.max_output_tokens,
-                "daily_token_limit": p.daily_token_limit,
+                "request_mode": p.request_mode,
+                "effective_max_output_tokens": p.max_output_effective(),
+                **p.request_fields(),
             }
         )
     return {
@@ -483,6 +491,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -
         # 与 `test_mode` 同级：实例级开关，不属于任何领域策略。
         "log_access_denials": effective.log_access_denials,
         "providers": providers,
+        "request_policy": effective.request_policy.request_fields(),
         "memory": {
             "relative_score_floor": effective.memory.relative_score_floor,
             "rerank_top_n": effective.memory.rerank_top_n,
@@ -1671,6 +1680,7 @@ async def save_draft(
     body: DraftBody, auth: OwnerWrite, config: ConfigDep, session: DbSession
 ) -> dict[str, object]:
     result = await config.save_draft(
+        request_policy=body.request_policy.model_dump(exclude_unset=True) if body.request_policy else None,
         # exclude_unset：老客户端不带 models 时表示"别动清单"，
         # 而不是用默认值 [] 把已保存的模型目录清空。
         providers=(
@@ -1795,6 +1805,7 @@ async def resolve_draft(
     """
     view = await config.resolve_preview(
         model_routing=body.model_routing,
+        request_policy=body.request_policy.model_dump(exclude_unset=True) if body.request_policy else None,
         providers=[p.model_dump(exclude_unset=True) for p in body.providers]
         if body.providers
         else None,
@@ -1806,10 +1817,13 @@ async def resolve_draft(
         "schema_version": "v1",
         **await _routing_views(view, session),
         "revision": view.revision,
+        "request_policy": view.request_policy.request_fields(),
         "providers": [
             {
                 "provider_id": p.provider_id,
-                "max_output_tokens": p.max_output_tokens,
+                "request_mode": p.request_mode,
+                "effective_max_output_tokens": p.max_output_effective(),
+                **p.request_fields(),
                 "models": [m.to_dict() for m in p.models],
             }
             for p in view.providers.values()
@@ -1838,6 +1852,7 @@ async def quick_config_preview(
     各自的跟随、单独指定和停用状态都保留。
     """
     before = await config.resolve_preview(
+        request_policy=body.request_policy.model_dump(exclude_unset=True) if body.request_policy else None,
         providers=[p.model_dump(exclude_unset=True) for p in body.providers]
         if body.providers
         else None,
@@ -2402,10 +2417,12 @@ async def provider_usage(
         return {"day": None, "usage": {}, "profile_usage": None}
     effective = await config.effective()
     day = await store.current_day(session)
-    snapshot, profile_usage = await store.usage_today(list(effective.providers), day=day)
+    snapshot, profile_usage = await store.usage_today(day=day)
     return {
         "day": day.isoformat(),
-        "usage": snapshot,
+        "shared_daily_limit": effective.request_policy.daily_limit_effective(),
+        "total_tokens": total_tokens(snapshot) if profile_usage is not None else None,
+        "usage": {pid: entry for pid, entry in snapshot.items() if pid in effective.providers},
         "profile_usage": profile_usage,
         "limits": {
             pid: cfg.daily_limit_effective() for pid, cfg in effective.providers.items()

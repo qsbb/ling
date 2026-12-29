@@ -11,6 +11,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from ling.infra.group_limits import GroupLimit
 from ling.ports.model import (
+    DEFAULT_FIRST_RESPONSE_SECONDS,
     DEFAULT_MODEL_TIMEOUT_SECONDS,
     SLOT_LABELS,
     TEXT_ROLE_SPECS,
@@ -477,8 +478,32 @@ class ProviderModel:
         return entry
 
 
+@dataclass(frozen=True, kw_only=True)
+class RequestPolicy:
+    """一次请求共享整体期限。正数额度是上限，空值和旧修订的 -1 均为不限。"""
+
+    first_response_seconds: float = DEFAULT_FIRST_RESPONSE_SECONDS
+    timeout_seconds: float = DEFAULT_MODEL_TIMEOUT_SECONDS
+    max_output_tokens: int | None = None
+    daily_token_limit: int | None = None
+
+    def request_fields(self) -> dict:
+        return {
+            "first_response_seconds": self.first_response_seconds,
+            "timeout_seconds": self.timeout_seconds,
+            "max_output_tokens": self.max_output_tokens,
+            "daily_token_limit": self.daily_token_limit,
+        }
+
+    def max_output_effective(self) -> int | None:
+        return self.max_output_tokens if self.max_output_tokens and self.max_output_tokens > 0 else None
+
+    def daily_limit_effective(self) -> int | None:
+        return self.daily_token_limit if self.daily_token_limit and self.daily_token_limit > 0 else None
+
+
 @dataclass(frozen=True)
-class ProviderConfig:
+class ProviderConfig(RequestPolicy):
     provider_id: str
     kind: str  # fake | openai_compatible | anthropic | chat_responses | local
     base_url: str | None = None
@@ -487,31 +512,30 @@ class ProviderConfig:
     enabled: bool = True
     extra: dict = field(default_factory=dict)
     models: tuple[ProviderModel, ...] = ()
-    # ---------------------------------------------------- 传输与额度
-    #
-    # 这三项**属于供应商，不属于职责**。原来的位置是 `ProfileBinding`，
-    # 结果是同一家供应商下的五个职责各有一份超时和额度，改一次要改五处，
-    # 而它们本来就该是"这家怎么连、这家一天能用多少"。
-    #
-    # 温度不在这里：它已经交给上游模型的默认值（`ModelRequest.temperature=None`
-    # 时不发这个字段）。留一个只影响措辞、不影响成本的旋钮，比没有更糟。
-    timeout_seconds: float = DEFAULT_MODEL_TIMEOUT_SECONDS
-    # 单次请求的输出上限。-1（或 None）= 不限制，不往请求里放 max_tokens。
-    max_output_tokens: int | None = None
-    # 每日 token 额度。-1（或 None）= 不限制。超了之后这一家不再被调用，
-    # 见 `ling.models.quota`。
-    daily_token_limit: int | None = None
+    request_mode: Literal["inherit", "custom"] | None = None
+    global_policy: RequestPolicy = field(default_factory=RequestPolicy, repr=False)
+
+    def __post_init__(self) -> None:
+        # 进程内直接构造的供应商也可显式给出额度或时限，转为修订时保留。
+        if self.request_mode is None:
+            explicit = self.request_fields() != RequestPolicy().request_fields()
+            object.__setattr__(self, "request_mode", "custom" if explicit else "inherit")
+        if self.first_response_seconds > self.timeout_seconds:
+            object.__setattr__(self, "first_response_seconds", self.timeout_seconds)
+
+    def with_policy(self, policy: RequestPolicy) -> ProviderConfig:
+        if self.request_mode == "custom":
+            return replace(self, global_policy=policy)
+        # 全局日额由所有供应商共享，不能在每家再生成一份。
+        return replace(
+            self, global_policy=policy, first_response_seconds=policy.first_response_seconds,
+            timeout_seconds=policy.timeout_seconds, max_output_tokens=policy.max_output_tokens,
+            daily_token_limit=None,
+        )
 
     def max_output_effective(self) -> int | None:
-        """把 -1 / None 归一成"不限制"（返回 None）。"""
-        if self.max_output_tokens is None or self.max_output_tokens < 0:
-            return None
-        return self.max_output_tokens or None
-
-    def daily_limit_effective(self) -> int | None:
-        if self.daily_token_limit is None or self.daily_token_limit < 0:
-            return None
-        return self.daily_token_limit or None
+        caps = (super().max_output_effective(), self.global_policy.max_output_effective())
+        return min((cap for cap in caps if cap is not None), default=None)
 
 
 @dataclass(frozen=True)
@@ -601,6 +625,13 @@ class EffectiveConfig:
     speech_endpoint: str | None = None
     # A binding written while reflection was only a reserved name is not consent.
     reflection_pending: bool = False
+    request_policy: RequestPolicy = field(default_factory=RequestPolicy)
+
+    def __post_init__(self) -> None:
+        if any(p.global_policy != self.request_policy for p in self.providers.values()):
+            object.__setattr__(self, "providers", {
+                pid: p.with_policy(self.request_policy) for pid, p in self.providers.items()
+            })
 
     def for_speech(self, endpoint: str) -> EffectiveConfig:
         if self.speech_endpoint == endpoint:
@@ -721,7 +752,7 @@ class EffectiveConfig:
         """跟随职责使用实际选中的供应商。不可用的职责仍由路由拒绝。"""
         target = self.resolve_profile(profile)
         provider = self.providers.get(target.provider_id) if target.provider_id else None
-        return provider.timeout_seconds if provider else DEFAULT_MODEL_TIMEOUT_SECONDS
+        return provider.timeout_seconds if provider else self.request_policy.timeout_seconds
 
     def slot_of(self, profile: str) -> str | None:
         key = slot_for_profile(profile)
@@ -990,6 +1021,7 @@ __all__ = [
     "ModelSlot",
     "ProfileBinding",
     "ProviderConfig",
+    "RequestPolicy",
     "ResolvedProfile",
     "ResolutionSource",
 ]

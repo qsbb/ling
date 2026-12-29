@@ -43,7 +43,7 @@ async def test_default_timeout_and_saved_override_reach_the_selected_model(logge
     current = await read(client)
     profile = {"profile": "memory.extract", "provider_id": "writer", "model_id": "paper"}
     for patch, seconds in [
-        ({"kind": "fake", "enabled": True}, 60),
+        ({"kind": "fake", "enabled": True}, 120),
         ({"timeout_seconds": 95}, 95),
         ({"enabled": True}, 95),
         ({"timeout_seconds": 7}, 7),

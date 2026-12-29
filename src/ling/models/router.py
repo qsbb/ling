@@ -18,7 +18,7 @@ from typing import Any, Literal
 
 from ling.models import call_evidence
 from ling.models.http_evidence import transport_code
-from ling.models.quota import TokenQuotaStore, estimate_tokens_for
+from ling.models.quota import TokenQuotaStore, estimate_tokens_for, quota_denial
 from ling.models.registry import ProviderRegistry, UnknownProviderError
 from ling.models.request_limits import ContextWindowExceeded, InputTooLarge, limit_request
 from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected, ToolStreamError
@@ -263,29 +263,17 @@ class ModelRouter:
         return self._quota
 
     async def _quota_block(self, pcfg: ProviderConfig | None) -> ModelError | None:
-        """今天的额度用完了就返回一个错误，否则 None。
-
-        额度只拦"这一家"，不拦整轮：有备用供应商时调用方会换下一家。
-        """
-        if self._quota is None or pcfg is None:
+        if pcfg is None:
             return None
-        limit = pcfg.daily_limit_effective()
-        if limit is None:
+        denial = await quota_denial(self._quota, pcfg)
+        if denial is None:
             return None
-        used = await self._quota.used(pcfg.provider_id)
-        if used < limit:
-            return None
-        logger.warning(
-            "供应商 %s 今日额度已用完（%d/%d tokens），本轮跳过它",
-            pcfg.provider_id,
-            used,
-            limit,
-        )
+        logger.warning("供应商 %s 暂停调用，%s", pcfg.provider_id, denial.reason)
+        if denial.used is None:
+            return ModelError(ModelErrorKind.unavailable, denial.reason, diagnostic_code="quota_unavailable")
         return ModelError(
-            ModelErrorKind.quota_exhausted,
-            f"供应商 {pcfg.provider_id} 今天的 token 额度已用完"
-            f"（已用 {used} / 上限 {limit}）。换一家供应商、提高额度，或等明天重置。",
-            retriable=False,
+            ModelErrorKind.quota_exhausted, denial.reason, retriable=False,
+            diagnostic_code="global_quota_exhausted" if denial.shared else "quota_exhausted",
         )
 
     async def _record_usage(
@@ -434,6 +422,8 @@ class ModelRouter:
                 evidence["result"] = step["result"] = quota_block.kind.value
                 record("model", "candidate", "denied", stage="quota", code=quota_block.kind.value,
                        called=False, **fields)
+                if quota_block.diagnostic_code in {"global_quota_exhausted", "quota_unavailable"}:
+                    raise quota_block
                 last_error = quota_block
                 continue
             if tools and not provider_native_tools_support(provider):
@@ -446,7 +436,9 @@ class ModelRouter:
             # The caller authorized the initial input. Check again after a quota
             # lookup or on a different candidate, without rotating the first menu.
             refresh = before_fallback if index > 0 else None
-            waited = self._quota is not None and pcfg is not None and pcfg.daily_limit_effective() is not None
+            waited = self._quota is not None and pcfg is not None and (
+                pcfg.daily_limit_effective() is not None or pcfg.global_policy.daily_limit_effective() is not None
+            )
             recheck = recheck_authorization if index > 0 or waited else None
             if refresh or recheck:
                 evidence["result"] = step["result"] = "recheck"

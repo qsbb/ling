@@ -37,12 +37,14 @@ from ling.ports.config import (
     ProfileBinding,
     ProviderConfig,
     ProviderModel,
+    RequestPolicy,
     VoiceKind,
     VoiceSetting,
     VoiceWillingness,
     voice_requirement_issue,
 )
 from ling.ports.model import (
+    DEFAULT_FIRST_RESPONSE_SECONDS,
     DEFAULT_MODEL_TIMEOUT_SECONDS,
     SLOT_LABELS,
     SLOT_ORDER,
@@ -157,6 +159,65 @@ class DraftResult:
     state: str
     base_revision: int
     validation_errors: list[ValidationIssue] = field(default_factory=list)
+
+
+_REQUEST_DEFAULTS = RequestPolicy().request_fields()
+
+
+def _request_issues(prefix: str, raw: dict) -> list[ValidationIssue]:
+    issues = []
+    total = raw.get("timeout_seconds", DEFAULT_MODEL_TIMEOUT_SECONDS)
+    first = raw.get("first_response_seconds", DEFAULT_FIRST_RESPONSE_SECONDS)
+    for key, value in (("first_response_seconds", first), ("timeout_seconds", total)):
+        if type(value) not in (float, int) or not 1 <= value <= 600:
+            issues.append(ValidationIssue(f"{prefix}.{key}", "等待时间须在 1 到 600 秒之间"))
+    if not issues and "first_response_seconds" in raw and first > total:
+        issues.append(ValidationIssue(f"{prefix}.first_response_seconds", "首次响应时间不能超过整体请求时间"))
+    for key, label in (("max_output_tokens", "单次输出上限"), ("daily_token_limit", "日限额")):
+        cap = raw.get(key)
+        if cap is not None and (type(cap) is not int or (cap != -1 and cap <= 0)):
+            issues.append(ValidationIssue(f"{prefix}.{key}", f"{label}必须为正整数，或留空、填 -1 表示不限制"))
+    if raw.get("request_mode", "inherit") not in ("inherit", "custom"):
+        issues.append(ValidationIssue(f"{prefix}.request_mode", "请选择跟随全局或单独设置"))
+    return issues
+
+
+def _check_request_policy(prefix: str, raw: dict) -> None:
+    if errors := _request_issues(prefix, raw):
+        first = errors[0]
+        raise LingError(ErrorCode.invalid_request, first.message, field=first.field, status_code=422)
+
+
+def _provider_request(raw: dict, policy: RequestPolicy) -> dict:
+    """读取旧修订时仅升级旧默认值。写入新修订后显式选择的 60 秒会原样保留。"""
+    mode = raw.get("request_mode")
+    values = {k: raw.get(k, v) for k, v in _REQUEST_DEFAULTS.items()}
+    if mode is None:
+        if values["timeout_seconds"] == 60:
+            values["timeout_seconds"] = DEFAULT_MODEL_TIMEOUT_SECONDS
+        for key in ("max_output_tokens", "daily_token_limit"):
+            if values[key] in (-1, 0):
+                values[key] = None
+        values["first_response_seconds"] = min(values["first_response_seconds"], values["timeout_seconds"])
+        mode = "custom" if values != _REQUEST_DEFAULTS else "inherit"
+    if mode == "inherit":
+        return {**policy.request_fields(), "request_mode": mode, "daily_token_limit": None}
+    return {**values, "request_mode": mode}
+
+
+def _patch_provider_request(pid: str, raw: dict, existing: dict, policy: RequestPolicy) -> dict:
+    # 旧客户端可能回传整行。只在改动了数值时切换为自定义。
+    values = _provider_request(existing, policy)
+    edits = {k: raw[k] for k in _REQUEST_DEFAULTS if k in raw}
+    if "request_mode" in raw:
+        values["request_mode"] = raw["request_mode"]
+    elif any(v != existing.get(k, values[k]) for k, v in edits.items()):
+        values["request_mode"] = "custom"
+    values.update(edits)
+    if "timeout_seconds" in edits and "first_response_seconds" not in edits:
+        values["first_response_seconds"] = min(values["first_response_seconds"], values["timeout_seconds"])
+    _check_request_policy(f"providers.{pid}", values)
+    return _provider_request(values, policy)
 
 
 def _provider_shape_issues(pid: str, cfg: dict) -> list[ValidationIssue]:
@@ -584,6 +645,7 @@ class ConfigService:
     async def save_draft(
         self,
         *,
+        request_policy: dict | None = None,
         providers: list[dict] | None = None,
         profiles: list[dict] | None = None,
         slots: list[dict] | None = None,
@@ -605,6 +667,7 @@ class ConfigService:
         current_payload = payload_from_effective(base)
         _apply_patch(
             current_payload,
+            request_policy=request_policy,
             providers=providers,
             profiles=profiles,
             slots=slots,
@@ -637,6 +700,7 @@ class ConfigService:
     async def resolve_preview(
         self,
         *,
+        request_policy: dict | None = None,
         providers: list[dict] | None = None,
         profiles: list[dict] | None = None,
         slots: list[dict] | None = None,
@@ -661,6 +725,7 @@ class ConfigService:
         payload = payload_from_effective(base)
         _apply_patch(
             payload,
+            request_policy=request_policy,
             providers=providers,
             profiles=profiles,
             slots=slots,
@@ -675,7 +740,7 @@ class ConfigService:
         )
 
     async def validate_payload(self, payload: dict) -> list[ValidationIssue]:
-        issues: list[ValidationIssue] = []
+        issues = _request_issues("request_policy", payload.get("request_policy") or {})
         providers = {p.get("provider_id"): p for p in payload.get("providers", [])}
         for pid, cfg in providers.items():
             kind = cfg.get("kind")
@@ -685,50 +750,7 @@ class ConfigService:
             issues.extend(_provider_shape_issues(pid, cfg))
             issues.extend(_model_limit_issues(pid, cfg))
 
-            # 传输与额度：-1 表示不限制，其余必须是正数。
-            # 这些校验放在**供应商**这一层，因为三项都跟着供应商走；
-            # 职责那边只回答"交给谁"，不回答"怎么连、能用多少"。
-            timeout = cfg.get("timeout_seconds", DEFAULT_MODEL_TIMEOUT_SECONDS)
-            try:
-                timeout_val = float(timeout)
-            except (TypeError, ValueError):
-                issues.append(
-                    ValidationIssue(
-                        f"providers.{pid}.timeout_seconds", "timeout_seconds 必须是数字"
-                    )
-                )
-            else:
-                if not 1.0 <= timeout_val <= 600.0:
-                    issues.append(
-                        ValidationIssue(
-                            f"providers.{pid}.timeout_seconds",
-                            "timeout_seconds 必须在 1~600 秒之间",
-                        )
-                    )
-            for key, label in (
-                ("max_output_tokens", "单次输出上限"),
-                ("daily_token_limit", "日限额"),
-            ):
-                raw_value = cfg.get(key)
-                if raw_value is None:
-                    continue
-                try:
-                    value = int(raw_value)
-                except (TypeError, ValueError):
-                    issues.append(
-                        ValidationIssue(f"providers.{pid}.{key}", f"{label}必须是整数")
-                    )
-                    continue
-                # -1 是"不限制"的约定值；0 和 -2 之类没有含义，拦下来。
-                if value == -1:
-                    continue
-                if value <= 0:
-                    issues.append(
-                        ValidationIssue(
-                            f"providers.{pid}.{key}",
-                            f"{label}必须为正整数，或填 -1 表示不限制",
-                        )
-                    )
+            issues.extend(_request_issues(f"providers.{pid}", cfg))
 
             # 模型清单：空 id 是错误（前端不会提交，但 API 可能）；
             # 重复 id 在 `_clean_models` 里已按"最后一条生效"归一化，
@@ -1344,6 +1366,7 @@ def payload_from_effective(config: EffectiveConfig) -> dict:
     """
     slots = dict(config.slots)
     return {
+        "request_policy": config.request_policy.request_fields(),
         "providers": [
             {
                 "provider_id": p.provider_id,
@@ -1354,9 +1377,8 @@ def payload_from_effective(config: EffectiveConfig) -> dict:
                 "enabled": p.enabled,
                 "extra": dict(p.extra),
                 "models": [m.to_dict() for m in p.models],
-                "timeout_seconds": p.timeout_seconds,
-                "max_output_tokens": p.max_output_tokens,
-                "daily_token_limit": p.daily_token_limit,
+                "request_mode": p.request_mode,
+                **p.request_fields(),
             }
             for p in config.providers.values()
         ],
@@ -1398,6 +1420,7 @@ def payload_from_effective(config: EffectiveConfig) -> dict:
 def _apply_patch(
     payload: dict,
     *,
+    request_policy: dict | None = None,
     providers: list[dict] | None = None,
     profiles: list[dict] | None = None,
     slots: list[dict] | None = None,
@@ -1434,6 +1457,11 @@ def _apply_patch(
     if dialogue is not None:
         payload["dialogue"] = _merge_dialogue(payload["dialogue"], dialogue)
 
+    if request_policy is not None:
+        settings = {**_REQUEST_DEFAULTS, **payload.get("request_policy", {}), **request_policy}
+        _check_request_policy("request_policy", settings)
+        payload["request_policy"] = settings
+    policy = RequestPolicy(**payload.get("request_policy", {}))
     previous = payload.get("providers", [])
     if providers is not None:
         merged: dict[str, dict] = {p["provider_id"]: p for p in previous}
@@ -1460,15 +1488,7 @@ def _apply_patch(
                 "enabled": bool(raw.get("enabled", existing.get("enabled", True))),
                 "extra": dict(raw.get("extra", existing.get("extra", {}))),
                 "models": models,
-                "timeout_seconds": float(
-                    raw.get("timeout_seconds", existing.get("timeout_seconds", DEFAULT_MODEL_TIMEOUT_SECONDS))
-                ),
-                "max_output_tokens": raw.get(
-                    "max_output_tokens", existing.get("max_output_tokens")
-                ),
-                "daily_token_limit": raw.get(
-                    "daily_token_limit", existing.get("daily_token_limit")
-                ),
+                **_patch_provider_request(pid, raw, existing, policy),
             }
             # 预览和保存都按合并后的协议和两项参数一起校验。
             if errors := _model_limit_issues(pid, merged[pid]):
@@ -1477,6 +1497,11 @@ def _apply_patch(
                     ErrorCode.invalid_request, first.message, field=first.field, status_code=422,
                 )
         payload["providers"] = list(merged.values())
+
+    if request_policy is not None:
+        # 只改全局时也更新跟随值，保证新修订独立可读。
+        for entry in payload.get("providers", []):
+            entry.update(_provider_request(entry, policy))
 
     if profiles is not None:
         merged_profiles: dict[str, dict] = {p["profile"]: p for p in payload["profiles"]}
@@ -1650,6 +1675,7 @@ def effective_from_payload(
     log_denials_default: bool,
 ) -> EffectiveConfig:
     """修订 payload → 生效快照。运行期与设置页预览共用这一个解析。"""
+    policy = RequestPolicy(**payload.get("request_policy", {}))
     providers: dict[str, ProviderConfig] = {}
     for raw in list(payload.get("providers") or []):
         pid = raw.get("provider_id")
@@ -1664,9 +1690,8 @@ def effective_from_payload(
             enabled=bool(raw.get("enabled", True)),
             extra=dict(raw.get("extra") or {}),
             models=_provider_models(raw.get("models")),
-            timeout_seconds=float(raw.get("timeout_seconds", DEFAULT_MODEL_TIMEOUT_SECONDS)),
-            max_output_tokens=raw.get("max_output_tokens"),
-            daily_token_limit=raw.get("daily_token_limit"),
+            global_policy=policy,
+            **_provider_request(raw, policy),
         )
     profiles: dict[str, ProfileBinding] = {}
     reflection_pending = False
@@ -1690,6 +1715,7 @@ def effective_from_payload(
         )
     return EffectiveConfig(
         revision=revision,
+        request_policy=policy,
         providers=providers,
         profiles=profiles,
         reflection_pending=reflection_pending,

@@ -1,4 +1,4 @@
-"""供应商每日 token 额度：按天记账，用完就不再调用这一家。
+"""每日 token 额度按实例所在时区记账，全局和单家限额同时生效。
 
 ## 为什么按 token 而不是按钱
 
@@ -45,6 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ling.infra.models import ProviderTokenUsage, utcnow
 from ling.infra.security import new_id
+from ling.ports.config import ProviderConfig
 
 logger = logging.getLogger("ling.models.quota")
 
@@ -436,6 +437,48 @@ class TokenQuotaStore:
             {"profile": profile, **item, "cache_hit_ratio": _cache_ratio(item)}
             for profile, item in sorted(totals.items())
         ]
+
+
+def total_tokens(usage: dict[str, dict[str, object]]) -> int:
+    # 和配置的供应商清单无关。改名、移除连接均不重置当日用量。
+    return sum(v for row in usage.values() if isinstance(v := row.get("used_tokens"), int))
+
+
+@dataclass(frozen=True)
+class QuotaDenial:
+    shared: bool
+    used: int | None
+    limit: int
+
+    @property
+    def reason(self) -> str:
+        if self.used is None:
+            return "暂时无法核实今日用量，请稍后重试"
+        scope = "全局" if self.shared else "此供应商"
+        return f"{scope}今日 token 额度已用完（已用 {self.used} / 上限 {self.limit}）"
+
+
+async def quota_denial(quota: TokenQuotaStore | None, provider: ProviderConfig) -> QuotaDenial | None:
+    """有共享日额时，同一份读数检查两个限额，含尚在等待写入的增量。"""
+    if quota is None:
+        return None
+    shared = provider.global_policy.daily_limit_effective()
+    local = provider.daily_limit_effective()
+    if shared is not None:
+        snapshot, profiles = await quota.usage_today()
+        if profiles is None:
+            return QuotaDenial(True, None, shared)
+        used = total_tokens(snapshot)
+        if used >= shared:
+            return QuotaDenial(True, used, shared)
+        used = total_tokens({provider.provider_id: snapshot.get(provider.provider_id, {})})
+    elif local is not None:
+        used = await quota.used(provider.provider_id)
+    else:
+        return None
+    if local is not None and used >= local:
+        return QuotaDenial(False, used, local)
+    return None
 
 
 def estimate_tokens_for(messages: Sequence[object], reply: str) -> int:

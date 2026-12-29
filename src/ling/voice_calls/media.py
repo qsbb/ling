@@ -34,6 +34,7 @@ from ling.infra.voice_calls import VoiceCall
 from ling.kernel.call_delivery import Played
 from ling.kernel.mcp_execution import digest
 from ling.kernel.turn_settlement import TurnSourceChanged
+from ling.models.quota import quota_denial
 from ling.ports.speech import SpeechCall, SpeechError, SpeechErrorKind, SpeechUsage
 from ling.ports.voice_calls import CallAudio, Phrase
 from ling.universal.service import Rejected
@@ -166,9 +167,8 @@ class Media:
             await output.verify_attempt()
         await renew(self.ws, self.call.id)
         provider = self.target.access.provider
-        limit = provider.daily_limit_effective()
-        if limit and await self.state.quota.used(provider.provider_id) >= limit:
-            raise SpeechError(SpeechErrorKind.rate_limited, "此通话供应商今日额度已用完")
+        if denial := await quota_denial(self.state.quota, provider):
+            raise SpeechError(SpeechErrorKind.rate_limited, denial.reason)
 
     async def checkpoint(self, output: Output) -> None:
         await evidence.checkpoint(self.state.secret_box, self.call.id, output, self.target)

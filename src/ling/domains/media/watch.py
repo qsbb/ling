@@ -33,7 +33,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,6 +54,7 @@ from ling.domains.media.video import (
     resolve_watch_refs,
     short_ref_for,
 )
+from ling.models.quota import TokenQuotaStore, quota_denial
 
 if TYPE_CHECKING:
     from ling.config import Settings
@@ -118,32 +119,7 @@ async def video_quota_denial(
     quota: object | None,
     profile: str,
 ) -> str | None:
-    """看视频的额度还够不够？不够返回**人话**原因，够返回 ``None``。
-
-    ## 查的是哪一份账
-
-    **不自己维护计数器**（原来那套"每窗口每小时 2 次"已经删掉了）。查的是
-    `models/quota.py::TokenQuotaStore` —— 按 (供应商, 本地日) 累计的真实 token，
-    也就是 `router` 每次调用前自己会查的那一份。看视频走同一个 router、同一家
-    供应商，所以两边**天然共用一份额度**。
-
-    ## 为什么在这里提前查，而不是等 router 抛错
-
-    router 会在调用时抛 `quota_exhausted`，那时摄像头已经抽过帧、图片已经
-    编码好了——白烧一次 CPU。更重要的是：**这条路径要给用户一句人话**
-    （"今天的看视频额度用完了（已用 X / 上限 Y）"），而 `ModelError` 的文案
-    是给运维看的。提前查一次，就能把"为什么没看成"作为事实交给主回复链路。
-
-    ## 判据与 router 完全一致
-
-    ``limit = pcfg.daily_limit_effective()``；``limit is None`` = 没设限额 = 放行。
-    这里**不另立一套规则**：两边判据不同的话，会出现"额度页说还有、
-    看视频说没有"这种没人能解释的状态。
-
-    ``quota is None``（没装配账本，例如单测）时视为**没设限额**：放行。
-    这与 router 的行为一致（`_quota_block` 在 `self._quota is None` 时直接返回
-    None），不是"偷偷放开"。
-    """
+    """在抽取视频帧之前按路由同一份账本检查共享日额与供应商日额。"""
     if quota is None:
         return None
     used_fn = getattr(quota, "used", None)
@@ -158,13 +134,13 @@ async def video_quota_denial(
     pcfg = effective.providers.get(str(provider_id))
     if pcfg is None:
         return None
-    limit = pcfg.daily_limit_effective()
-    if limit is None:
+    denial = await quota_denial(cast(TokenQuotaStore, quota), pcfg)
+    if denial is None:
         return None
-    used = int(await used_fn(str(provider_id)))
-    if used < limit:
-        return None
-    note = QUOTA_NOTE.format(used=used, limit=limit)
+    if denial.used is None:
+        return denial.reason
+    used, limit = denial.used, denial.limit
+    note = denial.reason if denial.shared else QUOTA_NOTE.format(used=used, limit=limit)
     behavior_event(
         "video_quota_exhausted",
         f"看视频额度已用完（{used}/{limit} tokens，供应商 {provider_id}）",
