@@ -60,7 +60,8 @@ WINDOW_DECISION_PROMPT = """你正在决定现在是否要联系一个人。信�
 不要替任何人确认、发送或做交易，不要写消息，不要更换对象。
 只返回一个 JSON 对象：
 {"decision":"draft","ref":"c1","based_on":[],"reason":"一句内部依据"}
-也可用 pass 或 later；仅 later 要有 review_at（带时区 ISO 8601、晚于现在且早于窗口结束）。
+这次不联系时只需返回 {"decision":"pass"}。
+之后再考虑时把 draft 改为 later，并附 review_at（带时区 ISO 8601、晚于现在且早于窗口结束）。
 只引用这次 facts 中实际可见的代号。不要带额外字段。
 """
 
@@ -246,7 +247,12 @@ async def decide_window_contact(
                 and (at := _review_time(answer, context, opportunity.expires_at))):
             return WindowDecision("later", at)
         return None
-    decision, based_on = answer.get("decision"), answer.get("based_on")
+    decision = answer.get("decision")
+    if decision == "pass":
+        # A decline has no recipient or outgoing material to justify. Still
+        # verify any references supplied by clients using the longer form.
+        answer = {"ref": "c1", "based_on": [], "reason": "", **answer}
+    based_on = answer.get("based_on")
     if decision not in ("draft", "pass", "later") or answer.get("ref") != "c1":
         return None
     keys = {"decision", "ref", "based_on", "reason"}
@@ -259,7 +265,8 @@ async def decide_window_contact(
     aliases = {f.get("id") for f in context["facts"] if isinstance(f, dict)}
     reason = answer.get("reason")
     if (
-        set(answer) != keys or not isinstance(reason, str) or not reason.strip() or len(reason) > 360
+        set(answer) != keys or not isinstance(reason, str)
+        or (decision != "pass" and (not reason.strip() or len(reason) > 360))
         or not isinstance(based_on, list) or any(not isinstance(x, str) or x not in aliases for x in based_on)
     ):
         return None

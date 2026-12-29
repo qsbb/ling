@@ -661,7 +661,8 @@ async def project_tools(
             )
         can_pair = not initiative and paired and actions and name == actions.send
         if can_pair:
-            spec = replace(spec, description=spec.description + "若决定发送后立即撤回，设置 recall_after_send=true。",
+            condition = "只有对方本轮明确要求另发并立即撤回时，才" if same_window else "若决定发送后立即撤回，"
+            spec = replace(spec, description=spec.description + condition + "设置 recall_after_send=true。",
                            input_schema={**spec.input_schema, "properties": {
                                **spec.input_schema["properties"], "recall_after_send": {"type": "boolean"},
                            }})

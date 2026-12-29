@@ -360,3 +360,25 @@ async def test_natural_continuation_uses_timer_ledger_and_requires_exact_active_
             IdempotencyKey.scope == PROACTIVE_DISPATCH_SCOPE, IdempotencyKey.key == action,
         ))).all()
         assert len(claims) == 1 and claims[0].result_ref == "v1:sent"
+
+
+@pytest.mark.parametrize("fields", [{}, {"ref": "c1", "based_on": []}, {"reason": ""}])
+async def test_declining_contact_needs_no_justification_or_retry(logged_in, monkeypatch, fields):
+    from ling.domains.proactive.sources import CONTACT_DECLINED
+
+    action = await _window(logged_in, monkeypatch)
+    calls = []
+
+    async def decline(_config, *, messages, **_kwargs):
+        calls.append(messages)
+        yield ModelChunk(delta=json.dumps({"decision": "pass", **fields})), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=decline))
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    await worker.handle_scheduled_contact({})
+    async with session_scope() as db:
+        row = await db.get(ProactiveOpportunity, action)
+        assert row.rejected_reason == CONTACT_DECLINED and row.draft_text is None
+    assert len(calls) == 1 and not await _sent()
