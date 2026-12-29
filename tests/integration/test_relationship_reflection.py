@@ -100,6 +100,29 @@ async def test_rehearsal_can_be_remembered_without_adopting_the_characters_ident
         assert original.text == text and original.turn_id == packet["turn_id"]
 
 
+async def test_a_request_to_edit_a_groups_line_does_not_enroll_the_speaker_in_the_project(
+    logged_in: TestEnv, extractor: Router,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={})).json()["session_id"]
+    text = "剧社在排一场餐厅戏，台词是「随便你点，我都答应了」。帮我把这句改得口语一点。"
+    packet = await _packet(env, window, text)
+    extractor.answer = json.dumps([
+        {"slot": "ongoing_project", "value": "剧社在排一场餐厅戏", "confidence": 0.7, "attribution": "user"},
+        {"relationship": "我喜欢和对方一起琢磨台词。"},
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    assert len(extractor.seen) == 1
+    async with session_scope() as db:
+        assert not await db.scalar(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        ))
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and "琢磨台词" in view.note
+
+
 async def test_ending_tonights_activity_keeps_independent_facts_and_the_roles_impression(
     logged_in: TestEnv, extractor: Router,
 ) -> None:

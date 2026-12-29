@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import Literal
 
 from ling.contracts.model_output import parse_model_json
@@ -93,6 +94,19 @@ _OTHERS_MARKERS = ("他说", "她说", "他们", "她们", "我朋友", "我同�
 _KINSHIP_MARKERS = ("我爸", "我妈", "我哥", "我姐", "我弟", "我妹", "我爷", "我奶", "我姥")
 # 这些槽位默认指"用户自己的"，亲属语境下不成立
 _KINSHIP_SELF_SLOTS = ALLOWED_SLOTS - {"family", "important_date"}
+# “剧社在排戏” describes the group's work. Preserve “我在剧社排戏”,
+# “我和剧社在排戏” and ordinary reports that omit the subject.
+_GROUP_PROJECT = re.compile(
+    r"^[^我咱在，,]*(?:剧社|剧团|剧组|社团|乐队|团队|工作室|公司|学校|俱乐部)"
+    r"(?:最近|目前|现在|一直|也)?正?在"
+)
+_PARTICIPATION = r"参演|参与|参加|参赛|参展"
+_MY_PART = re.compile(rf"(?:我|咱)们?(?:也|还)?(?:正?在)?({_PARTICIPATION})(?:了|其中)?")
+_DECLINED_PART = re.compile(rf"^(?:我|咱)们?(?:也|还|并)?(?:不再?|没有?|未)(?:{_PARTICIPATION})")
+_WRITING_LINES = re.compile(
+    r"(?P<work>(?:我|咱)们?(?:最近|目前|现在)?正?在(?:[给为替帮][\w·]+)?(?:改写?|写))"
+    r"(?:台词|对白|旁白)"
+)
 _CORRECTION = re.compile(r"(?:刚才|上次|之前|前面)?(?:我)?说错了|更正一下|纠正一下")
 _CHANGE = re.compile(r"搬(?:了|家|到)|换(?:了|工作|到)|改(?:了|名|成)|现在(?:我)?(?:住|在|叫|搬)|已经不")
 _PAST = re.compile(r"^(?:我)?(?:以前|曾经|过去|原来)")
@@ -677,7 +691,29 @@ def _personal_fact_sources(value: str, text: str) -> list[str]:
     return [source for clause, source in clauses if _grounded(value, clause)]
 
 
+def _project_sources(value: str, text: str, sources: list[str]) -> list[str]:
+    """A group can supply the object of “我也参演”, never the speaker's participation."""
+    sources = [s for s in sources if not _DECLINED_PART.match(s)]
+    if not any(_GROUP_PROJECT.match(source) for source in sources):
+        return sources
+    # For overlapping projects, partial matches in two clauses can combine
+    # someone else's project with “我也参演别的戏”. Require a shared object.
+    owned = [s for s in sources if not _GROUP_PROJECT.match(s) and value in s]
+    for sentence in _SENTENCE_SPLIT.split(text):
+        for group, reply in pairwise(part.strip() for part in _CLAUSE_SPLIT.split(sentence)):
+            if group not in sources or not _GROUP_PROJECT.match(group):
+                continue
+            part = _MY_PART.fullmatch(reply)
+            if part and value.startswith(part[1]) and value[len(part[1]):] in group:
+                owned.append(f"{group}，{reply}")
+    return owned
+
+
 def _fact_source_gate(cand: Candidate, source: str) -> tuple[bool, str]:
+    if cand.slot == "ongoing_project" and (writing := _WRITING_LINES.fullmatch(source)):
+        # Check the speaker's activity. “台词” is its object here, and
+        # still introduces the supplied material for all other candidates.
+        source = writing["work"]
     decision = clause_level_personal_fact_gate(source)
     if not decision[0]:
         return decision
@@ -714,7 +750,7 @@ def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group:
     # 但不能要求逐字子串——模型会做合理改写（妈→母亲、省略量词），
     # 逐字匹配会把这些正常提炼全判成臆造（实测过，过拒很严重）。
     # 用最长公共子序列占比判断：改写仍高度相关，编造则几乎无重叠。
-    if cand.slot == "habit":
+    if cand.slot in {"habit", "ongoing_project"}:
         statement = speaker_request(without_line_directions(user_text))
     if _ROLEPLAY_PATTERN.search(cand.value) or (
         statement != user_text and cand.value in user_text and cand.value not in statement
@@ -748,6 +784,10 @@ def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group:
         return "含临时状态标记，不写成长期偏好"
     sources = _personal_fact_sources(cand.value, statement)
     if sources:
+        if cand.slot == "ongoing_project":
+            sources = _project_sources(cand.value, statement, sources)
+            if not sources:
+                return "缺少本人参与项目的证据"
         decisions = [_fact_source_gate(cand, source) for source in sources]
         if not any(allowed for allowed, _ in decisions):
             return decisions[0][1]

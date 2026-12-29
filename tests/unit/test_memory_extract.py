@@ -232,6 +232,47 @@ def test_paraphrasing_a_recent_action_cannot_turn_it_into_an_ongoing_project() -
     assert gate([project], user_text="我最近在改剧本。").accepted == [project]
 
 
+@pytest.mark.parametrize(("lead", "value"), [
+    ("剧社在排一场餐厅戏，", "剧社在排一场餐厅戏"),
+    ("青禾剧团正在排餐厅戏，", "排餐厅戏"),
+    ("隔壁工作室最近在拍短片。", "拍短片"),
+    ("（两个人在排餐厅戏。）", "排餐厅戏"),
+])
+def test_the_group_producing_a_line_is_not_evidence_of_the_speakers_project(lead: str, value: str) -> None:
+    text = f"{lead}台词是「我在排餐厅戏」。改得口语一点。我最近在写小说。"
+    group = Candidate(slot="ongoing_project", value=value)
+    own = Candidate(slot="ongoing_project", value="写小说")
+    assert gate([group, own], user_text=text).accepted == [own]
+
+
+@pytest.mark.parametrize("source", [
+    "我和剧社在排餐厅戏", "我最近在剧社排餐厅戏", "我们在排餐厅戏",
+    "最近在排餐厅戏", "剧社在排餐厅戏，我也在排餐厅戏",
+])
+def test_personal_work_can_share_a_subject_with_a_supplied_line(source: str) -> None:
+    work = Candidate(slot="ongoing_project", value="排餐厅戏")
+    assert gate([work], user_text=f"{source}，台词是「我都答应」。").accepted == [work]
+
+
+def test_a_group_activity_can_be_the_object_of_the_speakers_own_work() -> None:
+    group = "剧社正在排餐厅戏"
+    part = Candidate(slot="ongoing_project", value="参演餐厅戏")
+    edit = Candidate(slot="ongoing_project", value="改稿")
+    assert gate([part, edit], user_text=f"{group}，我也参演。我正在改稿。").accepted == [part, edit]
+    for unrelated in ("我不参演", "我也不参演餐厅戏", "我没有参演餐厅戏", "我也参演别的戏", "我只负责改稿"):
+        assert not gate([part], user_text=f"{group}，{unrelated}。").accepted
+
+
+@pytest.mark.parametrize("activity", ["给剧社改台词", "写对白", "替剧组改写旁白"])
+def test_work_on_lines_is_separate_from_the_speakers_role_in_them(activity: str) -> None:
+    project = Candidate(slot="ongoing_project", value=activity)
+    name = Candidate(slot="name", value="小宁")
+    text = f"我在{activity}，戏里有人拉住同伴说“就叫我小宁吧”，这一句怎么改自然点？"
+    assert gate([project, name], user_text=text).accepted == [project]
+    for context in ("戏里我在", "台词是， 我在", "我刚才在", "请你帮我", "听说他在"):
+        assert not gate([project], user_text=f"{context}{activity}。").accepted
+
+
 @pytest.mark.parametrize("hobby", ["角色扮演游戏", "角色扮演类游戏", "cosplay"])
 def test_talking_about_a_hobby_is_not_assuming_a_role(hobby: str) -> None:
     text = f"我喜欢{hobby}，我叫小秋。"
