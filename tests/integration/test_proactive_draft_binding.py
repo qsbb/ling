@@ -259,6 +259,10 @@ async def test_only_unscoped_reminder_can_use_equivalent_fallback(logged_in, mon
         async with session_scope() as session:
             (await session.get_one(ProactiveOpportunity, 'opp-target-test')).reason_code = "commitment_due"
 
+    greeting = "synthetic bound greeting"
+    if reminder:
+        greeting = "请带上两张票。" + "这是之前提到的入场细节。" * 17 + "时间已改到下周一。"
+
     class Router:
         def __init__(self):
             self.prompts = []
@@ -272,8 +276,8 @@ async def test_only_unscoped_reminder_can_use_equivalent_fallback(logged_in, mon
             async with session_scope() as session:
                 await save_window_overrides(session, window_id=first, expected_revision=1,
                     set_values={'persona_id': two.json()['persona_id']}, clear_fields=[], user_id='tester')
-            yield ModelChunk(delta='synthetic bound greeting'), StreamOutcome()
-            yield ModelChunk(done=True), StreamOutcome(text='synthetic bound greeting')
+            yield ModelChunk(delta=greeting), StreamOutcome()
+            yield ModelChunk(done=True), StreamOutcome(text=greeting)
 
     async def no_connector(window):
         return None
@@ -290,7 +294,7 @@ async def test_only_unscoped_reminder_can_use_equivalent_fallback(logged_in, mon
     async with session_scope() as session:
         row = await session.get(ProactiveOpportunity, 'opp-target-test')
         binding = await session.get(ProactiveDraftBinding, row.id)
-        assert row.draft_text == 'synthetic bound greeting'
+        assert row.draft_text == greeting
         assert binding.state == 'ready' and binding.target_window_id == first
         assert binding.snapshot['persona_id'] == one.json()['persona_id']
         if not reminder:
@@ -321,7 +325,7 @@ async def test_only_unscoped_reminder_can_use_equivalent_fallback(logged_in, mon
 
         from ling.infra.models import Message
 
-        messages = (await session.scalars(select(Message).where(Message.text == 'synthetic bound greeting'))).all()
+        messages = (await session.scalars(select(Message).where(Message.text == greeting))).all()
         assert [m.window_id for m in messages] == ([second] if reminder else [])
 
 

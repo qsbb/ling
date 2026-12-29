@@ -1748,56 +1748,23 @@ async def test_gate_uses_the_precise_channel_reason() -> None:
         assert decision.reasons == ([] if available else [reason])
 
 
-# ---------------------------------------------------------------- 草稿截断
+# ---------------------------------------------------------------- 草稿完整性
 
 
-def test_draft_trims_at_sentence_boundary() -> None:
-    """超长草稿要在**句子边界**截断，不能切在半句话上。
-
-    原来直接 `text[:200]`，会把"我路过你家楼下那家店，想起你说想吃"截成
-    "…想起你说想"，像话没说完被掐掉。宁可少说一句，也不要说半句。
-    """
-    from ling.domains.proactive.draft import trim_to_sentence
-
-    # 30 字会**切在第二句中间**：硬截断得到"…进去吃了碗面，味"这种半句，
-    # 这正是要防的。长度必须选在句子中间，否则测试是空跑的（踩过一次）。
-    long = "今天路过那家店。进去吃了碗面，味道还行。" * 20
-    out = trim_to_sentence(long, 30)
-    assert len(out) <= 30
-    assert out.endswith("。"), f"没落在句末：{out!r}"
-    # 对照：硬截断在同样长度上确实会切在半句，证明这个测试不是空跑
-    assert not long[:30].endswith("。"), "测试选的长度恰好落在句末，失去意义"
-
-
-def test_draft_trim_keeps_short_text_untouched() -> None:
-    """没超长就一个字都不改。"""
-    from ling.domains.proactive.draft import trim_to_sentence
-
-    assert trim_to_sentence("在吗？", 200) == "在吗？"
-
-
-def test_draft_trim_falls_back_when_no_punctuation() -> None:
-    """整段没有标点时退回硬截断——总比不截好。"""
-    from ling.domains.proactive.draft import trim_to_sentence
-
-    out = trim_to_sentence("啊" * 500, 20)
-    assert len(out) == 20
-
-
-async def test_draft_for_actually_uses_the_sentence_trim() -> None:
-    """`draft_for` 必须真的走句界截断——测 helper 不等于测接线。
-
-    前一版只测 `trim_to_sentence`，把 `draft_for` 改回硬截断照样绿
-    （负例没响就是证据）。这里换成假 router，断言最终返回的文本。
-    """
+@pytest.mark.parametrize(("reply", "finish"), [
+    ("在吗？", "stop"),
+    ("路过那家店。" * 40 + "不过今天临时休息。", "end_turn"),
+    ("长长的街景" * 50 + "没有标点", None),
+    ("你让我记得“别忘了带雨伞”", "stop"),
+    ("本来是明天，不过", "length"),
+    ("本来是明天，不过", "incomplete"),
+    ("本来是明天，不过", "missing"),
+], ids=["short", "whole", "no-punctuation", "quote", "limit", "interrupted", "no-done"])
+async def test_draft_for_keeps_the_entire_finished_message(reply, finish) -> None:
+    """正文末尾可能才是这次联系的重点。生成中断时不把半句话交给投递。"""
     from ling.domains.proactive.draft import draft_for
-    from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, REASON_USER_ASKED_LATER
+    from ling.domains.proactive.sources import REASON_COMMITMENT_DUE, REASON_SCHEDULE_CONTACT
     from ling.infra.models import ProactiveOpportunity
-
-    # 句子长度必须**不整除** MAX_DRAFT_CHARS，否则硬截断也刚好落在句末，
-    # 测试就空跑了（这个坑我踩了两次：20 字 × 200 正好整除）。
-    long_text = "路过那家店。" * 100  # 6 字一句，200 会切在句子中间
-    assert not long_text[:200].endswith("。"), "长度选得不对，测试会空跑"
 
     requests: list[str] = []
 
@@ -1807,8 +1774,9 @@ async def test_draft_for_actually_uses_the_sentence_trim() -> None:
             from ling.ports.model import ModelChunk
 
             requests.append(messages[-1].content)
-            yield ModelChunk(delta=long_text), StreamOutcome()
-            yield ModelChunk(done=True), StreamOutcome(text=long_text)
+            yield ModelChunk(delta=reply), StreamOutcome()
+            if finish != "missing":
+                yield ModelChunk(done=True, finish_reason=finish), StreamOutcome(text=reply)
 
     class _Cfg:
         async def effective(self):  # noqa: ANN202
@@ -1816,14 +1784,11 @@ async def test_draft_for_actually_uses_the_sentence_trim() -> None:
 
     now = datetime(2026, 1, 1, tzinfo=UTC)
     opportunity = ProactiveOpportunity(
-        id="opp_trim", reason="想说点日常", reason_code=REASON_USER_ASKED_LATER,
+        id="opp_reminder", reason="之前约好了提醒", reason_code=REASON_COMMITMENT_DUE,
         expires_at=now + timedelta(hours=1),
     )
     out = await draft_for(None, opportunity=opportunity, router=_Router(), config_reader=_Cfg(), now=now)
-    assert out is not None
-    assert len(out) <= 200
-    assert out.endswith("。"), f"没走句界截断：{out[-8:]!r}"
-    assert out == long_text[:long_text.rindex("。", 0, 200) + 1]
+    assert out == (None if finish in {"length", "incomplete", "missing"} else reply)
 
     # 相同动机若来自日程，缺少本轮活动上下文时不能直接生成普通草稿。
     opportunity.reason_code = REASON_SCHEDULE_CONTACT

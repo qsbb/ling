@@ -26,7 +26,7 @@ from ling.ports.model import ChatMessageIn
 logger = logging.getLogger("ling.domains.proactive.draft")
 
 PROFILE = "dialogue.fast"
-MAX_DRAFT_CHARS = 200
+
 
 @dataclass(frozen=True)
 class ActivityDraftInput:
@@ -439,27 +439,6 @@ async def choose_contact(
             return None
 
 
-# 句末标点：截断时要落到这里，不要切在半句话上
-_SENTENCE_END = "。！？!?…\n"
-
-
-def trim_to_sentence(text: str, limit: int = MAX_DRAFT_CHARS) -> str:
-    """超长时在**句子边界**截断。
-
-    原来直接 `text[:200]`，会把一句"我路过你家楼下那家店，想起你说想吃"截成
-    "…想起你说想"，读起来像话没说完就被掐了。宁可少说一句，也不要说半句。
-    实在找不到句末（整段没有标点）才退回硬截断。
-    """
-    cleaned = (text or "").strip()
-    if len(cleaned) <= limit:
-        return cleaned
-    head = cleaned[:limit]
-    cut = max(head.rfind(ch) for ch in _SENTENCE_END)
-    if cut > limit // 3:  # 至少要留下有意义的长度，不要只剩一两个字
-        return head[: cut + 1]
-    return head
-
-
 async def draft_for(
     session: AsyncSession | None,
     *,
@@ -471,8 +450,7 @@ async def draft_for(
     voice_help_for: Callable[[ProactiveOpportunity, object], Awaitable[str]] | None = None,
 ) -> str | None:
     """为一条机会生成开场白。失败返回 None，不写占位符。"""
-    from ling.models.router import StreamOutcome  # noqa: F401
-    from ling.ports.model import ChatMessageIn
+    from ling.models.behavior import BehaviorResponse
 
     moment = now or utcnow()
     expires = opportunity.expires_at
@@ -507,7 +485,7 @@ async def draft_for(
     context = f"我想找对方的原因：{opportunity.reason}"
     if voice_help_for is not None:
         system += "\n\n" + await voice_help_for(opportunity, effective)
-    chunks: list[str] = []
+    response = BehaviorResponse(allow_fallback=False, accept_bare_done=True, limit=None)
     try:
         async with track_calls("proactive", getattr(opportunity, "id", "")):
             async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
@@ -519,19 +497,11 @@ async def draft_for(
                 ],
                 allow_fallback=False,
             ):
-                if chunk.delta:
-                    chunks.append(chunk.delta)
-                if outcome.error is not None:
-                    logger.info("草稿生成失败：%s", outcome.error)
-                    return None
+                response.feed(chunk, outcome)
+        return response.text().strip() or None
     except Exception as exc:  # noqa: BLE001 - 生成失败不该让调度崩
         logger.info("草稿生成异常：%s", type(exc).__name__)
         return None
-
-    text = "".join(chunks).strip().strip('"“”')
-    if not text:
-        return None
-    return trim_to_sentence(text)
 
 
 async def draft_pending(

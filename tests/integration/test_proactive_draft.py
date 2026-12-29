@@ -117,6 +117,15 @@ async def test_draft_generates_text_for_candidates(logged_in: TestEnv) -> None: 
     assert all(r.draft_text == "刚想到个事，跟你唠两句。" for r in rows)
 
 
+async def test_completed_draft_is_stored_without_cutting_its_last_sentence() -> None:
+    oid, = await _seed()
+    text = "这是一份长记录。" * 255 + "最后一项已取消。"
+    async with session_scope() as session:
+        await draft_pending(session, actor_id=ACTOR, router=_Router(text=text), config_reader=_Config())
+    async with session_scope() as session:
+        assert (await session.get_one(ProactiveOpportunity, oid)).draft_text == text
+
+
 async def test_draft_is_idempotent(logged_in: TestEnv) -> None:  # noqa: ARG001
     """已有草稿的跳过——重复生成会让用户看到内容跳变。"""
     await _seed(1)

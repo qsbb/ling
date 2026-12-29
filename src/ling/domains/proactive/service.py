@@ -326,7 +326,7 @@ class ProactivityService:
             raise KeyError(opportunity_id)
         if output_modality not in {"text", "voice"}:
             raise ValueError("主动草稿表达形态无效")
-        row.draft_text = text[:2000]
+        row.draft_text = text
         row.output_modality = output_modality
         await self._session.flush()
 
