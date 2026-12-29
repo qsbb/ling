@@ -28,7 +28,7 @@ PROMPT = "你可以调用工具吗"
 REPLY = "在呀，怎么啦？"
 
 
-async def _setup(env, monkeypatch, *, debug, budget=3):
+async def _setup(env, monkeypatch, *, debug, budget=3, reply_text=REPLY):
     fake = _FakeOneBot()
     connector = _install(env, fake)
     monkeypatch.setattr(worker, "_group_reply_connector", AsyncMock(return_value=connector))
@@ -43,11 +43,11 @@ async def _setup(env, monkeypatch, *, debug, budget=3):
             respond = "是否被点名：是" in prompt
             if not respond:
                 choices.append(prompt)
-                respond = "此人上次说" in prompt and REPLY in prompt and PROMPT in prompt
+                respond = "此人上次说" in prompt and reply_text in prompt and PROMPT in prompt
             answer = json.dumps({"respond": respond, "reason": "角色判断", "length": "normal"})
         else:
             generations.append(messages)
-            answer = REPLY
+            answer = reply_text
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=answer)
 
@@ -188,3 +188,24 @@ async def test_signed_qqbot_followup_respects_explicit_target(logged_in, monkeyp
     else:
         assert len(choices) == 1 and "此人上次说" not in choices[0]
         assert not second.json()["delivered"]
+
+
+@pytest.mark.parametrize("debug", [True, False])
+async def test_group_followup_keeps_the_end_of_both_messages_and_no_partial_duplicate(
+    logged_in, monkeypatch, debug,
+):
+    request = "这份演出安排" + "写着周六下午开场，" * 37 + "最后一行更正为周日。"
+    reply = "看到了，" + "细节我再看一遍，" * 36 + "请以周日为准。"
+    event, choices, _ = await _setup(logged_in, monkeypatch, debug=debug, reply_text=reply)
+    assert (await event(932, "[CQ:at,qq=10001]" + request))["delivered"]
+    followup = "还有个问题" + "先说明一下背景，" * 37 + PROMPT
+    await event(933, followup)
+    if not debug:
+        async with session_scope() as db:
+            window_id = await db.scalar(select(Message.window_id).where(Message.text == followup))
+            cursor = await GroupAttentionScheduler(db, actor_id="actor_ling").ensure_cursor(window_id)
+            cursor.next_due_at = utcnow() - timedelta(seconds=1)
+        await worker.handle_attention_tick({})
+    prompt, = choices
+    assert "最后一行更正为周日" in prompt and "请以周日为准" in prompt
+    assert followup in prompt and prompt.count("还有个问题") == 1

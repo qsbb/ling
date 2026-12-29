@@ -731,7 +731,9 @@ class GroupAttentionScheduler:
                         "target_index": unseen.index(target),
                     }
                 if exchange:
-                    focus = f"本次看的这句：{target.attention_text[:240]}"
+                    # The page already contains the complete message. Link it by
+                    # its local index instead of repeating a misleading prefix.
+                    focus = f"这位发言人本次说的是第 {unseen.index(target) + 1} 条。"
                     decision_options["recent_exchange"] = f"{exchange.note}\n{focus}"
                 choice = await chooser(batch_text, speaker_subject_id=speaker, **decision_options)
                 if exchange:
@@ -1231,7 +1233,7 @@ async def previous_group_exchange(
     )) or not await authorized(source.id):
         return None
     note = json.dumps({
-        "此人上次说": source.text[:240], "你已发出": reply.text[:240],
+        "此人上次说": source.text, "你已发出": reply.text,
         "距发出秒数": int((arrived - reply.delivery_confirmed_at).total_seconds()),
         "其间群消息数": gap,
     }, ensure_ascii=False)
