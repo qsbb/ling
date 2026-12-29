@@ -82,8 +82,8 @@ describe('每日备份日程', () => {
     expect(toggle.checked).toBe(false);
     const select = box.getByLabelText('时间') as HTMLSelectElement;
     expect(select.value).toBe('3');
-    expect(select.disabled).toBe(true);
-    expect(box.getByText('自动备份已关闭。更改后立即保存。')).toBeTruthy();
+    expect(select.disabled).toBe(false);
+    expect(box.getByText('自动备份已关闭。可以先选时间，更改后立即保存。')).toBeTruthy();
   });
 
   it('停用状态下打开开关：只发 {enabled:true, hour_utc:<当前值>}', async () => {
@@ -128,11 +128,51 @@ describe('每日备份日程', () => {
     }
   });
 
-  it('关着的时候时间下拉是禁用的：关掉的日程没有"几点"可言', async () => {
-    installFetch({ status: () => status({ schedule: { enabled: false, hour_utc: 3 } }) });
+  it('关闭时先选整点，启用时直接采用新时间', async () => {
+    const calls = installFetch({});
     render(<BackupRestorePage onBack={() => {}} />);
     const box = await scheduleSection();
-    expect(((await box.findByLabelText('时间')) as HTMLSelectElement).disabled).toBe(true);
+    fireEvent.change(await box.findByLabelText('时间'), { target: { value: '9' } });
+    await box.findByText(/已保存：未启用（09:00 UTC/);
+    fireEvent.click(box.getByLabelText('每天自动备份'));
+    await box.findByText(/已保存：每天 09:00 UTC/);
+    expect(scheduleSaves(calls).map(({ body }) => body)).toEqual([
+      { enabled: false, hour_utc: 9 }, { enabled: true, hour_utc: 9 },
+    ]);
+  });
+
+  it('晚到的轮询更新任务进度，改时间时保留已保存的关闭状态', async () => {
+    const writes: unknown[] = [];
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    let reads = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        const schedule = JSON.parse(String(init.body));
+        writes.push(schedule);
+        return jsonResponse({ schedule });
+      }
+      const first = ++reads === 1;
+      if (!first) await delayed;
+      return jsonResponse({
+        ...status({ schedule: { enabled: true, hour_utc: 3 } }),
+        jobs: [{ id: 'create', action: 'create', status: first ? 'running' : 'succeeded' }],
+      });
+    }));
+    render(<BackupRestorePage onBack={() => {}} />);
+    const box = await scheduleSection();
+    await waitFor(() => expect(reads).toBe(2), { timeout: 4000 });
+    const toggle = box.getByLabelText('每天自动备份') as HTMLInputElement;
+    fireEvent.click(toggle);
+    await box.findByText(/已保存：未启用/);
+    release();
+    await screen.findByText(/备份 · 完成/);
+    expect(toggle.checked).toBe(false);
+    fireEvent.change(box.getByLabelText('时间'), { target: { value: '7' } });
+    await box.findByText(/已保存：未启用（07:00 UTC/);
+    expect(writes).toEqual([
+      { enabled: false, hour_utc: 3 }, { enabled: false, hour_utc: 7 },
+    ]);
   });
 
   it('宿主不可用时隐藏写入控件并说明原因', async () => {
@@ -167,7 +207,7 @@ describe('每日备份日程', () => {
     });
     const alerts = await box.findAllByRole('alert');
     expect(alerts.some((node) => (node.textContent ?? '').includes('宿主'))).toBe(true);
-    expect(box.getByText('自动备份已关闭。更改后立即保存。')).toBeTruthy();
+    expect(box.getByText('自动备份已关闭。可以先选时间，更改后立即保存。')).toBeTruthy();
   });
 
   it('已经有 scheduled-* 任务时，页面照常展示最近一条，且不会因为渲染去写日程', async () => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, backupDownloadPath, type BackupArchive, type BackupStatus } from '../api';
 import {
   describeSchedule,
@@ -57,6 +57,23 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const pending = useRef<{ action: string; id: string } | null>(null);
 
+  const scheduleRevision = useRef(0);
+  const requests = useRef(0);
+  const applied = useRef(0);
+  const loadStatus = useCallback(async (signal?: AbortSignal) => {
+    const revision = scheduleRevision.current;
+    const request = ++requests.current;
+    const next = await api.backupStatus(signal);
+    if (!signal?.aborted && request > applied.current) {
+      applied.current = request;
+      // 查询发出后可能已保存新日程。仍接收任务进度，保留刚确认的开关和时间。
+      setStatus((current) => current && revision !== scheduleRevision.current
+        ? { ...next, schedule: current.schedule } : next);
+      setNetworkError(null);
+    }
+    return next;
+  }, []);
+
   const queue = async (archive?: BackupArchive) => {
     const action = archive ? 'restore' : 'create';
     if (status?.protocol !== 2) return api.queueBackup(action, archive?.name);
@@ -70,10 +87,9 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
     try {
       return await api.queueBackup(action, archive?.name, id, archive?.archive_id);
     } catch (error) {
-      const latest = await api.backupStatus();
+      const latest = await loadStatus();
       const original = latest.jobs.find(job => job.id === id);
       if (!original) throw error;
-      setStatus(latest);
       return original;
     }
   };
@@ -86,18 +102,14 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
     const controller = new AbortController();
     const loadInitial = async () => {
       try {
-        const state = await api.backupStatus(controller.signal);
-        if (!controller.signal.aborted) {
-          setStatus(state);
-          setNetworkError(null);
-        }
+        await loadStatus(controller.signal);
       } catch (cause) {
         if (!controller.signal.aborted) setNetworkError(explainError(cause).reason);
       }
     };
     void loadInitial();
     return () => controller.abort();
-  }, []);
+  }, [loadStatus]);
 
   useEffect(() => {
     if (!working && !status?.maintenance) return;
@@ -105,11 +117,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       try {
-        const state = await api.backupStatus(controller.signal);
-        if (!controller.signal.aborted) {
-          setStatus(state);
-          setNetworkError(null);
-        }
+        await loadStatus(controller.signal);
       } catch (cause) {
         if (!controller.signal.aborted) setNetworkError(explainError(cause).reason);
       } finally {
@@ -127,14 +135,14 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [working, status?.maintenance?.id]);
+  }, [loadStatus, working, status?.maintenance?.id]);
 
   const run = async (action: () => Promise<unknown>) => {
     setBusy(true);
     setActionError(null);
     try {
       await action();
-      setStatus(await api.backupStatus());
+      await loadStatus();
       pending.current = null;
     } catch (cause) {
       setActionError(explainError(cause).reason);
@@ -151,6 +159,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
     setScheduleNotice(null);
     try {
       const saved = await api.saveBackupSchedule(next);
+      scheduleRevision.current += 1;
       setStatus((current) => (current ? { ...current, schedule: saved.schedule } : current));
       setScheduleNotice(`已保存：${describeSchedule(saved.schedule)}。`);
     } catch (cause) {
@@ -268,7 +277,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
               时间
               <select
                 value={schedule.hour_utc}
-                disabled={Boolean(scheduleBlock) || !schedule.enabled}
+                disabled={Boolean(scheduleBlock)}
                 onChange={(event) => {
                   if (!status) return;
                   void saveSchedule({ enabled: schedule.enabled, hour_utc: Number(event.target.value) });
@@ -284,7 +293,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
           </div>}
           <p className="card__hint" role="status">
             {!status?.schedule ? '暂时无法确认备份计划。' : !status.available ? (schedule.enabled ? '原计划为' + describeSchedule(schedule) + '，请核对运行结果。' : '未启用自动备份。') :
-             schedule.enabled ? '按 UTC 时间运行。更改后立即保存。' : '自动备份已关闭。更改后立即保存。'}
+             schedule.enabled ? '按 UTC 时间运行。更改后立即保存。' : '自动备份已关闭。可以先选时间，更改后立即保存。'}
           </p>
           {scheduleError ? (
             <p className="field__error" role="alert">
