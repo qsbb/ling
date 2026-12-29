@@ -14,7 +14,7 @@ from ling.infra.models import Operation
 from ling.kernel import mcp_tools
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 from tests.integration.test_tool_activity import BASE, _change, _turn, _window
-from tests.integration.test_tools_turn_wiring import _bind_model
+from tests.integration.test_tools_turn_wiring import _bind_model, _model_response
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 
 pytestmark = pytest.mark.w0_web
@@ -22,7 +22,7 @@ SCHEMA = {"type": "object", "properties": {"keyword": {"type": "string", "minLen
 SECRET = "synthetic-auth-marker"
 
 
-async def _setup(env, endpoint, monkeypatch, case):
+async def _setup(env, endpoint, monkeypatch, case, *, receipt="public-receipt", upstream_truncated=False):
     await _bind_model(env, search_sources=None)
     wid = await _window(env)
     events = []
@@ -86,7 +86,9 @@ async def _setup(env, endpoint, monkeypatch, case):
             assert message["params"] == {"name": "lookup.docs", "arguments": params}
             if case in ("timeout", "review_timeout"):
                 raise httpx.ReadTimeout("synthetic timeout")
-            result = {"content": [{"type": "text", "text": "public-receipt"}], "isError": case == "error"}
+            result = {"content": [{"type": "text", "text": receipt}], "isError": case == "error"}
+            if upstream_truncated:
+                result["truncated"] = True
         return httpx.Response(200, headers=headers, json={
             "jsonrpc": "2.0", "id": 999 if case == "wrong_id" and method == "tools/call" else message["id"],
             "result": result,
@@ -266,3 +268,62 @@ async def test_dispatch_depends_on_current_complete_catalogue(
         op, = (await db.scalars(select(Operation).where(Operation.kind == mcp_tools.KIND))).all()
         assert op.state == reply["outcome"] == outcome
     assert ("public-receipt" in reply["data"]) == (outcome == "succeeded")
+
+
+@pytest.mark.parametrize("mode", ["fits", "pages", "revoked", "upstream"])
+async def test_one_tool_call_can_read_its_whole_receipt_without_redispatch(logged_in, endpoint, monkeypatch, mode):
+    source = ("折" * 1600 if mode in {"fits", "upstream"} else '细节🌙\n"\\' * 395) + "改为次日"
+    original = httpx.MockTransport.handle_async_request
+    requested = []
+
+    async def follow(transport, request):
+        response = await original(transport, request)
+        if request.url.host == "mcp.example.test":
+            return response
+        body = json.loads(request.content)
+        if requested and mode == "revoked":
+            # The prior batch has been withdrawn. The generic mock would
+            # propose the same operation again when it sees no tool messages.
+            return _model_response({"content": "不再查看了。"}, "stop")
+        tools = [m for m in body.get("messages", []) if m["role"] == "tool"]
+        if not tools or len(tools) > 1 or mode in {"fits", "upstream"}:
+            return response
+        payload = json.loads(tools[0]["content"])
+        data = json.loads(payload["data"])
+        name = endpoint.tool_name
+        definition = next(t["function"] for t in body["tools"] if t["function"]["name"] == name)
+        requested.append((definition, data["next_start"]))
+        if mode == "revoked":
+            server = (await logged_in.client.get("/v1/mcp/servers")).json()
+            rows = server["servers"]
+            revoked = await logged_in.client.patch(f"/v1/mcp/servers/{rows[0]['id']}", json={"enabled": False})
+            assert revoked.is_success
+        return _model_response({"tool_calls": [{
+            "index": 0, "id": "read_2", "type": "function",
+            "function": {"name": name, "arguments": json.dumps({"start": data["next_start"]})},
+        }]}, "tool_calls")
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", follow)
+    events, _, _ = await _setup(
+        logged_in, endpoint, monkeypatch, "normal", receipt=source, upstream_truncated=mode == "upstream",
+    )
+    assert events.count("tools/call") == 1
+    messages = endpoint.requests[-1]["messages"]
+    if mode == "revoked":
+        assert requested and len(endpoint.requests) >= 3
+        assert "改为次日" not in json.dumps(messages, ensure_ascii=False)
+        assert all("细节🌙" not in m["content"] for m in messages if m["role"] == "tool")
+        return
+    payloads = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+    assert all(p["untrusted"] and len(p["data"]) <= 2000 for p in payloads)
+    pages = [json.loads(p["data"]) for p in payloads]
+    assert "".join(page["data"] for page in pages) == source
+    if mode == "pages":
+        assert len(requested) == 1 and requested[0][0]["parameters"]["required"] == ["start"]
+        assert len(pages) == 2 and all(p["truncated"] for p in payloads)
+        assert pages[0]["total_chars"] == len(source)
+        assert pages[1]["start"] == pages[0]["end"] and pages[1]["next_start"] is None
+        assert [p["outcome"] for p in payloads] == ["succeeded", "observed"]
+    else:
+        assert bool(payloads[0].get("truncated")) == (mode == "upstream")
+        assert bool(pages[0].get("upstream_truncated")) == (mode == "upstream")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from datetime import timedelta
 
 from jsonschema import Draft202012Validator
@@ -49,8 +50,29 @@ def _binding(window: Window) -> str:
                     window.platform_account_ref, window.connector_window_ref])
 
 
-def _reply(state: str, data: str = "") -> str:
-    return json.dumps({"status": state, "data": data}, ensure_ascii=False)
+def _reply(state: str, data: str = "", *, truncated: bool = False) -> str:
+    flags = {"truncated": True, "upstream_truncated": True} if truncated else {}
+    return json.dumps({"status": state, "data": data, **flags}, ensure_ascii=False)
+
+
+def _page(receipt: dict, start: int, limit: int) -> str:
+    """Pack a whole JSON object. Offsets count decoded characters, not escape sequences."""
+    text = receipt["data"]
+
+    def pack(end: int) -> str:
+        return json.dumps({
+            **receipt, "data": text[start:end], "start": start, "end": end, "total_chars": len(text),
+            "truncated": True, "next_start": end if end < len(text) else None,
+        }, ensure_ascii=False, separators=(",", ":"))
+
+    lo, hi = start, min(start + limit, len(text))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(pack(mid)) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return pack(lo)
 
 
 async def _check(db, settings: Settings, p: dict, subject: str, *, review: bool = False):
@@ -99,7 +121,8 @@ async def current_bindings(settings: Settings, window: Window, names: set[str]) 
 
 
 async def project(settings: Settings, window: Window, turn_id: str, text: str,
-                  privacy_revision: int) -> list[tuple[ToolSpec, ToolHandler]]:
+                  privacy_revision: int, *, readers: dict[str, tuple[ToolSpec, ToolHandler]] | None = None,
+                  ) -> list[tuple[ToolSpec, ToolHandler]]:
     """Local catalogue only. Dispatch checks the live schema before submitting any arguments."""
     store = McpServerStore(settings.data_dir / MCP_SERVERS_FILENAME)
     if not store.path.is_file() or not text.strip():
@@ -123,9 +146,6 @@ async def project(settings: Settings, window: Window, turn_id: str, text: str,
                 "fingerprint": grant_fingerprint(server, grant),
             }
 
-            async def handle(args: dict, p=params) -> str:
-                return await _propose(settings, p, subject, args, text)
-
             note = "提交后需在工具与插件确认。" if grant.requires_confirmation else ""
             spec = ToolSpec(
                 tool_id=tool_id, version="1.0.0", risk=ToolRisk.external_call, reversible=False,
@@ -134,6 +154,37 @@ async def project(settings: Settings, window: Window, turn_id: str, text: str,
                 binding_revision=_digest([binding, permit, params["fingerprint"]]),
                 description=f"外部 MCP · {grant.name}。{grant.description[:240]} 只使用本条消息中的参数。{note}",
             )
+            async def handle(args: dict, p=params, tool=spec) -> str:
+                raw = await _propose(settings, p, subject, args, text)
+                if len(raw) <= tool.model_result_chars:
+                    return raw
+                receipt = json.loads(raw)
+                if receipt.get("status") != "succeeded":
+                    return raw
+
+                async def read_receipt(query: dict) -> str:
+                    start = query.get("start")
+                    if type(start) is not int or not 0 <= start < len(receipt["data"]):
+                        return _reply("denied", "回执位置无效")
+                    try:
+                        async with session_scope() as db:
+                            await _check(db, settings, p, subject)
+                    except Exception:
+                        return _reply("denied")
+                    return _page({**receipt, "status": "observed"}, start, tool.model_result_chars)
+
+                if readers is not None:
+                    # One operation per grant and turn. After success this exact
+                    # name only reads that receipt, under the original live grant.
+                    readers[tool.tool_id] = (replace(
+                        tool, risk=ToolRisk.read_only, idempotent=True, reversible=True,
+                        description="仅查看本轮已执行操作的回执，不会再次调用外部服务。start 是字符位置，可用 next_start 续读。",
+                        input_schema={"type": "object", "properties": {
+                            "start": {"type": "integer", "minimum": 0, "maximum": len(receipt["data"]) - 1},
+                        }, "required": ["start"], "additionalProperties": False},
+                    ), read_receipt)
+                return _page(receipt, 0, tool.model_result_chars)
+
             result.append((spec, handle))
         return result
 
@@ -209,7 +260,7 @@ async def _dispatch(settings, op_id, p, subject, args, *, confirmed: bool) -> st
             op = await db.get(Operation, op_id, with_for_update=True)
             if op and op.state == "dispatching":
                 op.state = exchange.state
-    return _reply(exchange.state, exchange.text)
+    return _reply(exchange.state, exchange.text, truncated=exchange.truncated)
 
 
 def status(op: Operation) -> str:

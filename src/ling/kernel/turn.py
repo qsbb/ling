@@ -1760,6 +1760,7 @@ class TurnCoordinator:
                 # 外部插件工具：管理员登记 + 授予 tools + 本轮受众允许才注册。
                 # 注册在 run_turn 的 async 上下文里完成；账本函数本身是同步的。
                 external_tool_defs: list[tuple[ToolSpec, ToolHandler]] = []
+                receipt_readers: dict[str, tuple[ToolSpec, ToolHandler]] = {}
                 if (
                     self._settings is not None
                     and self._tool_registry is None
@@ -1777,6 +1778,7 @@ class TurnCoordinator:
                         try:
                             external_tool_defs.extend(await mcp_tools.project(
                                 self._settings, window, turn_id, user_text, audience.revision,
+                                readers=receipt_readers,
                             ))
                         except Exception:  # Unreadable third party registrations cannot block local conversation.
                             logger.info("本轮无法读取 MCP 工具目录")
@@ -1988,6 +1990,7 @@ class TurnCoordinator:
                     # The optional group viewport has now been materialized.
                     await session.commit()
                 tool_ledger.turn_id = turn_id
+                tool_ledger.receipt_readers = receipt_readers
                 watched_external = set(tool_ledger.external_tool_ids) - {WEB_SEARCH_TOOL_ID}
                 if (self._settings and audience and tool_ledger.registry and tool_ledger.navigation
                         and (channel_tools or device_tools or watched_external)):
@@ -5536,6 +5539,17 @@ class TurnCoordinator:
                         if omit_stale_batches(request_messages, withdrawn):
                             ledger.navigation = ChatNavigation(ledger.navigation.scope, ledger.navigation.goal)
                             ledger.lookup_bound = False
+                if ledger.receipt_readers and ledger.registry:
+                    # Keep the grant identity for rechecks and stale-batch removal.
+                    # The replacement handler exists only in this turn's registry.
+                    ledger.registry = ledger.registry.fork()
+                    for definition in definitions:
+                        name = definition["name"]
+                        if name in step_tools and name in ledger.receipt_readers:
+                            spec, reader = ledger.receipt_readers[name]
+                            ledger.registry.register(spec, reader, replace=True)
+                            definition.update(description=spec.description, parameters=spec.input_schema)
+                    ledger.receipt_readers.clear()
                 if ledger.work_view and "work_manage" in allowed_names:
                     await ledger.work_view.project(definitions, request_messages)
                 step_messages = request_messages
@@ -6216,6 +6230,8 @@ def _tool_result_payload(
     truncated = success and tool_id != "qq_view" and len(data) > limit
     if truncated:
         data = data[:limit]
+    elif data and spec.action_receipt and tool_id.startswith("mcp_") and state in {"succeeded", "observed"}:
+        truncated = json.loads(data).get("truncated") is True
     error = None
     if pending:
         # Only a local review request exists. No remote data or observation time exists yet.
@@ -6574,6 +6590,7 @@ class _ToolLedger:
     refresh: Callable[[], Awaitable[set[str]]] | None = None
     offered: set[str] = field(default_factory=set)
     pending_mcp: dict[str, str] = field(default_factory=dict)
+    receipt_readers: dict[str, tuple[ToolSpec, ToolHandler]] = field(default_factory=dict, repr=False)
     lookups: list[dict[str, Any]] = field(default_factory=list)
     views: list[dict[str, int | bool]] = field(default_factory=list)
     availability: ToolAvailability | None = None

@@ -121,6 +121,7 @@ class McpCallResult(BaseModel):
 
     is_error: bool = False
     text: str = ""
+    truncated: bool = False
 
 
 class McpToolGrant(BaseModel):
@@ -533,7 +534,7 @@ class McpHttpClient:
             raise McpClientError("无法核实 MCP 执行回执")
         is_error = result.get("isError", False)
         text = _extract_call_text(result.get("content"))
-        return McpCallResult(is_error=is_error, text=text)
+        return McpCallResult(is_error=is_error, text=text, truncated=result.get("truncated") is True)
 
 
 class McpServerStore:

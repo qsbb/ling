@@ -213,8 +213,8 @@ class McpExchange:
                     self.code = "tool_error"
                 else:
                     self.state = "succeeded"
-                    self.text = result.text[:1600]
-                    self.truncated = len(result.text) > len(self.text)
+                    self.text = result.text
+                    self.truncated = result.truncated
         except Unavailable:
             self.state = "unknown" if self.sent else "denied"
             self.code = "recheck"

@@ -247,7 +247,10 @@ async def execute(settings, call, offer, mark):
         )
         if exchange.state != "succeeded":
             return exchange.state, None
-        output, truncated = exchange.text, exchange.truncated
+        # Only the persistent work observation uses this excerpt. Chat pages
+        # the original receipt in memory without dispatching a second call.
+        output = exchange.text[:1600]
+        truncated = exchange.truncated or len(output) < len(exchange.text)
     else:
         sent = False
         try:
