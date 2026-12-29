@@ -19,7 +19,7 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
     at = datetime(2026, 12, 18, 10, tzinfo=UTC)
     settings = SimpleNamespace(actor_id="self", autonomous_life_enabled=enabled,
                                agenda_observation_enabled=True)
-    effective = SimpleNamespace(revision=1, persona_id="p", dialogue=SimpleNamespace(
+    effective = SimpleNamespace(revision=1, persona_id="p", model_timeout=lambda _: 90, dialogue=SimpleNamespace(
         quiet_start=(0, 0), quiet_end=(0, 0)), life=None)
     cfg = SimpleNamespace(effective=AsyncMock(return_value=effective))
     window = SimpleNamespace(id="private-window-id", actor_id="self", visibility=GROUP_VISIBILITY,
@@ -66,19 +66,30 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
         serialized.append(kwargs["messages"])
         chunk = SimpleNamespace(delta='{"action":"look","index":1}', done=True, finish_reason="stop",
                                 kind="delta", provider_call_id=None, is_tool_event=lambda: False)
-        yield chunk, SimpleNamespace(error=None, tool_call_proposed=False, fallback_used=False)
+        yield chunk, phone.StreamOutcome(text=chunk.delta, finish_reason="stop")
 
     session = SimpleNamespace(
         commit=AsyncMock(),
         get=AsyncMock(side_effect=lambda cls, *a, **k: window if cls is phone.Window else SimpleNamespace(
-            state="idle", next_look_at=at + timedelta(minutes=5))),
+            state="idle", next_look_at=at + timedelta(minutes=5), updated_at=at)),
         scalars=AsyncMock(return_value=["private-message-id"]),
     )
+    resume = AsyncMock()
+    background = phone.PhoneChoices(resume)
+    scheduler = AsyncMock()
     due, picked = await phone._choose(
         session, settings=settings, router=SimpleNamespace(stream=stream), config=cfg,
-        notices=[notice], now=at, effective=effective,
+        notices=[notice], now=at, effective=effective, scheduler=scheduler, background=background,
     )
-    assert due == [window.id] and picked
+    assert due == [] and picked is None and background.busy
+    scheduler.defer_claim.assert_awaited_once_with(window.id, now=at)
+    session.commit.assert_awaited_once()
+    assert background.task
+    await background.task
+    resume.assert_awaited_once()
+    selected = resume.await_args.args[0]
+    picked = selected.notice
+    assert selected.status == "look" and picked and picked.window_id == window.id
     payload = serialized[0][1].content
     model = json.loads(payload)
     assert model["当前计划类别"] == "reading"

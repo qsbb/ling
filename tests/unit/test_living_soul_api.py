@@ -225,7 +225,11 @@ def compile_context(tmp_path, monkeypatch, now):
         compiler._conversation.read_window_context = AsyncMock(return_value=None)
         compiler._conversation.messages_for_prompt = AsyncMock(return_value=[])
         compiler._has_replyable_ids = AsyncMock(return_value=False)
-        monkeypatch.setattr(AudienceSnapshot, "freeze", AsyncMock(return_value=snapshot))
+        async def freeze(_session, *, whole_group_source_ids, **kwargs):
+            assert whole_group_source_ids == frozenset({"group-message"})
+            return replace(snapshot, whole_group_source_ids=whole_group_source_ids if is_group else frozenset())
+
+        monkeypatch.setattr(AudienceSnapshot, "freeze", freeze)
         monkeypatch.setattr(purge, "has_open_purge", AsyncMock(
             return_value=purging, side_effect=RuntimeError("purge status unavailable") if purge_error else None,
         ))
