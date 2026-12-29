@@ -78,13 +78,13 @@ async def test_outside_quote_and_incomplete_next_message_are_not_in_the_page(log
         assert (await db.get_one(Message, ids[2])).attention_state == "unseen"
 
 
-async def test_long_first_message_keeps_the_correction_and_shows_the_gap(logged_in):
+async def test_long_first_message_keeps_the_whole_original(logged_in):
     wid = await _group_window(logged_in)
-    ids = await _seed_unseen(wid, ["约好周末出发" + "甲" * (DECISION_TEXT_LIMIT * 2) + "更正：已取消", "下一条"])
+    original = "约好周末出发" + "甲" * DECISION_TEXT_LIMIT + "临时改了地点" + "乙" * DECISION_TEXT_LIMIT + "更正：已取消"
+    ids = await _seed_unseen(wid, [original, "下一条"])
     result, _, user = await _poll(logged_in, wid, {"respond": True, "focus": 1})
     [item] = json.loads(user.split("消息内容：", 1)[1])
-    assert item["text"].startswith("约好周末出发") and item["text"].endswith("更正：已取消")
-    assert item["truncated"] and "中间省略" in item["text"] and len(item["text"]) <= DECISION_TEXT_LIMIT
+    assert item["text"] == original and "truncated" not in item
     data = json.loads(result.batch_text.split("\n", 1)[1])
     assert data["selected"] == item and result.read_count == 1
     async with session_scope() as db:

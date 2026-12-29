@@ -216,7 +216,7 @@ async def _set_window_persona(
 
 
 @pytest.mark.parametrize("new_input", [False, True])
-async def test_visible_prefix_can_be_answered_unless_more_input_arrives(logged_in, monkeypatch, new_input):
+async def test_complete_page_can_be_answered_unless_more_input_arrives(logged_in, monkeypatch, new_input):
     from ling import worker
     from ling.domains.attention import DECISION_TEXT_LIMIT
 
@@ -226,7 +226,7 @@ async def test_visible_prefix_can_be_answered_unless_more_input_arrives(logged_i
     async with session_scope() as db:
         (await db.get_one(Message, prior)).attention_state = "seen"
     padding = "甲" * DECISION_TEXT_LIMIT
-    text = f"今晚聚餐{padding}屏外中段{padding}改到周五"
+    text = f"今晚聚餐{padding}改期依据{padding}改到周五"
     ids = await _seed_unseen(wid, [text, "下一页的旧话题"], start_seq=2)
     original = router.stream
 
@@ -240,11 +240,10 @@ async def test_visible_prefix_can_be_answered_unless_more_input_arrives(logged_i
     await worker.handle_attention_tick({})
     assert router.decision_calls == 1
     decisions = [text for profile, text in router.prompts if profile == "dialogue.group"]
-    assert "今晚聚餐" in decisions[0] and "改到周五" in decisions[0]
+    assert text in decisions[0]
     if not new_input:
         replies = [text for profile, text in router.prompts if profile not in {"dialogue.group", "life.action"}]
-        assert any("今晚聚餐" in text and "改到周五" in text and "上次在东街见面" in text for text in replies)
-    assert "屏外中段" not in str(router.prompts)
+        assert any(text in reply and "上次在东街见面" in reply for reply in replies)
     assert "下一页的旧话题" not in str(router.prompts)
     assert "聚餐取消了" not in str(router.prompts)
     assert len(ids) == (3 if new_input else 2)
