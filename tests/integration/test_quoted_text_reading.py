@@ -261,6 +261,10 @@ async def test_quote_and_mention_do_not_automatically_open_files(
         ("都不要打开，回复收到", '{"action":"respond"}', ()),
         ("没说要哪份，你先回复", '{"action":"read"}', ()),
         ("只看第五份说明，前面的不用打开", '{"action":"read","items":[5]}', ("opaque-fifth",)),
+        pytest.param(
+            "先读计划 B。" + "还有一些情况想先说清楚。" * 100 + "改主意了，只读第五份说明。",
+            '{"action":"read","items":[5]}', ("opaque-fifth",), id="change-selected-file-at-end",
+        ),
     ],
 )
 async def test_multi_file_quote_reads_only_explicit_model_selections(

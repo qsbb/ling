@@ -55,6 +55,27 @@ async def test_choice_reads_only_on_small_explicit_action(chunks, candidates, im
     ) == expected
 
 
+async def test_copying_a_format_example_cannot_pick_a_real_attachment():
+    async def stream(config, *, messages, **kwargs):
+        instructions = messages[0].content
+        copied = '{"action":"respond"}'
+        for start, char in enumerate(instructions):
+            if char != "{":
+                continue
+            try:
+                example, end = json.JSONDecoder().raw_decode(instructions, start)
+            except ValueError:
+                continue
+            if example.get("action") == "read":
+                copied = instructions[start:end]
+                break
+        yield ModelChunk(delta=copied), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+
+    candidates = tuple(QuotedFileCandidate(n, "file", f"note{n}.txt", 10) for n in range(1, 6))
+    assert not await choose_quoted_files(SimpleNamespace(stream=stream), object(), "都收到没？", candidates)
+
+
 async def test_unfinished_choice_is_not_permission_to_open_a_quoted_file():
     async def stream(config, *, messages, **kwargs):
         yield ModelChunk(delta='{"action":"read","items":[2]}'), StreamOutcome()
