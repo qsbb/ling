@@ -225,8 +225,9 @@ async def test_public_search_does_not_export_private_or_revoked_material(logged_
         assert row.state == "cancelled"
 
 
-@pytest.mark.parametrize("change", ["none", "withdraw", "disable", "tamper"])
-async def test_only_current_shared_interest_names_are_exportable(logged_in, monkeypatch, change):
+@pytest.mark.parametrize("change", ["none", "withdraw", "disable", "tamper", "later_withdraw"])
+@pytest.mark.parametrize("topic", [1, 0], ids=["interest", "free"])
+async def test_only_current_shared_interest_names_are_exportable(logged_in, monkeypatch, change, topic):
     from dataclasses import replace
 
     from ling.domains.persona.profile import PersonaProfile, ProfileEntry, TopicPreference
@@ -236,10 +237,15 @@ async def test_only_current_shared_interest_names_are_exportable(logged_in, monk
     reached = []
     calls = []
     config = activity_search._config
+    isolated = []
+    expected = TOPIC if topic else "吉他泛音的演奏技巧"
+
+    def chosen():
+        return bool(calls if topic else isolated)
 
     async def current_config(db, settings):
         cfg = await config(db, settings)
-        if calls and change == "disable":
+        if chosen() and change == "disable":
             return replace(cfg, dialogue=replace(cfg.dialogue, browser_search_enabled=False))
         return cfg
 
@@ -252,7 +258,7 @@ async def test_only_current_shared_interest_names_are_exportable(logged_in, monk
             ProfileEntry(id="imported", section="interests", source_private=True, text=PRIVATE,
                          topic=TopicPreference(name="导入的私人主题")),
         ]
-        if not calls or change != "withdraw":
+        if not (chosen() and change == "withdraw" or reached and change == "later_withdraw"):
             entries.append(ProfileEntry(
                 id="shared", section="interests", text="她喜欢古典音乐", topic=TopicPreference(name=TOPIC),
             ))
@@ -267,9 +273,15 @@ async def test_only_current_shared_interest_names_are_exportable(logged_in, monk
 
     async def stream(config, *, messages, **kwargs):
         context = json.loads(messages[-1].content)
-        assert context["公开搜索"]["公开兴趣"] == [TOPIC]
-        calls.append(1)
-        yield ModelChunk(delta=json.dumps({**PUBLIC, "topic": 1}), done=True, finish_reason="stop"), StreamOutcome()
+        if "日期" in context:
+            isolated.append(context)
+            assert PRIVATE not in str(messages) and "tools" not in kwargs
+            answer = {"query": expected}
+        else:
+            assert context["公开搜索"]["公开兴趣"] == [TOPIC]
+            calls.append(1)
+            answer = {**PUBLIC, "topic": topic}
+        yield ModelChunk(delta=json.dumps(answer), done=True, finish_reason="stop"), StreamOutcome()
 
     monkeypatch.setattr(activity_search, "_config", current_config)
     monkeypatch.setattr(PersonaService, "get_or_none", current_persona)
@@ -277,11 +289,18 @@ async def test_only_current_shared_interest_names_are_exportable(logged_in, monk
     router = SimpleNamespace(stream=stream)
     await act(logged_in, aid, router, 0)
     row = await snapshot(aid)
+    if not topic:
+        assert len(isolated) == 1 and set(isolated[0]) == {"日期", "公开兴趣"}
+        assert isolated[0]["公开兴趣"] == [TOPIC]
     if change in ("withdraw", "disable"):
         assert not reached and row.checkpoint["public_searches"][0]["status"] == "blocked"
     else:
-        assert reached == [TOPIC]
+        assert reached == [expected]
         assert row.checkpoint["public_searches"][0]["status"] == "succeeded"
+    if change == "later_withdraw":
+        await act(logged_in, aid, router, 1)
+        assert (await snapshot(aid)).checkpoint["outcome"] == "source_changed"
+        assert len(calls) == 1 and reached == [expected]
     if change == "tamper":
         async with session_scope() as db:
             row = await db.get(ActivityRow, aid)

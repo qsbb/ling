@@ -141,22 +141,26 @@ def _public_topic(query: object) -> str:
     return query.strip() if _valid_query(query) else ""
 
 
-async def _new_topic(settings, router, clock) -> str:
+async def _new_topic(settings, router, clock) -> tuple[str, list[str]]:
     # No reuse of the main decision prompt or transcript. In particular, an output
     # field from the caller that saw private context can never be sent as a query.
     if not router or emergency_stopped(settings):
-        return ""
+        return "", []
     async with session_scope() as db:
         cfg = await _config(db, settings)
         if not search_sources(cfg.dialogue, settings.brave_search_api_key):
-            return ""
+            return "", []
+        interests = await _topics(db, cfg)
+    context: dict = {"日期": clock().date().isoformat()}
+    if interests:
+        context["公开兴趣"] = interests
     picked = await request_behavior(
         router, cfg, profile="life.action", require_stop=True, timeout=12,
-        prompt='为自己挑一个感兴趣的公开知识主题，返回 {"query":"简短关键词"}。'
-               '不含个人信息、账号、地址或链接。可以返回 {} 放弃。',
-        observation={"日期": clock().date().isoformat()},
+        prompt='为自己挑一个感兴趣的公开知识主题。可以参考公开兴趣，也可以完全另选。'
+               '返回 {"query":"简短关键词"}，不含个人信息、账号、地址或链接。可以返回 {} 放弃。',
+        observation=context,
     )
-    return _public_topic(picked.get("query"))
+    return _public_topic(picked.get("query")), interests
 
 
 @asynccontextmanager
@@ -185,7 +189,13 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
     elif (source not in data["来源"] or set(decision) - {"action", "source", "topic"}
             or type(topic) is not int or not 0 <= topic <= len(topics)):
         return None
-    query = previous.get("query") or (topics[topic - 1] if topic else await _new_topic(settings, router, clock))
+    query = previous.get("query")
+    interests = previous.get("topic_sources", [])
+    if not query:
+        if topic:
+            query = topics[topic - 1]
+        else:
+            query, interests = await _new_topic(settings, router, clock)
     if not _valid_query(query):
         return None
 
@@ -213,6 +223,7 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
                          else selected in allowed.get("来源", ()))
             if (not available or not await source_current(db, fresh)
                     or (topic and query not in allowed["公开兴趣"])
+                    or (not previous and not set(interests).issubset(allowed["公开兴趣"]))
                     or (previous and not await reread(db, settings, fresh, previous)) or emergency_stopped(settings)):
                 return False
             claim = fresh.checkpoint.get("public_search_pending")
@@ -299,6 +310,10 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
     }
     selected = bool(topic or previous.get("selected_topic"))
     observation = {"tool": WEB_SEARCH_TOOL_ID, "query": query, "selected_topic": selected, "items": items, **receipt}
+    if interests:
+        # A new query may paraphrase its inspiration. Keep the inputs in the signed
+        # record, so edits to unrelated profile fields need not invalidate a search.
+        observation["topic_sources"] = interests
     signature = _signature(settings, row, observation, row.checkpoint.get("public_searches", []))
     return observation, {**receipt, "signature": signature}, None
 
@@ -319,7 +334,10 @@ async def reread(db, settings, row, observation):
     if not await _self_initiated(db, row, intent) or not await public_video.retained(db, row, records):
         return False
     cfg = await _config(db, settings)
-    if observation.get("selected_topic") and observation.get("query") not in await _topics(db, cfg):
+    required = set(observation.get("topic_sources", []))
+    if observation.get("selected_topic"):
+        required.add(observation["query"])
+    if required and not required.issubset(await _topics(db, cfg)):
         return False
     return not observation.get("items") or observation["source"] in search_sources(cfg.dialogue, settings.brave_search_api_key)
 
