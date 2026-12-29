@@ -454,7 +454,7 @@ async def run_post_turn_metabolism(
             resolved_ids: set[str] = set()
             for resolution in closed:
                 # Never close another date's appointment just because its title matches.
-                matches = [loop for loop in active_subject_loops if resolution.matches(loop.title, loop.expected_at)]
+                matches = [loop for loop in active_subject_loops if resolution.matches(loop.event_kind, loop.expected_at)]
                 if len(matches) == 1 and matches[0].loop_id not in resolved_ids:
                     loop = matches[0]
                     if loop_store.resolve_loop(loop.loop_id, outcome_note=user_text.strip()[:120], now=current):
@@ -462,23 +462,23 @@ async def run_post_turn_metabolism(
                         result.loops_resolved += 1
 
             # 3b. 提取新线头并防重写入
-            remaining_active_titles = {
-                loop.title.strip()
-                for loop in active_subject_loops
-                if loop.loop_id not in resolved_ids
+            seen_candidates = {
+                (loop.context_note or loop.title, loop.expected_at, loop.visibility)
+                for loop in active_subject_loops if loop.loop_id not in resolved_ids
             }
-            seen_candidate_titles = set(remaining_active_titles)
             visibility: Literal["group_scope", "subject_private"] = (
                 "group_scope" if is_group else "subject_private"
             )
 
             for candidate in extracted:
                 title = str(candidate.get("title") or "").strip()[:80]
-                if not title or title in seen_candidate_titles:
+                note = str(candidate.get("context_note") or title)
+                key = (note, candidate.get("expected_at"), visibility)
+                if not title or key in seen_candidates:
                     continue
-                seen_candidate_titles.add(title)
+                seen_candidates.add(key)
                 identifier = (
-                    sha256(f"{effect.key}:{title}".encode()).hexdigest()[:24] if effect else uuid4().hex[:12]
+                    sha256(f"{effect.key}:{key}".encode()).hexdigest()[:24] if effect else uuid4().hex[:12]
                 )
                 new_loop = OpenLoop(
                     loop_id=f"loop_{identifier}",
@@ -487,7 +487,7 @@ async def run_post_turn_metabolism(
                     subject_id=subject_id,
                     visibility=visibility,
                     title=title,
-                    context_note=str(candidate.get("context_note") or title)[:300],
+                    context_note=note,
                     expected_at=candidate.get("expected_at"),
                     expires_at=candidate.get("expires_at") or (current + timedelta(days=7)),
                     created_at=current,

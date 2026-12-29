@@ -47,6 +47,13 @@ class OpenLoop:
     updated_at: datetime = field(default_factory=_utc_now)
     outcome_note: str = ""
 
+    @property
+    def event_kind(self) -> str:
+        # Older files can have a clipped title but still carry the event in
+        # the note. Read the same first event the extractor used.
+        event = _EVENT.search(self.context_note) or _EVENT.search(self.title)
+        return event[0] if event else ""
+
     def __post_init__(self) -> None:
         if not self.loop_id.strip() or not self.title.strip():
             raise ValueError("线头 ID 和标题不能为空")
@@ -254,8 +261,8 @@ class LoopResolution:
     start: datetime | None = None
     end: datetime | None = None
 
-    def matches(self, title: str, expected_at: datetime | None) -> bool:
-        if self.kind not in title:
+    def matches(self, kind: str, expected_at: datetime | None) -> bool:
+        if self.kind != kind:
             return False
         if self.start is None or self.end is None:
             return True
@@ -282,6 +289,21 @@ def _resolution(kind: str, clause: str, now: datetime) -> LoopResolution | None:
         "傍晚": (17, 20), "晚上": (18, 24),
     }.get(period, (0, 24))
     return LoopResolution(kind, _as_utc(midnight + timedelta(hours=start)), _as_utc(midnight + timedelta(hours=end)))
+
+
+def _event_excerpt(clause: str, event: re.Match[str], limit: int) -> str:
+    """Keep the actual event visible even when it follows a long description."""
+    if len(clause) <= limit:
+        return clause
+    if event.end() < limit:
+        return clause[:limit - 1] + "…"
+    # Retain the beginning (often a date), then the part containing the
+    # selected event. The ellipsis makes the gap explicit.
+    head = limit // 3
+    width = limit - head - 2
+    start = min(len(clause) - width, event.start() - width // 2)
+    end = start + width
+    return clause[:head] + "…" + clause[start:end] + ("…" if end < len(clause) else "")
 
 
 def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[list[dict], set[LoopResolution]]:
@@ -347,8 +369,8 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
                 continue
             last_event = (event[0], expected)
             candidates.setdefault(last_event, {
-                "title": clause[:80],
-                "context_note": clause[:300],
+                "title": _event_excerpt(clause, event, 80),
+                "context_note": _event_excerpt(clause, event, 300),
                 "expected_at": expected,
                 "expires_at": max(expected or current, current) + timedelta(days=7),
             })

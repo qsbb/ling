@@ -482,3 +482,35 @@ async def test_loop_resolution_only_closes_the_applicable_date(tmp_path, when, c
     assert (await observe("我后天上午十点考试。")).loops_opened == 1
     result = await observe(f"{when}的考试取消了。")
     assert not result.errors and result.loops_resolved == count
+
+
+@pytest.mark.parametrize("length", [80, 81, 300, 470])
+async def test_loop_event_matches_beyond_the_display_title(tmp_path, length):
+    now = datetime(2026, 11, 29, 14, 0, tzinfo=UTC)
+
+    async def observe(text):
+        return await run_post_turn_metabolism(
+            session=None, data_dir=tmp_path, actor_id="a", subject_id="p",
+            user_text=text, reply_text="", is_group=False, purge_open=False, now=now,
+        )
+
+    shared = "我明天" + "沿着校道走" * (length // 5)
+    assert (await observe(shared + "去参加考试。")).loops_opened == 1
+    assert (await observe(shared + "去参加比赛。")).loops_opened == 1
+    assert (await observe(shared + "去参加考试。")).loops_opened == 0
+    assert (await observe("明天的考试取消了。")).loops_resolved == 1
+    loops = OpenLoopStore(tmp_path / OPEN_LOOPS_FILENAME).list_loops(now=now)
+    assert [(item.event_kind, item.state) for item in loops] == [("考试", "resolved"), ("比赛", "open")]
+
+
+async def test_loop_ambiguous_cancellation_keeps_both_exams(tmp_path):
+    async def observe(text):
+        return await run_post_turn_metabolism(
+            session=None, data_dir=tmp_path, actor_id="a", subject_id="p",
+            user_text=text, reply_text="", is_group=False, purge_open=False,
+            now=datetime(2026, 11, 29, 14, 0, tzinfo=UTC),
+        )
+
+    assert (await observe("我明天上午考试。明天下午考试。")).loops_opened == 2
+    assert (await observe("明天的考试取消了。")).loops_resolved == 0
+    assert (await observe("明天上午的考试取消了。")).loops_resolved == 1
