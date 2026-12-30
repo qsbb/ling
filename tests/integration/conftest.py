@@ -9,6 +9,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import pytest
@@ -77,8 +78,8 @@ def manual_onebot_projection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(onebot_recovery, "worker_loop", wait_for_shutdown)
 
 
-@pytest_asyncio.fixture(scope="function")
-async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
+@asynccontextmanager
+async def _test_database(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Settings]:
     from ling import worker
 
     # The worker can run inside this test process. Its provider state belongs
@@ -142,17 +143,7 @@ async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
     async with isolated_schema(database_url, schema):
         try:
             init_engine(settings)
-            app = create_app(settings)
-            transport = ASGITransport(app=app)
-            async with (
-                # Simulate same-origin browser requests. Tests for non-browser or
-                # rejected origins explicitly remove or replace this header.
-                AsyncClient(
-                    transport=transport, base_url=WEB_ORIGIN, headers={"Origin": WEB_ORIGIN}
-                ) as client,
-                app.router.lifespan_context(app),
-            ):
-                yield TestEnv(client=client, settings=settings, schema=schema, app=app)
+            yield settings
         finally:
             await dispose_engine()
             # SQLAlchemy 2.0 的 ORM 写入缓存属于映射器，关闭引擎后仍会引用
@@ -161,6 +152,29 @@ async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
                 cache = vars(mapper).get("_compiled_cache")
                 if cache is not None:
                     cache.clear()
+
+
+@pytest_asyncio.fixture
+async def service_db(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    """只需要 session_scope 的服务测试使用独立数据库，无需启动 HTTP 应用。"""
+    async with _test_database(monkeypatch):
+        yield
+
+
+@pytest_asyncio.fixture
+async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
+    async with _test_database(monkeypatch) as settings:
+        app = create_app(settings)
+        transport = ASGITransport(app=app)
+        async with (
+            # Simulate same-origin browser requests. Tests for non-browser or
+            # rejected origins explicitly remove or replace this header.
+            AsyncClient(
+                transport=transport, base_url=WEB_ORIGIN, headers={"Origin": WEB_ORIGIN}
+            ) as client,
+            app.router.lifespan_context(app),
+        ):
+            yield TestEnv(client=client, settings=settings, schema=settings.db_search_path, app=app)
 
 
 @pytest_asyncio.fixture

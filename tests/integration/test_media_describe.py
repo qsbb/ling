@@ -28,7 +28,6 @@ from ling.domains.media.service import (
 )
 from ling.infra.db import session_scope
 from ling.ports.model import ModelChunk, ModelError, ModelErrorKind
-from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
 
@@ -83,27 +82,6 @@ async def _grant(granted: bool = True) -> None:
             await svc.revoke(subject_id=SUBJECT, scope=INBOUND_SCOPE)
 
 
-async def _clean() -> None:
-    from sqlalchemy import delete
-
-    from ling.infra.models import ConsentRule, MediaEvidenceRow
-
-    async with session_scope() as session:
-        await session.execute(
-            delete(MediaEvidenceRow).where(MediaEvidenceRow.actor_id == ACTOR)
-        )
-        await session.execute(
-            delete(ConsentRule).where(ConsentRule.subject_id.like("subj_describe%"))
-        )
-
-
-@pytest.fixture(autouse=True)
-async def _reset(logged_in: TestEnv) -> None:  # noqa: ARG001
-    await _clean()
-    yield
-    await _clean()
-
-
 async def _make_evidence(*, ref: str = "obj/pic.jpg", kind: str = "image") -> str:
     """登记一条证据。``kind`` 只为"视频不会被自动换职责"那条用例服务。"""
     await _grant()
@@ -118,7 +96,7 @@ async def _make_evidence(*, ref: str = "obj/pic.jpg", kind: str = "image") -> st
 # ---------------------------------------------------------------- 成功路径
 
 
-async def test_describe_writes_model_inference(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_describe_writes_model_inference(service_db: None) -> None:  # noqa: ARG001
     evidence_id = await _make_evidence()
     router = _StubRouter()
 
@@ -145,7 +123,7 @@ async def test_describe_writes_model_inference(logged_in: TestEnv) -> None:  # n
         assert facts == [], f"模型描述漏进了事实：{facts}"
 
 
-async def test_describe_sends_image_to_vision_profile(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_describe_sends_image_to_vision_profile(service_db: None) -> None:  # noqa: ARG001
     """图真的作为 image 段送到了 perception.vision，不是只发文字。"""
     evidence_id = await _make_evidence()
     router = _StubRouter()
@@ -173,7 +151,7 @@ async def test_describe_sends_image_to_vision_profile(logged_in: TestEnv) -> Non
 
 
 @pytest.mark.parametrize("kind", ["audio", "video"])
-async def test_visual_description_skips_non_images(logged_in, kind):
+async def test_visual_description_skips_non_images(service_db, kind):
     key = await _make_evidence(ref="obj/clip", kind=kind)
     router = _StubRouter()
     fetched = []
@@ -194,7 +172,7 @@ async def test_visual_description_skips_non_images(logged_in, kind):
         assert (await svc.get(key, window_id=WINDOW)).describe_failed_at is None
 
 
-async def test_visual_queue_checks_file_type_and_keeps_image_and_emoji(logged_in):
+async def test_visual_queue_checks_file_type_and_keeps_image_and_emoji(service_db):
     """Even an image label and an image response header cannot turn audio into a picture."""
     bad = await _make_evidence(ref="obj/not.png")
     await _make_evidence(ref="obj/normal.png")
@@ -220,7 +198,7 @@ async def test_visual_queue_checks_file_type_and_keeps_image_and_emoji(logged_in
     ]
 
 
-async def test_already_described_is_not_redone(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_already_described_is_not_redone(service_db: None) -> None:  # noqa: ARG001
     evidence_id = await _make_evidence()
     async with session_scope() as session:
         svc = MediaEvidenceService(session, actor_id=ACTOR)
@@ -240,7 +218,7 @@ async def test_already_described_is_not_redone(logged_in: TestEnv) -> None:  # n
 # ---------------------------------------------------------------- 绝不编造
 
 
-async def test_empty_model_reply_leaves_description_empty(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_empty_model_reply_leaves_description_empty(service_db: None) -> None:  # noqa: ARG001
     """模型回了空串：留空待重试，不写占位符。"""
     evidence_id = await _make_evidence()
     router = _StubRouter(text="")
@@ -263,7 +241,7 @@ async def test_empty_model_reply_leaves_description_empty(logged_in: TestEnv) ->
         assert len(await svc.pending(window_id=WINDOW)) == 1
 
 
-async def test_unbound_vision_does_not_fabricate(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_unbound_vision_does_not_fabricate(service_db: None) -> None:  # noqa: ARG001
     """没绑定 perception.vision：报错留空，绝不退回 fake 编一段。"""
     evidence_id = await _make_evidence()
     router = _StubRouter(
@@ -288,7 +266,7 @@ async def test_unbound_vision_does_not_fabricate(logged_in: TestEnv) -> None:  #
         assert view.description is None
 
 
-async def test_fetch_failure_leaves_description_empty(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_fetch_failure_leaves_description_empty(service_db: None) -> None:  # noqa: ARG001
     evidence_id = await _make_evidence()
 
     async def fetch_fail(ref: str) -> tuple[bytes, str]:
@@ -307,7 +285,7 @@ async def test_fetch_failure_leaves_description_empty(logged_in: TestEnv) -> Non
         assert view is not None and view.description is None
 
 
-async def test_media_ref_error_is_permanent_not_retriable(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_media_ref_error_is_permanent_not_retriable(service_db: None) -> None:  # noqa: ARG001
     """引用被拒（越界/超限/形式不支持）是**永久错误**，不能标成可重试。
 
     `MediaRefError` 的 docstring 明确要求上层区分"引用本身不合法（不该重试）"
@@ -342,7 +320,7 @@ async def test_media_ref_error_is_permanent_not_retriable(logged_in: TestEnv) ->
     assert "引用" in str(exc.value)
 
 
-async def test_transient_fetch_failure_stays_retriable(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_transient_fetch_failure_stays_retriable(service_db: None) -> None:  # noqa: ARG001
     """普通下载失败仍然可重试（不能因为上面那条把全部失败都标成永久）。"""
     evidence_id = await _make_evidence()
 
@@ -361,7 +339,7 @@ async def test_transient_fetch_failure_stays_retriable(logged_in: TestEnv) -> No
     assert exc.value.retriable is True, "临时故障被标成了永久错误（再也不会重试）"
 
 
-async def test_describe_pending_counts_permanent_failures(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_describe_pending_counts_permanent_failures(service_db: None) -> None:  # noqa: ARG001
     """`describe_pending` 把永久失败单独计数，调用方能据此区分两类失败。"""
     from ling.domains.media.errors import MediaRefError
 
@@ -387,7 +365,7 @@ async def test_describe_pending_counts_permanent_failures(logged_in: TestEnv) ->
     assert outcome.described == 0
 
 
-async def test_permanent_failure_leaves_the_queue_for_real(monkeypatch) -> None:
+async def test_permanent_failure_leaves_the_queue_for_real(service_db, monkeypatch) -> None:
     """**回归锁**：永久失败的引用必须真的离开待办队列，不是只多一个计数。
 
     这是 L-3 的核心。只把 `retriable` 设成 False 是没用的——那个标志原来
@@ -443,7 +421,7 @@ async def test_permanent_failure_leaves_the_queue_for_real(monkeypatch) -> None:
         assert WINDOW in windows, "还有可重试的证据，这个窗口不该从队列里消失"
 
 
-async def test_describe_failure_does_not_fake_a_description(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_describe_failure_does_not_fake_a_description(service_db: None) -> None:  # noqa: ARG001
     """终态**不能**伪装成描述：`description` 仍然为空，`fact_eligible` 仍 False。
 
     写一句"（无法描述）"会把"没看到"伪装成"看到了但没内容"——既污染证据，
@@ -478,7 +456,7 @@ async def test_describe_failure_does_not_fake_a_description(logged_in: TestEnv) 
         assert facts == [], f"终态漏进了事实：{facts}"
 
 
-async def test_revoked_consent_blocks_description(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_revoked_consent_blocks_description(service_db: None) -> None:  # noqa: ARG001
     """记录后撤权：描述时重新检查，不许写。"""
     evidence_id = await _make_evidence()
     await _grant(granted=False)
@@ -498,7 +476,7 @@ async def test_revoked_consent_blocks_description(logged_in: TestEnv) -> None:  
 # ---------------------------------------------------------------- 批量
 
 
-async def test_describe_pending_continues_after_failure(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_describe_pending_continues_after_failure(service_db: None) -> None:  # noqa: ARG001
     """一条失败不影响其余的——队列不能因为一张坏图卡住。"""
     await _make_evidence(ref="obj/bad.jpg")
     await _make_evidence(ref="obj/good.jpg")
@@ -526,7 +504,7 @@ async def test_describe_pending_continues_after_failure(logged_in: TestEnv) -> N
         assert await svc.windows_with_pending() == []
 
 
-async def test_describe_pending_empty_queue(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_describe_pending_empty_queue(service_db: None) -> None:  # noqa: ARG001
     async with session_scope() as session:
         svc = MediaEvidenceService(session, actor_id=ACTOR)
         describer = MediaDescriber(
@@ -539,7 +517,7 @@ async def test_describe_pending_empty_queue(logged_in: TestEnv) -> None:  # noqa
 # ---------------------------------------------------------------- 队列入口
 
 
-async def test_windows_with_pending_lists_windows(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_windows_with_pending_lists_windows(service_db: None) -> None:  # noqa: ARG001
     """后台任务需要知道"哪些窗口有活"，否则永远只能被动等某个窗口触发。"""
     await _grant()
     async with session_scope() as session:
@@ -554,7 +532,7 @@ async def test_windows_with_pending_lists_windows(logged_in: TestEnv) -> None:  
     assert windows == ["win_a", "win_b"], f"窗口列表不对：{windows}"
 
 
-async def test_described_evidence_leaves_queue(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_described_evidence_leaves_queue(service_db: None) -> None:  # noqa: ARG001
     """描述过的窗口不该继续占用队列。"""
     evidence_id = await _make_evidence()
     async with session_scope() as session:
@@ -591,7 +569,7 @@ def test_worker_registers_media_describe() -> None:
 # 以及"整轮中止"不把剩下的证据也白试一遍。
 
 
-async def test_auth_error_does_not_mark_evidence_terminal(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_auth_error_does_not_mark_evidence_terminal(service_db: None) -> None:  # noqa: ARG001
     """401（`auth`，retriable=False）**不该**把证据标成永久失败。
 
     密钥配错一次就把整批证据标死是这次验收的核心 bug：标死之后它们离开了
@@ -640,7 +618,7 @@ async def test_auth_error_does_not_mark_evidence_terminal(logged_in: TestEnv) ->
         )
 
 
-async def test_missing_secret_does_not_mark_evidence_terminal(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_missing_secret_does_not_mark_evidence_terminal(service_db: None) -> None:  # noqa: ARG001
     """`missing_secret`（根密钥不匹配 / 没存过密钥）同样**不**标终态。
 
     这条比 401 更容易发生：数据目录换过、`root.key` 丢了，都会让
@@ -679,7 +657,7 @@ async def test_missing_secret_does_not_mark_evidence_terminal(logged_in: TestEnv
         ], "密钥缺失之后证据离开了待办队列"
 
 
-async def test_config_error_then_fixed_still_describes(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_config_error_then_fixed_still_describes(service_db: None) -> None:  # noqa: ARG001
     """**端到端回归**：401 → 修好密钥 → 同一批证据真的被成功描述。
 
     只断言"没标终态"是不够的：那只能证明它没被移出队列，证明不了
@@ -735,7 +713,7 @@ async def test_config_error_then_fixed_still_describes(logged_in: TestEnv) -> No
 
 
 async def test_config_error_stops_the_round_instead_of_retrying_each(
-    logged_in: TestEnv,  # noqa: ARG001
+    service_db: None,  # noqa: ARG001
 ) -> None:  # noqa: ARG001
     """配置类错误**整轮中止**：三条证据只该尝试第一条，不该把 limit 条全试一遍。
 
@@ -776,7 +754,7 @@ async def test_config_error_stops_the_round_instead_of_retrying_each(
         assert all(v.describe_failed_at is None for v in still)
 
 
-async def test_model_empty_reply_is_not_terminal(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_model_empty_reply_is_not_terminal(service_db: None) -> None:  # noqa: ARG001
     """模型回空串是**模型侧**的临时状态，不是"这个引用不可用"。
 
     原来 `retriable=False` 的空回复也会被标终态。限流、被截断、只回了空白，
@@ -804,7 +782,7 @@ async def test_model_empty_reply_is_not_terminal(logged_in: TestEnv) -> None:  #
 
 
 async def test_non_config_model_error_is_not_terminal_either(
-    logged_in: TestEnv,  # noqa: ARG001
+    service_db: None,  # noqa: ARG001
 ) -> None:  # noqa: ARG001
     """**非配置类**的模型错误即使 ``retriable=False`` 也**不**标终态。
 
@@ -851,7 +829,7 @@ async def test_non_config_model_error_is_not_terminal_either(
 
 
 
-async def test_visual_failures_give_later_items_a_turn_and_resume_when_due(logged_in, monkeypatch):
+async def test_visual_failures_give_later_items_a_turn_and_resume_when_due(service_db, monkeypatch):
     from datetime import timedelta
 
     from ling.domains.media import service
@@ -900,7 +878,7 @@ async def test_visual_failures_give_later_items_a_turn_and_resume_when_due(logge
         assert done.description and done.vision_failures == 0 and not done.vision_retry_at
 
 
-async def test_vision_retry_budget_does_not_disable_explicit_reads(logged_in, monkeypatch):
+async def test_vision_retry_budget_does_not_disable_explicit_reads(service_db, monkeypatch):
     from ling.domains.media import service
 
     key = await _make_evidence()
@@ -928,7 +906,7 @@ async def test_vision_retry_budget_does_not_disable_explicit_reads(logged_in, mo
 
 
 async def test_windows_with_pending_excludes_permanently_failed_only(
-    logged_in: TestEnv,  # noqa: ARG001
+    service_db: None,  # noqa: ARG001
 ) -> None:  # noqa: ARG001
     """**回归锁（P3）**：只剩永久失败证据的窗口不出现在 ``windows_with_pending()``。
 
@@ -984,7 +962,7 @@ async def test_windows_with_pending_excludes_permanently_failed_only(
 
 
 async def test_windows_with_pending_empty_when_all_permanently_failed(
-    logged_in: TestEnv,  # noqa: ARG001
+    service_db: None,  # noqa: ARG001
 ) -> None:  # noqa: ARG001
     """**P3 的最强形式**：窗口里**全部**证据都永久失败时，列表必须为空。
 
@@ -1041,7 +1019,7 @@ def _onebot_download(handler):
     ("https://gchat.qpic.cn/secret", 503, "media_http_error", True, False),
     ("https://gchat.qpic.cn/secret", None, "download_timeout", True, False),
 ])
-async def test_download_classification_reaches_queue_and_diagnostics(source, status, expected, called, terminal, caplog):
+async def test_download_classification_reaches_queue_and_diagnostics(service_db, source, status, expected, called, terminal, caplog):
     import httpx
 
     caplog.set_level("INFO")
@@ -1076,7 +1054,7 @@ async def test_download_classification_reaches_queue_and_diagnostics(source, sta
     assert "secret" not in str(row) and source not in str(row)
 
 
-async def test_first_five_failures_do_not_starve_sixth_and_only_due_items_retry(monkeypatch, caplog):
+async def test_first_five_failures_do_not_starve_sixth_and_only_due_items_retry(service_db, monkeypatch, caplog):
     from datetime import timedelta
 
     import httpx
@@ -1126,7 +1104,7 @@ async def test_first_five_failures_do_not_starve_sixth_and_only_due_items_retry(
     assert {row["media_id"] for row in rows[:5]} == {row["media_id"] for row in rows[-5:]}
 
 
-async def test_download_budget_pauses_only_automatic_retries(monkeypatch, caplog):
+async def test_download_budget_pauses_only_automatic_retries(service_db, monkeypatch, caplog):
     from datetime import timedelta
 
     from ling.domains.media import service
@@ -1163,7 +1141,7 @@ async def test_download_budget_pauses_only_automatic_retries(monkeypatch, caplog
     assert not rows[-1]["retryable"] and "next_retry_at" not in rows[-1]
 
 
-async def test_late_download_failure_cannot_overwrite_explicit_description():
+async def test_late_download_failure_cannot_overwrite_explicit_description(service_db: None):
     from ling.domains.media.service import MediaEvidenceError
 
     evidence_id = await _make_evidence()
@@ -1184,7 +1162,7 @@ async def test_late_download_failure_cannot_overwrite_explicit_description():
 
 
 @pytest.mark.parametrize("human", [False, True])
-async def test_late_background_vision_keeps_first_completed_description(human):
+async def test_late_background_vision_keeps_first_completed_description(service_db, human):
     from ling.infra.models import MediaEvidenceRow
 
     evidence_id = await _make_evidence()
@@ -1221,7 +1199,7 @@ async def test_late_background_vision_keeps_first_completed_description(human):
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1])
-async def test_download_schedules_only_before_expiration(monkeypatch, caplog, offset):
+async def test_download_schedules_only_before_expiration(service_db, monkeypatch, caplog, offset):
     from datetime import timedelta
 
     from ling.domains.media import service

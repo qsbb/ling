@@ -45,32 +45,10 @@ async def _grant(subject: str = SUBJECT, *, granted: bool = True) -> None:
             await svc.revoke(subject_id=subject, scope=INBOUND_SCOPE)
 
 
-async def _clean() -> None:
-    """清掉本测试的授权与证据，保证可重复运行。"""
-    from sqlalchemy import delete
-
-    from ling.infra.models import ConsentRule, MediaEvidenceRow
-
-    async with session_scope() as session:
-        await session.execute(
-            delete(MediaEvidenceRow).where(MediaEvidenceRow.actor_id == ACTOR)
-        )
-        await session.execute(
-            delete(ConsentRule).where(ConsentRule.subject_id.like("subj_media%"))
-        )
-
-
-@pytest.fixture(autouse=True)
-async def _reset(logged_in: TestEnv) -> None:
-    await _clean()
-    yield
-    await _clean()
-
-
 # ---------------------------------------------------------------- 硬规则 1：授权
 
 
-async def test_record_without_consent_is_refused(logged_in: TestEnv) -> None:
+async def test_record_without_consent_is_refused(service_db: None) -> None:
     """没有 media.inbound 授权就拒绝登记。
 
     **不能静默忽略**：那样"用户发了图但角色没反应"会变成查不出来的怪现象。
@@ -85,7 +63,7 @@ async def test_record_without_consent_is_refused(logged_in: TestEnv) -> None:
             )
 
 
-async def test_record_with_consent_succeeds(logged_in: TestEnv) -> None:
+async def test_record_with_consent_succeeds(service_db: None) -> None:
     await _grant()
     async with session_scope() as session:
         svc = MediaEvidenceService(session, actor_id=ACTOR)
@@ -96,7 +74,7 @@ async def test_record_with_consent_succeeds(logged_in: TestEnv) -> None:
         assert not view.fact_eligible
 
 
-async def test_recording_requires_subject(logged_in: TestEnv) -> None:
+async def test_recording_requires_subject(service_db: None) -> None:
     """入站媒体必须带上传者，否则无法校验授权。"""
     async with session_scope() as session:
         svc = MediaEvidenceService(session, actor_id=ACTOR)
@@ -107,7 +85,7 @@ async def test_recording_requires_subject(logged_in: TestEnv) -> None:
 # ---------------------------------------------------------------- 硬规则 2：猜测
 
 
-async def test_model_description_is_never_fact(logged_in: TestEnv) -> None:
+async def test_model_description_is_never_fact(service_db: None) -> None:
     """模型看图说"这是一只猫"只是猜测，不能变成事实。"""
     await _grant()
     async with session_scope() as session:
@@ -128,7 +106,7 @@ async def test_model_description_is_never_fact(logged_in: TestEnv) -> None:
         assert facts == [], f"模型推断漏进了事实：{facts}"
 
 
-async def test_human_description_is_fact(logged_in: TestEnv) -> None:
+async def test_human_description_is_fact(service_db: None) -> None:
     """人给的描述可以作为事实——这是模型推断的对照组。"""
     await _grant()
     async with session_scope() as session:
@@ -148,7 +126,7 @@ async def test_human_description_is_fact(logged_in: TestEnv) -> None:
         assert facts == ["我家橘猫，叫团子"]
 
 
-async def test_empty_description_is_rejected(logged_in: TestEnv) -> None:
+async def test_empty_description_is_rejected(service_db: None) -> None:
     await _grant()
     async with session_scope() as session:
         svc = MediaEvidenceService(session, actor_id=ACTOR)
@@ -162,7 +140,7 @@ async def test_empty_description_is_rejected(logged_in: TestEnv) -> None:
 # ---------------------------------------------------------------- 窗口隔离
 
 
-async def test_other_window_cannot_read(logged_in: TestEnv) -> None:
+async def test_other_window_cannot_read(service_db: None) -> None:
     """别的窗口读不到——返回 None，不是抛错（不给存在性探测口）。"""
     await _grant()
     async with session_scope() as session:
@@ -174,7 +152,7 @@ async def test_other_window_cannot_read(logged_in: TestEnv) -> None:
         assert await svc.get(view.evidence_id, window_id=OTHER_WINDOW) is None
 
 
-async def test_other_window_cannot_describe(logged_in: TestEnv) -> None:
+async def test_other_window_cannot_describe(service_db: None) -> None:
     """别的窗口连"存在"都不该知道：报错文案统一为"不存在"。"""
     await _grant()
     async with session_scope() as session:
@@ -191,7 +169,7 @@ async def test_other_window_cannot_describe(logged_in: TestEnv) -> None:
 # ---------------------------------------------------------------- 时效与撤权
 
 
-async def test_expired_evidence_is_invisible(logged_in: TestEnv) -> None:
+async def test_expired_evidence_is_invisible(service_db: None) -> None:
     """过期后读不到，也不出现在待描述列表里。"""
     await _grant()
     past = datetime.now(UTC) - timedelta(minutes=1)
@@ -207,7 +185,7 @@ async def test_expired_evidence_is_invisible(logged_in: TestEnv) -> None:
         assert await svc.pending(window_id=WINDOW) == []
 
 
-async def test_revoked_consent_blocks_describe(logged_in: TestEnv) -> None:
+async def test_revoked_consent_blocks_describe(service_db: None) -> None:
     """撤销授权后不能再描述新内容——授权在描述时重新检查。"""
     await _grant()
     async with session_scope() as session:
@@ -220,7 +198,7 @@ async def test_revoked_consent_blocks_describe(logged_in: TestEnv) -> None:
             await svc.describe(view.evidence_id, window_id=WINDOW, description="补描述")
 
 
-async def test_pending_lists_undescribed_only(logged_in: TestEnv) -> None:
+async def test_pending_lists_undescribed_only(service_db: None) -> None:
     await _grant()
     async with session_scope() as session:
         svc = MediaEvidenceService(session, actor_id=ACTOR)
@@ -240,7 +218,7 @@ async def test_pending_lists_undescribed_only(logged_in: TestEnv) -> None:
 # ---------------------------------------------------------------- 去重
 
 
-async def test_same_source_event_does_not_duplicate(logged_in: TestEnv) -> None:
+async def test_same_source_event_does_not_duplicate(service_db: None) -> None:
     """同一来源事件重复回调只产生一条证据。"""
     await _grant()
     async with session_scope() as session:
@@ -262,7 +240,7 @@ async def test_same_source_event_does_not_duplicate(logged_in: TestEnv) -> None:
         assert dedupe_key_for("evt-42") == "media:evt-42"
 
 
-async def test_unknown_kind_is_rejected(logged_in: TestEnv) -> None:
+async def test_unknown_kind_is_rejected(service_db: None) -> None:
     await _grant()
     async with session_scope() as session:
         svc = MediaEvidenceService(session, actor_id=ACTOR)

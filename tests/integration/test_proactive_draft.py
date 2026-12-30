@@ -57,24 +57,6 @@ class _Config:
         return SimpleNamespace()
 
 
-async def _clean() -> None:
-    from sqlalchemy import delete
-
-    async with session_scope() as session:
-        await session.execute(
-            delete(ProactiveOpportunity).where(
-                ProactiveOpportunity.subject_id == SUBJ
-            )
-        )
-
-
-@pytest.fixture(autouse=True)
-async def _reset(logged_in: TestEnv) -> None:  # noqa: ARG001
-    await _clean()
-    yield
-    await _clean()
-
-
 async def _seed(n: int = 1, *, expired: bool = False) -> list[str]:
     ids: list[str] = []
     now = datetime.now(UTC)
@@ -97,7 +79,7 @@ async def _seed(n: int = 1, *, expired: bool = False) -> list[str]:
     return ids
 
 
-async def test_draft_generates_text_for_candidates(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_draft_generates_text_for_candidates(service_db: None) -> None:  # noqa: ARG001
     ids = await _seed(2)
     router = _Router()
 
@@ -117,7 +99,7 @@ async def test_draft_generates_text_for_candidates(logged_in: TestEnv) -> None: 
     assert all(r.draft_text == "刚想到个事，跟你唠两句。" for r in rows)
 
 
-async def test_completed_draft_is_stored_without_cutting_its_last_sentence() -> None:
+async def test_completed_draft_is_stored_without_cutting_its_last_sentence(service_db: None) -> None:
     oid, = await _seed()
     text = "这是一份长记录。" * 255 + "最后一项已取消。"
     async with session_scope() as session:
@@ -126,7 +108,7 @@ async def test_completed_draft_is_stored_without_cutting_its_last_sentence() -> 
         assert (await session.get_one(ProactiveOpportunity, oid)).draft_text == text
 
 
-async def test_draft_is_idempotent(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_draft_is_idempotent(service_db: None) -> None:  # noqa: ARG001
     """已有草稿的跳过——重复生成会让用户看到内容跳变。"""
     await _seed(1)
     router = _Router()
@@ -146,7 +128,7 @@ async def test_draft_is_idempotent(logged_in: TestEnv) -> None:  # noqa: ARG001
     assert len(router.calls) == 1
 
 
-async def test_expired_candidates_are_skipped(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_expired_candidates_are_skipped(service_db: None) -> None:  # noqa: ARG001
     """过期的不生成——本来就不会发，白花一次调用。"""
     await _seed(1, expired=True)
     router = _Router()
@@ -159,7 +141,7 @@ async def test_expired_candidates_are_skipped(logged_in: TestEnv) -> None:  # no
     assert router.calls == []
 
 
-async def test_failure_does_not_write_a_placeholder(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_failure_does_not_write_a_placeholder(service_db: None) -> None:  # noqa: ARG001
     """生成失败时 draft_text 保持 NULL，不写占位符。
 
     写"(生成失败)"会把"没内容"伪装成"有内容但很怪"，而且重试永远不会发生。
@@ -180,7 +162,7 @@ async def test_failure_does_not_write_a_placeholder(logged_in: TestEnv) -> None:
     assert row.draft_text is None, f"失败却写了内容：{row.draft_text!r}"
 
 
-async def test_empty_generation_is_not_stored(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_empty_generation_is_not_stored(service_db: None) -> None:  # noqa: ARG001
     """模型返回空白也不写——空字符串和"还没生成"必须分开。"""
     ids = await _seed(1)
     router = _Router(text="   ")
@@ -195,7 +177,7 @@ async def test_empty_generation_is_not_stored(logged_in: TestEnv) -> None:  # no
     assert row.draft_text is None
 
 
-async def test_reason_is_in_the_prompt_but_not_the_output(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_reason_is_in_the_prompt_but_not_the_output(service_db: None) -> None:  # noqa: ARG001
     """`reason` 要进 prompt（她得知道自己为什么找对方），但不能直接当消息。
 
     这条钉住的是"必须过一次生成"这个决定。

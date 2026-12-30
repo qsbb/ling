@@ -21,7 +21,7 @@ BROWSER_FILES = {
 }
 
 
-@pytest.mark.parametrize("fixture", ["web_env", "postgres_session_factory"])
+@pytest.mark.parametrize("fixture", ["web_env", "service_db", "postgres_session_factory"])
 def test_shards_balance_schema_setup_and_keep_files_together(fixture):
     # 普通文件比数据库文件大，单按总数均衡会把三个建表文件全放到同一组。
     items = [

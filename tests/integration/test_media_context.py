@@ -41,27 +41,6 @@ INFERRED = "桌上有一只橘猫（推断）"
 STATED = "这是我家的猫"
 
 
-async def _clean() -> None:
-    from sqlalchemy import delete
-
-    from ling.infra.models import ConsentRule, MediaEvidenceRow
-
-    async with session_scope() as session:
-        await session.execute(
-            delete(MediaEvidenceRow).where(MediaEvidenceRow.actor_id == ACTOR)
-        )
-        await session.execute(
-            delete(ConsentRule).where(ConsentRule.subject_id.like("subj_media_ctx%"))
-        )
-
-
-@pytest.fixture(autouse=True)
-async def _reset(logged_in: TestEnv) -> None:  # noqa: ARG001
-    await _clean()
-    yield
-    await _clean()
-
-
 async def _window(env: TestEnv, title: str = "media") -> str:
     r = await env.client.post("/v1/sessions", json={"title": title})
     return r.json()["session_id"]

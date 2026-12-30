@@ -20,7 +20,6 @@ from connectors.onebot.settings import OneBotConfig
 
 from ling.contracts.v1 import DeliveryState
 from ling.ports.channel import ChannelError, ChannelErrorKind, OutboundMessage, ReceiptQuery
-from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
 
@@ -208,7 +207,7 @@ async def test_http_source_controls_are_optional_but_enforced_when_configured(we
 # ------------------------------------------------------------------ 归一化
 
 
-async def test_normalize_private(logged_in: TestEnv) -> None:
+def test_normalize_private() -> None:
     connector = OneBotV11Connector(CONFIG)
     envelope = connector.normalize_inbound(_event())
     assert envelope.window_ref == "onebot-test:private:20002"
@@ -217,7 +216,7 @@ async def test_normalize_private(logged_in: TestEnv) -> None:
     assert envelope.parts and envelope.parts[0].text == "你好"
 
 
-async def test_normalize_group(logged_in: TestEnv) -> None:
+def test_normalize_group() -> None:
     connector = OneBotV11Connector(CONFIG)
     envelope = connector.normalize_inbound(
         _event(message_type="group", group_id=88888, sub_type="normal")
@@ -227,7 +226,7 @@ async def test_normalize_group(logged_in: TestEnv) -> None:
     assert envelope.account_ref == "20002"
 
 
-async def test_normalize_rejects_non_message_event(logged_in: TestEnv) -> None:
+def test_normalize_rejects_non_message_event() -> None:
     """心跳/通知暂不进对话链路，但要让调用方知道是"跳过"而非"出错"。"""
     connector = OneBotV11Connector(CONFIG)
     with pytest.raises(ChannelError) as exc:
@@ -237,9 +236,7 @@ async def test_normalize_rejects_non_message_event(logged_in: TestEnv) -> None:
     assert exc.value.kind is ChannelErrorKind.ignored
 
 
-async def test_normalize_heartbeat_is_silent_but_notice_is_logged(
-    logged_in: TestEnv,
-) -> None:
+def test_normalize_heartbeat_is_silent_but_notice_is_logged() -> None:
     """心跳静默、其它未实现事件仍要说一声——两者不能混成同一种。"""
     connector = OneBotV11Connector(CONFIG)
     with pytest.raises(ChannelError) as heartbeat:

@@ -37,10 +37,10 @@ def assign_files(items: list[pytest.Item]) -> dict[str, int]:
     for item in items:
         path = item.nodeid.partition("::")[0]
         sizes[path] += 1
-        # 这两种函数级夹具每次都要建 schema、全量建表、再清理。
+        # 这些函数级夹具每次都要建 schema、全量建表、再清理。
         # fixturenames 包含 logged_in 等嵌套依赖，无需手工维护慢文件名单。
         fixtures = getattr(item, "fixturenames", ())
-        if {"web_env", "postgres_session_factory"}.intersection(fixtures):
+        if {"web_env", "service_db", "postgres_session_factory"}.intersection(fixtures):
             db_cases[path] += 1
 
     db_load: Counter[int] = Counter()

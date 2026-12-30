@@ -35,29 +35,10 @@ pytestmark = pytest.mark.w0_web
 ACTOR = "actor_ling"
 
 
-async def _clean() -> None:
-    from sqlalchemy import delete
-
-    async with session_scope() as session:
-        await session.execute(delete(IntentRow).where(IntentRow.actor_id == ACTOR))
-        await session.execute(
-            delete(ProactiveOpportunity).where(
-                ProactiveOpportunity.reason_code == REASON_INTENT_DUE
-            )
-        )
-
-
-@pytest.fixture(autouse=True)
-async def _reset(logged_in: TestEnv) -> None:  # noqa: ARG001
-    await _clean()
-    yield
-    await _clean()
-
-
 # ---------------------------------------------------------------- 硬规则 1：来源
 
 
-async def test_intent_without_source_is_refused(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_intent_without_source_is_refused(service_db: None) -> None:  # noqa: ARG001
     """没有来源的念头不许产生。
 
     "凭空想打个招呼"没有 source_ref，所以进不来——这是防假自主的最后一道闸。
@@ -82,7 +63,7 @@ async def test_intent_with_source_is_created(logged_in: TestEnv) -> None:  # noq
         assert view.source_ref == "msg_abc"
 
 
-async def test_unknown_kind_is_refused(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_unknown_kind_is_refused(service_db: None) -> None:  # noqa: ARG001
     async with session_scope() as session:
         with pytest.raises(IntentError):
             await IntentService(session, actor_id=ACTOR).propose(
@@ -93,7 +74,7 @@ async def test_unknown_kind_is_refused(logged_in: TestEnv) -> None:  # noqa: ARG
 # ---------------------------------------------------------------- 硬规则 3：去重
 
 
-async def test_same_intent_is_not_duplicated(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_same_intent_is_not_duplicated(service_db: None) -> None:  # noqa: ARG001
     """同一件事反复想只产生一条。"""
     async with session_scope() as session:
         service = IntentService(session, actor_id=ACTOR)
@@ -110,7 +91,7 @@ async def test_same_intent_is_not_duplicated(logged_in: TestEnv) -> None:  # noq
 # ---------------------------------------------------------------- 时机与过期
 
 
-async def test_due_respects_not_before(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_due_respects_not_before(service_db: None) -> None:  # noqa: ARG001
     now = datetime.now(UTC)
     async with session_scope() as session:
         service = IntentService(session, actor_id=ACTOR)
@@ -132,7 +113,7 @@ async def test_due_respects_not_before(logged_in: TestEnv) -> None:  # noqa: ARG
     assert due == ["已经到点"], due
 
 
-async def test_expired_intent_leaves_the_queue(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_expired_intent_leaves_the_queue(service_db: None) -> None:  # noqa: ARG001
     """过期是放弃，不是延后——不补发、不道歉。"""
     now = datetime.now(UTC)
     async with session_scope() as session:
@@ -200,7 +181,7 @@ async def test_due_intent_becomes_proactive_opportunity(logged_in: TestEnv) -> N
         assert intent.state == "handed_off" and intent.handoff_ref == f"opportunity:{opps[0].id}"
 
 
-async def test_intent_without_subject_is_dropped(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_intent_without_subject_is_dropped(service_db: None) -> None:  # noqa: ARG001
     """没有当事人的念头投不出去，直接丢弃而不是建一条没人收的候选。"""
     now = datetime.now(UTC)
     async with session_scope() as session:

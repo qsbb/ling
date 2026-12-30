@@ -44,25 +44,6 @@ class _StubEmbedder:
         return [[0.1, 0.2, 0.3] for _ in texts]
 
 
-async def _clean() -> None:
-    from sqlalchemy import delete
-
-    async with session_scope() as session:
-        await session.execute(
-            delete(MemoryEmbeddingRow).where(MemoryEmbeddingRow.model_id == MODEL_ID)
-        )
-        await session.execute(
-            delete(MemoryRow).where(MemoryRow.id.like("mem_bf_%"))
-        )
-
-
-@pytest.fixture(autouse=True)
-async def _reset(logged_in: TestEnv) -> None:  # noqa: ARG001
-    await _clean()
-    yield
-    await _clean()
-
-
 async def _seed_memories(n: int, *, prefix: str = "mem_bf") -> list[str]:
     ids: list[str] = []
     async with session_scope() as session:
@@ -95,7 +76,7 @@ def _install_stub(monkeypatch: pytest.MonkeyPatch) -> _StubEmbedder:
 # ---------------------------------------------------------------- 治本
 
 
-async def test_backfill_embeds_missing(logged_in: TestEnv, monkeypatch) -> None:  # noqa: ANN001, ARG001
+async def test_backfill_embeds_missing(service_db: None, monkeypatch) -> None:  # noqa: ANN001, ARG001
     """后台把缺向量的记忆补上。"""
     ids = await _seed_memories(5)
     stub = _install_stub(monkeypatch)
@@ -116,7 +97,7 @@ async def test_backfill_embeds_missing(logged_in: TestEnv, monkeypatch) -> None:
         assert mid in stored, f"{mid} 没有补上向量"
 
 
-async def test_backfill_is_idempotent(logged_in: TestEnv, monkeypatch) -> None:  # noqa: ANN001, ARG001
+async def test_backfill_is_idempotent(service_db: None, monkeypatch) -> None:  # noqa: ANN001, ARG001
     """重复跑不会重复写——已存在 (memory_id, model_id) 直接跳过。"""
     await _seed_memories(3)
     stub = _install_stub(monkeypatch)
@@ -140,7 +121,7 @@ async def test_backfill_is_idempotent(logged_in: TestEnv, monkeypatch) -> None: 
     assert len(rows) == len({r.memory_id for r in rows}), "写重了"
 
 
-async def test_backfill_skips_without_provider(logged_in: TestEnv, monkeypatch) -> None:  # noqa: ANN001, ARG001
+async def test_backfill_skips_without_provider(service_db: None, monkeypatch) -> None:  # noqa: ANN001, ARG001
     """没配 embedding 提供方时安静跳过，不报错、不写空向量。"""
     import ling.domains.memory.providers as providers
 
@@ -159,7 +140,7 @@ async def test_backfill_skips_without_provider(logged_in: TestEnv, monkeypatch) 
     assert rows == []
 
 
-async def test_backfill_respects_batch_size(logged_in: TestEnv, monkeypatch) -> None:  # noqa: ANN001, ARG001
+async def test_backfill_respects_batch_size(service_db: None, monkeypatch) -> None:  # noqa: ANN001, ARG001
     """一次只补 batch 条，不能一口气打几百次 HTTP。"""
     await _seed_memories(20)
     stub = _install_stub(monkeypatch)
@@ -183,7 +164,7 @@ def test_lazy_embedding_has_a_hard_cap() -> None:
     assert MAX_LAZY_EMBEDS <= 20, "上限太松，挡不住积压"
 
 
-async def test_recall_only_embeds_up_to_cap(logged_in: TestEnv, monkeypatch) -> None:  # noqa: ANN001, ARG001
+async def test_recall_only_embeds_up_to_cap(service_db: None, monkeypatch) -> None:  # noqa: ANN001, ARG001
     """积压超过上限时，一次召回最多同步补 MAX_LAZY_EMBEDS 条。"""
     from ling.domains.memory.service import MemoryService
 
@@ -219,7 +200,7 @@ async def _both_pools(size: int, *, complete_prefix: int = 0):
                     session.add(MemoryEmbeddingRow(memory_id=mid, model_id=MODEL_ID, vector=[1.0], dim=1))
 
 
-async def test_backfill_advances_beyond_both_windows_and_restarts_for_new_model(monkeypatch):
+async def test_backfill_advances_beyond_both_windows_and_restarts_for_new_model(service_db, monkeypatch):
     stub = _install_stub(monkeypatch)
     await _both_pools(130, complete_prefix=128)
     await handle_embedding_backfill({"batch": 2})
@@ -233,7 +214,7 @@ async def test_backfill_advances_beyond_both_windows_and_restarts_for_new_model(
     assert set(stub.batches[-1]) == {"苹果 0", "梨 0"}
 
 
-async def test_backfill_filters_blank_text_before_limit_and_rechecks_after_embed(monkeypatch):
+async def test_backfill_filters_blank_text_before_limit_and_rechecks_after_embed(service_db, monkeypatch):
     from sqlalchemy import update
 
     stub = _install_stub(monkeypatch)
@@ -255,7 +236,7 @@ async def test_backfill_filters_blank_text_before_limit_and_rechecks_after_embed
         assert list(await session.scalars(select(MemoryEmbeddingRow.memory_id))) == [ids[-2]]
 
 
-async def test_online_recall_shares_one_budget_and_query_with_episodes(monkeypatch):
+async def test_online_recall_shares_one_budget_and_query_with_episodes(service_db, monkeypatch):
     from ling.contracts.v1 import Visibility
     from ling.domains.memory.service import MemoryService
 
@@ -320,7 +301,7 @@ async def test_embedding_checks_shorter_row_limit_and_latest_policy_at_both_ends
 
 
 @pytest.mark.parametrize("fault", ["first", "both_halves", "batch", "network", "withdrawn"])
-async def test_rejected_embedding_batch_preserves_progress_and_rechecks_splits(monkeypatch, fault):
+async def test_rejected_embedding_batch_preserves_progress_and_rechecks_splits(service_db, monkeypatch, fault):
     from ling import worker
     from ling.ports.embedding import EmbeddingError, EmbeddingInputError
 

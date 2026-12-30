@@ -35,7 +35,6 @@ from ling.kernel.proactive.dispatch import (
     STALE_CLAIM_SECONDS,
     dispatch_pending,
 )
-from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
 
@@ -114,23 +113,6 @@ class _Config:
                 quiet_end=(8, 0),
             )
         )
-
-
-async def _clean() -> None:
-    from sqlalchemy import delete
-
-    async with session_scope() as session:
-        await session.execute(
-            delete(ProactiveOpportunity).where(ProactiveOpportunity.actor_id == ACTOR)
-        )
-        await session.execute(delete(Window).where(Window.subject_id == SUBJ))
-
-
-@pytest.fixture(autouse=True)
-async def _reset(logged_in: TestEnv) -> None:  # noqa: ARG001
-    await _clean()
-    yield
-    await _clean()
 
 
 async def _window(*, visibility: str = "subject_private", ref: str = "onebot-x:private:9001") -> str:
@@ -219,7 +201,7 @@ async def _receipts(operation_id: str) -> list[DeliveryReceiptRow]:
 # ---------------------------------------------------------------- 显式关闭
 
 
-async def test_explicitly_disabled_sends_nothing(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_explicitly_disabled_sends_nothing(service_db: None) -> None:  # noqa: ARG001
     """显式关闭后有草稿也不发送。"""
     await _window()
     oid = await _candidate()
@@ -242,7 +224,7 @@ async def test_explicitly_disabled_sends_nothing(logged_in: TestEnv) -> None:  #
 # ---------------------------------------------------------------- 正常发送
 
 
-async def test_enabled_sends_and_marks_sent(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_enabled_sends_and_marks_sent(service_db: None) -> None:  # noqa: ARG001
     await _window()
     oid = await _candidate()
     conn = _Connector()
@@ -273,7 +255,7 @@ async def test_enabled_sends_and_marks_sent(logged_in: TestEnv) -> None:  # noqa
     )
 
 
-async def test_blocked_candidate_leaves_room_for_another_target(logged_in: TestEnv) -> None:
+async def test_blocked_candidate_leaves_room_for_another_target(service_db: None) -> None:
     target = await _window()
     conn = _Connector()
     await _candidate(oid="earlier")
@@ -291,7 +273,7 @@ async def test_blocked_candidate_leaves_room_for_another_target(logged_in: TestE
     assert (await _state("ready"))[0] == "sent"
 
 
-async def test_candidate_without_draft_is_not_sent(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_candidate_without_draft_is_not_sent(service_db: None) -> None:  # noqa: ARG001
     """没草稿不发——那是"还没想好说什么"，不是"有话要说"。"""
     await _window()
     await _candidate(draft=None)
@@ -313,7 +295,7 @@ async def test_candidate_without_draft_is_not_sent(logged_in: TestEnv) -> None: 
 # ---------------------------------------------------------------- 只发私聊
 
 
-async def test_group_window_is_never_used(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_group_window_is_never_used(service_db: None) -> None:  # noqa: ARG001
     """只有群窗口时**不发**并标 rejected。
 
     主动找你时往群里发一句"在吗"是不可接受的。
@@ -340,7 +322,7 @@ async def test_group_window_is_never_used(logged_in: TestEnv) -> None:  # noqa: 
         assert "私聊" in (row.rejected_reason or "")
 
 
-async def test_no_window_marks_rejected(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_no_window_marks_rejected(service_db: None) -> None:  # noqa: ARG001
     oid = await _candidate(draft="在吗")
     conn = _Connector()
     async with session_scope() as session:
@@ -359,7 +341,7 @@ async def test_no_window_marks_rejected(logged_in: TestEnv) -> None:  # noqa: AR
 # ---------------------------------------------------------------- 门控
 
 
-async def test_gate_blocked_leaves_candidate_alone(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_gate_blocked_leaves_candidate_alone(service_db: None) -> None:  # noqa: ARG001
     """门控没过就**留着**，不标 rejected——那只是"现在还不是时候"。"""
     await _window()
     oid = await _candidate()
@@ -387,7 +369,7 @@ async def test_gate_blocked_leaves_candidate_alone(logged_in: TestEnv) -> None: 
 # ---------------------------------------------------------------- 失败
 
 
-async def test_failed_delivery_is_not_marked_sent(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_failed_delivery_is_not_marked_sent(service_db: None) -> None:  # noqa: ARG001
     """投递失败不能标 sent——那会让限额算错，而且用户什么都没收到。"""
     await _window()
     oid = await _candidate()
@@ -408,7 +390,7 @@ async def test_failed_delivery_is_not_marked_sent(logged_in: TestEnv) -> None:  
     assert sent_at is None, "没送到却记了送达时间"
 
 
-async def test_uncertain_is_not_retried_as_success(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_uncertain_is_not_retried_as_success(service_db: None) -> None:  # noqa: ARG001
     """回执不确定时标 uncertain 等对账，不当作成功，也不盲目重发。
 
     `uncertain` 与 `failed` 分开记：前者是"平台可能已经收下"，后者是
@@ -559,7 +541,7 @@ async def _dispatch_with_config(
 
 
 async def test_concurrent_dispatchers_send_one_opportunity_at_most_once(
-    logged_in: TestEnv,  # noqa: ARG001
+    service_db: None,  # noqa: ARG001
 ) -> None:
     """独立 session 同时竞争时，同一机会最多一次进入发送边界。"""
     await _window()
@@ -589,7 +571,7 @@ async def test_concurrent_dispatchers_send_one_opportunity_at_most_once(
 
 
 async def test_stale_dispatch_claim_recovers_as_uncertain_without_resend(
-    logged_in: TestEnv,  # noqa: ARG001
+    service_db: None,  # noqa: ARG001
 ) -> None:
     """超过声明阈值的旧 claim 从新 session 回收为 uncertain，且两轮都不重发。"""
     await _window()
@@ -625,7 +607,7 @@ async def test_stale_dispatch_claim_recovers_as_uncertain_without_resend(
 
 
 async def test_concurrent_voice_dispatchers_call_voice_handler_once(
-    logged_in: TestEnv,  # noqa: ARG001
+    service_db: None,  # noqa: ARG001
 ) -> None:
     """voice 模式也必须经过同一机会 claim，并实际进入一次语音回调。"""
     await _window()
@@ -691,7 +673,7 @@ class _AcceptedThenBlocked(_Connector):
 
 
 async def test_cancelled_possibly_sent_attempt_is_durable_and_not_retried(
-    logged_in: TestEnv,  # noqa: ARG001
+    service_db: None,  # noqa: ARG001
 ) -> None:
     """发送入口后的取消必须跨新 session 持久结算 uncertain，且不可重发。"""
     await _window()
@@ -716,7 +698,7 @@ async def test_cancelled_possibly_sent_attempt_is_durable_and_not_retried(
     assert (await _settlement(oid))[0] == "uncertain"
 
 
-async def test_exception_after_send_is_never_resent(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_exception_after_send_is_never_resent(service_db: None) -> None:  # noqa: ARG001
     """平台已收到、随后抛异常：机会必须离开 candidate，且绝不重发。
 
     这就是要在修复前先红的那条：原实现里机会仍是 candidate，
@@ -752,7 +734,7 @@ async def test_exception_after_send_is_never_resent(logged_in: TestEnv) -> None:
     assert len(conn.sent) == 1, "同一条不可撤回的消息被发了两次"
 
 
-async def test_database_error_after_send_keeps_round_alive(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_database_error_after_send_keeps_round_alive(service_db: None) -> None:  # noqa: ARG001
     """发送成功、写回执时数据库报错：整轮不能崩，按回执记送达。
 
     数据库异常会让事务进入 aborted。不把每次投递包在 SAVEPOINT 里，
@@ -807,7 +789,7 @@ async def test_database_error_after_send_keeps_round_alive(logged_in: TestEnv) -
     assert len(conn.sent) == 2
 
 
-async def test_failure_before_send_is_fail_closed(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_failure_before_send_is_fail_closed(service_db: None) -> None:  # noqa: ARG001
     """没走到平台的异常：确定没发，标 failed 并记账。
 
     fail-closed 的取舍：这种失败其实可以安全重试，但"自动重试"和

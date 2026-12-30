@@ -21,7 +21,7 @@ pytestmark = pytest.mark.w0_web
 # ------------------------------------------------------------------ 停止信号
 
 
-async def test_stop_propagates_between_instances(logged_in: TestEnv) -> None:
+async def test_stop_propagates_between_instances(service_db: None) -> None:
     """实例 A 请求停止，实例 B 的轮次能发现。"""
     turn_id = f"turn_{uuid.uuid4().hex[:12]}"
     instance_a = TurnControlStore(poll_seconds=0.05)
@@ -32,7 +32,7 @@ async def test_stop_propagates_between_instances(logged_in: TestEnv) -> None:
     assert await instance_b.is_stop_requested(turn_id) is True
 
 
-async def test_stop_request_is_idempotent(logged_in: TestEnv) -> None:
+async def test_stop_request_is_idempotent(service_db: None) -> None:
     turn_id = f"turn_{uuid.uuid4().hex[:12]}"
     control = TurnControlStore()
     await control.request_stop(turn_id)
@@ -40,7 +40,7 @@ async def test_stop_request_is_idempotent(logged_in: TestEnv) -> None:
     assert await control.is_stop_requested(turn_id) is True
 
 
-async def test_watch_sets_local_token_on_stop(logged_in: TestEnv) -> None:
+async def test_watch_sets_local_token_on_stop(service_db: None) -> None:
     """跨实例停止最终体现在本地停止令牌上。"""
     from ling.kernel.turn import StopToken
 
@@ -62,7 +62,7 @@ async def test_watch_sets_local_token_on_stop(logged_in: TestEnv) -> None:
     assert token.stopped is True, "跨实例停止信号没有到达轮次"
 
 
-async def test_clear_removes_signal(logged_in: TestEnv) -> None:
+async def test_clear_removes_signal(service_db: None) -> None:
     turn_id = f"turn_{uuid.uuid4().hex[:12]}"
     control = TurnControlStore()
     await control.request_stop(turn_id)
@@ -78,7 +78,7 @@ async def test_clear_removes_signal(logged_in: TestEnv) -> None:
 # 修复在跨实例语义下同样成立。
 
 
-async def test_stop_signal_is_scoped_to_attempt(logged_in: TestEnv) -> None:
+async def test_stop_signal_is_scoped_to_attempt(service_db: None) -> None:
     """同一个 turn_id 的旧 attempt 标记，不得命中新 attempt。"""
     turn_id = f"turn_{uuid.uuid4().hex[:12]}"
     stopper = TurnControlStore(poll_seconds=0.05)
@@ -92,7 +92,7 @@ async def test_stop_signal_is_scoped_to_attempt(logged_in: TestEnv) -> None:
 
 
 async def test_watch_scoped_to_attempt_does_not_fire_on_old_marker(
-    logged_in: TestEnv,
+    service_db: None,
 ) -> None:
     """跨实例 watcher：新一轮（attempt=2）不会被 attempt=1 的旧标记停掉。"""
     from ling.kernel.turn import StopToken
@@ -114,7 +114,7 @@ async def test_watch_scoped_to_attempt_does_not_fire_on_old_marker(
 
 
 async def test_old_attempt_still_stoppable_while_new_attempt_runs(
-    logged_in: TestEnv,
+    service_db: None,
 ) -> None:
     """「stop → 立即 retry（旧轮次未终结）」：新旧 attempt 互不干扰。
 
@@ -148,7 +148,7 @@ async def test_old_attempt_still_stoppable_while_new_attempt_runs(
     assert new_token.stopped is False, "旧轮次的停止信号污染了新一轮"
 
 
-async def test_clear_one_attempt_keeps_others(logged_in: TestEnv) -> None:
+async def test_clear_one_attempt_keeps_others(service_db: None) -> None:
     """终结清理必须只清自己那一行，否则并发中的旧轮次会失去停止信号。"""
     turn_id = f"turn_{uuid.uuid4().hex[:12]}"
     control = TurnControlStore()
@@ -165,7 +165,7 @@ async def test_clear_one_attempt_keeps_others(logged_in: TestEnv) -> None:
 # ------------------------------------------------------------------ 发言租约
 
 
-async def test_only_one_instance_holds_lease(logged_in: TestEnv) -> None:
+async def test_only_one_instance_holds_lease(service_db: None) -> None:
     """两个实例抢同一 actor：只有一个拿到。"""
     actor = f"actor_{uuid.uuid4().hex[:8]}"
     a = SpeakLeaseStore(lease_seconds=30)
@@ -180,7 +180,7 @@ async def test_only_one_instance_holds_lease(logged_in: TestEnv) -> None:
     assert "排队" in (second.reason or "")
 
 
-async def test_release_promotes_next_across_instances(logged_in: TestEnv) -> None:
+async def test_release_promotes_next_across_instances(service_db: None) -> None:
     """实例 A 释放后，实例 B 的排队者被提升。"""
     actor = f"actor_{uuid.uuid4().hex[:8]}"
     a = SpeakLeaseStore(lease_seconds=30)
@@ -195,7 +195,7 @@ async def test_release_promotes_next_across_instances(logged_in: TestEnv) -> Non
     assert snapshot["holder_turn_id"] == "t2"
 
 
-async def test_lease_expires_so_crash_does_not_lock(logged_in: TestEnv) -> None:
+async def test_lease_expires_so_crash_does_not_lock(service_db: None) -> None:
     """实例崩溃不释放时，租约到期可被抢占。"""
     actor = f"actor_{uuid.uuid4().hex[:8]}"
     a = SpeakLeaseStore(lease_seconds=10)
@@ -215,7 +215,7 @@ async def test_lease_expires_so_crash_does_not_lock(logged_in: TestEnv) -> None:
     assert got.acquired is True, "租约过期后仍被锁死——实例崩溃会导致永久不可用"
 
 
-async def test_try_promote_only_for_queue_head(logged_in: TestEnv) -> None:
+async def test_try_promote_only_for_queue_head(service_db: None) -> None:
     actor = f"actor_{uuid.uuid4().hex[:8]}"
     a = SpeakLeaseStore(lease_seconds=30)
     b = SpeakLeaseStore(lease_seconds=30)
@@ -234,7 +234,7 @@ async def test_try_promote_only_for_queue_head(logged_in: TestEnv) -> None:
     assert snap["holder_window_id"] == "win_b"
 
 
-async def test_same_turn_renews(logged_in: TestEnv) -> None:
+async def test_same_turn_renews(service_db: None) -> None:
     actor = f"actor_{uuid.uuid4().hex[:8]}"
     store = SpeakLeaseStore(lease_seconds=30)
     await store.acquire(actor_id=actor, window_id="w", turn_id="t1")
@@ -242,7 +242,7 @@ async def test_same_turn_renews(logged_in: TestEnv) -> None:
     assert again.acquired is True
 
 
-async def test_extend_requires_matching_lease(logged_in: TestEnv) -> None:
+async def test_extend_requires_matching_lease(service_db: None) -> None:
     actor = f"actor_{uuid.uuid4().hex[:8]}"
     store = SpeakLeaseStore(lease_seconds=30)
     await store.acquire(actor_id=actor, window_id="w", turn_id="t1")
@@ -253,7 +253,7 @@ async def test_extend_requires_matching_lease(logged_in: TestEnv) -> None:
 # ------------------------------------------------------------------ 死锁回归
 
 
-async def test_leave_removes_from_queue(logged_in: TestEnv) -> None:
+async def test_leave_removes_from_queue(service_db: None) -> None:
     """等超时的轮次必须能离队。
 
     真实事故：队列堆到 29 条后角色开始不回话。根因是 `release()` 把队列头
@@ -272,14 +272,14 @@ async def test_leave_removes_from_queue(logged_in: TestEnv) -> None:
     assert snap["queue"] == [], f"离队后仍在队列里: {snap}"
 
 
-async def test_leave_unknown_is_false(logged_in: TestEnv) -> None:
+async def test_leave_unknown_is_false(service_db: None) -> None:
     actor = f"actor_{uuid.uuid4().hex[:8]}"
     store = SpeakLeaseStore(lease_seconds=30)
     await store.acquire(actor_id=actor, window_id="w1", turn_id="t1")
     assert await store.leave(actor_id=actor, window_id="nope", turn_id="nope") is False
 
 
-async def test_release_does_not_promote_departed_waiter(logged_in: TestEnv) -> None:
+async def test_release_does_not_promote_departed_waiter(service_db: None) -> None:
     """核心回归：放弃等待的轮次不该在 release 时被提升为持有者。"""
     actor = f"actor_{uuid.uuid4().hex[:8]}"
     store = SpeakLeaseStore(lease_seconds=30)
@@ -294,7 +294,7 @@ async def test_release_does_not_promote_departed_waiter(logged_in: TestEnv) -> N
     )
 
 
-async def test_queue_is_capped(logged_in: TestEnv) -> None:
+async def test_queue_is_capped(service_db: None) -> None:
     """队列不能无限增长（无上限时一次死锁就会长期拖垮角色）。"""
     from ling.infra.coordination import MAX_QUEUE_LENGTH
 
@@ -323,7 +323,7 @@ async def test_queue_is_capped(logged_in: TestEnv) -> None:
 # 回收路径，只能等 180s 过期兜底。
 
 
-async def test_queue_head_cannot_steal_live_lease(logged_in: TestEnv) -> None:
+async def test_queue_head_cannot_steal_live_lease(service_db: None) -> None:
     """A 持有 → B 排队 → **B 抢不走**，且 A 仍能续约。"""
     actor = f"actor_{uuid.uuid4().hex[:8]}"
     a = SpeakLeaseStore(lease_seconds=180)
@@ -348,7 +348,7 @@ async def test_queue_head_cannot_steal_live_lease(logged_in: TestEnv) -> None:
     )
 
 
-async def test_expired_lease_is_still_takeable_by_queue_head(logged_in: TestEnv) -> None:
+async def test_expired_lease_is_still_takeable_by_queue_head(service_db: None) -> None:
     """A 的租约**过期**后，队首 B 仍能正常接手（崩溃恢复路径不能坏）。"""
     from datetime import UTC, datetime, timedelta
 
@@ -375,7 +375,7 @@ async def test_expired_lease_is_still_takeable_by_queue_head(logged_in: TestEnv)
     assert snap["queue"] == [], f"接手后应把自己移出队列: {snap}"
 
 
-async def test_promoted_waiter_can_confirm_its_floor(logged_in: TestEnv) -> None:
+async def test_promoted_waiter_can_confirm_its_floor(service_db: None) -> None:
     """`release()` 把队首提升为持有者后，**它自己必须能确认这个租约**。
 
     这条是上面那条守卫的配套：守卫按「已经是持有者」放行，若先判队首就会

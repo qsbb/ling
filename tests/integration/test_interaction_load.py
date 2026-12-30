@@ -23,35 +23,16 @@ from ling.domains.presence.load import (
     InteractionLoadService,
 )
 from ling.infra.db import session_scope
-from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
 
 ACTOR = "actor_ling"
 
 
-async def _clean() -> None:
-    from sqlalchemy import delete
-
-    from ling.infra.models import InteractionLoadRow
-
-    async with session_scope() as session:
-        await session.execute(
-            delete(InteractionLoadRow).where(InteractionLoadRow.actor_id == ACTOR)
-        )
-
-
-@pytest.fixture(autouse=True)
-async def _reset(logged_in: TestEnv) -> None:  # noqa: ARG001
-    await _clean()
-    yield
-    await _clean()
-
-
 # ---------------------------------------------------------------- 累积与恢复
 
 
-async def test_starts_at_zero(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_starts_at_zero(service_db: None) -> None:  # noqa: ARG001
     async with session_scope() as session:
         view = await InteractionLoadService(session, actor_id=ACTOR).level(
             scope_key="win_new"
@@ -61,7 +42,7 @@ async def test_starts_at_zero(logged_in: TestEnv) -> None:  # noqa: ARG001
     assert view.describe() == ""
 
 
-async def test_accumulates_cost(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_accumulates_cost(service_db: None) -> None:  # noqa: ARG001
     now = datetime.now(UTC)
     async with session_scope() as session:
         service = InteractionLoadService(session, actor_id=ACTOR)
@@ -72,7 +53,7 @@ async def test_accumulates_cost(logged_in: TestEnv) -> None:  # noqa: ARG001
     assert view.level == pytest.approx(5.0, abs=0.2)
 
 
-async def test_recovers_by_half_life(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_recovers_by_half_life(service_db: None) -> None:  # noqa: ARG001
     """半衰期后负担减半——"烦"会自然消退，不需要后台任务。"""
     start = datetime.now(UTC)
     async with session_scope() as session:
@@ -84,7 +65,7 @@ async def test_recovers_by_half_life(logged_in: TestEnv) -> None:  # noqa: ARG00
     assert 38 <= later.level <= 42, f"半衰期后应约为 40，实际 {later.level}"
 
 
-async def test_long_absence_fully_recovers(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_long_absence_fully_recovers(service_db: None) -> None:  # noqa: ARG001
     start = datetime.now(UTC)
     async with session_scope() as session:
         service = InteractionLoadService(session, actor_id=ACTOR)
@@ -96,7 +77,7 @@ async def test_long_absence_fully_recovers(logged_in: TestEnv) -> None:  # noqa:
     assert later.band == "low"
 
 
-async def test_clock_going_backwards_does_not_zero_it(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_clock_going_backwards_does_not_zero_it(service_db: None) -> None:  # noqa: ARG001
     """时间倒流（时钟回拨）时**不衰减**。
 
     宁可高估负担，也不要在时间异常时凭空清零——那会让"回烦了"
@@ -112,7 +93,7 @@ async def test_clock_going_backwards_does_not_zero_it(logged_in: TestEnv) -> Non
     assert earlier.level == pytest.approx(60.0, abs=0.5)
 
 
-async def test_clamped_to_max(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_clamped_to_max(service_db: None) -> None:  # noqa: ARG001
     now = datetime.now(UTC)
     async with session_scope() as session:
         service = InteractionLoadService(session, actor_id=ACTOR)
@@ -126,7 +107,7 @@ async def test_clamped_to_max(logged_in: TestEnv) -> None:  # noqa: ARG001
 # ---------------------------------------------------------------- 隔离
 
 
-async def test_load_is_isolated_per_window(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_load_is_isolated_per_window(service_db: None) -> None:  # noqa: ARG001
     """群里的烦躁不能影响对私聊对象的态度。
 
     这是**跨受众泄露**，比"数值不准"严重得多。
