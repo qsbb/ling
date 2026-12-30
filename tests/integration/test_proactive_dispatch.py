@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -474,7 +473,7 @@ class _CapsBoom(_Connector):
         raise RuntimeError("capability probe blew up")
 
 
-async def _dispatch(connector, *, enabled: bool = True) -> dict:  # noqa: ANN001
+async def _dispatch(connector, *, enabled: bool = True, voice_dispatch=None) -> dict:
     async with session_scope() as session:
         return await dispatch_pending(
             session,
@@ -483,85 +482,52 @@ async def _dispatch(connector, *, enabled: bool = True) -> dict:  # noqa: ANN001
             config_reader=_Config(enabled=enabled),
             subject_timezone=TZ,
             now=SAFE_NOW,
-        )
-
-
-class _BarrierConfig(_Config):
-    def __init__(self, barrier: asyncio.Barrier) -> None:
-        super().__init__(enabled=True)
-        self._barrier = barrier
-
-    async def effective(self):  # noqa: ANN202
-        await self._barrier.wait()
-        return await super().effective()
-
-
-class _PausedSend(_Connector):
-    def __init__(self) -> None:
-        super().__init__()
-        self.entered = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def send(self, message):  # noqa: ANN001, ANN202
-        from ling.contracts.v1 import DeliveryReceipt
-
-        self.sent.append(message)
-        self.entered.set()
-        await self.release.wait()
-        return DeliveryReceipt(
-            receipt_id=f"rcpt_{len(self.sent)}",
-            operation_id=message.operation_id,
-            channel=self.connector_id,
-            state=self._state,
-            platform_message_id=f"pm_{len(self.sent)}",
-            observed_at=datetime.now(UTC),
-            detail=None,
-        )
-
-
-async def _dispatch_with_config(
-    connector: object,
-    config_reader: object,
-    *,
-    voice_dispatch: Callable[
-        [ProactiveOpportunity, Window, object | None], Awaitable[str]
-    ]
-    | None = None,
-) -> dict[str, int | str]:
-    async with session_scope() as session:
-        return await dispatch_pending(
-            session,
-            actor_id=ACTOR,
-            connector=connector,
-            config_reader=config_reader,
-            subject_timezone=TZ,
-            now=SAFE_NOW,
             voice_dispatch=voice_dispatch,
         )
 
 
+async def _compete(monkeypatch, connector, *, voice_dispatch=None):
+    """两个独立事务都选中候选后再竞争，认领与投递仍走真实实现。"""
+    from ling.domains.proactive.service import ProactivityService
+
+    gate = ProactivityService.gate
+    ready = asyncio.Barrier(2)
+    started = False
+
+    async def check_together(service, **kwargs):
+        nonlocal started
+        # 首次检查时双方都已读到候选。写入检查结果后可能持有行锁，
+        # 此时再等另一方进入认领会制造死锁。发送前的复核正常执行。
+        if not started:
+            await ready.wait()
+            started = True
+        return await gate(service, **kwargs)
+
+    monkeypatch.setattr(ProactivityService, "gate", check_together)
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(_dispatch(connector, voice_dispatch=voice_dispatch))
+        second = tasks.create_task(_dispatch(connector, voice_dispatch=voice_dispatch))
+    return first.result(), second.result()
+
+
 async def test_concurrent_dispatchers_send_one_opportunity_at_most_once(
-    service_db: None,  # noqa: ARG001
+    service_db: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """独立 session 同时竞争时，同一机会最多一次进入发送边界。"""
     await _window()
     oid = await _candidate(oid=f"opp_dispatch_concurrent_{uuid4().hex}")
-    connector = _PausedSend()
-    config = _BarrierConfig(asyncio.Barrier(2))
 
-    first = asyncio.create_task(_dispatch_with_config(connector, config))
-    second = asyncio.create_task(_dispatch_with_config(connector, config))
-    try:
-        await asyncio.wait_for(connector.entered.wait(), timeout=5)
-        # 第二个 dispatch 已穿过配置屏障。让它在第一个发送仍暂停时竞争机会。
-        await asyncio.sleep(0.25)
-    finally:
-        connector.release.set()
-        await asyncio.wait_for(
-            asyncio.gather(first, second, return_exceptions=True), timeout=10
-        )
+    observed = []
 
-    first_stats, second_stats = first.result(), second.result()
+    class ObserveSend(_Connector):
+        async def send(self, message):
+            # 外部回执返回前，其他事务已经能看到这条机会正在投递。
+            observed.append((await _state(oid))[0])
+            return await super().send(message)
+
+    connector = ObserveSend()
+    first_stats, second_stats = await _compete(monkeypatch, connector)
+    assert observed == ["dispatching"]
     assert len(connector.sent) == 1, (
         f"同一机会从两个独立 session 发送了 {len(connector.sent)} 次: "
         f"{first_stats}, {second_stats}"
@@ -607,7 +573,7 @@ async def test_stale_dispatch_claim_recovers_as_uncertain_without_resend(
 
 
 async def test_concurrent_voice_dispatchers_call_voice_handler_once(
-    service_db: None,  # noqa: ARG001
+    service_db: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """voice 模式也必须经过同一机会 claim，并实际进入一次语音回调。"""
     await _window()
@@ -618,38 +584,18 @@ async def test_concurrent_voice_dispatchers_call_voice_handler_once(
         opportunity.output_modality = "voice"
 
     connector = _VoiceConnector()
-    config = _BarrierConfig(asyncio.Barrier(2))
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    callback_opportunities: list[str] = []
+    callback_opportunities = []
 
     async def voice_dispatch(
         opportunity: ProactiveOpportunity, window: Window, selected: object | None
     ) -> str:
-        callback_opportunities.append(opportunity.id)
+        callback_opportunities.append((opportunity.id, (await _state(oid))[0]))
         assert window.subject_id == SUBJ
         assert selected is connector
-        entered.set()
-        await release.wait()
         return "delivered"
 
-    first = asyncio.create_task(
-        _dispatch_with_config(connector, config, voice_dispatch=voice_dispatch)
-    )
-    second = asyncio.create_task(
-        _dispatch_with_config(connector, config, voice_dispatch=voice_dispatch)
-    )
-    try:
-        await asyncio.wait_for(entered.wait(), timeout=5)
-        await asyncio.sleep(0.25)
-    finally:
-        release.set()
-        await asyncio.wait_for(
-            asyncio.gather(first, second, return_exceptions=True), timeout=10
-        )
-
-    first_stats, second_stats = first.result(), second.result()
-    assert callback_opportunities == [oid], (
+    first_stats, second_stats = await _compete(monkeypatch, connector, voice_dispatch=voice_dispatch)
+    assert callback_opportunities == [(oid, "dispatching")], (
         f"voice callback 次数或机会不正确: {callback_opportunities}"
     )
     assert first_stats["sent"] + second_stats["sent"] == 1, (

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from contextlib import asynccontextmanager, suppress
 
 import pytest
 
@@ -40,26 +41,40 @@ async def test_stop_request_is_idempotent(service_db: None) -> None:
     assert await control.is_stop_requested(turn_id) is True
 
 
-async def test_watch_sets_local_token_on_stop(service_db: None) -> None:
-    """跨实例停止最终体现在本地停止令牌上。"""
+@asynccontextmanager
+async def _watch(turn_id: str, attempt: int = 1):
+    """观察真实轮询完成一次读库，退出时回收任务和连接。"""
     from ling.kernel.turn import StopToken
 
-    turn_id = f"turn_{uuid.uuid4().hex[:12]}"
-    requester = TurnControlStore(poll_seconds=0.05)
-    watcher_store = TurnControlStore(poll_seconds=0.05)
+    checked = asyncio.Event()
+
+    class Watcher(TurnControlStore):
+        async def is_stop_requested(self, turn_id: str, attempt: int = 1) -> bool:
+            stopped = await super().is_stop_requested(turn_id, attempt)
+            checked.set()
+            return stopped
+
     token = StopToken()
+    watcher = Watcher(poll_seconds=0.05)
+    task = asyncio.create_task(watcher.watch(turn_id, token, attempt))
+    try:
+        async with asyncio.timeout(10):
+            await checked.wait()
+            assert not token.stopped
+            yield token, task, checked
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
-    task = asyncio.create_task(watcher_store.watch(turn_id, token))
-    await asyncio.sleep(0.1)
-    assert token.stopped is False
 
-    await requester.request_stop(turn_id)
-    for _ in range(40):
-        await asyncio.sleep(0.05)
-        if token.stopped:
-            break
-    task.cancel()
-    assert token.stopped is True, "跨实例停止信号没有到达轮次"
+async def test_watch_sets_local_token_on_stop(service_db: None) -> None:
+    """跨实例停止最终体现在本地停止令牌上。"""
+    turn_id = f"turn_{uuid.uuid4().hex[:12]}"
+    async with _watch(turn_id) as (token, task, _):
+        await TurnControlStore().request_stop(turn_id)
+        await task
+        assert token.stopped
 
 
 async def test_clear_removes_signal(service_db: None) -> None:
@@ -91,61 +106,30 @@ async def test_stop_signal_is_scoped_to_attempt(service_db: None) -> None:
     )
 
 
-async def test_watch_scoped_to_attempt_does_not_fire_on_old_marker(
-    service_db: None,
-) -> None:
-    """跨实例 watcher：新一轮（attempt=2）不会被 attempt=1 的旧标记停掉。"""
-    from ling.kernel.turn import StopToken
-
+async def test_watch_scoped_to_attempt_does_not_fire_on_old_marker(service_db: None) -> None:
+    """旧标记不影响新一轮，新一轮自己的停止信号仍有效。"""
     turn_id = f"turn_{uuid.uuid4().hex[:12]}"
-    stopper = TurnControlStore(poll_seconds=0.05)
-    runner = TurnControlStore(poll_seconds=0.05)
-
-    await stopper.request_stop(turn_id, 1)  # 上一轮留下的标记
-    token = StopToken()
-    task = asyncio.create_task(runner.watch(turn_id, token, 2))
-    try:
-        # 远多于一个轮询周期：旧实现下这里必然变成 True
-        for _ in range(12):
-            await asyncio.sleep(0.05)
-            assert token.stopped is False, "新一轮被旧 attempt 的标记停掉了"
-    finally:
-        task.cancel()
+    stopper = TurnControlStore()
+    await stopper.request_stop(turn_id, 1)
+    async with _watch(turn_id, 2) as (token, task, _):
+        await stopper.request_stop(turn_id, 2)
+        await task
+        assert token.stopped
 
 
-async def test_old_attempt_still_stoppable_while_new_attempt_runs(
-    service_db: None,
-) -> None:
-    """「stop → 立即 retry（旧轮次未终结）」：新旧 attempt 互不干扰。
-
-    旧轮次仍在轮询自己的 attempt，必须**照样停得下来**（所以不能靠
-    "retry 前清标记"来修：那会让旧轮次永远停不下来）。
-    """
-    from ling.kernel.turn import StopToken
-
+async def test_old_attempt_still_stoppable_while_new_attempt_runs(service_db: None) -> None:
+    """重试发生时旧轮次仍在运行，停止旧轮次不能打断新轮次。"""
     turn_id = f"turn_{uuid.uuid4().hex[:12]}"
-    stopper = TurnControlStore(poll_seconds=0.05)
-    old_runner = TurnControlStore(poll_seconds=0.05)
-    new_runner = TurnControlStore(poll_seconds=0.05)
-
-    old_token = StopToken()
-    new_token = StopToken()
-    old_task = asyncio.create_task(old_runner.watch(turn_id, old_token, 1))
-    new_task = asyncio.create_task(new_runner.watch(turn_id, new_token, 2))
-
-    await stopper.request_stop(turn_id, 1)  # 用户点了停止
-
-    for _ in range(40):
-        await asyncio.sleep(0.05)
-        if old_token.stopped:
-            break
-    old_task.cancel()
-    assert old_token.stopped is True, "旧轮次停不下来"
-
-    # 新一轮全程不受影响
-    await asyncio.sleep(0.2)
-    new_task.cancel()
-    assert new_token.stopped is False, "旧轮次的停止信号污染了新一轮"
+    async with (
+        _watch(turn_id, 1) as (old_token, old_task, _),
+        _watch(turn_id, 2) as (new_token, new_task, checked),
+    ):
+        await TurnControlStore().request_stop(turn_id, 1)
+        await old_task
+        assert old_token.stopped
+        checked.clear()
+        await checked.wait()
+        assert not new_token.stopped and not new_task.done()
 
 
 async def test_clear_one_attempt_keeps_others(service_db: None) -> None:

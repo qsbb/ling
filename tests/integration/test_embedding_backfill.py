@@ -65,6 +65,12 @@ async def _seed_memories(n: int, *, prefix: str = "mem_bf") -> list[str]:
 
 def _install_stub(monkeypatch: pytest.MonkeyPatch) -> _StubEmbedder:
     import ling.domains.memory.providers as providers
+    from ling import worker
+
+    # 进度只属于当前 schema。一次用例内多个批次仍使用同一游标。
+    monkeypatch.setattr(worker, "_embedding_after", {})
+    monkeypatch.setattr(worker, "_embedding_width", None)
+    monkeypatch.setattr(worker, "_embedding_model", "")
 
     stub = _StubEmbedder()
     # 补算现在会带"已发布配置 + 密钥读取器"两个参数（绑定优先、env 兜底），
@@ -302,15 +308,11 @@ async def test_embedding_checks_shorter_row_limit_and_latest_policy_at_both_ends
 
 @pytest.mark.parametrize("fault", ["first", "both_halves", "batch", "network", "withdrawn"])
 async def test_rejected_embedding_batch_preserves_progress_and_rechecks_splits(service_db, monkeypatch, fault):
-    from ling import worker
     from ling.ports.embedding import EmbeddingError, EmbeddingInputError
 
     ids = await _seed_memories(33)
     stub = _install_stub(monkeypatch)
     stub.model_id = "fixture-" + fault
-    monkeypatch.setattr(worker, "_embedding_after", {})
-    monkeypatch.setattr(worker, "_embedding_width", None)
-    monkeypatch.setattr(worker, "_embedding_model", "")
     bad = {"第 0 条需要向量化的记忆"}
     if fault == "both_halves":
         bad.add("第 20 条需要向量化的记忆")
