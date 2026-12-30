@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
-from ling.domains.memory.recall import _bm25_scores
+from ling.domains.lexical import bm25_scores
 from ling.domains.relationship.concepts import REFLECTION_FORMAT
 from ling.infra.db import session_scope
 from ling.infra.models import IdempotencyKey, Message, RelationshipEvent, Subject, Turn, Window
@@ -206,7 +206,7 @@ async def reconsider(
                 if not await fresh(db):
                     raise ReflectionFailure("source_changed")
                 older = reading.excerpts[:-4]
-                scores = _bm25_scores(query, [(str(i), entry["原话"]) for i, entry in enumerate(older)])
+                scores = bm25_scores(query, [(str(i), entry["原话"]) for i, entry in enumerate(older)])
                 hits = sorted((index for index, score in scores.items() if score > 0), key=lambda i: scores[i])
                 matches = [older[int(i)] for i in hits]
             data = {**data, "刚才想核对的内容": query,

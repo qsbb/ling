@@ -34,6 +34,7 @@ from ling.domains.goals.service import (
     commitment_source_available,
 )
 from ling.domains.knowledge.service import PROCEDURE_SOURCE_SLOT
+from ling.domains.lexical import bm25_scores as _bm25_scores  # noqa: F401 - existing service import
 from ling.domains.memory import recall as recall_engine
 from ling.domains.memory.compaction import COMPACTION_PREFIX, dissolve_compactions, restore_members
 from ling.domains.memory.evidence import (
@@ -81,9 +82,6 @@ from ling.domains.memory.recall import (
 )
 from ling.domains.memory.recall import (
     RecallPathCounts as RecallPathCounts,
-)
-from ling.domains.memory.recall import (
-    _bm25_scores as _bm25_scores,
 )
 from ling.domains.memory.recall import (
     _rank_map as _rank_map,

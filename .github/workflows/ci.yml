@@ -189,6 +189,19 @@ jobs:
           for script in deploy/install.sh deploy/entrypoint.sh deploy/backup/*.sh; do
             bash -n "$script"
           done
+      - name: 构建并启用 Rust 词项检索
+        # 在同一组记忆用例中，3.12 覆盖纯 Python 路径，3.13 验证安装后的扩展。
+        if: matrix.shard == 2 && matrix.python-version == '3.13'
+        run: |
+          cargo test --locked --manifest-path native/Cargo.toml
+          python -m pip install ./native
+          python - <<'PY'
+          import ling_native
+          from ling.domains import lexical
+
+          assert lexical._postings is ling_native.term_postings
+          assert lexical._postings(["蓝鲸"], ["蓝.鲸", "蓝天"]) == ([1, 1], [[0]])
+          PY
       - name: 入站诊断与记忆召回时序验收
         if: matrix.shard == 2
         # 诊断写入与清理有数据库级锁，召回到期会舍弃未返回的材料。保留真实时限。

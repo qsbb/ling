@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.config import Settings
 from ling.domains.desktop import local_workshop
 from ling.domains.evidence import EvidenceKind, activity_evidence_kind
-from ling.domains.memory.recall import _bm25_scores
+from ling.domains.lexical import bm25_scores
 from ling.infra.models import ActivityRow, Persona, ScheduleSegmentRow, utcnow
 
 # Only a bounded selection is quoted. Explicit lookup can search older versions
@@ -60,7 +60,7 @@ def works(settings: Settings, *, query: str = "", skip: set[str] | None = None) 
             break
     if not query:
         return candidates
-    scores = _bm25_scores(query, [(m.key, m.material["自己的作品"]) for m in candidates])
+    scores = bm25_scores(query, [(m.key, m.material["自己的作品"]) for m in candidates])
     return sorted(
         (m for m in candidates if scores.get(m.key, 0) > 0),
         key=lambda m: scores[m.key], reverse=True,

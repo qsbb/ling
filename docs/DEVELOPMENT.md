@@ -82,6 +82,14 @@ PY
 
 ## 把共用逻辑放在正确的位置
 
+### 词项检索与可选的 Rust 扩展
+
+[词项检索](../src/ling/domains/lexical.py)接收调用方已筛选的文本。记忆召回、回看原话和查找作品共用这套分词与打分逻辑。[Rust 实现](../native/src/lexical.rs)只计算每篇文本的去重词数和每个查询词命中的文档位置。受众、授权、对象 ID、打分公式和最终选择留在 Python 侧。扩展不访问数据库，也不跨请求保留文本。
+
+常规安装和现有镜像使用 Python 实现。源码环境可在安装 Ling 的同一虚拟环境中运行 `python -m pip install ./native`，构建时需要 Rust 和 Cargo。重启相关进程后自动使用扩展。更新扩展源码后重新安装，移除时运行 `python -m pip uninstall ling-native` 并重启。已安装的扩展加载失败会直接报错。
+
+在仓库根目录运行 `cargo test --locked --manifest-path native/Cargo.toml` 可单独检查 Rust 算法。`python -m pytest tests/unit/test_lexical.py` 验证分词、词频、同分和话题覆盖。涉及可见性或撤回的改动还要从[记忆召回入口](../tests/integration/test_memory_retrieval.py)检查实际结果。
+
 ### 上下文、观察来源与模型
 
 先问谁能读、为了什么读、依据是否仍然有效。聊天用 `AudienceSnapshot` 和 `ContextCompiler.compile` 约束可表达的材料。日程需要新来源时，给观察来源稳定标识，支持按原始标识复核，检查 `install_default_agenda_sources` 是否在 [API](../src/ling/app.py) 与 [worker](../src/ling/worker.py) 两边都装入。不能靠重新抽样来判断原件是否已撤回。

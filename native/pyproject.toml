@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ling-native"
+dynamic = ["version"]
+requires-python = ">=3.12"
+
+[tool.maturin]
+features = ["python"]
+locked = true

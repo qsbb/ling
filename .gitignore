@@ -10,6 +10,9 @@ __pycache__/
 htmlcov/
 .coverage
 
+# --- Rust ---
+/native/target/
+
 # --- Node ---
 node_modules/
 dist/

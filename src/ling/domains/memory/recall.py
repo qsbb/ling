@@ -14,6 +14,9 @@ from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select, un
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
+from ling.domains.lexical import score_texts
+from ling.domains.lexical import tokenize as _tokenize
+from ling.domains.lexical import word_match as _word_match
 from ling.domains.memory.entities import EntityService, query_names
 from ling.domains.memory.evidence import _jaccard, _query_like_tokens, _tokens, wants_history
 from ling.domains.memory.recall_query import (
@@ -128,18 +131,6 @@ def _assertion_hit(row: MemoryRow, score: float, signals: RawSignals | None = No
     )
 
 
-def _tokenize(text: str) -> set[str]:
-    """中英文混合分词：英文按词，中文按 2-gram。够用且可解释。"""
-    lowered = text.lower()
-    tokens: set[str] = set(re.findall(r"[a-z0-9_]{2,}", lowered))
-    cjk = re.sub(r"[^\u4e00-\u9fff]", "", lowered)
-    for i in range(len(cjk) - 1):
-        tokens.add(cjk[i : i + 2])
-    if len(cjk) == 1:
-        tokens.add(cjk)
-    return tokens
-
-
 _RECALL_FILLER = re.compile(
     r"上次说过|之前说过|你还记得|你记得|还记得|我跟你说过|"
     r"是什么|怎么样|为什么|有什么|什么时候|什么|怎么|如何|请问|告诉我|"
@@ -237,66 +228,8 @@ def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
     return [_topic_tokens(question_body(query) if query.rstrip().endswith(("?", "？")) else query)]
 
 
-def _word_match(text: str, topics: list[set[str]], *, explicit: bool) -> bool:
-    document_terms = _tokenize(text)
-    for query_terms in topics:
-        count = len(query_terms.intersection(document_terms))
-        if count > 0 and (explicit or count * 3 >= len(query_terms)):
-            return True
-    return False
-
-
-# BM25 参数（k1/b 取通用默认值；中文 2-gram 下表现稳定）
-_BM25_K1 = 1.5
-_BM25_B = 0.75
 # 时间衰减半衰期（天）：越久远的记忆排序越靠后，但不影响"是否可见"
 _RECENCY_HALF_LIFE_DAYS = 120.0
-
-
-def _bm25_scores(query: str, docs: list[tuple[str, str]]) -> dict[str, float]:
-    """计算 BM25 分数。
-
-    ``docs`` 是 (memory_id, text) 列表。BM25 比裸 Jaccard 更合理：
-    - 词频饱和（k1）：同一词出现 10 次不会比出现 2 次相关 5 倍
-    - 长度归一（b）：长记忆不会因为更长就天然得分更高
-    - IDF：区分度高的词权重更大
-
-    参考资料：mem0 的 keyword_search + normalize_bm25 融合策略。
-    """
-    query_tokens = _tokenize(query)
-    if not query_tokens or not docs:
-        return {}
-    tokenized: dict[str, list[str]] = {}
-    for mem_id, text in docs:
-        tokenized[mem_id] = list(_tokenize(text))
-    total_docs = len(tokenized)
-    avg_len = sum(len(t) for t in tokenized.values()) / max(1, total_docs)
-
-    # 文档频率
-    df: dict[str, int] = {}
-    for tokens in tokenized.values():
-        for token in set(tokens):
-            df[token] = df.get(token, 0) + 1
-
-    scores: dict[str, float] = {}
-    for mem_id, tokens in tokenized.items():
-        if not tokens:
-            scores[mem_id] = 0.0
-            continue
-        tf: dict[str, int] = {}
-        for token in tokens:
-            tf[token] = tf.get(token, 0) + 1
-        doc_len = len(tokens)
-        score = 0.0
-        for token in query_tokens:
-            freq = tf.get(token, 0)
-            if freq == 0:
-                continue
-            idf = math.log(1 + (total_docs - df.get(token, 0) + 0.5) / (df.get(token, 0) + 0.5))
-            denom = freq + _BM25_K1 * (1 - _BM25_B + _BM25_B * doc_len / max(1e-9, avg_len))
-            score += idf * (freq * (_BM25_K1 + 1)) / max(1e-9, denom)
-        scores[mem_id] = score
-    return scores
 
 
 # 相关性下限（相对）：RRF 分数没有绝对标度，不能用固定阈值，
@@ -593,11 +526,11 @@ def _ranked_hits(
     half_life: float, can_rerank: bool, admitted: set[str],
 ) -> list[MemoryHit]:
     texts = {row.id: row.summary if episodes else row.text for row in rows}
-    bm25 = _bm25_scores(query, list(texts.items()))
+    bm25, matched = score_texts(query, texts, topics, explicit=explicit)
     descriptions = [] if explicit else _item_descriptions(query)
     for row in rows:
         if (
-            _word_match(texts[row.id], topics, explicit=explicit)
+            row.id in matched
             or (descriptions and _describes_item(texts[row.id], descriptions))
             or row.id in entity_hits or row.id in procedures
             or vectors.get(row.id, 0.0) >= _MIN_SEMANTIC_SIMILARITY

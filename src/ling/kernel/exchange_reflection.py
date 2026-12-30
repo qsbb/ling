@@ -14,9 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.config import Settings
 from ling.domains.attention.exchange import poll_reply_source
 from ling.domains.conversation.service import completed_actor_message
+from ling.domains.lexical import bm25_scores
 from ling.domains.memory.experience import has_forward_preview, user_in
 from ling.domains.memory.purge import claim_still_valid
-from ling.domains.memory.recall import _bm25_scores
 from ling.infra.db import session_scope
 from ling.infra.memory_privacy import active_message
 from ling.infra.models import (
@@ -232,7 +232,7 @@ async def _lookup(
         (row.id, row.text) for row in await db.scalars(stmt.order_by(Message.sequence.desc()).limit(64))
         if not row.context_sources and not await has_forward_preview(db, window, row)
     ]
-    scores = _bm25_scores(query, docs)
+    scores = bm25_scores(query, docs)
     return tuple(sorted(
         [d for d in docs if scores.get(d[0], 0) > 0],
         key=lambda d: scores[d[0]], reverse=True,
