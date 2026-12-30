@@ -19,14 +19,17 @@ from ling.domains.audience import AudienceSnapshot, visibility_set
 from ling.domains.conversation.service import context_sources_available, delivered_reply
 from ling.domains.goals.service import readable_commitment
 from ling.domains.group_origins import approved_windows
-from ling.domains.memory.extract import ALLOWED_SLOTS, Candidate
+from ling.domains.memory.extract import ALLOWED_SLOTS, Candidate, own_fact_text
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.recall import MemoryHit, RecallResult, platform_proof
 from ling.domains.memory.recall_query import (
     needs_recent_topic,
     opens_new_topic,
     request_frame,
+    requested_action,
     should_skip_automatic_recall,
+    speaker_request,
+    without_standalone_lines,
 )
 from ling.domains.memory.service import MemoryService, _topic_tokens, active_source
 from ling.infra.memory_privacy import active_message
@@ -89,10 +92,7 @@ def lookup_cue(text: str) -> str:
     return text
 
 
-def asks_for_originals(text: str) -> bool:
-    text = _request_frame(text)
-    if _DECLINE_WORDING.search(text) or _OTHER_SPEAKER.search(text):
-        return False
+def _asks_for_originals(text: str) -> bool:
     if _ORIGINALS.search(text) or (_QUOTE_WORD.search(text) and _QUOTE_REQUEST.search(text)):
         return True
     return any(_QUOTE_QUESTION.match(text, match.end()) for match in _QUOTE_WORD.finditer(text))
@@ -115,22 +115,71 @@ _QUOTE_INSTRUCTIONS = re.compile(
 )
 
 
-def requests_wording(text: str) -> bool:
-    """Keep outcome questions separate from explicit requests for original wording."""
-    text = _request_frame(text)
-    if _DECLINE_WORDING.search(text) or _OTHER_SPEAKER.search(text):
-        return False
-    if _SHOW_ORIGINAL.search(text):
+def asks_for_originals(text: str) -> bool:
+    request = _request_frame(text)
+    return not (_DECLINE_WORDING.search(request) or _OTHER_SPEAKER.search(request)) and _asks_for_originals(request)
+
+
+def _wants_wording(request: str) -> bool:
+    if _SHOW_ORIGINAL.search(request):
         return True
-    return asks_for_originals(text) and bool(_VERBATIM.search(text)) and not _FOLLOWUP.search(text)
+    return _asks_for_originals(request) and bool(_VERBATIM.search(request)) and not _FOLLOWUP.search(request)
+
+
+@dataclass(frozen=True)
+class WordingRequest:
+    original: str
+    other_question: str = ""
+
+
+_QUESTION_BREAK = re.compile(r"[。！？!?；;\n]+|[，,](?=\s*(?:另外|顺便|再问))")
+_ADDITIONAL = re.compile(r"^(?:另外|顺便(?:问一下)?|再问(?:一句)?|还有|对了)[，,\s]*")
+_NAMED_QUESTION = re.compile(r"哪|什么|谁|几号|几点|多少")
+
+
+def wording_request(text: str) -> WordingRequest | None:
+    """Scope a verbatim lookup only when both questions stand on their own."""
+    question = without_standalone_lines(text)
+    # Never turn a question about the line itself into an unqualified record search.
+    if question != text and _topic_tokens(_QUOTE_INSTRUCTIONS.sub(" ", recall_topic(question))):
+        text = question.strip()
+    request = _request_frame(text)
+    if _DECLINE_WORDING.search(request) or _OTHER_SPEAKER.search(request):
+        return None
+    if _QUOTE_WORD.search(request):
+        # A pause in one request ("我的原话。还记得吗？") does not make
+        # the second half an independent question. Nor does a quoted question.
+        split = _QUESTION_BREAK.search(request)
+        if split and request[split.end():].strip():
+            first = text[:split.end()].strip()
+            second = _ADDITIONAL.sub("", text[split.end():].strip())
+            for original, other in ((first, second), (second, first)):
+                wording, question = speaker_request(original), speaker_request(other)
+                if (
+                    not _QUOTE_WORD.search(wording) or not _wants_wording(wording)
+                    or _QUOTE_WORD.search(question) or _asks_for_originals(question)
+                    or not _NAMED_QUESTION.search(question) or _QUESTION_BREAK.search(question.rstrip("。？！?!；;"))
+                ):
+                    continue
+                anchor = _topic_tokens(recall_topic(original))
+                topic = _topic_tokens(recall_topic(other))
+                if anchor and topic and anchor.isdisjoint(topic):
+                    return WordingRequest(original, other)
+    return WordingRequest(text) if _wants_wording(request) else None
+
+
+def requests_wording(text: str) -> bool:
+    return wording_request(text) is not None
 
 
 def asks_for_earliest(text: str) -> bool:
-    return any(word in text for word in ("最早", "最初", "第一次", "一开始"))
+    request = speaker_request(text)
+    return any(word in request for word in ("最早", "最初", "第一次", "一开始"))
 
 
 def preference_revision(text: str) -> bool:
     """Require a correction or an explicit update, not an ordinary additional like."""
+    text = own_fact_text(text)
     return bool(
         _PREFERENCE_REVISION.match(text.strip())
         or (_REPAIR.match(text.strip()) and "喜欢" in text)
@@ -195,7 +244,7 @@ async def preceding_message(
             continue
         if place_reference:
             return previous
-        if preference and re.search(r"我(?:其实|真的|很|更|以前|曾经)?喜欢", previous.text):
+        if preference and re.search(r"我(?:其实|真的|很|更|以前|曾经)?喜欢", own_fact_text(previous.text)):
             return previous
         if needs_recent_topic(source.text) or shares_topic(source.text, previous.text):
             return previous
@@ -467,7 +516,7 @@ def recall_topic(text: str) -> str:
 
 def fact_query(text: str) -> tuple[str, Literal["current", "past"]] | None:
     text = _request_frame(text)
-    if asks_for_originals(text):
+    if _asks_for_originals(text):
         return None
     if _SELF_PREFERENCE.search(text) and ("什么" in text or "哪" in text):
         if re.search(r"最后|现在|目前|确认", text):
@@ -739,7 +788,7 @@ def render_experience(result: OriginalSearch, *, budget_chars: int | None) -> st
     if not result.items:
         # This lookup is anchored on a statement by the other speaker. A miss
         # does not supersede the independently verified dialogue in this window.
-        return "按对方的陈述检索，未找到补充记录。对话中直接可见的发言仍可核对。未命中不代表事情没有发生。"
+        return "按对方的陈述检索，没有找到补充记录。对话中直接可见的发言仍可核对。未命中不代表事情没有发生。"
     labels = {
         "user": "用户原话", "actor": "Ling 已发出的回复", "commitment": "承诺",
         "past_fact": "曾经有效的本人陈述", "current_fact": "目前有效的本人陈述",
@@ -906,6 +955,10 @@ async def search_originals(
         for match in matches:
             rank += case((match, 1), else_=0)
         matched = rank >= required
+        if not anchor_only and (action := requested_action(query)):
+            # A request about “牵手这件事” can refer to “牵我的手”.
+            # Still require an actual message, in this speaker's permitted scope.
+            matched = or_(matched, func.replace(Message.text, "我的", "").contains(action, autoescape=True))
         if interrupted:
             complete = Message.text.regexp_match(interrupted)
             # For two short words a two-thirds bigram score can miss the

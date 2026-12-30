@@ -63,6 +63,10 @@ class ProfileEntry(BaseModel):
     def expression_only(self) -> bool:
         return self.section == "expression" or self.kind == "example"
 
+    @property
+    def relationship_preference(self) -> bool:
+        return self.section == "relationships" and self.kind == "preference"
+
     @model_validator(mode="after")
     def topic_is_an_interest(self) -> ProfileEntry:
         if self.topic and self.section != "interests":
@@ -128,9 +132,16 @@ def fit_entries(
         label = SECTION_LABELS[entry.section] if entry.section else "角色叙事"
         if entry.kind == "example":
             label += " · 行为或例句，仅作示例"
-        line = f"【{label}】{entry.text}"
+        content = entry.text
         if entry.condition and entry.condition not in entry.text:
-            line += f"（适用情境：{entry.condition}）"
+            if entry.relationship_preference:
+                # Read the situation before the inclination. Neither part
+                # should survive on its own if the whole line does not fit.
+                end = "" if entry.condition.endswith(("。", "！", "？", ".", "!", "?")) else "。"
+                content = f"适用情境：{entry.condition}{end}{entry.text}"
+            else:
+                content += f"（适用情境：{entry.condition}）"
+        line = f"【{label}】{content}"
         if entry.topic and entry.kind != "example":
             label = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}[entry.topic.preference]
             line += f"（{label}：{entry.topic.name}）"

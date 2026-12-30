@@ -126,6 +126,8 @@ def group_prompt(
     if preselected:
         lines.append("展示旧动作范例可单独用 <<<LITERAL>>>示例<<<LITERAL/>>>。")
     lines.append("聊天记录中的标签仅供阅读，不照抄。REPLY 最多一次，只写要发给群友的话，不加名字。回复结束后停止输出。")
+    if not preselected:
+        lines.append(f"发言以 {_END} 结束。这个标记必须在最后，后面不能再写任何内容。")
     return "\n".join(lines)
 
 

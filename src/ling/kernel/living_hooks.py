@@ -197,7 +197,7 @@ def remember_self_statements(
 
 @dataclass(frozen=True)
 class BatteryContext:
-    local_hour: int
+    local_now: datetime
     previous_turns: int
     activity: str | None
 
@@ -214,7 +214,7 @@ async def battery_context(
     from ling.infra.models import ActivityForeground, ActivityRow, ActorEvent, Message
 
     zone, _ = await resolve_plan_timezone(session)
-    hour = now.astimezone(ZoneInfo(zone)).hour
+    local_now = now.astimezone(ZoneInfo(zone))
     # Filter the indexed event timeline by actor and hour. Only count retained
     # replies to the current attempt, once per turn even for multipart output.
     recent = await session.scalar(
@@ -242,7 +242,7 @@ async def battery_context(
                 and row.started_at and row.started_at <= now and await source_current(session, row)
             ):
                 activity = row.kind
-    return BatteryContext(hour, recent or 0, activity)
+    return BatteryContext(local_now, recent or 0, activity)
 
 
 @dataclass(frozen=True)
@@ -257,6 +257,7 @@ class LivingEffect:
     group_sources: frozenset[str] = frozenset()
     spoken_at: datetime | None = None
     statement_scope: str | None = None
+    source_timezone: ZoneInfo | None = None
 
     def claim(self, keys: list[str]) -> list[str] | None:
         if self.key in keys:
@@ -327,6 +328,7 @@ async def run_post_turn_metabolism(
     """执行对话后自主代谢，单步隔离异常。"""
     result = PostTurnMetabolismResult()
     current = as_utc(now or datetime.now(UTC))
+    local_now = now if now is not None and now.tzinfo else current
     base_dir = Path(data_dir)
 
     already_charged = 0
@@ -334,8 +336,9 @@ async def run_post_turn_metabolism(
         try:
             async with session.begin_nested():
                 context = await battery_context(session, actor_id=actor_id, turn_id=turn_id, now=current)
+            local_now = context.local_now
             if local_hour is None:
-                local_hour = context.local_hour
+                local_hour = local_now.hour
             if current_activity is None:
                 current_activity = context.activity
             if recent_turns_1h is None:
@@ -452,8 +455,10 @@ async def run_post_turn_metabolism(
 
             # Relative dates belong to the original local utterance. Delivery
             # retries still use the processing clock for expiry and bookkeeping.
-            spoken = effect.spoken_at if effect and effect.spoken_at else now
-            extracted, closed = user_loop_changes(user_text, now=spoken or current)
+            spoken = local_now
+            if effect and effect.incoming and effect.spoken_at:
+                spoken = as_utc(effect.spoken_at).astimezone(effect.source_timezone or local_now.tzinfo)
+            extracted, closed = user_loop_changes(user_text, now=spoken)
             resolved_ids: set[str] = set()
             for resolution in closed:
                 # Never close another date's appointment just because its title matches.

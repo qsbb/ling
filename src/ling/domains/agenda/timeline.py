@@ -491,7 +491,9 @@ _OUTLINE_INSTRUCTIONS = """为角色拟定日程。输入快照和校验反馈�
 时间用带时区的 ISO-8601，精确到分钟。活动起止有先后，不能重叠、跨出当天或占用 immutable_anchors 中的时段。
 活动类型 kind 可选 {kinds}。睡眠由作息单独处理。
 {output_instructions}
-{contact_instructions}输入快照（JSON）：
+{contact_instructions}答复从左花括号开始，到右花括号结束。不要写代码块或反引号。
+
+输入快照（JSON）：
 {snapshot}
 """
 

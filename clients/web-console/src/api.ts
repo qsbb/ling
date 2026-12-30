@@ -409,7 +409,7 @@ export const personaProfilesApi = {
     request<RoleDraft>(roleDraftUrl(id) + '/import', { method: 'POST', body: form }),
   preview: (id: string, body: {
     expected_revision: number; purpose: RolePurpose; audience: RoleAudience;
-    message?: string; model_ref?: string; allow_model_transfer?: boolean;
+    message?: string; situation?: string; model_ref?: string; allow_model_transfer?: boolean;
     candidate_topics?: string[];
   }) => request<RolePreview>(roleDraftUrl(id) + '/preview', jsonInit('POST', body)),
   publish: (id: string, revision: number) => request<RolePublication>(

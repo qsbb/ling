@@ -79,6 +79,15 @@
   cursor: pointer;
 }
 
+.persona-profile__entry > .page__hint,
+.persona-profile__trial > .page__hint {
+  margin-bottom: 0;
+}
+
+.persona-profile__trial > :not(summary) + * {
+  margin-top: 12px;
+}
+
 .persona-profile__preview {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

@@ -39,6 +39,7 @@ from sqlalchemy import select, update
 
 from ling.capabilities.external_plugins_service import PLUGIN_COMPLETED_TOPIC
 from ling.config import get_settings, warn_deprecated_env
+from ling.contracts.model_output import unwrap_json_fence
 from ling.contracts.v1 import CapabilityDescriptor, LightInteractionAction, ReplyTarget
 from ling.domains.media.errors import MediaRefError
 from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC, WORK_VIDEO_TOPIC
@@ -358,11 +359,12 @@ async def _extract_candidates(
                 if chunk.delta:
                     chunks.append(chunk.delta)
         # 模型明确给出空结果，说明"确实没有可记的"，不用正则硬凑
-        raw = "".join(chunks)
         complete = terminal in TEXT_FINISH_REASONS
         if not valid_stream or not ended or (terminal is not None and not complete):
             logger.warning("memory.extract 结果不完整，略过本次提炼")
             return []
+        # Facts and personal reflections must be read from the same complete array.
+        raw = unwrap_json_fence("".join(chunks))
         try:
             picks: list = parse_candidates(
                 raw, strict=True,

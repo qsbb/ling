@@ -325,6 +325,51 @@ async def test_legacy_corrections_keep_the_fact_slot_across_two_edits(logged_in:
         assert await _recall_slot(session, logged_in, window_id, "works_at") == [last_id]
 
 
+async def test_form_of_address_question_uses_ordinary_scoped_memory_without_recent_messages(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = await _window(logged_in, visibility=Visibility.window_private)
+    other = await _window(logged_in, visibility=Visibility.window_private)
+    value = "私下可以叫我阿宁，当众别叫我阿宁"
+    async with session_scope() as session:
+        for key, slot, target, detail in [
+            ("address", "boundary", window, value),
+            ("other", "boundary", other, "平时喊我青舟"),
+            ("unrelated", "boundary", window, "不要替我答应"),
+            ("project", "ongoing_project", window, "协助排练《叫我船长》"),
+        ]:
+            session.add(_fact(
+                logged_in, key, "用户的记录：" + detail, visibility="window_private",
+                slot=slot, value=detail, source_window_id=target,
+            ))
+
+    question = "早啊。今天有同事在花店，平时私下和当着同事的面，你会分别怎么称呼我？"
+    async with session_scope() as session:
+        for query, limit, expected in [
+            (question, 0, False), ("同事会怎么称呼我朋友？", 8, False),
+            ("帮我润色台词「你会怎么称呼我？」", 8, False),
+            ("在剧本里，你会怎么称呼我？", 8, False), ("你会怎么叫我起床？", 8, False),
+            (question, 8, True), ("平时你怎么喊我？", 1, True),
+            ("要是换到戏里，角色的名字会改掉我自己的称呼吗？我们平时怎么叫就好。", 1, True),
+            ("我们私下怎么称呼彼此？", 1, True), ("我的昵称是什么？", 1, True),
+            ("我的昵称写错了。", 8, False), ("我们平时怎么叫她？", 8, False),
+        ]:
+            compiler = ContextCompiler(session, memory_policy=MemoryPolicy(max_injected_memories=limit))
+            compiled = await compiler.compile(subject_id=logged_in.subject_id, window_id=window, user_text=query)
+            system = "\n".join(m.content for m in compiled.messages if m.role == "system")
+            assert set(compiled.memory_ids) == ({"address"} if expected else set()), query
+            assert (value in system) is expected
+            assert "青舟" not in system and "替我答应" not in system
+            assert ("user", query) in [(m.role, m.content) for m in compiled.messages]
+        monkeypatch.setattr("ling.kernel.context.read_mention_policies", lambda path: {
+            logged_in.subject_id: {"address": "avoid_unless_asked"},
+        })
+        compiled = await ContextCompiler(session).compile(
+            subject_id=logged_in.subject_id, window_id=window, user_text=question,
+        )
+        assert "address" not in compiled.memory_ids
+
+
 async def test_injection_budget_does_not_change_the_recall_shortlist(logged_in: TestEnv) -> None:
     window_id = await _window(logged_in)
     query = "纸艺课"
@@ -387,7 +432,13 @@ async def test_model_cannot_replace_an_explicit_field_or_person(logged_in, endpo
     assert "青岑里" not in _tool_payload(endpoint)["data"]
 
 
-async def test_all_recall_paths_share_one_authorized_snapshot(logged_in: TestEnv) -> None:
+@pytest.mark.parametrize(("terms", "action", "matches", "extra"), [
+    ({"周末", "青岑"}, None, 3, ["hot", "two", "one", "place"]),
+    (set(), "转发照片", 1, ["hot", "two", "place"]),
+])
+async def test_all_recall_paths_share_one_authorized_snapshot(
+    logged_in: TestEnv, terms: set[str], action: str | None, matches: int, extra: list[str],
+) -> None:
     from sqlalchemy import event
 
     from ling.domains.memory.recall import _RECENT_LIMIT, RecallPathCounts, _assertion_candidates
@@ -403,14 +454,15 @@ async def test_all_recall_paths_share_one_authorized_snapshot(logged_in: TestEnv
             db, subject_id=env.subject_id, window_id=target, window_visibility="subject_private",
         )
         db.add_all(_fact(env, f"local-{i:03d}", "窗边的画册", updated_at=now) for i in range(_RECENT_LIMIT))
+        request = {"slot": "boundary", "value": "别转发我的照片"}
         db.add_all([
             _fact(env, "hot", "青岑图书馆", access_count=3, updated_at=old),
-            _fact(env, "two", "青岑的周末市集", updated_at=old),
+            _fact(env, "two", "青岑的周末市集，别转发我的照片", updated_at=old, **request),
             _fact(env, "one", "周末去散步", updated_at=old),
             _fact(env, "place", "这里有小桥", updated_at=old),
-            _fact(env, "expired", "青岑的周末", updated_at=old, access_count=8, valid_until=old),
+            _fact(env, "expired", "青岑的周末", updated_at=old, access_count=8, valid_until=old, **request),
             _fact(env, "elsewhere", "青岑的周末", access_count=9, visibility="window_private",
-                  source_visibility="window_private", source_window_id=other),
+                  source_visibility="window_private", source_window_id=other, **request),
         ])
         db.add_all(MemoryEntityRow(memory_id=mid, entity_id="bridge", record_type="memory")
                    for mid in ("place", "hot", "expired", "elsewhere"))
@@ -427,11 +479,11 @@ async def test_all_recall_paths_share_one_authorized_snapshot(logged_in: TestEnv
         try:
             rows = await _assertion_candidates(
                 MemoryService(db), {env.subject_id}, now, visibility_set(audience), audience, False,
-                {"周末", "青岑"}, ["bridge"], counts,
+                terms, ["bridge"], counts, action=action,
             )
         finally:
             event.remove(connection, "before_cursor_execute", count)
-        assert counts == RecallPathCounts(_RECENT_LIMIT, 1, 3, 2, _RECENT_LIMIT + 4)
+        assert counts == RecallPathCounts(_RECENT_LIMIT, 1, matches, 2, _RECENT_LIMIT + len(extra))
         assert [row.id for row in rows[:_RECENT_LIMIT]] == [f"local-{i:03d}" for i in range(_RECENT_LIMIT)]
-        assert [row.id for row in rows[-4:]] == ["hot", "two", "one", "place"]
+        assert [row.id for row in rows[_RECENT_LIMIT:]] == extra
         assert len(reads) == 1

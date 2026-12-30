@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from ling import worker
 from ling.domains.awareness.service import AwarenessService, IsolationMode
@@ -20,6 +21,7 @@ from ling.infra.models import (
     Window,
     utcnow,
 )
+from ling.kernel.context import ContextCompiler
 from ling.kernel.relationship_review import current, parse_reflection
 from ling.ports.config import MemoryPolicy
 from tests.integration.conftest import TestEnv
@@ -71,10 +73,192 @@ async def _packet(env: TestEnv, window: str, text: str) -> dict:
         ).one()
 
 
+@pytest.mark.parametrize("role", ["剧本里我叫青舟", "我在戏里叫青舟"])
+async def test_rehearsal_can_be_remembered_without_adopting_the_characters_identity(
+    logged_in: TestEnv, extractor: Router, role: str,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={"title": "排练"})).json()["session_id"]
+    text = f"{role}，住在临川。现实里我叫白芷，我喜欢海岛。"
+    packet = await _packet(env, window, text)
+    extractor.answer = json.dumps([
+        {"slot": slot, "value": value, "attribution": "user"}
+        for slot, value in (("name", "青舟"), ("lives_in", "临川"), ("name", "白芷"), ("likes", "海岛"))
+    ] + [{"relationship": {"排戏": "我喜欢和对方排练即兴戏。"}}], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    assert len(extractor.seen) == 1 and "戏里的身份" in extractor.instructions[0]
+    async with session_scope() as db:
+        facts = list(await db.scalars(select(MemoryRow).where(
+            MemoryRow.subject_id == env.subject_id, MemoryRow.kind == "assertion",
+        )))
+        assert {(row.slot, row.value) for row in facts} == {("name", "白芷"), ("likes", "海岛")}
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and "排练即兴戏" in view.note
+        original = await db.get_one(Message, facts[0].source_message_id)
+        assert original.text == text and original.turn_id == packet["turn_id"]
+
+
+async def test_a_request_to_edit_a_groups_line_does_not_enroll_the_speaker_in_the_project(
+    logged_in: TestEnv, extractor: Router,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={})).json()["session_id"]
+    text = "剧社在排一场餐厅戏，台词是「随便你点，我都答应了」。帮我把这句改得口语一点。"
+    packet = await _packet(env, window, text)
+    extractor.answer = json.dumps([
+        {"slot": "ongoing_project", "value": "剧社在排一场餐厅戏", "confidence": 0.7, "attribution": "user"},
+        {"relationship": "我喜欢和对方一起琢磨台词。"},
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    assert len(extractor.seen) == 1
+    async with session_scope() as db:
+        assert not await db.scalar(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        ))
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and "琢磨台词" in view.note
+
+
+async def test_ending_tonights_activity_keeps_independent_facts_and_the_roles_impression(
+    logged_in: TestEnv, extractor: Router,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={"title": "舞蹈排练"})).json()["session_id"]
+    limit = "（我退到一边。）先停，今晚不继续了。咱们说点别的"
+    packet = await _packet(env, window, f"{limit}。我平时喜欢听爵士乐。")
+    extractor.answer = json.dumps([
+        {"slot": "boundary", "value": limit, "attribution": "user"},
+        {"slot": "likes", "value": "爵士乐", "attribution": "user"},
+        {"relationship": "我喜欢对方直接说出自己的想法。"},
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    assert len(extractor.seen) == 1
+    async with session_scope() as db:
+        facts = await db.scalars(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        ))
+        assert [(row.slot, row.value) for row in facts] == [("likes", "爵士乐")]
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and json.loads(view.note)["view"] == "我喜欢对方直接说出自己的想法。"
+
+
+async def test_incomplete_action_preserves_the_speakers_conditions_and_an_independent_view(
+    logged_in: TestEnv, extractor: Router,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={})).json()["session_id"]
+    packet = await _packet(env, window, "以后不要牵我的手。替我点餐之前要先问我。我平时喜欢听爵士乐。")
+    extractor.answer = json.dumps([
+        {"slot": "boundary", "value": "以后牵我的手", "attribution": "user"},
+        {"slot": "boundary", "value": "替我点餐", "attribution": "user"},
+        {"slot": "likes", "value": "爵士乐", "attribution": "user"},
+        {"relationship": "我欣赏对方坦率地说出想法。"},
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    async with session_scope() as db:
+        facts = await db.scalars(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        ))
+        assert sorted((row.slot, row.value) for row in facts) == [
+            ("boundary", "以后不要牵我的手，替我点餐之前要先问我"), ("likes", "爵士乐"),
+        ]
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and json.loads(view.note)["view"] == "我欣赏对方坦率地说出想法。"
+        await db.execute(update(Message).where(Message.turn_id == packet["turn_id"]).values(
+            created_at=utcnow() - timedelta(days=1),
+        ))
+        for query, expected in [
+            ("我对牵手有什么要求？", "以后不要牵我的手，替我点餐之前要先问我"),
+            ("上次我怎么说牵手这件事的？", packet["user_text"]),
+        ]:
+            later = await ContextCompiler(db).compile(subject_id=env.subject_id, window_id=window, user_text=query)
+            assert any(expected in m.content for m in later.messages if m.role == "system")
+
+
+@pytest.mark.parametrize(("text", "proposal"), [
+    ("戏里叫我阿宁。私下可以叫我阿宁，当众别叫我阿宁。", "叫我阿宁"),
+    ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以叫我“阿宁”；当众别叫我“阿宁”。"),
+    ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以称呼为“阿宁”，当众别称呼为“阿宁”"),
+    ("戏里叫我阿宁。私下可以叫我“阿宁”，当众别叫我“阿宁”。", "私下可以叫我阿宁，当众别叫我阿宁"),
+    ("戏里叫我阿宁。私下可以叫我「阿宁」，当众别叫我「阿宁」。", "私下可以叫“阿宁”，当众别叫“阿宁”"),
+])
+async def test_extraction_separates_a_script_and_two_real_uses_of_the_same_name(
+    logged_in: TestEnv, extractor: Router, text: str, proposal: str,
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={})).json()["session_id"]
+    packet = await _packet(env, window, text)
+    extractor.answer = json.dumps([
+        {"slot": "boundary", "value": proposal, "attribution": "user"},
+        {"relationship": "我喜欢对方把私下和公开的称呼说清楚。"},
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    async with session_scope() as db:
+        facts = list(await db.scalars(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        )))
+        assert [(row.slot, row.value) for row in facts] == [("boundary", "私下可以叫我阿宁，当众别叫我阿宁")]
+        view = await current(
+            db, window=await db.get_one(Window, window), subject_id=env.subject_id, policy=MemoryPolicy(),
+        )
+        assert view and "私下和公开的称呼" in view.note
+        # As long as the original message is in the conversation, the
+        # compiler omits its duplicate fact. Test both sources of context.
+        question = "我们平时怎么称呼彼此？"
+        recent = await ContextCompiler(db).compile(subject_id=env.subject_id, window_id=window, user_text=question)
+        assert any(m.role == "user" and text in m.content for m in recent.messages)
+        assert facts[0].id not in recent.memory_ids
+        await db.execute(update(Message).where(Message.turn_id == packet["turn_id"]).values(
+            created_at=utcnow() - timedelta(days=1),
+        ))
+        later = await ContextCompiler(db).compile(subject_id=env.subject_id, window_id=window, user_text=question)
+        assert all(text not in m.content for m in later.messages)
+        assert facts[0].id in later.memory_ids
+        assert any(
+            "私下可以叫我阿宁，当众别叫我阿宁" in m.content for m in later.messages if m.role == "system"
+        )
+
+
+@pytest.mark.parametrize("claims", [
+    ["平时私下称呼用户为「阿宁」", "不要称呼用户为「宝贝」"],
+    ["私下叫我阿宁", "不要叫我宝贝"],
+    ["平时私下：叫我「阿宁」", "不要叫“宝贝”"],
+])
+async def test_separate_address_requests_share_one_turn_without_losing_the_second(
+    logged_in: TestEnv, extractor: Router, claims: list[str],
+) -> None:
+    env = logged_in
+    window = (await env.client.post("/v1/sessions", json={})).json()["session_id"]
+    packet = await _packet(env, window, "我叫周宁。平时私下就叫我「阿宁」吧，不要叫我“宝贝”。")
+    extractor.answer = json.dumps([
+        {"slot": "name", "value": "周宁", "attribution": "user"},
+        *({"slot": "boundary", "value": phrase, "attribution": "user"} for phrase in claims),
+    ], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    await worker.handle_memory_extract(packet)
+    async with session_scope() as db:
+        facts = await db.scalars(select(MemoryRow).where(
+            MemoryRow.turn_id == packet["turn_id"], MemoryRow.kind == "assertion",
+        ))
+        assert sorted((row.slot, row.value) for row in facts) == [
+            ("boundary", "平时私下就叫我阿宁，不要叫我宝贝"), ("name", "周宁"),
+        ]
+
+
+@pytest.mark.parametrize("fenced", [False, True])
 @pytest.mark.parametrize("finish", ["stop", "end_turn"])
 async def test_revision_reuses_extraction_without_changing_trust_or_crossing_windows(
     logged_in: TestEnv,
     extractor: Router,
+    fenced: bool,
     finish: str,
 ) -> None:
     extractor.finish = finish
@@ -86,6 +270,8 @@ async def test_revision_reuses_extraction_without_changing_trust_or_crossing_win
     first = await _packet(env, window, "我帮你核对了第三段的时间。")
     initial = {"读稿的默契": "我乐意请他校对细节"}
     extractor.answer = json.dumps([{"relationship": initial}], ensure_ascii=False)
+    if fenced:
+        extractor.answer = f"```json\n{extractor.answer}\n```"
     await worker.handle_memory_extract(first)
     assert len(extractor.seen) == 1 and '"relationship"' in extractor.seen[0]
     async with session_scope() as db:

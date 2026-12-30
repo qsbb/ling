@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
@@ -63,8 +64,11 @@ async def choose(env, window, model):
         return (await service.choose(_private(), text="又写了几行")).decision.value
 
 
-async def test_initial_impression_can_change_the_next_decision_without_becoming_a_fact(exchange):
+@pytest.mark.parametrize("fenced", [False, True])
+async def test_initial_impression_can_change_the_next_decision_without_becoming_a_fact(exchange, fenced):
     env, window, model = exchange
+    if fenced:
+        model.answers = ['```json\n{"relationship":{"view":"' + VIEW + '"}}\n```']
     await configure(env, "explicit")
     url = BASE + "person/" + env.subject_id
     preset = (await save(env.client, url, RELATION, IMPRESSION)).json()
@@ -112,6 +116,24 @@ async def test_initial_impression_can_change_the_next_decision_without_becoming_
     await _send(env.client, other, "我想让你听听这段文字。")
     assert any(RELATION in p for _, p in model.prompts)
     assert all(VIEW not in p for _, p in model.prompts)
+
+
+async def test_ordinary_extraction_can_change_a_view_without_a_separate_review(exchange):
+    env, window, model = exchange
+    await configure(env, "follow", limit=0)
+    url = BASE + "person/" + env.subject_id
+    original = (await save(env.client, url, RELATION, IMPRESSION)).json()
+    text = "好，我先停下。你想自己歇会儿就歇会儿。"
+    await extract(env, window, text)
+    [prompt] = [p for role, p in model.prompts if role == "memory.extract"]
+    assert "看法里的“我”指角色自己" in prompt and "“用户说”里的“我”指对方" in prompt
+    assert text in prompt and model.reply not in prompt
+    assert RELATION not in prompt and IMPRESSION not in prompt
+    assert OTHER in await current_note(env, window)
+    assert not await worker.claim_next_outbox_event(only_topic=exchange_reflection.TOPIC)
+    assert (await env.client.get(url)).json() == original
+    await _send(env.client, window, "明天要一起排戏吗？")
+    assert any(OTHER in p for role, p in model.prompts if role.startswith("dialogue"))
 
 
 @pytest.mark.parametrize("operation", ["edit", "clear", "forget", "clear_view"])
@@ -232,6 +254,20 @@ async def test_observed_silence_is_not_an_invented_reply(exchange):
     [prompt] = [p for role, p in model.prompts if role == "reflection"]
     assert "选择沉默" in prompt and RELATION in prompt and SUBJECT in prompt and model.reply not in prompt
     assert VIEW in str((await env.client.get(VIEWS + window)).json()["current"]["starting_point"])
+
+    # After the idle gap a new message can bring the two people together
+    # again. Keep the role's reading without replaying last night's dialogue.
+    async with session_scope() as db:
+        source = (await db.scalars(select(Message).where(
+            Message.window_id == window, Message.role == "user",
+        ))).one()
+        source.created_at -= timedelta(hours=11)
+    model.silent = False
+    model.prompts.clear()
+    await _send(env.client, window, "早上好，想让你听听新写的一段。")
+    [dialogue] = [p for role, p in model.prompts if role == "dialogue.fast"]
+    assert VIEW in dialogue and RELATION in dialogue
+    assert SUBJECT not in dialogue and model.reply not in dialogue
 
 
 async def test_group_reappraisal_only_applies_to_this_receiving_group(room, monkeypatch):

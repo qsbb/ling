@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
+from ling.domains.personal_facts import describes_scene, returns_to_speaker
 from ling.domains.world.diary import _atomic_write_json
 from ling.infra.json_store import lock_json
 
@@ -189,6 +190,7 @@ class OpenLoopStore:
 
 
 _EVENT = re.compile(r"面试|体检|考试|补考|期末考|感冒|发烧|上线|出差|约会|看医生|看病|复诊|手术|汇报|答辩|比赛|演出")
+_PERFORMANCE = re.compile(r"(?:角色扮演|cosplay)?(?:比赛|演出)", re.IGNORECASE)
 _RELATIONS = r"朋友|同事|同学|室友|队友|家人|爸妈|妈妈|爸爸|孩子|老板|客户"
 _THIRD_PARTY = re.compile(
     rf"(?:我的?|别人家)(?:{_RELATIONS})|^(?:{_RELATIONS})|(?<!其)(?:他|她|你|别人)|听说|据说"
@@ -207,12 +209,6 @@ _RESOLVED = re.compile(
     r"(?<!没)(?<!没有)(?:取消了?|完成了|通过了|结束了|成功了|搞定了|考完了|考过了|面完了|"
     r"答辩完了|演完了|比完了|结果出来了|拿到了|不去了)"
 )
-# Match a statement of the result, never a substring in a worry, question or
-# time expression such as “考试没过几天”. Quotation and speaker checks come first.
-_ASSESSMENT_RESULT = re.compile(
-    r"(?:我(?:的)?)?(?:(?:今天|这次|这场)(?:的)?)?(?:面试|答辩|期末考试?|考试|补考)"
-    r"(?:过了|通过了|(?:没(?:有)?|未)(?:通过|过|及格)|不及格)[呀啊呢]?"
-)
 _DAY_OFFSETS = {"今晚": 0, "今天": 0, "明天": 1, "后天": 2, "大后天": 3}
 _WEEKDAYS = "一二三四五六日天"
 _TIME_ANCHOR = re.compile(
@@ -220,6 +216,11 @@ _TIME_ANCHOR = re.compile(
     r"|(?P<month>\d{1,2})月(?P<date>\d{1,2})[日号]"
 )
 _DAYPART_HOURS = {"早上": 9, "上午": 10, "中午": 12, "下午": 15, "傍晚": 18, "晚上": 20}
+# A complete result, not “我担心答辩没过” or “答辩还没过”.
+_ASSESSMENT_RESULT = re.compile(
+    rf"(?:我(?:的)?)?(?:(?:(?:{_TIME_ANCHOR.pattern})(?:{'|'.join(_DAYPART_HOURS)})?|这次|这场)的?)?"
+    r"(?:面试|答辩|期末考试?|考试|补考)(?:过了|通过了|(?:(?:没(?:有)?|未)(?:通过|过|及格)|不及格)了?)[呀啊呢]?"
+)
 _CHINESE_HOURS = {character: hour for hour, character in enumerate("零一二三四五六七八九十")} | {"两": 2}
 _CLOCK = re.compile(
     r"(?P<hour>\d{1,2}|[零一二三四五六七八九十两])"
@@ -271,9 +272,10 @@ class LoopResolution:
     def matches(self, kind: str, expected_at: datetime | None) -> bool:
         if self.kind != kind:
             return False
-        if self.start is None:
-            return self.end is None or expected_at is None or _as_utc(expected_at) < self.end
-        return expected_at is not None and self.end is not None and self.start <= _as_utc(expected_at) < self.end
+        if expected_at is None:
+            return self.start is None
+        when = _as_utc(expected_at)
+        return (self.start is None or self.start <= when) and (self.end is None or when < self.end)
 
 
 def _resolution(kind: str, clause: str, now: datetime, *, outcome: bool = False) -> LoopResolution | None:
@@ -288,7 +290,7 @@ def _resolution(kind: str, clause: str, now: datetime, *, outcome: bool = False)
             return LoopResolution(kind, end=_as_utc(tomorrow))
         return LoopResolution(kind)
     expected = _expected_at(clause, timing, now)
-    if expected is None:
+    if expected is None or (outcome and expected.astimezone(now.tzinfo).date() > now.date()):
         return None
     part = next((p for p in _DAYPART_HOURS if clause.startswith(p, timing.end())), "")
     if _CLOCK.match(clause, timing.end() + len(part)):
@@ -331,12 +333,20 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
     for sentence in re.findall(r"[^。！？!?；;\n]+[？?]?", unquoted_text):
         if sentence.endswith(("？", "?")) or re.search(r"[“”‘’「」『』\"]", sentence):
             continue
-        if re.search(r"假如|如果|要是|假设|例如|台词|举个例子|听人说", sentence):
+        if re.search(r"假如|如果|要是|假设|例如|举个例子|听人说", sentence):
             continue
+        in_scene = False
         attributed_to_other = False
         pending_quote = False
         for raw_clause in re.split(r"[，,]", sentence):
             clause = raw_clause.strip()
+            # “戏里明天有演出” lives in the story. “明天的演出要扮演医生”
+            # describes a real performance, including the role to be played.
+            setting = _PERFORMANCE.split(clause, maxsplit=1)[0]
+            in_scene = describes_scene(setting) or (in_scene and not returns_to_speaker(clause))
+            if in_scene:
+                last_event = None
+                continue
             if _THIRD_PARTY.search(clause):
                 last_event = None
                 attributed_to_other = True
@@ -437,8 +447,8 @@ def render_open_loops_context(loops: list[OpenLoop], *, source_stamps: dict[str,
             source = loop.source_event_ids[0] if len(loop.source_event_ids) == 1 else ""
             if source and source_stamps is not None and source in source_stamps:
                 stamp = source_stamps[source]
-                when = f"在 {stamp} " if stamp else "曾"
-                detail = f"对方{when}提到「{detail}」"
+                when = f"（{stamp}）" if stamp else ""
+                detail = f"对方早先的自述{when}：「{detail}」"
             else:
                 detail = f"关于对方的记录「{detail}」"
         lines.append(f"- {detail}")

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 
+from ling.domains.world.open_loops import OPEN_LOOPS_FILENAME, OpenLoopStore
 from ling.kernel.autonomy import CHOICE_PROMPT
 from ling.kernel.private_interaction import PRIVATE_CHOICE_PROMPT
-from tests.simulation.week import PERSONA, replay
+from tests.simulation.week import PERSONA, ZONE, replay
 
 pytestmark = pytest.mark.w0_web
 
@@ -101,6 +103,12 @@ async def test_replay_actual_boundaries_and_workshop(logged_in, monkeypatch, sep
         assert day["chat"]["initial_decision"] == "pending"
     assert "reflection" in stages
     assert day["chat"]["reply"] == "我在听。"
+    # The user said “周三” on the simulated Monday, not on the worker's wall clock.
+    [concern] = OpenLoopStore(logged_in.settings.data_dir / OPEN_LOOPS_FILENAME).list_loops()
+    assert concern.owner == "user" and "答辩" in concern.title
+    assert concern.expected_at is not None
+    sent = datetime.fromisoformat(day["chat"]["at"])
+    assert concern.expected_at.astimezone(ZONE).date() == sent.date() + timedelta(days=2)
     expected = {
         "plan": "calendar" if separate else "remember",
         "motive": "workshop" if separate else "fixture",

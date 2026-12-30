@@ -11,6 +11,7 @@ import {
 } from '../../personaProfiles';
 
 const EMPTY: RoleProfile = { schema_version: 1, entries: [], inherit_interests: true };
+const MISSING_PREFERENCE = '已填写适用情境，请补上角色想怎么相处。';
 const SUPPORT: Record<string, string> = {
   explicit: '直接设定', inferred: '推断', reported: '转述',
   hypothetical: '假设情节', conflict: '有冲突', observation: '单次行为',
@@ -31,6 +32,10 @@ function newEntry(): RoleEntry {
   };
 }
 
+function isRelationshipPreference(entry: RoleEntry) {
+  return entry.section === 'relationships' && entry.kind === 'preference';
+}
+
 function EntryEditor({
   entry, onChange, onRemove, proof,
 }: {
@@ -39,17 +44,30 @@ function EntryEditor({
   onRemove: () => void;
   proof?: { line: number; quote: string }[];
 }) {
+  const relationship = isRelationshipPreference(entry);
+  const condition = (
+    <label className="field">
+      <span className="field__label">适用情境</span>
+      <input className="field__input" id={`role-condition-${entry.id}`} value={entry.condition} maxLength={500}
+        placeholder={relationship ? '例如，和成年伴侣独处，彼此都很放松时' : '留空表示一般情况'}
+        onChange={(event) => onChange({ ...entry, condition: event.target.value })} />
+    </label>
+  );
   return (
     <fieldset id={`role-entry-${entry.id}`} className="persona-profile__entry" tabIndex={-1}>
-      <legend>{entry.section ? profileSections[entry.section] : '角色叙事'}</legend>
+      <legend>{relationship ? '相处倾向' : entry.section ? profileSections[entry.section] : '角色叙事'}</legend>
+      {relationship && condition}
       <label className="field">
-        <span className="field__label">设定内容</span>
+        <span className="field__label">{relationship ? '角色想怎么相处' : '设定内容'}</span>
         <textarea
-          className="field__input" rows={4} value={entry.text}
-          placeholder="可以写一段完整叙事，也可以只写一个习惯"
+          className="field__input" rows={relationship ? 2 : 4} value={entry.text}
+          placeholder={relationship ? '例如，我会主动邀请对方跳支舞，也喜欢先开个小玩笑。' : '可以写一段完整叙事，也可以只写一个习惯'}
           onChange={(event) => onChange({ ...entry, text: event.target.value })}
         />
       </label>
+      {relationship && <p className="page__hint">
+        一条写一种情境。累了、心里有事，或面对不同的人时，可以另写一条。
+      </p>}
       <div className="persona-profile__columns">
         <label className="field">
           <span className="field__label">方向</span>
@@ -71,13 +89,12 @@ function EntryEditor({
           </select>
         </label>
       </div>
+      {relationship && entry.audience === 'private' && <p className="page__hint">
+        私聊范围包含所有联系人。只和某个人有关的背景，请写在「关系」里对方的「相处起点」。
+      </p>}
       <details>
-        <summary>情境、用途与证据</summary>
-        <label className="field">
-          <span className="field__label">适用情境</span>
-          <input className="field__input" value={entry.condition} placeholder="留空表示一般情况"
-            onChange={(event) => onChange({ ...entry, condition: event.target.value })} />
-        </label>
+        <summary>{relationship ? '形式、用途与证据' : '情境、用途与证据'}</summary>
+        {!relationship && condition}
         <label className="field">
           <span className="field__label">形式</span>
           <select className="field__input" value={entry.kind}
@@ -157,6 +174,7 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
   const [purpose, setPurpose] = useState<RolePurpose>('dialogue');
   const [audience, setAudience] = useState<RoleAudience>('private');
   const [message, setMessage] = useState('');
+  const [situation, setSituation] = useState('');
   const [candidateTopics, setCandidateTopics] = useState('');
   const [preview, setPreview] = useState<RolePreview | null>(null);
   const [restoreChoice, setRestoreChoice] = useState('');
@@ -177,7 +195,20 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
 
   function setProfile(value: RoleProfile) {
     updateProfile(value);
+    if (error === MISSING_PREFERENCE) setError('');
     setPreview(null);
+  }
+
+  function addRelationshipPreference() {
+    const [first] = profile.entries;
+    const empty = first && profile.entries.length === 1 && !first.text && !first.condition && !first.section
+      && first.kind === 'narrative' && first.audience === 'shared' && !first.purposes.length
+      && !first.source_id && !first.replaces && !first.source_private && !first.topic;
+    const entry: RoleEntry = {
+      ...newEntry(), section: 'relationships', kind: 'preference', audience: 'private', purposes: ['dialogue'],
+    };
+    setProfile({ ...profile, entries: empty ? [entry] : [...profile.entries, entry] });
+    requestAnimationFrame(() => document.getElementById(`role-condition-${entry.id}`)?.focus());
   }
 
   function load(item: RoleDraft) {
@@ -207,6 +238,12 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
     if (!draft) {
       load(current);
       return current;
+    }
+    const unfinished = profile.entries.find((entry) =>
+      isRelationshipPreference(entry) && entry.condition.trim() && !entry.text.trim());
+    if (unfinished) {
+      requestAnimationFrame(() => document.getElementById(`role-entry-${unfinished.id}`)?.querySelector('textarea')?.focus());
+      throw { code: 'invalid_request', message: MISSING_PREFERENCE };
     }
     const entries = profile.entries.flatMap((entry) => {
       const name = entry.topic?.name.trim();
@@ -249,12 +286,21 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
     setNotice(filled.import_state.needs_focus ? '还没有写入条目，请核对目标人物' : '已分析资料，可以逐项核对草稿和可见范围');
   }
 
+  const dialogueTrial = purpose === 'dialogue' && (audience === 'private' || audience === 'group');
+
+  function resetTrial() {
+    setSituation('');
+    setMessage('');
+    setPreview(null);
+  }
+
   async function previewDraft(trial: boolean) {
     if (trial && model?.purpose !== 'trial') return checkModel('trial');
     const current = await save();
     const value = await personaProfilesApi.preview(current.id, {
       expected_revision: current.revision, purpose, audience,
       message: trial ? message : '', model_ref: model?.info.model_ref,
+      situation: trial && dialogueTrial && situation.trim() ? situation.trim() : undefined,
       allow_model_transfer: consent,
       candidate_topics: purpose === 'media' ? candidateTopics.split('\n').map((line) => line.trim()).filter(Boolean) : [],
     });
@@ -303,6 +349,8 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
         <div className="panel__actions">
           <button type="button" className="button" onClick={() => setProfile({ ...profile, entries: [...profile.entries, newEntry()] })}
             disabled={profile.entries.length >= 96}>添加叙事或偏好</button>
+          <button type="button" className="button" onClick={addRelationshipPreference}
+            disabled={profile.entries.length >= 96}>添加相处倾向</button>
           <label><input type="checkbox" checked={profile.inherit_interests}
             onChange={(event) => setProfile({ ...profile, inherit_interests: event.target.checked })} /> 采用未覆盖的旧兴趣</label>
         </div>
@@ -347,16 +395,16 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
             </div>
           ))}
         </details>
-        <details>
+        <details className="persona-profile__trial">
           <summary>场景预览</summary>
           <div className="persona-profile__columns">
             <label className="field"><span className="field__label">用途</span>
-              <select className="field__input" value={purpose} onChange={(event) => { setPurpose(event.target.value as RolePurpose); setPreview(null); }}>
+              <select className="field__input" value={purpose} onChange={(event) => { setPurpose(event.target.value as RolePurpose); resetTrial(); }}>
                 {Object.entries(profilePurposes).map(([value, title]) => <option value={value} key={value}>{title}</option>)}
               </select>
             </label>
             <label className="field"><span className="field__label">受众</span>
-              <select className="field__input" value={audience} onChange={(event) => { setAudience(event.target.value as RoleAudience); setPreview(null); }}>
+              <select className="field__input" value={audience} onChange={(event) => { setAudience(event.target.value as RoleAudience); resetTrial(); }}>
                 <option value="private">私聊</option><option value="group">群聊</option>
                 <option value="background">角色后台</option><option value="author">作者试用</option>
               </select>
@@ -370,10 +418,21 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
           </label>}
           <button type="button" className="button button--small" onClick={() => void run(() => previewDraft(false))}>查看可用设定</button>
           {(purpose === 'dialogue' || purpose === 'proactive') && <>
-            <label className="field"><span className="field__label">试用情境</span>
-              <textarea className="field__input" rows={2} value={message} maxLength={2000}
-                onChange={(event) => { setMessage(event.target.value); setPreview(null); }} />
-            </label>
+            {dialogueTrial && <p className="page__hint">
+              试用不读取真实关系和聊天记录。用虚构人物描述当时的情况，保留同一句来信就能换情境再试。
+            </p>}
+            <div className="persona-profile__columns">
+              {dialogueTrial && <label className="field"><span className="field__label">试用情境（可选）</span>
+                <textarea className="field__input" rows={2} value={situation} maxLength={2000}
+                  placeholder={audience === 'private' ? '两人是成年伴侣。她今天刚忙完一场演出，想早点休息。' : '剧团在群里讨论下一场戏的走位。'}
+                  onChange={(event) => { setSituation(event.target.value); setPreview(null); }} />
+              </label>}
+              <label className="field"><span className="field__label">{dialogueTrial ? '对方来信' : '试用情境'}</span>
+                <textarea className="field__input" rows={2} value={message} maxLength={2000}
+                  placeholder={dialogueTrial ? '今晚还想再跳一支舞吗？' : undefined}
+                  onChange={(event) => { setMessage(event.target.value); setPreview(null); }} />
+              </label>
+            </div>
             {model?.purpose === 'trial' && <ModelConfirmation model={model.info} consent={consent} onConsent={setConsent} />}
             <button type="button" className="button button--small"
               disabled={!message.trim() || (model?.purpose === 'trial' && needsConsent)}

@@ -6,6 +6,7 @@ import logging
 
 import pytest
 
+from ling.kernel.behavior import request_behavior
 from ling.kernel.reflection import ReflectionFailure, request_reflection
 from ling.models.registry import bootstrap_config
 from ling.models.router import StreamOutcome
@@ -59,3 +60,33 @@ async def test_private_calls_are_bounded_and_classified(case, error, caplog):
     assert profile == "reflection" and PRIVATE in messages[-1].content
     assert options == {"allow_fallback": False}
     assert PRIVATE not in caplog.text
+
+
+@pytest.mark.parametrize(("text", "valid"), [
+    ('```json\n{"outcome":"keep"}\n```', True),
+    ('  ```\r\n{"outcome":"keep"}\r\n```  ', True),
+    ('解释\n```json\n{"outcome":"keep"}\n```', False),
+    ('```json\n{"outcome":"keep"}\n```\n解释', False),
+    ('```json\n{"outcome":"keep"}', False),
+    ('```json\n{"outcome":"keep","outcome":"pass"}\n```', False),
+    ('```json\n{"outcome":"keep"}\n{"outcome":"pass"}\n```', False),
+    ('```json\n[{"outcome":"keep"}]\n```', False),
+    ('```text\n{"outcome":"keep"}\n```', False),
+])
+async def test_reflection_accepts_only_one_whole_object_even_if_fenced(text, valid):
+    class Model:
+        async def stream(self, *args, **kwargs):
+            yield ModelChunk(delta=text[:5]), StreamOutcome()
+            yield ModelChunk(delta=text[5:], done=True, finish_reason="stop"), StreamOutcome()
+
+    config = bootstrap_config(test_mode=True)
+    answer = request_reflection(Model(), config, prompt="只留结论", observation={})
+    if valid:
+        assert await answer == {"outcome": "keep"}
+    else:
+        with pytest.raises(ReflectionFailure, match="invalid"):
+            await answer
+    # A private note is not a reason to change the action protocol.
+    assert await request_behavior(
+        Model(), config, prompt="选一个动作", observation={}, require_stop=True,
+    ) == {}

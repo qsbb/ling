@@ -88,7 +88,7 @@ class EnvFacts:
     channel: str | None = None
     #: 是否群聊。由 `kernel/visibility.py::is_group_visibility` 判定（唯一实现）。
     is_group: bool = False
-    #: 会话标识（群号 / 好友 id）。来自 `Window.title`。
+    #: 会话标识（Web 标题、群号或好友 id）。来自 `Window.title`。
     window_ref: str | None = None
     #: 我们这侧的账号 / 实例标识。来自 `actor_accounts.external_account_id`。
     account: str | None = None
@@ -156,7 +156,10 @@ def render(facts: EnvFacts) -> str:
         # 「QQ 群聊」而不是「QQ 的群聊」：中文里平台名直接修饰会话类型
         # 更顺，而这段是要被模型当自然语言读的，不是表单。
         head = f"当前在 {where} {kind}"
-        if facts.window_ref:
+        # A Web title can be the first message copied into the sidebar.
+        # Conversation text follows the history and recall rules, including
+        # expiry and withdrawal. It cannot establish the present scene.
+        if facts.window_ref and facts.channel != "web":
             head += f"（{facts.window_ref}）"
         lines.append(head)
 

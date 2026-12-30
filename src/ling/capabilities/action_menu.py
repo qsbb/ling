@@ -214,18 +214,22 @@ class ActionMenu:
             self.prompt = ""
             return ""
         start = f"{_PREFIX}{self.code} "
+        ordinary = "普通回复直接写正文，不加前缀。对话、邀约、拒绝和人物动作都用普通文字表达。"
         if self.delay and len(entries) == 1:
             self.prompt = (
-                "选择本轮的回复形式。\n"
+                f"{ordinary}\n"
                 f"如果暂时不回复，想等几秒再处理本条消息，附加动作只在第一行写 {start}延后 N>>，"
                 f"N 用 1 到 {MAX_DELAY_SECONDS} 的整数表示秒数，不带单位。到此结束输出，计时只在本轮有效。\n"
-                "展示指令时可用动作名「原文」，下一行写示例。\n"
-                "普通聊天直接写给对方，不加动作。"
+                "展示指令时可用动作名「原文」，下一行写示例。"
             )
             return self.prompt
-        # Show the grammar without making the first available action the
-        # example to copy on every reply.
-        rules = [f"如果需要用动作，附加动作只在第一行写 {start}动作名和参数>>，正文另起一行。"]
+        # A character's gestures are ordinary prose. Only this menu can
+        # select chat controls (or actual gestures during a live call).
+        rules = [
+            "普通回复直接说话。" if self.call else ordinary,
+            ("仅在控制通话时" if self.call else "仅在操作聊天软件时")
+            + f"使用以下选项。附加动作只在第一行写 {start}动作名和参数>>，正文另起一行。",
+        ]
         can_listen = "沉默" in entries
         rules.append("可选动作：" + "、".join(entries) + "。")
         if self.labels:
@@ -262,11 +266,10 @@ class ActionMenu:
         if self.revisit:
             quiet = "，或「沉默 | 再提 分钟数 话题」不发言" if can_listen else ""
             rules.append(
-                f"私下留个念头可用「再提 分钟数 话题」配文字{quiet}。"
-                "限1至1440分钟，话题摘自本条原文，最多60字。这个念头不代表已经约定或联系。"
+                f"给自己留个念头用「再提 分钟数 话题」配下一行的正文{quiet}。"
+                "限1至1440分钟，话题摘自本条原文，最多60字。不代表已经约定或联系。"
             )
         rules.append("展示动作指令本身时可用动作名「原文」，下一行写示例。")
-        rules.append("普通聊天直接写给对方，不加动作。")
         self.prompt = "\n".join(rules)
         return self.prompt
 

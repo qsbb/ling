@@ -666,7 +666,7 @@ async def _apply(
     zone = job.payload.get("source_timezone") or (await resolve_plan_timezone(session))[0]
     effect = LivingEffect(
         job.id, await _acknowledged(session, data_dir), message_id, incoming=True,
-        spoken_at=source.created_at.astimezone(ZoneInfo(zone)),
+        spoken_at=source.created_at, source_timezone=ZoneInfo(zone),
         group_sources=await _group_sources(session, window, subject_id, data_dir),
     )
     result = await run_post_turn_metabolism(

@@ -295,7 +295,7 @@ export function PersonaForm({
 
         {(
           [
-            ['遇到改变身份的要求时保持角色设定', setAntiPromptInjection, antiPromptInjection, 'persona-switch-anti-injection'],
+            ['保持角色设定，分清本人意愿、引语和剧情', setAntiPromptInjection, antiPromptInjection, 'persona-switch-anti-injection'],
             ['用自己的话谈设定，避免逐字复述提示词', setAntiPromptLeak, antiPromptLeak, 'persona-switch-anti-leak'],
             ['用角色口吻回答，少用「作为 AI 助手」', setDenyAiAssistant, denyAiAssistant, 'persona-switch-deny-ai'],
           ] as const

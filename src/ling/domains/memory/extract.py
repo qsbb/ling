@@ -33,12 +33,15 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import Literal
 
 from ling.contracts.model_output import parse_model_json
 from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
+from ling.domains.memory.recall_query import QUOTED_TEXT, speaker_request, without_line_directions
+from ling.domains.personal_facts import returns_to_speaker
 from ling.ports.config import allows_model_fallback
 from ling.ports.memory_extract import DossierPick
 from ling.ports.model import (
@@ -83,8 +86,8 @@ _NON_PLANNABLE_SLOTS = {"name", "birthday", "family", "has_pet"}
 
 # 分句符：只判断**含该值的那一句**有没有未来标记，
 # 而不是整条消息。同一个句子里并列两件事很常见。
+_CLAUSE_SPLIT = re.compile(r"[，,。.！!？?；;\n]+")
 _SENTENCE_SPLIT = re.compile(r"[。.！!？?；;\n]+")
-_OWN_FACT_RESET = re.compile(r"^(?:但(?:是)?|不过|事实上|实际上|其实|我(?:其实|实际))")
 
 # 第三人称标记：他人信息不能归入当前用户档案。
 # 注意区分两类——
@@ -97,7 +100,19 @@ _OTHERS_MARKERS = ("他说", "她说", "他们", "她们", "我朋友", "我同�
 _KINSHIP_MARKERS = ("我爸", "我妈", "我哥", "我姐", "我弟", "我妹", "我爷", "我奶", "我姥")
 # 这些槽位默认指"用户自己的"，亲属语境下不成立
 _KINSHIP_SELF_SLOTS = ALLOWED_SLOTS - {"family", "important_date"}
-_QUOTED_TEXT = re.compile(r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"')
+# “剧社在排戏” describes the group's work. Preserve “我在剧社排戏”,
+# “我和剧社在排戏” and ordinary reports that omit the subject.
+_GROUP_PROJECT = re.compile(
+    r"^[^我咱在，,]*(?:剧社|剧团|剧组|社团|乐队|团队|工作室|公司|学校|俱乐部)"
+    r"(?:最近|目前|现在|一直|也)?正?在"
+)
+_PARTICIPATION = r"参演|参与|参加|参赛|参展"
+_MY_PART = re.compile(rf"(?:我|咱)们?(?:也|还)?(?:正?在)?({_PARTICIPATION})(?:了|其中)?")
+_DECLINED_PART = re.compile(rf"^(?:我|咱)们?(?:也|还|并)?(?:不再?|没有?|未)(?:{_PARTICIPATION})")
+_WRITING_LINES = re.compile(
+    r"(?P<work>(?:我|咱)们?(?:最近|目前|现在)?正?在(?:[给为替帮][\w·]+)?(?:改写?|写))"
+    r"(?:台词|对白|旁白)"
+)
 _CORRECTION = re.compile(r"(?:刚才|上次|之前|前面)?(?:我)?说错了|更正一下|纠正一下")
 _CHANGE = re.compile(r"搬(?:了|家|到)|换(?:了|工作|到)|改(?:了|名|成)|现在(?:我)?(?:住|在|叫|搬)|已经不")
 _PAST = re.compile(r"^(?:我)?(?:以前|曾经|过去|原来)")
@@ -114,14 +129,26 @@ _WORK_STATEMENT = re.compile(
 )
 
 
+def own_fact_text(text: str) -> str:
+    """Read correction cues across sentences, excluding lines and reported speech."""
+    return "，".join(
+        item.clause for item in _fact_clauses(speaker_request(text))
+        if clause_level_personal_fact_gate(_claim_frame(item.context))[1] not in {"role_play", "reported_speech"}
+    )
+
+
 def fact_operation(candidate: Candidate, user_text: str) -> FactOperation:
-    source, _ = _fact_evidence(candidate, user_text)
+    # Joined requests share one phase. Use the first grounded request for dating.
+    if candidate.slot == "boundary":
+        candidate = replace(candidate, value=_CLAUSE_SPLIT.split(candidate.value, 1)[0])
+    statement = _statement(candidate, user_text, speaker_request(user_text))
+    source, _ = _fact_evidence(candidate, statement)
     if source is None:
         return "assert"
     clause = source.clause
     if source.correction:
         # 在同一条消息里改口，只采纳后面的说法。不借主题关联撤销上一轮的其他偏好。
-        if candidate.slot == "likes" and _has_statement(candidate.slot, user_text[:source.start]):
+        if candidate.slot == "likes" and _has_statement(candidate.slot, statement[:source.start]):
             return "assert"
         return "correct"
     if _PAST.match(clause):
@@ -185,7 +212,7 @@ SLOT_TEMPLATES = {
     "habit": "用户的习惯：{0}",
     "ongoing_project": "用户在做：{0}",
     "important_date": "用户的重要日子：{0}",
-    "boundary": "用户的边界：不要 {0}",
+    "boundary": "用户的边界：{0}",
 }
 
 
@@ -205,20 +232,19 @@ _EXTRACT_STATIC_PREFIX = (
     "角色回复、旧看法和设定仅供理解关系，不能当作用户自述。不同类型的结果分项填写。\n"
     "只输出 JSON 数组，每项形如："
     '{"slot": "...", "value": "...", "confidence": 0.0-1.0, '
-    '"attribution": "user|third_party", "reason": "简短理由"}\n'
+    '"attribution": "user|third_party"}\n'
     f"slot 只能取：{_ALLOWED_SLOTS_TEXT}\n"
     "规则：\n"
-    "- 只写长期有效的事实与偏好；一次性的状态（今天很累）不要写\n"
+    "- 只写长期有效的事实与偏好。一次性的状态和场景说明不足以证明习惯，刚做过的事也未必还在做\n"
+    "- boundary 只写本人明确的长期要求，保留肯定、否定和适用范围。这一次的同意或拒绝不推及以后\n"
     "- 未兑现的计划（打算去、准备做）不要写\n"
     "- 别人的信息写 attribution=third_party，不要算成用户本人\n"
     "- 区分以前和现在。同一句有两个时期的事实时，按原文各列一项\n"
-    "- 引号里的台词、角色扮演不算事实\n"
+    "- 台词和角色扮演不算事实。区分戏里与戏外，另有本人明确自述时只按自述提炼\n"
     '- 具体谈到的对象可另列 {"object": "原话中的名称", "kind": "类型"}，最多 6 个。'
     "类型为 person、group、place、item、work、pet、topic、project、org。"
     "只从用户说的话逐字摘名称，跳过泛称、代词和不确定的分类。"
     "这些名称只用于找到这段发言。听说、假设和计划都要保留原话表达。\n"
-    "- 没有可提炼的就输出 []\n"
-    "\n"
 )
 
 
@@ -258,8 +284,17 @@ def extraction_messages(
         material["档案候选"] = dossier_labels
     if relationship_instruction:
         rules.append(relationship_instruction)
+        if relationship_data and relationship_data.get("角色设定"):
+            rules.append("你是“角色设定”中的角色。")
+        rules.append(
+            "看法里的“我”指角色自己，写的是你对这位用户的感受。“用户说”里的“我”指对方。"
+            "没有提供你的回复时，不推断你答应、拒绝或做过什么。不把单次表现说成一贯习惯。"
+            '只想记下感受时，一句自己的话就够，形如 [{"relationship":"我这次的感受"}]。'
+            "保留原有看法时不必写这一项。可选字段没内容就省略，不写分析理由，不用引号复述原话。"
+        )
         if relationship_data:
             material["回顾材料"] = relationship_data
+    rules.append("只返回一个完整的 JSON 数组。各项都没有才返回 []。不加代码块、说明或分析。")
     return [
         ChatMessageIn(role="system", content="\n".join(rules)),
         ChatMessageIn(role="user", content=json.dumps(material, ensure_ascii=False)),
@@ -341,6 +376,232 @@ def parse_candidates(
     return out
 
 
+# An abbreviated request can lose its negation, scope or prerequisite even
+# in the middle of a clause. Only use the speaker's own clause to restore it.
+_REQUEST_TERMS = re.compile(r"不要|不|别(?!人|的|名|处)|勿|禁止|只(?:能|许|有|想|希望)|可以|必须|先(?!生)|私下|当众")
+_CURRENT_PAUSE = re.compile(r"(?:[我你]们?|请你?)?先(?:停(?:一下|下来?|一会儿?)?|(?:别|不).+了)(?:吧|啊|呀)?")
+_LIMITED_CHOICE = re.compile(
+    r"^(?:[我你]们?|请你?)?(?:(?:先)?(?:别|不要)在?|只限?|仅限?|就)?"
+    r"(?:今天|今晚|这一?次|这回|现在|这会儿|暂时|待会儿?|这几天|刚才|刚刚|等一下)(?!起|开始|以后|更喜欢)"
+)
+_ONGOING_REQUEST = re.compile(r"(?:以后|今后|往后)(?:请|别|不要|先|都|只|每|也)")
+
+
+def _one_time_choice(text: str) -> bool:
+    # The model can copy several sentences into a single value, including a
+    # stage direction before the actual request. Keep each qualifier local.
+    return any(
+        _LIMITED_CHOICE.match(part.strip()) and not _ONGOING_REQUEST.search(part)
+        for part in _CLAUSE_SPLIT.split(text)
+    )
+
+
+_LITERAL_TERM = re.compile(r"[\w· -]+")
+_SCOPE_SEPARATOR = re.compile(r"[ \t]*[：:][ \t]*")
+_ADDRESS_SCOPE = rf"(?:(?:以后|平时|私下|当众|请|只|就|别|不要|可以|再)(?:{_SCOPE_SEPARATOR.pattern})?)*"
+# Model summaries can refer to the speaker in the third person. Only the
+# speaker's own first-person statement below can support that summary.
+_ADDRESS_INTRO = re.compile(rf"({_ADDRESS_SCOPE})(?:称呼(?:用户)?为|(?:叫|喊|称呼)(?:我|用户))(?=.)")
+_SHORT_ADDRESS = re.compile(rf"({_ADDRESS_SCOPE})(?:叫|喊|称呼)(?=.)")
+_ADDRESS_ME = re.compile(r"(?:叫|喊|称呼)我")
+_TERM_INTRO = {
+    "name": re.compile(r"我叫|我的名字[叫是]"),
+    "likes": re.compile(r"我(?:很|更)?喜欢"),
+    "dislikes": re.compile(r"我(?:不喜欢|讨厌)"),
+    "boundary": re.compile(rf"{_ADDRESS_SCOPE}{_ADDRESS_ME.pattern}"),
+}
+
+
+def _literal_evidence(cand: Candidate, text: str, masked: str, *, address: str = "") -> str:
+    """A quoted name can be the object of a statement. Never read it as a statement itself."""
+    intro = _TERM_INTRO.get(cand.slot)
+    expected = address if cand.slot == "boundary" else cand.value
+    if not expected or masked == text or intro is None:
+        return masked
+    pieces: list[str] = []
+    offset = 0
+    for quote in QUOTED_TEXT.finditer(text):
+        term = quote[0][1:-1]
+        if term != expected or not _LITERAL_TERM.fullmatch(term):
+            continue
+        # The predicate must be outside all supplied lines, including nested quotes.
+        preceding = masked[offset:quote.start()]
+        prefix = _CLAUSE_SPLIT.split(preceding)[-1].strip()
+        if not intro.fullmatch(prefix) or not re.match(r"(?:吧|就好)?\s*(?:[，,。.!！;；]|$)", text[quote.end():]):
+            continue
+        # Restore all exact matches. An earlier mention may be reported speech
+        # while a later one is an independent statement by the speaker.
+        pieces.extend((preceding, term))
+        offset = quote.end()
+    return "".join(pieces) + masked[offset:]
+
+
+def _request_terms(text: str) -> list[str]:
+    # The tag question in “先问问我好不好” does not negate the request.
+    terms = _REQUEST_TERMS.findall(text.removesuffix("好不好"))
+    return ["不要" if word == "别" else word for word in terms]
+
+
+def _request_sources(part: str, statement: str) -> list[str]:
+    # A model can paraphrase the speaker in the third person. Verify the
+    # name literally instead of relying on overlap with the form of address.
+    if part not in statement and (label := re.fullmatch(r"(?:希望|想要)?称呼用(.+)", part)):
+        action = re.compile(_ADDRESS_ME.pattern + re.escape(label[1]) + r"(?:吧|就好)?$")
+        return [item.context for item in _fact_clauses(statement) if action.search(item.clause)]
+    sources = _personal_fact_sources(part, statement)
+    if not sources and "自己" in part:
+        return _personal_fact_sources(part.replace("自己", "我"), statement)
+    return sources
+
+
+def _boundary_clauses(cand: Candidate, statement: str) -> list[str] | None:
+    # The same action can occur in a line of dialogue, a one-off exception
+    # and a standing request. Only the speaker's durable clauses can qualify it.
+    parts = [s.strip() for s in _CLAUSE_SPLIT.split(cand.value) if s.strip()]
+    values: list[str] = []
+    for part in parts:
+        eligible = [
+            source for source in _request_sources(part, statement)
+            if _fact_source_gate(cand, source)[0]
+            and not any(marker in source for marker in _OTHERS_MARKERS + _KINSHIP_MARKERS)
+        ]
+        if not eligible:
+            return None
+        qualified: list[str] = []
+        for clause in eligible:
+            prefix, matched, tail = clause.rpartition(part)
+            if matched:
+                # “等我点头再牵手” and “牵手前问我” put the same
+                # condition on different sides of the action.
+                if tail in {"", "吧", "啊", "呀", "就好"}:
+                    if not (
+                        _REQUEST_TERMS.search(prefix) or prefix.endswith(("再", "才"))
+                        or (prefix and _TERM_INTRO["boundary"].match(matched))
+                    ):
+                        continue
+                    clause = prefix + matched
+            else:
+                if _request_terms(part) == _request_terms(clause):
+                    continue
+                # Word overlap alone also accepts reversed instructions. Only
+                # a pure omission can be recovered without guessing a change.
+                chars = iter(clause)
+                if not all(ch in chars for ch in part):
+                    return None
+            if "□" in clause or any(marker in clause for marker in _OTHERS_MARKERS):
+                return None
+            qualified.append(clause)
+        values.extend(qualified or [part])
+    return values if values != parts else [cand.value]
+
+
+def _address_intro(part: str, masked: str) -> re.Match[str] | None:
+    if match := _ADDRESS_INTRO.match(part):
+        return match
+    # A summary may omit “我” before a name. Leave ordinary clauses such
+    # as “不要叫外卖” alone, even alongside an explicit form of address.
+    short = _SHORT_ADDRESS.match(part)
+    if not short or part in masked:
+        return None
+    if QUOTED_TEXT.fullmatch(part[short.end():]) or _ADDRESS_ME.search(masked):
+        return short
+    return None
+
+
+def _address_evidence(cand: Candidate, text: str, masked: str) -> list[tuple[str, str]] | None:
+    """Match address requests to the speaker's actual clauses, with or without quotes."""
+    parts = [c.strip() for c in _CLAUSE_SPLIT.split(cand.value) if c.strip()]
+    parsed = [(part, _address_intro(part, masked)) for part in parts]
+    if not any(intro for _, intro in parsed):
+        return []
+    evidence: list[tuple[str, str]] = []
+    for part, intro in parsed:
+        if not intro:
+            # A second request can come before or after the name. It needs
+            # independent support and cannot vouch for the address itself.
+            if part not in masked:
+                return None
+            evidence.append((part, masked))
+            continue
+        literal = part[intro.end():]
+        term = literal[1:-1] if QUOTED_TEXT.fullmatch(literal) else literal
+        if not _LITERAL_TERM.fullmatch(term):
+            return None
+        statement = _literal_evidence(cand, text, masked, address=term)
+        # Match the entire name. A paraphrase can change the verb or drop
+        # “就”, but “当众叫我” cannot be supported by “当众别叫我”.
+        # Ignore a separator in a qualifier like “私下：”. The literal name
+        # and the stored, source-backed clause keep their original spelling.
+        scope = _SCOPE_SEPARATOR.sub("", intro[1])
+        action = re.compile(_ADDRESS_ME.pattern + re.escape(term) + r"(?=(?:吧|啊|呀|就好)?$)")
+        found = False
+        for item in _fact_clauses(statement):
+            clause, source = item.clause, item.context
+            match = action.search(clause)
+            if not match or not _fact_source_gate(cand, source)[0]:
+                continue
+            prefix = _SCOPE_SEPARATOR.sub("", clause[:match.start()])
+            if "□" in prefix or not prefix.endswith((scope, scope + "就")):
+                continue
+            evidence.append((clause[:match.end()], statement))
+            found = True
+        if not found:
+            return None
+    return list(dict.fromkeys(evidence))
+
+
+def _statement(cand: Candidate, text: str, masked: str) -> str:
+    if cand.slot in {"habit", "ongoing_project"}:
+        return speaker_request(without_line_directions(text))
+    return _literal_evidence(cand, text, masked)
+
+
+def _checked_candidate(cand: Candidate, text: str, masked: str, is_group: bool) -> Candidate | str:
+    addresses = _address_evidence(cand, text, masked) if cand.slot == "boundary" else []
+    if addresses is None:
+        return "称呼或适用条件缺少原话依据"
+    values: list[str] = []
+    for value, statement in addresses or [(cand.value, _statement(cand, text, masked))]:
+        part = replace(cand, value=value) if addresses else cand
+        reason = _reject_reason(part, user_text=text, statement=statement, is_group=is_group)
+        if reason:
+            return reason
+        if part.slot != "boundary":
+            return part
+        grounded = _boundary_clauses(part, statement)
+        if grounded is None:
+            return "相处要求或适用条件缺少原话依据"
+        values.extend(grounded)
+    # Keep both sides of “私下可以叫我宝贝，当众别叫我宝贝” together.
+    combined = "，".join(dict.fromkeys(values))
+    if len(combined) > MAX_VALUE_CHARS:
+        return "不能省略限定语来缩短边界"
+    return replace(cand, value=combined)
+
+
+def _join_boundaries(result: GateResult, user_text: str) -> None:
+    """The store has one boundary row per turn and phase, even for separate proposals."""
+    limits = [c for c in result.accepted if c.slot == "boundary"]
+    if len(limits) < 2:
+        return
+    by_phase: dict[bool, list[Candidate]] = {}
+    for limit in limits:
+        by_phase.setdefault(fact_operation(limit, user_text) == "historical", []).append(limit)
+    for members in by_phase.values():
+        if len(members) < 2:
+            continue
+        parts = dict.fromkeys(part for item in members for part in item.value.split("，"))
+        combined = "，".join(parts)
+        index = result.accepted.index(members[0])
+        result.accepted = [c for c in result.accepted if c not in members]
+        if len(combined) > MAX_VALUE_CHARS:
+            result.rejected.extend((item, "不能省略限定语来缩短边界") for item in members)
+            continue
+        result.accepted.insert(index, replace(
+            members[0], value=combined, confidence=min(c.confidence for c in members),
+        ))
+
+
 def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False) -> GateResult:
     """代码闸门：拦住不该进长期记忆的候选。
 
@@ -348,14 +609,16 @@ def gate(candidates: list[Candidate], *, user_text: str, is_group: bool = False)
     参照稿的分层检索也有"过滤原因可观测"这个要求。
     """
     result = GateResult()
+    masked = speaker_request(user_text)
     for cand in candidates:
-        reason = _reject_reason(cand, user_text=user_text, is_group=is_group)
-        if reason:
-            result.rejected.append((cand, reason))
-        else:
-            result.accepted.append(cand)
+        grounded = _checked_candidate(cand, user_text, masked, is_group)
+        if isinstance(grounded, str):
+            result.rejected.append((cand, grounded))
+            continue
+        result.accepted.append(grounded)
         if len(result.accepted) >= MAX_CANDIDATES:
             break
+    _join_boundaries(result, user_text)
     return result
 
 
@@ -376,7 +639,7 @@ def _normalize(text: str) -> str:
     return out
 
 
-def _grounded(value: str, source: str, *, min_ratio: float = 0.6) -> bool:
+def _grounded(value: str, source: str) -> bool:
     """值是否有原话依据（容忍改写，拦住编造）。
 
     以最长公共子序列占 value 的比例衡量：
@@ -397,7 +660,7 @@ def _grounded(value: str, source: str, *, min_ratio: float = 0.6) -> bool:
         for j, sch in enumerate(src, start=1):
             cur.append(prev[j - 1] + 1 if ch == sch else max(prev[j], cur[j - 1]))
         prev = cur
-    return prev[-1] / len(v) >= min_ratio
+    return prev[-1] / len(v) >= 0.6
 
 
 @dataclass(frozen=True)
@@ -421,7 +684,7 @@ def _fact_clauses(text: str) -> list[_FactSource]:
             continue
         if clauses and _SENTENCE_SPLIT.search(text[clauses[-1].end:part.start()]):
             prefix = ""
-        continues = prefix and not _OWN_FACT_RESET.match(clause) and (
+        continues = prefix and not returns_to_speaker(clause) and (
             prefix_reason == "role_play" or prefix.endswith("说") or not clause.startswith("我")
         )
         context = f"{prefix}，{clause}" if continues else clause
@@ -433,7 +696,7 @@ def _fact_clauses(text: str) -> list[_FactSource]:
             prefix, prefix_reason = clause, reason
         elif not continues:
             prefix, prefix_reason = "", ""
-        previous = clause
+        previous = "" if reason in {"role_play", "reported_speech"} or continues else clause
     return clauses
 
 
@@ -456,7 +719,7 @@ def _source_rejection(cand: Candidate, source: _FactSource) -> str | None:
     quoted_name = cand.slot == "name" and any(
         match[1].strip() == cand.value for match in _SELF_NAME.finditer(clause)
     )
-    if not quoted_name and any(cand.value in quoted.group() for quoted in _QUOTED_TEXT.finditer(context)):
+    if not quoted_name and any(cand.value in quoted.group() for quoted in QUOTED_TEXT.finditer(context)):
         return "引号内台词/角色扮演不算事实"
     subject = context
     if (cand.slot in {"likes", "dislikes"} and (verb := _PREFERENCE_VERB.search(context))
@@ -474,21 +737,32 @@ def _source_rejection(cand: Candidate, source: _FactSource) -> str | None:
         word in frame for word in _FUTURE_MARKERS
     ):
         return "原话含未兑现计划，不写成既定事实"
-    allowed, reason = clause_level_personal_fact_gate(frame)
+    allowed, reason = _fact_source_gate(cand, frame)
     return None if allowed else reason
 
 
 def _has_statement(slot: str, text: str) -> bool:
-    return any(item.slot == slot for item in fallback_candidates(text))
+    return any(item.slot == slot for item in fallback_candidates(own_fact_text(text)))
+
+
+def _matching_sources(value: str, clauses: list[_FactSource]) -> list[_FactSource]:
+    normalized = "".join(_normalize(value).split())
+    exact = [item for item in clauses if normalized in "".join(_normalize(item.clause).split())]
+    return exact or [item for item in clauses if _grounded(value, item.clause)]
+
+
+def _personal_fact_sources(value: str, text: str) -> list[str]:
+    return [item.context for item in _matching_sources(value, _fact_clauses(text))]
 
 
 def _fact_evidence(cand: Candidate, text: str) -> tuple[_FactSource | None, str]:
     """Check each occurrence independently, then use that same evidence to classify the write."""
     clauses = _fact_clauses(text)
-    value = "".join(_normalize(cand.value).split())
-    matches = [item for item in clauses if value in "".join(_normalize(item.clause).split())]
-    if not matches:
-        matches = [item for item in clauses if _grounded(cand.value, item.clause)]
+    matches = _matching_sources(cand.value, clauses)
+    if matches and cand.slot == "ongoing_project":
+        matches = _project_sources(cand.value, text, clauses, matches)
+        if not matches:
+            return None, "缺少本人参与项目的证据"
     rejected = "值与原话重叠过低（疑似模型臆造）"
     for source in reversed(matches):
         if reason := _source_rejection(cand, source):
@@ -504,7 +778,49 @@ def _fact_evidence(cand: Candidate, text: str) -> tuple[_FactSource | None, str]
     return None, rejected
 
 
-def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | None:
+def _project_sources(
+    value: str, text: str, clauses: list[_FactSource], sources: list[_FactSource],
+) -> list[_FactSource]:
+    """A group can supply the object of “我也参演”, never the speaker's participation."""
+    sources = [s for s in sources if not _DECLINED_PART.match(s.context)]
+    if not any(_GROUP_PROJECT.match(source.context) for source in sources):
+        return sources
+    # For overlapping projects, partial matches in two clauses can combine
+    # someone else's project with “我也参演别的戏”. Require a shared object.
+    owned = [s for s in sources if not _GROUP_PROJECT.match(s.context) and value in s.context]
+    for group, reply in pairwise(clauses):
+        if group not in sources or not _GROUP_PROJECT.match(group.context):
+            continue
+        if _SENTENCE_SPLIT.search(text[group.end:reply.start]):
+            continue
+        part = _MY_PART.fullmatch(reply.clause)
+        if part and value.startswith(part[1]) and value[len(part[1]):] in group.clause:
+            owned.append(replace(reply, context=f"{group.context}，{reply.clause}"))
+    return owned
+
+
+def _fact_source_gate(cand: Candidate, source: str) -> tuple[bool, str]:
+    if cand.slot == "ongoing_project" and (writing := _WRITING_LINES.fullmatch(source)):
+        # Check the speaker's activity. “台词” is its object here, and
+        # still introduces the supplied material for all other candidates.
+        source = writing["work"]
+    decision = clause_level_personal_fact_gate(source)
+    if not decision[0]:
+        return decision
+    if cand.slot in {"boundary", "likes", "dislikes", "habit"} and _one_time_choice(source):
+        return False, "temporary_state"
+    if cand.slot == "boundary" and _CURRENT_PAUSE.fullmatch(source.strip()):
+        return False, "temporary_state"
+    if cand.slot in {"likes", "dislikes"}:
+        # “今晚我不吃辣，平时我喜欢辣” names the same object twice. An
+        # explicit opposite cannot support this claim. Allow other wording.
+        opposite = "dislikes" if cand.slot == "likes" else "likes"
+        if any(item.slot == opposite and item.value == cand.value for item in fallback_candidates(source)):
+            return False, "opposite_preference"
+    return decision
+
+
+def _reject_reason(cand: Candidate, *, user_text: str, statement: str, is_group: bool) -> str | None:
     if cand.slot not in ALLOWED_SLOTS:
         # 第 1 条：不接受未登记的槽位（等价于"仅凭关键词命中就写"）
         return f"未登记的槽位: {cand.slot}"
@@ -522,13 +838,21 @@ def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | 
         return f"not_user_attribution: {cand.attribution}"
     if len(cand.value) > MAX_VALUE_CHARS:
         return "值过长，疑似整句而非事实"
-    if _ROLEPLAY_PATTERN.search(cand.value):
+    if _ROLEPLAY_PATTERN.search(cand.value) or (
+        statement != user_text and cand.value in user_text and cand.value not in statement
+    ):
         return "引号内台词/角色扮演不算事实"
-    if any(m in cand.value for m in _TRANSIENT_MARKERS):
+    if cand.slot == "boundary":
+        if _one_time_choice(cand.value):
+            return "temporary_state"
+    elif any(m in cand.value for m in _TRANSIENT_MARKERS):
+        # 第 3 条：一次性寒暄/临时状态不升级为稳定偏好
         return "含临时状态标记，不写成长期偏好"
-    source, reason = _fact_evidence(cand, user_text)
-    if source is None:
-        return reason
+    # Multi-clause boundaries are verified individually by _boundary_clauses.
+    if cand.slot != "boundary":
+        source, reason = _fact_evidence(cand, statement)
+        if source is None:
+            return reason
     if is_group and cand.slot in {"boundary", "health", "family", "birthday"}:
         # 群聊里这些更敏感：宁可不记，也不要在群里沉淀别人的隐私
         return "群聊场景下的敏感槽位，不写入长期记忆"
@@ -560,12 +884,19 @@ def fallback_candidates(user_text: str) -> list[Candidate]:
     覆盖面远小于模型，但比"什么都记不到"好，且同样要过闸门。
     """
     out: list[Candidate] = []
+    statement = speaker_request(user_text)
     for slot, pattern in _FALLBACK_PATTERNS:
-        for match in re.finditer(pattern, user_text):
-            value = match.group(1)
-            # 只认完整值。超出结构化槽能表达的长度时，原件仍然可查。
-            if slot == "name" and (quoted := _SELF_NAME.fullmatch(match.group())):
+        for match in re.finditer(pattern, statement):
+            raw = user_text[match.start():match.end()]
+            # A quoted name is an object of "我叫" only if the verb itself
+            # survived masking. The gate still checks speaker and context.
+            if slot == "name" and (quoted := _SELF_NAME.fullmatch(raw)):
                 value = quoted[1]
+            elif raw == match[0]:
+                value = match.group(1)
+            else:
+                continue
+            # 只认完整值。超出结构化槽能表达的长度时，原件仍然可查。
             if len(value) > MAX_VALUE_CHARS:
                 continue
             if slot == "lives_in":

@@ -10,18 +10,22 @@ from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ColumnElement, case, func, literal, or_, select, union_all
+from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
 from ling.domains.memory.entities import EntityService, query_names
 from ling.domains.memory.evidence import _jaccard, _query_like_tokens, _tokens, wants_history
 from ling.domains.memory.recall_query import (
+    asks_how_to_address_speaker,
     has_progress_topic,
+    has_question_cue,
     is_progress_update,
     needs_recent_topic,
     other_person_anchor,
     question_body,
+    requested_action,
+    speaker_request,
 )
 from ling.domains.memory_sources import ACTOR_IMPRESSION_SLOT
 from ling.infra.models import MemoryEntityRow, MemoryEpisode, MemoryRow, User, Window
@@ -148,8 +152,8 @@ _PROCEDURE_QUERY = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_RECALL = re.compile(r"记得|提过|说过|原文|原话|上次|那家公司|名字是什么|叫什么名字")
+_ADDRESS_TERMS = ("叫我", "喊我", "称呼我", "被叫", "被喊", "被称呼")
 _QUERY_CLAUSES = re.compile(r"[^\n，,。.!！;；?？]+[?？]?")
-_QUESTION_CUE = re.compile(r"[?？]|哪|什么|怎样|怎么|如何|几号|几点|多少|\b(?:what|where|when|who|how)\b", re.I)
 
 
 def _topic_tokens(text: str) -> set[str]:
@@ -162,29 +166,74 @@ def _topic_tokens(text: str) -> set[str]:
 
 _CONFIRMATION = re.compile(r"是不是|是否|对不对|有没有|[吗嘛吧][?？。 ]*$")
 _CONFIRM_FILLER = re.compile(r"是不是|是否|对不对|有没有|(?:跟|和|与)我是?|我对|[那这](?:边|份|个|件|座|家)")
+_COMBINED_MATERIAL = re.compile(
+    r"\s*(?:请|麻烦)?(?:你)?(?:帮我)?(?:把|将)(.+?)(?:一起|都|分别)?"
+    r"(?:带上|写进|写入|写成|编成|编进|放进|用在|用上|加到|加入)"
+)
+_CONJUNCTION = re.compile("以及|和|与|、")
+_WHICH_ITEM = re.compile(r"([\u4e00-\u9fff]+)的(?:是)?哪一?[\u4e00-\u9fff]([\u4e00-\u9fff]+)")
+_TOGETHER = re.compile(r"(?:咱|我)(?:们俩?|俩)|一起|一同|共同|合作")
+
+
+def _item_descriptions(query: str) -> list[tuple[str, str]]:
+    # In “一起挑中的是哪本书”, the classifier hides a one-character noun
+    # from bigram matching. Keep the action and its object as a pair.
+    pairs = []
+    for clause in _QUERY_CLAUSES.finditer(speaker_request(query)):
+        match = _WHICH_ITEM.fullmatch(question_body(clause[0]))
+        if match and len(action := _TOGETHER.sub("", match[1])) >= 2:
+            pairs.append((action, match[2]))
+    return pairs
+
+
+def _describes_item(text: str, descriptions: list[tuple[str, str]]) -> bool:
+    for clause in _QUERY_CLAUSES.finditer(text):
+        line = _TOGETHER.sub("", clause[0])
+        for action, item in descriptions:
+            if item in line.partition(action)[2]:
+                return True
+    return False
 
 
 def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
+    # Locate questions and requests outside supplied lines. Read their terms
+    # from the same offsets in the original, which may name a title in quotes.
+    request = speaker_request(query)
     # Confirmation questions often have no question mark. Drop their framing
     # only from the lexical query, keeping each clause's own subject matter.
-    if _CONFIRMATION.search(query):
+    if _CONFIRMATION.search(request):
         parts = [
             terms
-            for sentence in re.findall(r"[^\n。.!！;；?？]+[?？]?", query)
-            if _CONFIRMATION.search(sentence) or _QUESTION_CUE.search(sentence)
-            for part in _QUERY_CLAUSES.findall(sentence)
-            if (terms := _topic_tokens(_CONFIRM_FILLER.sub(" ", question_body(part))))
+            for sentence in re.finditer(r"[^\n。.!！;；?？]+[?？]?", request)
+            if _CONFIRMATION.search(sentence[0]) or has_question_cue(sentence[0])
+            for part in _QUERY_CLAUSES.finditer(request, *sentence.span())
+            if (terms := _topic_tokens(_CONFIRM_FILLER.sub(" ", question_body(query[part.start():part.end()]))))
         ]
         if parts:
             return parts
     if not explicit:
         questions = [
             terms
-            for part in _QUERY_CLAUSES.findall(query)
-            if _QUESTION_CUE.search(part) and (terms := _topic_tokens(question_body(part)))
+            for part in _QUERY_CLAUSES.finditer(request)
+            if has_question_cue(part[0]) and (terms := _topic_tokens(question_body(query[part.start():part.end()])))
         ]
         if questions:
             return questions
+        # “把 A 和 B 写进…” names two inputs. Score their combined terms without
+        # the framing prose, retaining the ordinary relevance and visibility checks.
+        for clause in _QUERY_CLAUSES.finditer(request):
+            materials = _COMBINED_MATERIAL.match(request, *clause.span())
+            if not materials:
+                continue
+            # Quoted titles remain valid subjects. Only the request and
+            # its conjunction need to come from the current speaker.
+            start, end = materials.span(1)
+            topics = []
+            for joiner in _CONJUNCTION.finditer(request, start, end):
+                topics.append(_topic_tokens(query[start:joiner.start()]))
+                start = joiner.end()
+            if topics and all(topics) and (last := _topic_tokens(query[start:end])):
+                return [_topic_tokens(query), last.union(*topics)]
     return [_topic_tokens(question_body(query) if query.rstrip().endswith(("?", "？")) else query)]
 
 
@@ -425,7 +474,7 @@ def visible_to_audience(
 async def _assertion_candidates(
     service: MemoryService, subjects: set[str], now: datetime, allowed: set[str],
     audience: MemoryAudience | None, include_history: bool, terms: set[str], entity_ids: list[str],
-    counts: RecallPathCounts,
+    counts: RecallPathCounts, *, action: str | None,
 ) -> list[MemoryRow]:
     from ling.domains.memory.service import active_source
 
@@ -440,6 +489,13 @@ async def _assertion_candidates(
     relevance: ColumnElement[int] = literal(0)
     for word in sorted(terms, key=lambda term: (-len(term), term))[:_KEYWORD_QUERY_TERMS]:
         relevance += case((MemoryRow.text.icontains(word, autoescape=True), 1), else_=0)
+    if action:
+        # Match abbreviated requests without dropping conditions from their original text.
+        same_action = and_(
+            MemoryRow.slot == "boundary",
+            func.replace(MemoryRow.value, "我的", "").contains(action, autoescape=True),
+        )
+        relevance += case((same_action, 1), else_=0)
     base = select(
         MemoryRow.id, MemoryRow.updated_at, MemoryRow.access_count, MemoryRow.last_injected_at,
         eligible.label("eligible"), relevance.label("relevance"),
@@ -466,7 +522,7 @@ async def _assertion_candidates(
         ranked(1, (pool.access_count.desc(), pool.last_injected_at.desc().nulls_last(), *recent), _HOT_LIMIT)
         .where(pool.eligible, pool.access_count > 0),
     ]
-    if terms:
+    if terms or action:
         paths.append(ranked(2, (pool.relevance.desc(), *recent), _KEYWORD_LIMIT).where(pool.eligible, pool.relevance > 0))
     if entity_ids:
         paths.append(ranked(3, recent, _ENTITY_LIMIT).where(
@@ -538,9 +594,11 @@ def _ranked_hits(
 ) -> list[MemoryHit]:
     texts = {row.id: row.summary if episodes else row.text for row in rows}
     bm25 = _bm25_scores(query, list(texts.items()))
+    descriptions = [] if explicit else _item_descriptions(query)
     for row in rows:
         if (
             _word_match(texts[row.id], topics, explicit=explicit)
+            or (descriptions and _describes_item(texts[row.id], descriptions))
             or row.id in entity_hits or row.id in procedures
             or vectors.get(row.id, 0.0) >= _MIN_SEMANTIC_SIMILARITY
         ):
@@ -833,7 +891,7 @@ async def _gist_hits(
         Gist.muted.is_(False), not_folded(audience.subject_id, retention_days) if not group else literal(True),
     )
     cues = None
-    if single and not group and len(terms) >= 2 and _EXPLICIT_RECALL.search(query):
+    if single and not group and len(terms) >= 2 and _EXPLICIT_RECALL.search(speaker_request(query)):
         from ling.domains.memory.experience import asks_for_originals
         from ling.domains.memory.gist_cues import citation_matches
 
@@ -1026,7 +1084,11 @@ async def recall(
                 result.hits = [_assertion_hit(facts[0], 1.0 / (RRF_K + 1))]
         return await service._finish_recall(result, query, trace_window_id) if record_log else result
 
-    explicit = bool(_EXPLICIT_RECALL.search(query)) or wants_history(query) or needs_recent_topic(query.rsplit("\n", 1)[-1])
+    explicit = (
+        bool(_EXPLICIT_RECALL.search(speaker_request(query)))
+        or wants_history(query)
+        or needs_recent_topic(query.rsplit("\n", 1)[-1])
+    )
     # Keep the actual turn intact for embeddings, traces, and source lookup.
     topics = _query_topics(query, explicit=explicit)
     try:
@@ -1036,9 +1098,16 @@ async def recall(
     entity_ids = [entity.id for entity in entities]
     names = {name for e in entities if e.kind == "person" for name in query_names(e)}
     other = other_person_anchor(query, known_people=names) if audience else None
+    # “怎么称呼我” and “私下可以叫我…” share no useful bigram. Expand the
+    # assertion search only, keeping the original question and other topics.
+    address = not other and asks_how_to_address_speaker(query)
+    action = None if other else requested_action(query)
+    terms = set().union(*topics)
+    if address:
+        terms.update(_ADDRESS_TERMS)
     rows = await _assertion_candidates(
-        service, subjects, now, allowed, audience, include_history, set().union(*topics),
-        entity_ids, diag.assertion_paths,
+        service, subjects, now, allowed, audience, include_history, terms,
+        entity_ids, diag.assertion_paths, action=action,
     )
     # A person can be mentioned under a different, previously linked alias.
     person_ids = [
@@ -1099,6 +1168,17 @@ async def recall(
 
     procedures = await _procedure_matches(session, query, candidates, subjects)
     admitted: set[str] = set()
+    if action:
+        admitted.update(
+            row.id for row in candidates if row.kind == "assertion" and row.slot == "boundary"
+            and action in (row.value or "").replace("我的", "")
+        )
+    if address:
+        admitted.update(
+            row.id for row in candidates
+            if row.kind == "assertion" and row.slot in {"boundary", "likes", "dislikes"}
+            and any(term in (row.value or row.text) for term in _ADDRESS_TERMS)
+        )
     scored: list[MemoryHit] = []
     # Both pools already passed the audience and retention checks. This
     # request has one query, one embedder and one shared lazy-fill allowance.

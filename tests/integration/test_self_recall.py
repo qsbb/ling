@@ -169,6 +169,24 @@ async def test_recall_uses_published_behavior_but_not_expression_or_author_notes
         assert ("海棠花" in language) is valid_choice
 
 
+async def test_stopping_an_activity_leaves_the_previous_message_and_the_new_question_available(logged_in, dialogue):
+    d = dialogue
+    d.replies.extend(["再排一遍舞？", "好，停下。这支舞叫《蓝玻璃》。"])
+    d.decisions.append((CONTINUE, "stop"))
+    wid = await new_window(logged_in)
+    first = await _web(logged_in, wid, "dance", text="今天还想练吗？")
+    mid = first[-1][1]["message"]["message_id"]
+    request = "先停，今晚不继续了。咱们说点别的，那支舞叫什么？"
+    result = (await _web(logged_in, wid, "stop", text=request))[-1][1]
+    assert d.calls == ["language", "behavior", "language"]
+    assert "停止一件事" in d.behavior_prompts[0] and "聊天记录" in d.behavior_prompts[0]
+    assert d.behavior_inputs[0]["current"] == request
+    assert request in d.language_inputs[-1] and "再排一遍舞" in d.language_inputs[-1]
+    assert "蓝玻璃" in result["message"]["text"] and not result.get("recall_result")
+    d.check_behavior()
+    await _untouched(mid)
+
+
 async def test_autonomous_web_recall_freezes_visible_target_and_replays_receipt(logged_in, dialogue):
     d = dialogue
     d.replies.extend(["金黄色。", "浅绿色。", "我再想想。"])

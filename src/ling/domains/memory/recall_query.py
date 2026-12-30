@@ -5,6 +5,8 @@ from collections.abc import Collection
 from typing import NamedTuple
 from unicodedata import normalize
 
+from ling.domains.personal_facts import describes_scene, reported_speech
+
 _GREETINGS = frozenset({
     "你好", "您好", "嗨", "哈喽", "早", "早呀", "早安", "早上好", "上午好",
     "中午好", "下午好", "晚上好", "晚安",
@@ -26,6 +28,7 @@ _TOPIC_CHANGE = re.compile(
     r"^(?:我们)?(?:换个话题吧?|换一个话题吧?|聊个别的吧?|先不聊这个了|"
     r"(?:算了[，,、 ]*)?不说这个了)(?:$|[\s,，。.!?？！：:])"
 )
+_QUESTION_CUE = re.compile(r"[?？]|哪|什么|怎样|怎么|如何|几号|几点|多少|\b(?:what|where|when|who|how)\b", re.I)
 _EARLIER_CONVERSATION = re.compile(
     r"(?:还记得|记不记得|接着[聊说]).{0,12}(?:昨天|前天|上次|那天|上[周回]|以前|之前)|"
     r"(?:还记得|记不记得).{0,24}(?:聊过|说过|告诉过)|"
@@ -35,9 +38,50 @@ _EARLIER_CONVERSATION = re.compile(
     r"(?:我们?|你)(?:当时|后来|那时)?是?怎么(?:解释|说|回应|澄清|答复|回复)(?:的|过|来着)"
 )
 
+_QUOTATION = r'「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|"[^"]*"'
+QUOTED_TEXT = re.compile(_QUOTATION)
+_LINE_BODY = rf"[ \t]*(?:是|为)?[ \t]*[：:]?[ \t]*(?:{_QUOTATION})"
+_SCRIPT_LINE = rf"(?:台词|对白|旁白){_LINE_BODY}"
+_LINE_DIRECTION = re.compile(
+    rf"(?:^|(?<=[。！？!?；;\n]))[ \t]*(?:（[^（）\n]*）|\([^()\n]*\))\s*(?={_SCRIPT_LINE})"
+)
+_STANDALONE_LINE = re.compile(
+    rf"(?:^|(?<=[。！？!?；;\n]))[ \t]*(?:{_SCRIPT_LINE}|"
+    rf"(?:剧本|故事|小说|戏|剧情)[里中]的?(?:原话|原文|台词|对白|旁白){_LINE_BODY})"
+    r"[ \t]*(?:[。！!；;，,\n]|$)"
+)
+_SUPPLIED_LINE = re.compile(
+    # “原话是「…」，还记得那份礼物吗？” supplies the wording. An alternative
+    # or a bare “还记得吗？” can instead ask us to verify that very quote.
+    rf"原(?:话|文)[ \t]*(?:[是为](?:[ \t]*[：:])?|[：:])[ \t]*(?:{_QUOTATION})"
+    r"(?=[ \t]*(?:[。！!；;\n]|$|[，,](?![ \t]*(?:还是|(?:你)?还?记得(?:[吗么呢？?]|$)))))"
+    rf"|{_SCRIPT_LINE}"
+    rf"|{_QUOTATION}"
+)
+
+
+def without_standalone_lines(text: str) -> str:
+    """Keep quoted search terms. Only a separately introduced script line is out of scope."""
+    return _STANDALONE_LINE.sub("", text)
+
+
+def without_line_directions(text: str) -> str:
+    """Only drop a parenthetical attached to an explicitly supplied script line."""
+    return _LINE_DIRECTION.sub("", text)
+
+
+def speaker_request(text: str) -> str:
+    """Only interpret the speaker's request. Retain the full text for retrieval and dialogue."""
+    # “原话是「…」。” supplies a line. “原话是「…」吗？” asks to check one.
+    # Keep distances intact for bounded patterns and allow requests to span sentences.
+    def mask(match: re.Match[str]) -> str:
+        return "\n".join("□" * len(line) for line in match[0].split("\n"))
+
+    return _SUPPLIED_LINE.sub(mask, text)
+
+
 # 引用或交给角色处理的材料不代表本人的回顾请求。
 _SUPPLIED = re.compile(r"(?:这|以下|下面|下)(?:一)?(?:段|句|篇|条)(?:原文|文字|话|内容|材料)?")
-_QUOTED = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"')
 _DECLINE_HISTORY = re.compile(
     r"(?:不用|不要|不必|无[须需]|(?<![分特])别|不想|不需要)(?:再|帮我|你|继续|去)*"
     r"(?:回查|查|翻(?!译)|找|提|回顾|回忆|追问|复述|引用|重复|说|聊|知道)"
@@ -51,7 +95,7 @@ _LOCATION = re.compile(
 
 
 def request_frame(text: str, *, keep_request: re.Pattern[str] | None = None) -> str:
-    frame = _QUOTED.sub(" ", text)
+    frame = speaker_request(text)
     parts = re.split(r"[：:\n]", frame, maxsplit=1)
     if len(parts) > 1 and _SUPPLIED.search(parts[0]):
         return parts[0] if keep_request and keep_request.search(parts[0]) else ""
@@ -65,6 +109,23 @@ def _plain(text: str) -> str:
 def opens_new_topic(text: str) -> bool:
     plain = _plain(text)
     return plain in _GREETINGS or _TOPIC_CHANGE.match(plain) is not None
+
+
+def has_question_cue(text: str) -> bool:
+    return bool(_QUESTION_CUE.search(text))
+
+
+def question_after_topic_change(text: str) -> str:
+    """A new question can refer to a memory without continuing the old conversation."""
+    line = text.lstrip()
+    change = _TOPIC_CHANGE.match(line)
+    if not change:
+        return ""
+    question = line[change.end():].strip()
+    request = speaker_request(question)
+    if not has_question_cue(request) or needs_recent_topic(request) or should_skip_automatic_recall(request):
+        return ""
+    return question
 
 
 def asks_for_earlier_conversation(text: str) -> bool:
@@ -158,6 +219,49 @@ _PERSONAL = {
 def question_body(text: str) -> str:
     """Drop conversational framing for lexical matching only."""
     return _PRELUDE.sub("", _plain(text)).rstrip("呀啊呢嘛吗吧 ").removesuffix("来着")
+
+
+_ADDRESS_QUESTION = re.compile(
+    r"(?:我(?:说过|提过|希望))?"
+    r"(?:你|平时|平常|一般|通常|当众|私下|以后|现在|会|应该|该|要|可以|分别|都)*"
+    r"(?:(?:怎么|如何|怎样)(?:叫|喊|称呼)我|(?:叫|喊)我(?:什么|啥)(?:名字|昵称|小名)?)"
+    r"|(?:我们|咱们)(?:平时|平常|私下|当众|一般|通常)?(?:怎么|如何|怎样)(?:叫|喊|称呼)(?:彼此|对方|就好)?"
+    r"|我(?:自己)?的(?:昵称|小名|称呼)(?:(?:是|叫)?(?:什么|啥))?"
+)
+
+
+def asks_how_to_address_speaker(text: str) -> bool:
+    """Identify a question about addressing this speaker, outside dialogue or reported speech."""
+    for sentence in re.split(r"[。.！!？?；;\n]", speaker_request(text)):
+        if describes_scene(sentence.strip()) or reported_speech(sentence):
+            continue
+        if any(_ADDRESS_QUESTION.fullmatch(question_body(c)) for c in re.split("[，,、]", sentence)):
+            return True
+    return False
+
+
+_OWN_REQUEST = re.compile(
+    r"(?:我(?:们)?(?:平时)?对(?:于)?|(?:想|要)?(?:和|跟)我)?"
+    r"(?P<topic>[一-鿿]+?)(?:这件事|这事|时)?[, ]*(?:我(?:们)?(?:平时)?)?"
+    r"(?:有(?:什么|哪些|啥)|的)(?:要求|约定)"
+    r"|(?:上次|之前|以前|那天|上回)我是?怎么(?:说|讲)(?P<past>[一-鿿]+?)(?:这件事|这事)的"
+)
+
+
+def requested_action(text: str) -> str | None:
+    """Extract the named action only in a question about the speaker's own request."""
+    request = speaker_request(text).strip()
+    if "我" not in request or describes_scene(request) or reported_speech(request):
+        return None
+    if not has_question_cue(request) and "记得" not in request:
+        return None
+    match = _OWN_REQUEST.fullmatch(question_body(request))
+    if not match:
+        return None
+    topic = (match["topic"] or match["past"]).replace("我的", "")
+    if topic.startswith(("你", "我", "他", "她")):
+        return None
+    return topic if len(topic) >= 2 else None
 
 
 class PersonalFact(NamedTuple):
