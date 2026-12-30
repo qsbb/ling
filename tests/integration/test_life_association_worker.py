@@ -1,5 +1,6 @@
 """Association crosses one existing worker decision, not an extra timer or call."""
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -65,6 +66,28 @@ async def _line(env, now, *, text, seen, public=True):
                        text=text, attention_state="seen" if seen else "unseen",
                        seen_at=now if seen else None, created_at=now))
     return mid
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_new_slot_uses_one_body_view_and_keeps_the_distinct_social_load(
+    logged_in, lifecycle, route, monkeypatch, enabled,
+):
+    from ling.domains.presence.service import PresenceService
+
+    settings = replace(worker.get_settings(), autonomous_life_enabled=enabled)
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    async with session_scope() as db:
+        state = await PresenceService(db, actor_id=settings.actor_id).settle(now=route.now)
+        state.energy, state.satiety, state.social_load = 42, 36, 28
+    await lifecycle({"action": "rest"})
+    assert route.calls == ["life.action"]
+    packet = json.loads(route.last_observation)
+    body = packet["自己的模拟身体"]
+    assert body["energy"] == 42 and body["satiety"] == 36 and body["mode"] == "awake"
+    assert "当前状态" not in packet
+    if enabled:
+        observed = [x for x in packet["这一刻的观察"] if x["kind"] == "模拟身体"]
+        assert [(item["label"], item["value"]) for item in observed] == [("社交负担", 28)]
 
 
 async def test_activity_context_reads_only_authorized_already_seen_material(logged_in, lifecycle, route):

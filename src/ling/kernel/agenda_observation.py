@@ -105,6 +105,10 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             key, q.actor_id, "模拟身体", str(reading.revision), label=label, value=values[key],
             unit="/100", explanation=meaning, volatile=True, sampled_at=sample,
         ) for key, (label, meaning) in descriptions.items() if key in values]
+        if q.mode == "activity":
+            # The slot decision already carries Body.view (including mode and events).
+            # Keep only the additional measurement before allocating the observation budget.
+            return [fact for fact in facts if fact.key == "load"]
         sleep = await rest(db, q.actor_id, q.now)
         facts.append(OfferedFact(
             "rest", q.actor_id, "模拟身体", str(reading.revision),

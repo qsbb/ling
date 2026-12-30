@@ -34,7 +34,6 @@ from ling.domains.persona.profile import (
 )
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService, PersonaView
 from ling.domains.presence.outcomes import OPTIONS as BODY_OPTIONS
-from ling.domains.presence.service import PresenceService
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
@@ -73,7 +72,7 @@ from ling.models.tool_wire import collect_wire
 from ling.ops import diagnostics as diag
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError, ModelTarget, ToolDefinition
-from ling.settings.service import ConfigService, published_life_policy
+from ling.settings.service import ConfigService
 
 logger = logging.getLogger(__name__)
 
@@ -577,9 +576,6 @@ async def consider(
         clues: dict = {}
         work_revision, work_policy = await work.policy(session, settings.actor_id)
         enabled = work_policy.enabled and not fixed
-        policy = await published_life_policy(session)
-        presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
-        clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
         # A quiet moment has its own audience. Show what is available here without
         # borrowing any private conversation's platform grants or reading private files.
         clues["可用能力"] = []
@@ -610,7 +606,6 @@ async def consider(
             clues["可用能力"].append("电脑已授权" + "、".join(labels) + "，具体范围在行动时核对")
         baseline = await simulated_life.living(session, settings, cfg, now, title)
         clues["自己的模拟身体"] = baseline
-        clues["当前状态"]["饱腹"] = baseline["satiety"]
         timezone, _ = await resolve_plan_timezone(session)
         zone = resolve_zone(timezone)
         slot = {
@@ -639,8 +634,6 @@ async def consider(
                 if motives.facts:
                     clues["最近仍在意、可以改口的几件事（不是事实）"] = motives.facts
                     restricted = True
-            if any(item.source == "presence" and item.fact.status == "known" for item in observation.facts):
-                clues.pop("当前状态")
         menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
         context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
         if not fixed and (restricted or (autonomous and menu.prior)):
@@ -704,7 +697,7 @@ async def consider(
     if fixed:
         # A private class/shift grants no free text, contact or device action.
         motive = _SLOT_CHOICE + '这次是固定安排。只返回 {"action":"simulate"} 或 {"action":"rest"} 略过。'
-        decision_input = {**slot, "当前状态": clues["当前状态"]}
+        decision_input = {**slot, "当前状态": {"精力": baseline["energy"], "饱腹": baseline["satiety"]}}
     else:
         motive += '选择原安排时只返回 {"action":"simulate"}，略过时只返回 {"action":"rest"}。这两种选择都只写 action。'
         if not creative_options:
