@@ -11,7 +11,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
-from ling.domains.agenda.observation import estimate_fact_tokens
 from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.understanding import motives
 from ling.infra.motives import LifeMotive
@@ -98,7 +97,7 @@ def view(row: LifeMotive) -> MotiveView:
 
 async def read_motive_projection(
     db: AsyncSession, settings: Settings, *, cfg: EffectiveConfig, now: datetime,
-    budget: int | None = 420, active_only: bool = False, alongside: dict[str, str] | None = None,
+    active_only: bool = False, alongside: dict[str, str] | None = None,
 ) -> MotiveProjection:
     if not enabled(settings) or not can_retain(cfg):
         return MotiveProjection()
@@ -129,10 +128,7 @@ async def read_motive_projection(
         candidate_refs = {**row.sources, BASIS_PREFIX + row.id: str(row.privacy_revision)}
         if any(k in bound and bound[k] != v for k, v in candidate_refs.items()):
             continue
-        packet = [v.model_fact(f"m{n}") for n, v in enumerate([*entries, item], 1)]
         if len(set(candidate_refs) | set(bound)) >= originals.MAX_SOURCES:
-            continue
-        if budget is not None and estimate_fact_tokens(packet) > budget:
             continue
         entries.append(item)
         bound.update(candidate_refs)

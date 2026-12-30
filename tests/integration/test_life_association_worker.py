@@ -218,7 +218,9 @@ async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_time
     from ling.domains.presence.service import PresenceService
     from ling.infra.models import ActivityRow, DayPlanRow
     from ling.kernel import activity_continuity
+    from tests.integration.test_life_observation_window import _offers
 
+    labels = await _offers(logged_in, route.now, 6)
     _desk(logged_in)
     async with session_scope() as db:
         plan = await db.scalar(select(DayPlanRow.id))
@@ -259,6 +261,8 @@ async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_time
     assert await worker._run_claim(claim)
     assert route.calls == ["life.action"]
     assert "确实在上一步读到" in route.entries[-1]
+    assert all(text in route.entries[-1] for text in labels.values())
+    assert "从未获准给她读的手记" not in route.entries[-1]
     # This follow-up does not include the initial slot's Body.view.
     packet = json.loads(route.last_observation)
     assert "自己的模拟身体" not in packet

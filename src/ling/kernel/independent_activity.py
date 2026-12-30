@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from time import monotonic
 from typing import Literal
@@ -51,6 +51,7 @@ from ling.kernel import (
     life_association,
     life_creation,
     life_motives,
+    life_observation,
     life_persona,
     schedule_activity,
     solitude,
@@ -152,6 +153,10 @@ def action_formats(actions: list[str], *, private_draft: bool = False) -> str:
     return prompt
 
 
+class _DecisionChecks(_StreamChecks, total=False):
+    readings: life_association.ActivityView
+
+
 async def _decision(
     settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
     profile: str, action_tools=(), wire_rows=None, speech_endpoint: str | None = None,
@@ -163,6 +168,7 @@ async def _decision(
     listing_view: tool_discovery.ListingView | None = None,
     visit_readers: frozenset[str] | None = None,
     on_model_error: Callable[[ModelErrorKind, bool], None] | None = None,
+    readings: life_association.ActivityView | None = None,
 ) -> dict:
     if router is None:
         return {}
@@ -304,10 +310,21 @@ async def _decision(
         checks["pinned_target"] = pinned_target
     if recheck_authorization:
         checks["recheck_authorization"] = recheck_authorization
-        try:
-            await recheck_authorization()
-        except life_association.Withdrawn:
-            return {}
+
+    def assemble() -> dict:
+        if persona_purpose != "agenda":
+            return context
+        if readings is None:
+            return life_persona.fit(
+                cfg, profile, prompt, context, target=pinned_target, tools=definitions, compact=bool(definitions),
+            )
+        packet, shown = life_observation.fit(
+            cfg, profile, prompt, context, readings.packet.observation, key="这一刻的观察",
+            target=pinned_target, tools=definitions, compact=bool(definitions),
+        )
+        readings.select(shown)
+        return packet
+
     if discovery_scope and not external and not endings:
         prompt += _END_TEXT
     if not definitions:
@@ -319,9 +336,10 @@ async def _decision(
         elif "工具" in data:
             end_actions = ["postpone", "finish", "stop"] if "上一步真实结果" in data else []
             prompt += action_formats([*context["工具"], *end_actions], private_draft=private_draft)
-        if persona_purpose == "agenda":
-            context = life_persona.fit(cfg, profile, prompt, context, target=pinned_target)
+        context = assemble()
         try:
+            if recheck_authorization:
+                await recheck_authorization()
             return await request_behavior(
                 router, cfg, profile=profile, prompt=prompt, observation=context,
                 require_stop=True, allow_fallback=can_retry, on_model_error=on_model_error,
@@ -335,11 +353,7 @@ async def _decision(
         prompt += " 延期可返回 JSON。"
     elif "上一步真实结果" in data:
         prompt += " 结束或延期只返回 JSON。"
-    if persona_purpose == "agenda":
-        context = life_persona.fit(
-            cfg, profile, prompt, context, target=pinned_target,
-            tools=definitions, compact=True,
-        )
+    context = assemble()
     messages = [
         ChatMessageIn(role="system", content=prompt),
         ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":"))),
@@ -374,6 +388,8 @@ async def _decision(
     call = None
     call_id = None
     try:
+        if recheck_authorization:
+            await recheck_authorization()
         with collect_wire() as wire:
             async for chunk, outcome in router.stream(
                 cfg,
@@ -499,7 +515,7 @@ async def consider(
     started = monotonic()
     autonomous = settings.autonomous_life_enabled
     epoch: int | None = 0
-    inputs: dict[str, str] = {}
+    readings: life_association.ActivityView | None = None
     restricted = False
     motives = None
     creative_options = None
@@ -528,7 +544,9 @@ async def consider(
             return False
         when = moment()
         return (
-            when < segment_end and await life_association.current(db, settings, inputs, now=when, lock=lock)
+            when < segment_end and (readings is None or await life_association.current(
+                db, settings, readings.packet.refs, now=when, lock=lock,
+            ))
             and (motives is None or await life_motives.current(db, settings, motives, now=when, lock=lock))
         )
 
@@ -633,7 +651,7 @@ async def consider(
         if autonomous and not fixed:
             observation_request = ObserveRequest(
                 actor_id=settings.actor_id, mode="activity", now=now, timezone=timezone,
-                scope_start=now, scope_end=segment.end_at, target=title, budget=540, strict_time=True,
+                scope_start=now, scope_end=segment.end_at, target=title, budget=None, strict_time=True,
                 body_supplied=True,
             )
             association = await life_association.read(
@@ -644,8 +662,8 @@ async def consider(
                 return None
             clues["这一刻的观察"] = observation.model_facts()
             clues["本次可回想"] = association.material
-            restricted = bool(association.material) or offered.from_wish
-            inputs = association.refs
+            readings = life_association.ActivityView(observation_request, association)
+            restricted = readings.private or offered.from_wish
             if life_motives.enabled(settings):
                 motives = await life_motives.read_motive_projection(session, settings, cfg=cfg, now=now)
                 if motives.facts:
@@ -653,8 +671,13 @@ async def consider(
                     restricted = True
         menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
         context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
-        if not fixed and (restricted or (autonomous and menu.prior)):
-            creative_options = life_creation.options(settings, association, motives, menu, can_start=context is not None)
+        if readings and (restricted or menu.prior):
+            # Mixed private material may inspire a bound draft. A free-form
+            # unrelated goal needs the separate clean decision below.
+            readings.for_retention(life_creation.sources(None, motives, menu))
+            creative_options = life_creation.options(
+                settings, readings.packet, motives, menu, can_start=context is not None,
+            )
         if enabled:
             initiatives = await own_work(session, at=now)
             ongoing.update(initiatives)
@@ -737,7 +760,7 @@ async def consider(
     choice = await _decision(
         settings, router, motive, decision_input,
         profile="life.action", reflection_menu=None if fixed else menu,
-        on_model_error=model_error, **checks,
+        readings=readings, on_model_error=model_error, **checks,
     )
     async with session_scope() as session:
         if not can_reconsider or not await still_open(session):
@@ -824,7 +847,9 @@ async def consider(
                 return None
     elif creative_options:
         if choice.get("action") in ("act", "work"):
-            inspiration = creative_options.select(choice, menu.persona_id)
+            assert readings is not None
+            sources = life_creation.sources(readings.packet, motives, menu)
+            inspiration = replace(creative_options, sources=sources).select(choice, menu.persona_id) if sources else None
             if not inspiration:
                 return None
             choice = {"action": choice["action"], "goal": "试写一份私稿"}
@@ -1050,7 +1075,7 @@ async def step(
 ) -> None:
     now = clock()
 
-    association = None
+    readings = None
     association_epoch = None
     motive_view = None
     previous_observation = None
@@ -1070,12 +1095,12 @@ async def step(
                 return False
             cfg = await solitude.config(session, settings)
             return seed is None or seed == await life_creation.material(session, settings, cfg, inspiration, when)
-        if association is None and motive_view is None:
+        if readings is None and motive_view is None:
             return True
         return (
             await autonomous_life_epoch(session, settings.actor_id, lock=lock) == association_epoch
-            and (association is None or await life_association.current(
-                session, settings, association.refs, now=when, lock=lock,
+            and (readings is None or await life_association.current(
+                session, settings, readings.packet.refs, now=when, lock=lock,
             ))
             and (motive_view is None or await life_motives.current(session, settings, motive_view, now=when, lock=lock))
         )
@@ -1357,7 +1382,7 @@ async def step(
             timezone, _ = await resolve_plan_timezone(session)
             req = ObserveRequest(settings.actor_id, "activity", now, timezone,
                                  now, now + timedelta(minutes=10), target=row.checkpoint["goal"],
-                                 budget=360, strict_time=True)
+                                 budget=None, strict_time=True)
             previous_observation = row.checkpoint.get("observation")
             cfg = await solitude.config(session, settings)
             candidate = await life_association.read(
@@ -1369,7 +1394,7 @@ async def step(
                 candidate.material
                 or any(item.fact.status == "known" and item.source != "presence" for item in candidate.observation.facts)
             ):
-                association = candidate
+                readings = life_association.ActivityView(req, candidate)
                 context["这一刻的观察"] = candidate.observation.model_facts()
                 context["本次可回想"] = candidate.material
             if life_motives.enabled(settings):
@@ -1379,16 +1404,16 @@ async def step(
                 if projection.facts:
                     motive_view = projection
                     context["最近仍在意、可以改口的几件事（不是事实）"] = motive_view.facts
-            restricted_actions = motive_view is not None or (association is not None and (
-                bool(association.material) or any(
-                    item.fact.is_private and not item.fact.volatile for item in association.observation.facts
-                )
-            ))
+            restricted_actions = motive_view is not None or (readings is not None and readings.private)
             if restricted_actions:
                 # Opening/checking an already listed private original can't
                 # import free model prose into another artifact or audience.
                 context["工具"] = [name for name in context["工具"] if name in {"open_work", "check_python"}]
-                private_edit = life_creation.editing(settings, cfg, previous_observation, association, motive_view)
+                if readings and previous_observation.get("tool") == "workshop":
+                    readings.for_retention(motive_view.refs if motive_view else {}, reserve=1)
+                private_edit = life_creation.editing(
+                    settings, cfg, previous_observation, readings.packet if readings else None, motive_view,
+                )
                 if private_edit:
                     context["工具"].append("edit_private")
         if not restricted_actions and activity_computer.eligible(row, intent):
@@ -1412,7 +1437,7 @@ async def step(
                 local_now, proposed, available=bool(computer_options),
                 not_before=row.checkpoint.get("not_before"),
             ))
-    private_association = association is not None or motive_view is not None or inspiration is not None
+    private_association = readings is not None or motive_view is not None or inspiration is not None
     display_time = context["当前时间"] if inspiration or reading or computer_options else now.isoformat()
     prompt = CHOOSE + f" 现在是 {display_time}。"
     if not (intent.subject_id or intent.window_id):
@@ -1561,10 +1586,16 @@ async def step(
             action_tools=action_tools, wire_rows=wire, audience_bound=True,
         )
     else:
-        checks: _StreamChecks = {"recheck_authorization": before_association_model} if private_association or computer_options or reading else {}
+        checks: _DecisionChecks = {}
+        if private_association or computer_options or reading:
+            checks["recheck_authorization"] = before_association_model
+        if readings:
+            checks["readings"] = readings
         if reading:
             checks["pinned_target"] = reading.model
         decision = await _decision(settings, router, prompt, context, profile="life.action", **checks)
+        if private_edit and readings and decision == {"action": "edit_private"}:
+            private_edit = life_creation.editing(settings, cfg, previous_observation, readings.packet, motive_view)
     if reading and decision.get("action") not in (*context["工具"], "postpone", "finish", "stop"):
         decision = {}
     if selected is not None:

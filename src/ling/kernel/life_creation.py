@@ -57,11 +57,11 @@ class Options:
 
     def prompt(self) -> str:
         prompt = (
-            "可以休息、做自己的事，也可以从本轮材料选一条灵感。"
+            "可以休息、做自己的事。"
             '想另做无关的事，返回 {"action":"independent"}，下一步再单独构思。'
         )
         if self.capabilities():
-            prompt += "取材时 ref 只填这次给出的编号（" + "、".join(self.aliases) + "）。"
+            prompt += "也可以从本轮材料选一条灵感。取材时 ref 只填这次给出的编号（" + "、".join(self.aliases) + "）。"
             if self.can_write:
                 prompt += '想试写一份私稿用 {"action":"act","ref":"编号"}。'
             if self.can_start:

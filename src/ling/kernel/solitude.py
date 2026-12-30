@@ -484,7 +484,7 @@ async def reflect_gap(
         if len(refs) >= originals.MAX_SOURCES:
             return None
         projection = await life_motives.read_motive_projection(
-            db, settings, cfg=cfg, now=now, budget=None, alongside=refs,
+            db, settings, cfg=cfg, now=now, alongside=refs,
         )
         selected = GapPacket(
             boundary_id, event, await generation(db), cfg.revision, cfg.persona_id,

@@ -98,7 +98,7 @@ def motive_source(db: AsyncSession, settings: Settings | None) -> ObservationSou
         # Do not displace active wishes with shelved ones. The final planning
         # request still budgets the whole set against its actual model.
         projection = await life_motives.read_motive_projection(
-            db, settings, cfg=cfg, now=q.now, active_only=True, budget=None,
+            db, settings, cfg=cfg, now=q.now, active_only=True,
         )
         return [_wish(q.actor_id, item) for item in projection.items]
 

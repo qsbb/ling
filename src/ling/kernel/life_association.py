@@ -25,6 +25,7 @@ from ling.infra.models import (
     Subject,
     Window,
 )
+from ling.kernel import life_observation
 from ling.kernel import solitude_sources as originals
 
 SEEN_EXCERPT = 220
@@ -58,6 +59,34 @@ class Packet:
     readable: tuple[str, ...]
     # Internal locators, in the same order as the ephemeral aliases. Never on the wire.
     origins: tuple[str, ...] = ()
+
+
+@dataclass
+class ActivityView:
+    """One private activity request. Narrow its checks to the exact projection before model transport."""
+
+    request: ObserveRequest
+    packet: Packet
+
+    def select(self, view: Observation) -> None:
+        if view is self.packet.observation:
+            return
+        cards = {key: self.packet.refs[key] for key in self.packet.origins}
+        self.packet = replace(
+            self.packet, observation=view, refs={**cards, **observation_dependencies(view, self.request)},
+        )
+
+    def for_retention(self, alongside: dict[str, str], *, reserve: int = 0) -> None:
+        existing = {**alongside, **{key: self.packet.refs[key] for key in self.packet.origins}}
+        self.select(life_observation.retainable(
+            self.packet.observation, self.request, existing, limit=originals.MAX_SOURCES - reserve,
+        ))
+
+    @property
+    def private(self) -> bool:
+        return bool(self.packet.material) or any(
+            item.fact.is_private and not item.fact.volatile for item in self.packet.observation.facts
+        )
 
 
 def _digest(*parts) -> str:
