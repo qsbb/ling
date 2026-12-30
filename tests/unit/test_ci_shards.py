@@ -94,7 +94,11 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
                     assert step["if"] == "matrix.shard == 2"
                     assert args[args.index("-n") + 1] == "0"
                     assert "tests/integration/test_memory_gist_retrieval.py" in args
-                serial.extend(arg for arg in args if arg.startswith("tests/"))
+                targets = [arg for arg in args if arg.startswith("tests/")]
+                if any(target.startswith("tests/integration/test_media_read_execution.py::") for target in targets):
+                    assert step["if"] == "matrix.shard == 2"
+                    assert len(targets) == 1, "媒体排队和登记的计时用例各自独占一个 pytest 进程"
+                serial.extend(targets)
 
     assert len(parallel) == 1
     assert Counter(serial) == Counter(excluded)
