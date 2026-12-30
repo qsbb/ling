@@ -262,7 +262,7 @@ class PresenceService:
 
     # ---------------------------------------------------------- 精力与负担
 
-    async def _row(self) -> PresenceState:
+    async def _row(self, *, now: datetime | None = None) -> PresenceState:
         row = await self._session.get(PresenceState, self._actor_id)
         if row is not None:
             return row
@@ -271,7 +271,7 @@ class PresenceService:
             "actor_id": self._actor_id,
             "energy": 70,
             "social_load": 20,
-            "settled_at": utcnow(),
+            "settled_at": now or utcnow(),
             "revision": 0,
         }
         if self._session.get_bind().dialect.name != "postgresql":
@@ -313,7 +313,7 @@ class PresenceService:
     ) -> PresenceState:
         """先取得同一角色的最新时钟，按半开区间结算，保留小数余额。"""
         now = now or utcnow()
-        row = await self._row()
+        row = await self._row(now=now)
         await self._session.flush()
         await self._session.refresh(row, with_for_update=True)
         if now > row.settled_at:
@@ -363,7 +363,8 @@ class PresenceService:
 
     async def conversation_snapshot(self) -> PresenceView:
         """首次生成时并发安全地建立状态，此后只投影，保留上次结算的时钟。"""
-        return self._projected_view(await self._row(), now=utcnow())
+        now = utcnow()
+        return self._projected_view(await self._row(now=now), now=now)
 
     def _projected_view(self, row: PresenceState, *, now: datetime) -> PresenceView:
         return self._view(*project(row, now, self._policy).meters)

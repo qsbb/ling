@@ -39,6 +39,25 @@ async def test_defaults_are_available(logged_in: TestEnv) -> None:
     assert view.describe() == "", "状态正常时不该往提示词里塞废话"
 
 
+@pytest.mark.parametrize("offset", [timedelta(seconds=5), -timedelta(hours=8)])
+async def test_first_settlement_starts_at_the_observation_and_never_rolls_back(
+    logged_in: TestEnv, monkeypatch, offset,
+) -> None:
+    now = datetime(2031, 1, 5, 3, tzinfo=UTC)
+    monkeypatch.setattr("ling.domains.presence.service.utcnow", lambda: now + offset)
+    async with session_scope() as session:
+        svc = _svc(session)
+        row = await svc.settle(now=now)
+        assert (row.settled_at, row.energy, row.social_load, row.satiety) == (now, 70, 20, 70)
+        assert row.revision == 0
+        newer = now + timedelta(hours=2)
+        await svc.settle(now=newer)
+        before = (row.energy, row.social_load, row.satiety, row.revision)
+        assert row.energy < 70 and row.satiety < 70
+        await svc.settle(now=now)
+        assert row.settled_at == newer and (row.energy, row.social_load, row.satiety, row.revision) == before
+
+
 async def test_energy_decays_with_elapsed_time(logged_in: TestEnv) -> None:
     now = datetime.now(UTC)
     async with session_scope() as session:
