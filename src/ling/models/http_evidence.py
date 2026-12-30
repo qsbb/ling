@@ -1,4 +1,4 @@
-"""Record only the local HTTP exchange, never URLs, headers, bodies or exception text."""
+"""Bound and record a local HTTP exchange, never URLs, headers, bodies or exception text."""
 
 from __future__ import annotations
 
@@ -49,7 +49,14 @@ async def observe_http(
         )
 
     try:
-        response = await exchange
+        # HTTPX bounds individual reads. A buffered response can keep arriving
+        # indefinitely, so the complete exchange also needs a wall-clock limit.
+        # For streams this scope covers headers only, see observe_stream below.
+        async with asyncio.timeout(timeout):
+            response = await exchange
+    except TimeoutError as exc:
+        finish("failed", "timeout")
+        raise httpx.TimeoutException("model exchange timed out") from exc
     except asyncio.CancelledError:
         finish("cancelled", "cancelled")
         raise

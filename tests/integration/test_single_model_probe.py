@@ -166,3 +166,77 @@ async def test_model_probe_distinguishes_evidence_without_echoing_provider_data(
     ]  # exactly one attempt
     assert all(4 < budget <= 512 for _, budget in calls[: len(cases)])
     assert reasoning not in caplog.text and secret not in caplog.text
+
+
+async def test_specialized_probe_honors_global_and_provider_deadlines(logged_in, monkeypatch):
+    from types import SimpleNamespace
+
+    from ling.capabilities.voice_reply import VoiceReplyService
+    from ling.models.openai_embedding import OpenAICompatibleEmbedding, OpenAICompatibleRerank
+    from ling.models.siliconflow_asr import SiliconFlowAsr
+    from ling.ports.speech import TtsChunk
+
+    client = logged_in.client
+    kinds = {"vec": "openai_embedding", "rank": "openai_rerank",
+             "asr": "siliconflow_asr", "tts": "minimax_tts"}
+    providers = [{"provider_id": "fake", "kind": "fake", "enabled": True}]
+    for pid, kind in kinds.items():
+        providers.append({
+            "provider_id": pid, "kind": kind, "base_url": "https://fixture.invalid/v1",
+            "enabled": True, "models": [{"model_id": "test"}],
+        })
+    providers.append({
+        **providers[1], "provider_id": "longer", "request_mode": "custom",
+        "first_response_seconds": 1, "timeout_seconds": 90,
+    })
+    draft = await client.put("/v1/settings/draft", json={
+        "request_policy": {"first_response_seconds": 1, "timeout_seconds": 1},
+        "providers": providers, "test_mode": True,
+        "profiles": [{"profile": "dialogue.fast", "provider_id": "fake", "model_id": "deterministic"}],
+    })
+    assert draft.status_code == 200, draft.text
+    for pid in (*kinds, "longer"):
+        saved = await client.put(f"/v1/settings/providers/{pid}/secret", json={"secret": "test-fixture"})
+        assert saved.is_success
+    published = await client.post("/v1/settings/publish", json={"revision": draft.json()["revision"]})
+    assert published.status_code == 200, published.text
+
+    cancelled = []
+
+    async def slow_call(*args, **kwargs):
+        try:
+            await asyncio.sleep(1.4)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        raise AssertionError("model call exceeded the published deadline")
+
+    async def synthesize(*args, **kwargs):
+        yield TtsChunk(0, b"partial")
+        await slow_call()
+
+    async def prepare(*args, **kwargs):
+        return SimpleNamespace(provider_id="tts", model_id="test", voice=None,
+                               provider=SimpleNamespace(synthesize=synthesize))
+
+    monkeypatch.setattr(OpenAICompatibleEmbedding, "embed", slow_call)
+    monkeypatch.setattr(OpenAICompatibleRerank, "rerank", slow_call)
+    monkeypatch.setattr(SiliconFlowAsr, "transcribe", slow_call)
+    monkeypatch.setattr(VoiceReplyService, "prepare", prepare)
+    for count, pid in enumerate(kinds, 1):
+        result = await client.post(f"/v1/settings/providers/{pid}/model-probe", json={"model_id": "test"})
+        assert result.status_code == 200, result.text
+        assert result.json()["status"] == "inconclusive", result.text
+        assert "超时" in result.json()["detail"]
+        assert len(cancelled) == count
+
+    # The published override survives both the global limit and the first-chunk
+    # timer. Embeddings only report a result once the whole response arrives.
+    async def complete(self, texts):
+        assert self._timeout == 90
+        await asyncio.sleep(1.2)
+        return [[0.1] for _ in texts]
+
+    monkeypatch.setattr(OpenAICompatibleEmbedding, "embed", complete)
+    result = await client.post("/v1/settings/providers/longer/model-probe", json={"model_id": "test"})
+    assert result.json()["status"] == "available", result.text

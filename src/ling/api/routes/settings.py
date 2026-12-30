@@ -2147,6 +2147,13 @@ async def probe_provider_model(
     }
 
 
+def _model_probe_timeout(started: float) -> ProbeResult:
+    return ProbeResult(
+        ok=False, inconclusive=True, detail="等待模型响应超时，暂时无法确认可用性",
+        latency_ms=int((time.monotonic() - started) * 1000),
+    )
+
+
 async def _probe_specialized_model(
     effective: EffectiveConfig,
     provider_id: str,
@@ -2158,7 +2165,7 @@ async def _probe_specialized_model(
 ) -> ProbeResult:
     from ling.capabilities.voice_reply import VoiceReplyService
     from ling.domains.memory.providers import build_embedding, build_reranker
-    from ling.ports.speech import SpeechCall, TtsChunk, TtsEnd, TtsRequest
+    from ling.ports.speech import SpeechCall, SpeechErrorKind, TtsChunk, TtsEnd, TtsRequest
 
     profiles = {
         ModelCapability.embed: "memory.embed",
@@ -2182,7 +2189,15 @@ async def _probe_specialized_model(
     started = time.monotonic()
     ok = False
     try:
-        async with asyncio.timeout(20):
+        prepared = None
+        if capability is ModelCapability.tts:
+            prepared = await VoiceReplyService(session, settings=settings).prepare(
+                snapshot, secret_reader=read_tts_secret,
+            )
+            if prepared is None or prepared.provider_id != provider_id or prepared.model_id != model_id:
+                return ProbeResult(ok=False, detail="请配置与该语音供应商匹配的角色音色")
+        started = time.monotonic()
+        async with asyncio.timeout(snapshot.providers[provider_id].timeout_seconds):
             if capability is ModelCapability.embed:
                 embedder = build_embedding(snapshot, secret_reader=read_secret)
                 ok = bool(embedder is not None and await embedder.embed(["连接测试"]))
@@ -2191,12 +2206,7 @@ async def _probe_specialized_model(
                 ok = bool(ranker is not None and await ranker.rerank(
                     "晴天", ["天气晴朗", "音乐演出"], top_n=1,
                 ))
-            else:
-                prepared = await VoiceReplyService(session, settings=settings).prepare(
-                    snapshot, secret_reader=read_tts_secret,
-                )
-                if prepared is None or prepared.provider_id != provider_id or prepared.model_id != model_id:
-                    return ProbeResult(ok=False, detail="请配置与该语音供应商匹配的角色音色")
+            elif prepared is not None:
                 call = SpeechCall("provider-tts-probe", "probe", "settings", None, snapshot.revision)
                 has_audio = False
                 async for event in prepared.provider.synthesize(
@@ -2209,9 +2219,12 @@ async def _probe_specialized_model(
     except Exception as exc:
         from ling.ops.diagnostics import reason_text
 
-        reason = reason_text(getattr(exc, "kind", None)) or (
-            "等待模型响应超时" if isinstance(exc, TimeoutError) else "没有取得有效的模型回执"
-        )
+        kind = getattr(exc, "kind", None)
+        if (isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                or isinstance(exc.__cause__, httpx.TimeoutException)
+                or kind is SpeechErrorKind.timeout):
+            return _model_probe_timeout(started)
+        reason = reason_text(kind) or "没有取得有效的模型回执"
         return ProbeResult(
             ok=False, detail=f"模型测试未完成，{reason}",
             latency_ms=int((time.monotonic() - started) * 1000),
@@ -2337,15 +2350,20 @@ async def _probe_asr_model(provider, model_id: str, config) -> ProbeResult:
     )
     started = time.monotonic()
     try:
-        result = await adapter.transcribe(
-            AsrRequest(model_id, audio),
-            call=SpeechCall("provider-model-probe", "provider-model-probe", "settings", None, 0),
-        )
+        async with asyncio.timeout(provider.timeout_seconds):
+            result = await adapter.transcribe(
+                AsrRequest(model_id, audio),
+                call=SpeechCall("provider-model-probe", "provider-model-probe", "settings", None, 0),
+            )
         detail = "模型已完成识别请求" if result.text else "模型已响应，但没有识别出文字"
         return ProbeResult(ok=True, detail=detail, latency_ms=int((time.monotonic() - started) * 1000))
+    except TimeoutError:
+        return _model_probe_timeout(started)
     except SpeechError as exc:
         from ling.ops.diagnostics import reason_text
 
+        if exc.kind is SpeechErrorKind.timeout:
+            return _model_probe_timeout(started)
         if exc.kind is SpeechErrorKind.unintelligible:
             return ProbeResult(
                 ok=True,

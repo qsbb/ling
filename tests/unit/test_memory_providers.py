@@ -21,8 +21,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 
+import httpx
 import pytest
 
 from ling.domains.memory.providers import (
@@ -203,6 +205,48 @@ def test_compatible_retrieval_needs_an_explicit_model(monkeypatch, config, build
 
 
 # ---------------------------------------------------------------- 嵌入：三种情况
+
+
+@pytest.mark.parametrize("build", [build_embedding, build_reranker])
+def test_environment_models_follow_the_active_request_policy(monkeypatch, build):
+    from ling.ports.config import RequestPolicy
+
+    _set_env(monkeypatch, {"LING_EMBEDDING_API_KEY": "test", "LING_RERANK_API_KEY": "test"})
+    assert build()._timeout == 120
+    config = EffectiveConfig(revision=5, request_policy=RequestPolicy(timeout_seconds=177))
+    assert build(config)._timeout == 177
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rerank", [False, True])
+async def test_one_exchange_has_a_total_deadline_even_if_data_keeps_arriving(rerank):
+    from ling.models.openai_embedding import OpenAICompatibleEmbedding, OpenAICompatibleRerank
+    from ling.ports.embedding import EmbeddingError
+
+    cancelled = asyncio.Event()
+
+    class SlowResponse(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            try:
+                for _ in range(50):
+                    yield b" "
+                    await asyncio.sleep(0.005)
+                yield b'{"data":[{"embedding":[0.25]}],"results":[{"index":0,"relevance_score":1}]}'
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, stream=SlowResponse()))
+    async with httpx.AsyncClient(transport=transport) as http:
+        options = dict(api_key="example", base_url="https://test.invalid", model="m",
+                       timeout_seconds=0.05, http=http)
+        with pytest.raises(EmbeddingError) as caught:
+            if rerank:
+                await OpenAICompatibleRerank(**options).rerank("a", ["a"], top_n=1)
+            else:
+                await OpenAICompatibleEmbedding(**options).embed(["a"])
+    assert cancelled.is_set()
+    assert isinstance(caught.value.__cause__, httpx.TimeoutException)
 
 
 def test_build_embedding_uses_binding_when_present() -> None:

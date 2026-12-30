@@ -24,7 +24,7 @@ import os
 from collections.abc import Callable
 
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
-from ling.ports.model import ProviderKind
+from ling.ports.model import DEFAULT_MODEL_TIMEOUT_SECONDS, ProviderKind
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +98,7 @@ def _unusable(profile: str, binding: ProfileBinding, reason: str) -> None:
 # ------------------------------------------------------------------ 嵌入
 
 
-def _embedding_from_env():  # noqa: ANN201 - 返回 CloudflareEmbedding | None
+def _embedding_from_env(timeout_seconds: float):  # noqa: ANN201 - 返回 CloudflareEmbedding | None
     key = os.environ.get("LING_EMBEDDING_API_KEY")
     account = os.environ.get("LING_EMBEDDING_ACCOUNT_ID")
     model = os.environ.get("LING_EMBEDDING_MODEL", _DEFAULT_EMBED_MODEL)
@@ -111,7 +111,8 @@ def _embedding_from_env():  # noqa: ANN201 - 返回 CloudflareEmbedding | None
         if not account and not base:
             return None
         return CloudflareEmbedding(
-            account_id=account or "", api_key=key, model=model, base_url=base
+            account_id=account or "", api_key=key, model=model, base_url=base,
+            timeout_seconds=timeout_seconds,
         )
     except Exception:  # noqa: BLE001 - 装配失败按未配置处理
         return None
@@ -183,7 +184,7 @@ def build_embedding(
         except Exception as exc:  # noqa: BLE001 - 装配失败要说出来，别装成"未配置"
             logger.warning("memory.embed 装配失败：%s", type(exc).__name__)
             return None
-    return _embedding_from_env()
+    return _embedding_from_env(config.request_policy.timeout_seconds if config else DEFAULT_MODEL_TIMEOUT_SECONDS)
 
 
 def embedding_source(config: EffectiveConfig | None = None) -> str | None:
@@ -221,7 +222,7 @@ def embedding_source(config: EffectiveConfig | None = None) -> str | None:
 # ------------------------------------------------------------------ 重排
 
 
-def _reranker_from_env():  # noqa: ANN201 - 返回 SiliconFlowRerank | None
+def _reranker_from_env(timeout_seconds: float):  # noqa: ANN201 - 返回 SiliconFlowRerank | None
     key = os.environ.get("LING_RERANK_API_KEY")
     if not key:
         return None
@@ -232,6 +233,7 @@ def _reranker_from_env():  # noqa: ANN201 - 返回 SiliconFlowRerank | None
             api_key=key,
             model=os.environ.get("LING_RERANK_MODEL", _DEFAULT_RERANK_MODEL),
             base_url=os.environ.get("LING_RERANK_API_BASE", _DEFAULT_RERANK_BASE),
+            timeout_seconds=timeout_seconds,
         )
     except Exception:  # noqa: BLE001
         return None
@@ -287,7 +289,7 @@ def build_reranker(
         except Exception as exc:  # noqa: BLE001
             logger.warning("memory.rerank 装配失败：%s", type(exc).__name__)
             return None
-    return _reranker_from_env()
+    return _reranker_from_env(config.request_policy.timeout_seconds if config else DEFAULT_MODEL_TIMEOUT_SECONDS)
 
 
 def rerank_source(config: EffectiveConfig | None = None) -> str | None:
