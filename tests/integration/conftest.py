@@ -14,15 +14,12 @@ from dataclasses import dataclass
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
 from ling.app import create_app
 from ling.config import Settings, require_database_url
 from ling.infra.db import Base, dispose_engine, init_engine
-from ling.infra.orm_registry import import_all_models
+from tests.conftest import isolated_schema
 
 TEST_DB_URL = os.environ.get(
     "LING_TEST_DATABASE_URL", "postgresql+asyncpg://ling@127.0.0.1:55432/ling_test"
@@ -142,15 +139,7 @@ async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
     )
 
     await dispose_engine()
-    import_all_models()
-    admin = create_async_engine(database_url, poolclass=NullPool)
-    try:
-        # 只在刚创建的空 schema 里省略查表。用独立连接建表，避免应用的
-        # ORM 编译缓存连带保留整套表的类型信息。应用启动时仍会按原流程检查表。
-        async with admin.begin() as conn:
-            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-            await conn.execute(text(f'SET LOCAL search_path TO "{schema}"'))
-            await conn.run_sync(Base.metadata.create_all, checkfirst=False)
+    async with isolated_schema(database_url, schema):
         try:
             init_engine(settings)
             app = create_app(settings)
@@ -172,10 +161,6 @@ async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
                 cache = vars(mapper).get("_compiled_cache")
                 if cache is not None:
                     cache.clear()
-            async with admin.begin() as conn:
-                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-    finally:
-        await admin.dispose()
 
 
 @pytest_asyncio.fixture
@@ -184,9 +169,7 @@ async def logged_in(web_env: TestEnv) -> TestEnv:
         "/v1/auth/login", json={"username": "tester", "password": "tester-password"}
     )
     assert response.status_code == 200, response.text
-    me = await web_env.client.get("/v1/auth/me")
-    assert me.status_code == 200, me.text
-    web_env.subject_id = me.json()["user"]["subject_id"]
+    web_env.subject_id = response.json()["user"]["subject_id"]
     return web_env
 
 

@@ -5,14 +5,36 @@ from __future__ import annotations
 import os
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
-from ling.infra.db import create_all_for_dev
+from ling.infra.db import Base
+from ling.infra.orm_registry import import_all_models
+
+
+@asynccontextmanager
+async def isolated_schema(database_url: str, schema: str) -> AsyncIterator[None]:
+    """只在本事务刚创建的空 schema 中省去逐表存在性查询。"""
+    import_all_models()
+    admin = create_async_engine(database_url, poolclass=NullPool)
+    try:
+        async with admin.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await conn.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            await conn.run_sync(Base.metadata.create_all, checkfirst=False)
+        try:
+            yield
+        finally:
+            async with admin.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+    finally:
+        await admin.dispose()
 
 
 @pytest_asyncio.fixture
@@ -31,21 +53,12 @@ async def postgres_session_factory() -> AsyncIterator[async_sessionmaker[AsyncSe
         pytest.fail("数据库行为测试必须使用本机 ling_test PostgreSQL 测试库")
 
     schema = f"unit_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(database_url, isolation_level="AUTOCOMMIT")
-    engine = None
-    try:
-        async with admin_engine.connect() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-
+    async with isolated_schema(database_url, schema):
         engine = create_async_engine(
             database_url,
             connect_args={"server_settings": {"search_path": schema}},
         )
-        await create_all_for_dev(engine)
-        yield async_sessionmaker(engine, expire_on_commit=False)
-    finally:
-        if engine is not None:
+        try:
+            yield async_sessionmaker(engine, expire_on_commit=False)
+        finally:
             await engine.dispose()
-        async with admin_engine.connect() as connection:
-            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        await admin_engine.dispose()

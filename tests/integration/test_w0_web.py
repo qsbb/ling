@@ -46,6 +46,8 @@ async def test_login_required_and_isolated(web_env: TestEnv) -> None:
     )
     assert login.status_code == 200
     assert login.json()["test_mode"] is True
+    me = await web_env.client.get("/v1/auth/me")
+    assert me.status_code == 200 and me.json()["user"] == login.json()["user"]
 
     bad = await web_env.client.post(
         "/v1/auth/login", json={"username": "tester", "password": "wrong"}
@@ -71,6 +73,9 @@ async def test_login_required_and_isolated(web_env: TestEnv) -> None:
         "/v1/auth/login", json={"username": "second", "password": "second-password"}
     )
     assert second_login.status_code == 200
+    second_me = await web_env.client.get("/v1/auth/me")
+    assert second_me.status_code == 200 and second_me.json()["user"] == second_login.json()["user"]
+    assert second_me.json()["user"]["subject_id"] != me.json()["user"]["subject_id"]
 
     listing = await web_env.client.get("/v1/sessions")
     assert listing.status_code == 200
