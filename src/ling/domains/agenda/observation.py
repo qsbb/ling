@@ -54,6 +54,8 @@ class ObserveRequest:
     excluded_sources: frozenset[str] = frozenset()
     # These are still real evidence. Their activity lifecycle belongs to a meal decision.
     merged_activities: frozenset[str] = frozenset()
+    # Only the opening decision supplies the detailed body, not later activity steps.
+    body_supplied: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:

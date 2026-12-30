@@ -215,6 +215,7 @@ async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_time
 ):
     from ling.domains.desktop import local_workshop
     from ling.domains.intent.service import IntentService
+    from ling.domains.presence.service import PresenceService
     from ling.infra.models import ActivityRow, DayPlanRow
     from ling.kernel import activity_continuity
 
@@ -228,6 +229,8 @@ async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_time
         {"action": "save_work", "format": "md", "text": "确实在上一步读到的写作现场。"},
     )
     async with session_scope() as db:
+        state = await PresenceService(db, actor_id=actor).settle(now=route.now)
+        state.energy = 53
         leaf = await db.get_one(ActivityRow, source["source_activity_id"])
         intent = await IntentService(db, actor_id=actor).propose(
             kind="act", source_kind="self", source_ref=f"segment:{leaf.schedule_segment_id}",
@@ -256,6 +259,10 @@ async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_time
     assert await worker._run_claim(claim)
     assert route.calls == ["life.action"]
     assert "确实在上一步读到" in route.entries[-1]
+    # This follow-up does not include the initial slot's Body.view.
+    packet = json.loads(route.last_observation)
+    assert "自己的模拟身体" not in packet
+    assert any(fact.get("label") == "精力" and fact.get("value") == 53 for fact in packet["这一刻的观察"])
     assert "此刻已经观察到停止点" in route.entries[-1]
     async with session_scope() as db:
         row = await db.get_one(ActivityRow, ident)

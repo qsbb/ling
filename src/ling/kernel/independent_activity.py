@@ -618,6 +618,7 @@ async def consider(
             observation_request = ObserveRequest(
                 actor_id=settings.actor_id, mode="activity", now=now, timezone=timezone,
                 scope_start=now, scope_end=segment.end_at, target=title, budget=540, strict_time=True,
+                body_supplied=True,
             )
             association = await life_association.read(
                 session, settings, observation_request, option_key="activity:" + activity.id, exclude_activity=activity.id, cfg=cfg,
