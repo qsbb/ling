@@ -123,10 +123,6 @@ def validate_scenario_keys(scenario_prompts: dict[str, str] | None) -> None:
         )
 
 
-# 旧名保留：已有调用点与测试用的是 `_validate_scenarios`。
-_validate_scenarios = validate_scenario_keys
-
-
 class PersonaActiveOut(PersonaOut):
     """当前激活人格的返回体：旧字段一个不少，另加两个"生效来源"字段。
 
