@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -107,10 +108,14 @@ async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch, 
         assert events[-1][0] == "turn.completed"
         return await _facts(events[0][1]["turn_id"])
 
+    assert (await env.client.put("/v1/settings/preferences", json={"timezone": "Asia/Kathmandu"})).is_success
     _, original, statements, _ = await chat("source", INPUT)
     _, _, following, _ = await chat("seen", "我今天有空。")
     assert "面试" not in prompts[0] and "面试" in prompts[1]
     assert CANON in prompts[1]
+    stamp = original.created_at.astimezone(ZoneInfo("Asia/Kathmandu"))
+    entry, = [line for line in prompts[1].splitlines() if "明天我要去参加面试" in line]
+    assert "对方" in entry and stamp.strftime("%Y-%m-%d") in entry and stamp.strftime("%H:%M") in entry
     refs = {f"message:{original.id}", f"message:{statements[0].id}"}
     assert refs <= set(following[0].context_sources)
     async with db.session_scope() as session:
@@ -122,6 +127,32 @@ async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch, 
     _, _, checked, _ = await chat("later", "聊点别的。")
     assert ("面试" in prompts[2], CANON in prompts[2]) == (change == "keep", change == "keep")
     assert set(checked[0].context_sources or ()) & refs == (refs if change == "keep" else set())
+
+async def test_result_stops_the_old_plan_from_reappearing_in_a_later_request(logged_in, monkeypatch):
+    from ling.models.fake import FakeProvider
+    from ling.ports.model import ModelChunk
+    from tests.simulation.week import PRIVATE
+
+    prompts = []
+
+    async def stream(self, request):
+        if request.profile.startswith("dialogue"):
+            prompts.append("\n".join(m.content for m in request.messages if m.role == "system"))
+        yield ModelChunk(delta="嗯，我在。")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    monkeypatch.setattr(FakeProvider, "stream", stream)
+    for i, line in enumerate(["我今天要答辩了。", "我担心答辩没过。", PRIVATE[2], PRIVATE[6]]):
+        wid = await _window(logged_in)
+        events = await read_sse(await logged_in.client.post(
+            f"/v1/sessions/{wid}/turns", json={"client_turn_id": f"event-{i}", "text": line},
+        ))
+        assert events[-1][0] == "turn.completed"
+    assert "我今天要答辩了" in prompts[1]
+    assert "我今天要答辩了" not in prompts[-1]
+    loop, = OpenLoopStore(logged_in.settings.data_dir / OPEN_LOOPS_FILENAME).list_loops()
+    assert loop.state == "resolved" and loop.outcome_note == "答辩没过"
+
 
 @pytest.mark.parametrize("text,remember", [
     ("我今晚要答辩。", True), ("我明天有考试。", True),

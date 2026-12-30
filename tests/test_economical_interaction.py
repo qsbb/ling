@@ -143,6 +143,54 @@ async def test_history_shows_whether_the_request_got_a_reply(logged_in, monkeypa
     assert ("当时这条没有回复" in history[0]) == (reply == SILENT)
 
 
+@pytest.mark.parametrize("known_zone", [True, False])
+async def test_prior_private_requests_are_dated_at_the_model_boundary(logged_in, monkeypatch, endpoint, known_zone):
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    from ling.domains.conversation.service import ConversationService
+    from ling.kernel import env_facts
+    from tests.simulation.week import PRIVATE
+
+    await _configure(logged_in, monkeypatch)
+    window = await _new_session(logged_in.client)
+    endpoint.script = [({"content": "想接着画画。"}, "stop")]
+    async def facts(*args, **kwargs):
+        if not known_zone:
+            return env_facts.EnvFacts(channel="web")
+        return env_facts.EnvFacts(
+            channel="web", timezone="Asia/Shanghai",
+            local_now=datetime(2027, 1, 10, 8, 30, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+
+    monkeypatch.setattr(env_facts, "collect", facts)
+    older = [
+        (PRIVATE[0], datetime(2027, 1, 4, 1, tzinfo=UTC)),
+        (PRIVATE[2], datetime(2027, 1, 6, 11, 15, tzinfo=UTC)),
+        ("刚醒。", datetime(2027, 1, 9, 16, 5, tzinfo=UTC)),
+    ]
+    async with session_scope() as db:
+        for text, when in older:
+            message = await ConversationService(db).add_message(
+                window, role="user", text=text, sender_subject_id=logged_in.subject_id, handled_as="replied",
+            )
+            (await db.get(Message, message.message_id)).created_at = when
+
+    events = await _send(logged_in.client, window, PRIVATE[4])
+    assert endpoint.requests, events[-1]
+    sent = [m["content"] for m in endpoint.requests[-1]["messages"] if m["role"] == "user"]
+    first, = [s for s in sent if PRIVATE[0] in s]
+    update, = [s for s in sent if PRIVATE[2] in s]
+    assert ("2027-01-04" in first and "周一" in first and "09:00" in first and "对方" in first) == known_zone
+    assert ("2027-01-06" in update and "周三" in update and "19:15" in update and "对方" in update) == known_zone
+    assert all("2027-01-" not in s for s in sent if "刚醒。" in s or PRIVATE[4] in s)
+    async with session_scope() as db:
+        original = (await db.scalars(select(Message.text).where(
+            Message.window_id == window, Message.role == "user",
+        ).order_by(Message.sequence))).all()
+    assert original == [*(text for text, _ in older), PRIVATE[4]]
+
+
 async def test_tool_turn_decides_only_after_observation(logged_in, monkeypatch, endpoint):
     await _configure(logged_in, monkeypatch, tools=True)
     endpoint.script = [

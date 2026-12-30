@@ -318,6 +318,11 @@ def _memory_evidence(
 DEFAULT_BUDGETS: dict[str, int] = _DEFAULT_BUDGETS
 
 
+def _history_stamp(local: datetime) -> str:
+    weekday = "一二三四五六日"[local.weekday()]
+    return f"{local:%Y-%m-%d} 周{weekday} {local:%H:%M}"
+
+
 def _as_local_hint(value: object) -> str:
     """把时间写成 `` 12:21 ``（两侧带空格）这种给提示读的样子。
 
@@ -1054,10 +1059,10 @@ class ContextCompiler:
             }
             # A new loop can be written before a reply succeeds. Never feed back the
             # current input or a withdrawn source via a subsequent file projection.
-            allowed: set[str] = set()
+            allowed: dict[str, str] = {}
             if refs:
                 async with self._session.begin_nested():
-                    allowed = set(await self._session.scalars(select(Message.id).join(
+                    loop_sources = await self._session.execute(select(Message.id, Message.created_at).join(
                         Window, Window.id == Message.window_id,
                     ).where(
                         Message.id.in_(refs), Message.role == "user", Message.sender_subject_id == subject_id,
@@ -1069,18 +1074,24 @@ class ContextCompiler:
                         ).correlate(Message).exists(),
                         Window.id == snapshot.window_id if is_group else Window.subject_id == subject_id,
                         Message.turn_id.is_distinct_from(current_turn_id) if current_turn_id else true(),
-                    )))
+                    ))
+                    for mid, sent_at in loop_sources:
+                        allowed[f"message:{mid}"] = (
+                            _history_stamp(sent_at.astimezone(local_now.tzinfo))
+                            if local_now and local_now.tzinfo and sent_at and sent_at.tzinfo else ""
+                        )
             loops = select_loops_for_context(
                 store, subject_id=subject_id, is_group=is_group, now=now,
                 visible=lambda loop: loop.owner == "actor" or (
                     visible(loop.visibility, loop.source_event_ids) and all(
-                        ref.removeprefix("message:") in allowed
-                        for ref in loop.source_event_ids if ref.startswith("message:")
+                        ref in allowed for ref in loop.source_event_ids if ref.startswith("message:")
                     )
                 ),
             )
             for owner, visibility in (("user", audience), ("actor", Visibility.actor_private)):
-                text = render_open_loops_context([loop for loop in loops if loop.owner == owner])
+                text = render_open_loops_context(
+                    [loop for loop in loops if loop.owner == owner], source_stamps=allowed,
+                )
                 if text:
                     contributions.append(ContextContribution(
                         lane="goals", text=text, origin=Origin.model_inference, visibility=visibility,
@@ -3516,6 +3527,11 @@ class ContextCompiler:
                     local = msg.created_at.astimezone(history_local_now.tzinfo)
                     when = f"{local:%Y-%m-%d %H:%M}，"
                 content += f"（会话记录：{when}当时这条没有回复，不能据此认定你做过对方请求的事。）"
+            elif (not is_group and role == "user" and history_local_now and history_local_now.tzinfo
+                  and msg.created_at and msg.created_at.tzinfo):
+                local = msg.created_at.astimezone(history_local_now.tzinfo)
+                if local.date() < history_local_now.date():
+                    content += f"（对方发于 {_history_stamp(local)}）"
             # 她自己撤回的那条：措辞换成第一人称（谁撤回的不能混）。
             #
             # 为什么**不**剔除：撤回发生在她说出口之后，平台的对话里已经没有

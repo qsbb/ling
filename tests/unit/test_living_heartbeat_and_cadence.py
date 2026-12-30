@@ -86,8 +86,8 @@ async def test_post_turn_metabolism_updates_state_and_opens_then_resolves_loop(t
     assert res_dup.loops_opened == 0
     assert len(OpenLoopStore(tmp_path / OPEN_LOOPS_FILENAME).list_loops(now=now)) == 1
 
-    # 第 2 轮：深夜负向情绪 + 告知面试过了 → 自动闭合原线头且电量更低
-    later = now + timedelta(hours=9)
+    # 面试发生在次日上午，次日晚再告知结果。
+    later = now + timedelta(days=1, hours=9)
     res2 = await run_post_turn_metabolism(
         session=None,
         data_dir=tmp_path,
@@ -501,6 +501,53 @@ async def test_loop_event_matches_beyond_the_display_title(tmp_path, length):
     assert (await observe("明天的考试取消了。")).loops_resolved == 1
     loops = OpenLoopStore(tmp_path / OPEN_LOOPS_FILENAME).list_loops(now=now)
     assert [(item.event_kind, item.state) for item in loops] == [("考试", "resolved"), ("比赛", "open")]
+
+
+@pytest.mark.parametrize("event,report", [
+    ("答辩", "答辩没过。我现在不想听建议，先陪我坐一会儿吧。"),
+    ("答辩", "我的答辩未通过。"),
+    ("考试", "这次考试没及格。"),
+    ("面试", "我面试没有通过。"),
+    ("面试", "面试过了。"),
+])
+async def test_reported_result_only_finishes_an_applicable_event(tmp_path, event, report):
+    monday = datetime(2027, 1, 4, 9, tzinfo=UTC)
+
+    async def observe(text, now):
+        result = await run_post_turn_metabolism(
+            session=None, data_dir=tmp_path, actor_id="a", subject_id="p",
+            user_text=text, reply_text="", is_group=False, purge_open=False, now=now,
+        )
+        assert not result.errors
+        return result
+
+    assert (await observe(f"我周三要{event}了。", monday)).loops_opened == 1
+    assert (await observe(report, monday)).loops_resolved == 0
+    wednesday = monday + timedelta(days=2, hours=5)
+    assert (await observe(report, wednesday)).loops_resolved == 1
+    assert (await observe(report, wednesday)).loops_resolved == 0
+    row, = OpenLoopStore(tmp_path / OPEN_LOOPS_FILENAME).list_loops(now=wednesday)
+    assert row.state == "resolved" and row.outcome_note == report.split("。")[0]
+
+
+@pytest.mark.parametrize("text", [
+    "要是答辩没过就糟了。", "我担心答辩没过。", "她答辩没过。", "答辩没过吗？",
+    "答辩没过几天就要考试。", "他问我，答辩没过？", "“答辩没过”是台词。",
+    "答辩还没过。", "我没说答辩没过。", "考试没过。",
+])
+async def test_uncertain_or_unrelated_reports_leave_a_concern_open(tmp_path, text):
+    now = datetime(2027, 1, 6, 10, tzinfo=UTC)
+
+    async def observe(line):
+        return await run_post_turn_metabolism(
+            session=None, data_dir=tmp_path, actor_id="a", subject_id="p",
+            user_text=line, reply_text="", is_group=False, purge_open=False, now=now,
+        )
+
+    assert (await observe("我今天答辩。")).loops_opened == 1
+    assert (await observe(text)).loops_resolved == 0
+    assert (await observe("我今天下午答辩。")).loops_opened == 1
+    assert (await observe("答辩没过。")).loops_resolved == 0
 
 
 async def test_loop_ambiguous_cancellation_keeps_both_exams(tmp_path):

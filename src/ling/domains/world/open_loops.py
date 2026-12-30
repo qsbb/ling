@@ -205,7 +205,13 @@ _CLOSED = re.compile(
 )
 _RESOLVED = re.compile(
     r"(?<!没)(?<!没有)(?:取消了?|完成了|通过了|结束了|成功了|搞定了|考完了|考过了|面完了|"
-    r"答辩完了|演完了|比完了|结果出来了|拿到了|不去了)|(?:考试|面试|答辩)过了"
+    r"答辩完了|演完了|比完了|结果出来了|拿到了|不去了)"
+)
+# Match a statement of the result, never a substring in a worry, question or
+# time expression such as “考试没过几天”. Quotation and speaker checks come first.
+_ASSESSMENT_RESULT = re.compile(
+    r"(?:我(?:的)?)?(?:(?:今天|这次|这场)(?:的)?)?(?:面试|答辩|期末考试?|考试|补考)"
+    r"(?:过了|通过了|(?:没(?:有)?|未)(?:通过|过|及格)|不及格)[呀啊呢]?"
 )
 _DAY_OFFSETS = {"今晚": 0, "今天": 0, "明天": 1, "后天": 2, "大后天": 3}
 _WEEKDAYS = "一二三四五六日天"
@@ -260,20 +266,26 @@ class LoopResolution:
     kind: str
     start: datetime | None = None
     end: datetime | None = None
+    outcome_note: str = field(default="", compare=False, repr=False)
 
     def matches(self, kind: str, expected_at: datetime | None) -> bool:
         if self.kind != kind:
             return False
-        if self.start is None or self.end is None:
-            return True
-        return expected_at is not None and self.start <= _as_utc(expected_at) < self.end
+        if self.start is None:
+            return self.end is None or expected_at is None or _as_utc(expected_at) < self.end
+        return expected_at is not None and self.end is not None and self.start <= _as_utc(expected_at) < self.end
 
 
-def _resolution(kind: str, clause: str, now: datetime) -> LoopResolution | None:
+def _resolution(kind: str, clause: str, now: datetime, *, outcome: bool = False) -> LoopResolution | None:
     if _PAST.search(clause):
         return None
     timing = _TIME_ANCHOR.search(clause)
     if not timing:
+        if outcome:
+            # An outcome cannot belong to a future day. The nominal hour on a
+            # date-only entry (noon) does not prove the event has not started.
+            tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+            return LoopResolution(kind, end=_as_utc(tomorrow))
         return LoopResolution(kind)
     expected = _expected_at(clause, timing, now)
     if expected is None:
@@ -341,7 +353,9 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
                 continue
             # “没取消”“不会取消”保留原计划。不要把相邻句的否定读成取消。
             denied = re.search(r"(?:没(?:有)?|不会|并未|不打算|尚未|还未|未|不)(?:再|被)?取消", clause)
-            if not denied and (_CLOSED.search(clause) or _RESOLVED.search(clause)):
+            outcome = bool(_ASSESSMENT_RESULT.fullmatch(clause))
+            resolved = outcome or bool(_RESOLVED.search(clause))
+            if not denied and (_CLOSED.search(clause) or resolved):
                 # Only an omitted subject can carry the last event forward.
                 # An unrecognized noun (e.g. 电影取消了) describes something else.
                 implicit = re.fullmatch(
@@ -349,12 +363,12 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
                     r"(?:已经|刚刚|刚|临时|又)?(?:被)?(?:取消了?|结束了|完成了|不去了|通过了)[呀啊呢]?", clause,
                 )
                 kind = event[0] if event else last_event[0] if implicit and last_event else None
-                if kind and (resolution := _resolution(kind, clause, anchor_now)):
+                if kind and (resolution := _resolution(kind, clause, anchor_now, outcome=outcome)):
                     matches = [key for key in candidates if resolution.matches(*key)]
                     if len(matches) == 1:
                         candidates.pop(matches[0])
-                    elif not matches and event and _RESOLVED.search(clause):
-                        closed.add(resolution)
+                    elif not matches and event and resolved:
+                        closed.add(replace(resolution, outcome_note=clause[:120]))
                 last_event = None
                 continue
             if not event:
@@ -408,13 +422,24 @@ def select_loops_for_context(
     return user_loops[:max(0, max_user)] + actor_loops[:max(0, max_actor)]
 
 
-def render_open_loops_context(loops: list[OpenLoop]) -> str:
+def render_open_loops_context(loops: list[OpenLoop], *, source_stamps: dict[str, str] | None = None) -> str:
     if not loops:
         return ""
-    lines = ["你心底记挂着的近况（聊到顺口时自然提起，不必生硬盘问）"]
+    lines = ["你心底记挂着的近况（对方当时的情况，后续进展待核实）"
+             if all(loop.owner == "user" for loop in loops)
+             else "你心底记挂着的近况（聊到顺口时自然提起，不必生硬盘问）"]
     for loop in loops:
         title = " ".join(loop.title.split())
         note = loop.progress_steps[-1] if loop.owner == "actor" and loop.progress_steps else loop.context_note
         note = " ".join(note.split())
-        lines.append(f"- {title}：{note}" if note and note != title else f"- {title}")
+        detail = f"{title}：{note}" if note and note != title else title
+        if loop.owner == "user":
+            source = loop.source_event_ids[0] if len(loop.source_event_ids) == 1 else ""
+            if source and source_stamps is not None and source in source_stamps:
+                stamp = source_stamps[source]
+                when = f"在 {stamp} " if stamp else "曾"
+                detail = f"对方{when}提到「{detail}」"
+            else:
+                detail = f"关于对方的记录「{detail}」"
+        lines.append(f"- {detail}")
     return "\n".join(lines)

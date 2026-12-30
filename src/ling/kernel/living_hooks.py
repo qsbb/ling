@@ -460,7 +460,7 @@ async def run_post_turn_metabolism(
                 matches = [loop for loop in active_subject_loops if resolution.matches(loop.event_kind, loop.expected_at)]
                 if len(matches) == 1 and matches[0].loop_id not in resolved_ids:
                     loop = matches[0]
-                    if loop_store.resolve_loop(loop.loop_id, outcome_note=user_text.strip()[:120], now=current):
+                    if loop_store.resolve_loop(loop.loop_id, outcome_note=resolution.outcome_note, now=current):
                         resolved_ids.add(loop.loop_id)
                         result.loops_resolved += 1
 
