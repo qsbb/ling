@@ -6,6 +6,7 @@ import pytest
 
 from ling.contracts.v1 import Visibility
 from ling.domains.memory import providers
+from ling.domains.memory.experience import render_experience
 from ling.infra.db import session_scope
 from ling.kernel.context import ContextCompiler
 from ling.ports.config import MemoryPolicy
@@ -467,7 +468,10 @@ async def test_lookup_and_an_independent_question_keep_separate_evidence(logged_
         assert ctx.experience and ctx.experience.state == "no_match"
         assert set(ctx.memory_ids) == {"lamp"}
         system = "\n".join(m.content for m in ctx.messages if m.role == "system")
-        assert light in system and "风铃" not in system and "没有找到" in system
+        assert not ctx.experience.items
+        notice = render_experience(ctx.experience, budget_chars=None)
+        assert notice.strip() and notice in system
+        assert light in system and "风铃" not in system
         assert any(m.role == "user" and m.content == question for m in ctx.messages)
     disabled = await _ask(env, window, original + separate, policy=MemoryPolicy(gist_mode=mode, max_injected_memories=0))
     assert "风铃" not in disabled and light not in disabled

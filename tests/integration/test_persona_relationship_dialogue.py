@@ -9,6 +9,7 @@ from ling.api.routes import persona_profiles
 from ling.contracts.v1 import ContextContribution, Origin, Visibility
 from ling.domains.conversation.service import ConversationService
 from ling.domains.identity.service import IdentityService
+from ling.domains.memory.experience import OriginalSearch, render_experience
 from ling.infra.db import session_scope
 from ling.kernel.autonomy import Situation
 from ling.kernel.context import DEFAULT_BUDGETS, ContextCompiler
@@ -104,7 +105,9 @@ async def test_reply_uses_the_actual_speaker_history_and_memory_after_participat
     if question == REWRITE:
         assert "琥珀色小灯" in system and "琥珀色小灯" in response.text
     if question == SEPARATE:
-        assert "没有找到" in system and "琥珀色小灯" not in system and "没查到" in response.text
+        notice = render_experience(OriginalSearch("no_match", []), budget_chars=None)
+        assert notice.strip() and notice in system
+        assert "琥珀色小灯" not in system and "没查到" in response.text
     for visible in (PREFERENCE, RELATIONSHIP, "两个人都愿意时", "蓝玻璃", "例句里的"):
         assert visible in system
     assert system.index("两个人都愿意时") < system.index(PREFERENCE)
