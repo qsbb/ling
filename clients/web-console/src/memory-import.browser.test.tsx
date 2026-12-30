@@ -521,24 +521,28 @@ describe('导入旧记忆', () => {
       session_id: 'aiocqhttp:FriendMessage:100200300', bot_qq: '200300400', owner_qq: '100200300',
       occurred_at: null, created_at: STAMP, updated_at: STAMP, valid_from: null, valid_to: null,
     }));
-    const { page, reads } = await open({ memories: rows, morePages: true });
+    const { page } = await open({ memories: rows, morePages: true });
     await previewFile(page);
     await page.getByTestId('import-confirm').click();
     await page.getByTestId('import-view-imported').waitFor();
-    await page.getByTestId('import-view-imported').click();
-    await page.waitForTimeout(600);
-
-    const sourceReads = reads.filter((url) => url.searchParams.get('source') === SOURCE);
-    expect(sourceReads.length).toBeGreaterThan(0);
-    expect(sourceReads.at(0)?.searchParams.get('view')).toBe('library');
-    expect(sourceReads.at(0)?.searchParams.get('offset')).toBe('0');
+    const readSource = async (button: string) => {
+      const [response] = await Promise.all([
+        page.waitForResponse((r) => {
+          const url = new URL(r.url());
+          return r.request().method() === 'GET' && url.pathname === '/v1/memory' && url.searchParams.get('source') === SOURCE;
+        }),
+        page.getByTestId(button).click(),
+      ]);
+      expect(response.ok()).toBe(true);
+      return new URL(response.url()).searchParams;
+    };
+    const first = await readSource('import-view-imported');
+    expect(first.get('view')).toBe('library');
+    expect(first.get('offset')).toBe('0');
     expect(await page.getByTestId('mem-source').inputValue()).toBe(SOURCE);
 
-    const before = reads.length;
-    await page.getByTestId('mem-load-more').click();
-    await page.waitForTimeout(600);
-    const next = reads.slice(before).find((url) => url.searchParams.get('source') === SOURCE);
-    expect(next?.searchParams.get('offset')).toBe('3');
+    const next = await readSource('mem-load-more');
+    expect(next.get('offset')).toBe('3');
   }, CASE_TIMEOUT);
 
   it('刷新第一页会结束旧翻页状态，下一次仍能加载剩余记忆', async () => {

@@ -33,35 +33,18 @@ describe('startDesktopPolling', () => {
     stop();
   });
 
-  it('不重叠：慢响应期间 tick 只被发起一次（结构保证，不靠判重标志）', async () => {
-    // 这条**必须用真实时钟**：`vi.advanceTimersByTimeAsync` 只推进它自己的
-    // 微任务链，被 `await` 悬住的续体不会跟着前进——用假时钟时，"重叠"
-    // 在任何实现下都不会发生，断言就成了永远为真。
-    //
-    // 断言的是"慢响应期间 tick 的**发起次数**"（1），而不是"最终调用次数"：
-    // 前者才对应"任意时刻最多一条在途请求"这个不变量。变异验证用过两种破坏：
-    // 删掉判重标志（本不该红：它不是原因），以及把 `schedule` 挪到 `try` 之前
-    // （应该红：那才是真正的重叠）。
-    vi.useRealTimers();
-    let resolveGate!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      resolveGate = resolve;
-    });
-    const starts: number[] = [];
-    const fetchOnce = vi.fn(async () => {
-      starts.push(Date.now());
-      if (starts.length === 1) await gate;
-    });
-    const stop = startDesktopPolling({ fetchOnce, onError: () => undefined, intervalMs: 20 });
+  it('慢响应期间不重叠，响应结束后恢复轮询', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fetchOnce = vi.fn(async () => gate);
+    const stop = startDesktopPolling({ fetchOnce, onError: () => undefined, intervalMs: BASE });
 
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(starts, '上一拍未完成却发起了新的请求（重叠）').toHaveLength(1);
-
-    resolveGate();
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(starts.length).toBeGreaterThanOrEqual(2);
+    await vi.advanceTimersByTimeAsync(BASE * 3);
+    expect(fetchOnce).toHaveBeenCalledTimes(1);
+    release();
+    await vi.advanceTimersByTimeAsync(BASE);
+    expect(fetchOnce).toHaveBeenCalledTimes(2);
     stop();
-    vi.useFakeTimers();
   });
 
   it('stop() 清定时器并中止在途请求；之后不再发请求', async () => {

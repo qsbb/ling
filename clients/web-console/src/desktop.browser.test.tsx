@@ -17,6 +17,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page, type Request } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
+import { DESKTOP_POLL_MS } from './desktop';
+import { layoutReady } from './layout.browser.test-helpers';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const NOW = '2026-11-24T01:00:00Z';
@@ -44,7 +46,8 @@ beforeAll(async () => {
     baseUrl = `http://127.0.0.1:${address.port}`;
     browser = await chromium.launch();
   } catch (error) {
-    launchError = error instanceof Error ? error.message : String(error);
+    if (!(error instanceof Error) || !error.message.includes("Executable doesn't exist") || process.env.CI) throw error;
+    launchError = error.message;
   }
 }, 120_000);
 
@@ -94,6 +97,7 @@ function task(overrides: Record<string, unknown> = {}) {
 
 interface Scenario {
   path?: string;
+  controlClock?: boolean;
   firstFetchFails?: boolean;
   attention?: () => boolean;
   computer?: (req: Request) => { status: number; body?: string; contentType?: string };
@@ -131,6 +135,7 @@ async function openDesktop(
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
   contexts.push(context);
   const page = await context.newPage();
+  if (scenario.controlClock) await page.clock.install();
   const requests: Request[] = [];
   let polls = 0;
   let failSummary = !!scenario.firstFetchFails;
@@ -207,10 +212,9 @@ async function openDesktop(
     failSummary = false;
     await retry.click();
   }
-  await page.locator('[data-testid="desktop-page"], [data-testid="desktop-forbidden"]').first().waitFor({ timeout: 20_000 });
-  // 等样式真的注入：否则量到的是裸 DOM 的宽度，"没溢出"是假结论。
-  await page.waitForFunction(() => document.styleSheets.length > 3, undefined, { timeout: 20_000 });
-  await page.waitForTimeout(250);
+  const screen = '[data-testid="desktop-page"], [data-testid="desktop-forbidden"]';
+  await page.locator(screen).first().waitFor({ timeout: 20_000 });
+  await page.waitForFunction(layoutReady, screen, { timeout: 20_000 });
   return { page, requests, pollCount: () => polls };
 }
 
@@ -319,25 +323,32 @@ describe('Windows 桌面任务（真实浏览器）', () => {
       { timeout: TIMEOUT },
     );
     await page.fill('[data-testid="desktop-note"]', '第二段');
-    await page.click('[data-testid="desktop-submit-button"]');
-    await page.waitForFunction(() => true);
-    await page.waitForTimeout(300);
-    const third = posts()[2]?.postDataJSON() as { request_id: string } | undefined;
-    expect(third?.request_id).toMatch(UUID4);
-    expect(third?.request_id).not.toBe(all[0]!.request_id);
+    const [submitted] = await Promise.all([
+      page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/desktop/tasks'),
+      page.getByTestId('desktop-submit-button').click(),
+    ]);
+    const third = submitted.postDataJSON();
+    expect(third.text).toBe('第二段');
+    expect(third.request_id).toMatch(UUID4);
+    expect(third.request_id).not.toBe(all[0]!.request_id);
   }, TIMEOUT);
 
   it('离开页面后轮询停止：不再有 /v1/desktop 请求', async (ctx) => {
     if (skip(ctx)) return;
-    const { page, pollCount } = await openDesktop({ width: 1440, height: 1000 });
-    // 至少拍了两拍（进页面一拍 + 2 秒后一拍）
-    await page.waitForTimeout(2500);
-    expect(pollCount()).toBeGreaterThanOrEqual(2);
+    const { page, pollCount } = await openDesktop({ width: 1440, height: 1000 }, { controlClock: true });
+    const before = pollCount();
+    const [next] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/v1/desktop' && r.request().method() === 'GET'),
+      page.clock.fastForward(DESKTOP_POLL_MS),
+    ]);
+    expect(next.ok()).toBe(true);
+    expect(pollCount()).toBeGreaterThan(before);
 
-    await page.goto(`${baseUrl}/dashboard`, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(300);
+    // 走应用内导航，保留同一个文档和计时器，才能发现组件卸载时漏掉的轮询。
+    await page.getByTestId('sidenav').getByTestId('nav-dashboard').click();
+    await page.getByTestId('desktop-page').waitFor({ state: 'detached' });
     const afterLeaving = pollCount();
-    await page.waitForTimeout(3000);
+    await page.clock.fastForward(DESKTOP_POLL_MS * 2);
     expect(pollCount(), '离开页面后还有轮询在跑').toBe(afterLeaving);
   }, TIMEOUT);
 
