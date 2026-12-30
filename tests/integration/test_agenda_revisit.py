@@ -423,6 +423,42 @@ async def test_late_result_cannot_consume_a_question_with_new_authority_or_evide
         assert daily.OTHER not in str([s.title for s in await daily._segments(db)])
 
 
+@pytest.mark.parametrize("delay,expected", [(0, 636), (30.45, 636), (60, 637), (70, 637)])
+async def test_immediate_reservation_uses_only_full_minutes_left_in_the_requested_window(
+    enabled, monkeypatch, delay, expected,
+):
+    await _outline(enabled, _ask())
+    clock = [0.0]
+    monkeypatch.setattr(state_replan, "monotonic", lambda: clock[0])
+
+    async def wait():
+        clock[0] += delay
+
+    router = _Reply(_request(_item(MON, 635, 665)), wait=wait)
+    assert await _scan(router, 635) == "revised"
+    async with session_scope() as db:
+        item, = [r for r in await daily._segments(db) if r.title == daily.OTHER]
+        assert item.start_at == _at(expected) and item.end_at == _at(665)
+    assert len(router.material) == 1 and not await _saved()
+
+
+@pytest.mark.parametrize("start,end,delay", [(635, 636, 31), (636, 655, 62), (640, 650, 450)])
+async def test_missed_window_or_specific_later_minute_cannot_be_extended_or_backdated(
+    enabled, monkeypatch, start, end, delay,
+):
+    await _outline(enabled, _ask())
+    clock = [0.0]
+    monkeypatch.setattr(state_replan, "monotonic", lambda: clock[0])
+
+    async def wait():
+        clock[0] += delay
+
+    assert await _scan(_Reply(_request(_item(MON, start, end)), wait=wait), 635) == "stale"
+    assert await _saved()
+    async with session_scope() as db:
+        assert daily.OTHER not in str([s.title for s in await daily._segments(db)])
+
+
 async def test_simulated_meal_waits_for_attention_and_consumes_only_one_decision(enabled):
     await _outline(enabled, _breakfast())
     router = _Reply(KEEP)

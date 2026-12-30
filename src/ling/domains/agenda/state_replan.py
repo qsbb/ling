@@ -29,6 +29,7 @@ from ling.domains.agenda.timeline import (
     Anchor,
     StaleRevisionError,
     _aware,
+    _ceil_minute,
     _parse_iso_minute,
     agenda_persona_summary,
     call_behavior_model,
@@ -358,7 +359,8 @@ def _render(observed, targets, now, end, timezone, persona, *, start, free, head
         + "只返回 JSON，decision=revise|keep|leave_open|need_info、items 数组和一句内部 reason；"
         "非 revise 的 items 必须为空。每项用 op 指定操作，based_on 只列 facts 中的代号，没有就填 []。"
         "release 另填 ref，move 另填 ref 和 window，reserve_time 另填 kind、title 和 window，"
-        "可选 detail 写一句具体下一步。最多四项；不得猜代号，"
+        "可选 detail 写一句具体下一步。若新安排选现在起的首个整分钟，提交时只用该窗口内余下的完整分钟。"
+        "最多四项；不得猜代号，"
         "window 是同一时区带偏移的 ISO 时间对，左闭右开。可用 kind："
         + ", ".join(sorted(MODEL_KINDS)) + "\n"
         + json.dumps(material, ensure_ascii=False, separators=(",", ":"))
@@ -889,6 +891,16 @@ async def _consider(
     if due and await _return_attention(session, actor_id, moment) != attention:
         return await fail("stale")
     advance = not due or not await _separate_contact_event(session, actor_id, start, end, moment)
+    # Only the opening minute of a new, ordinary slot can mean "start now".
+    # Never backdate, extend the window, or move an appointment or existing item.
+    first = _ceil_minute(now)
+    if first <= moment:
+        next_minute = moment.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        edits = [
+            replace(edit, start=next_minute)
+            if edit.op == "reserve_time" and edit.target is None and edit.start == first else edit
+            for edit in edits
+        ]
     try:
         async with session.begin_nested():
             reason = await _commit_decision(
