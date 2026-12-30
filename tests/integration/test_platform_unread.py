@@ -216,7 +216,7 @@ async def test_unavailable_private_generation_cannot_read_a_pending_ticket(logge
     monkeypatch.setattr(logged_in.app.state, "router", router)
     for mid, text in [(941, "有空吗"), (942, "约个时间吧")]:
         assert (await _say(logged_in, text, mid))["decision"] == "deferred_attention"
-    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
+    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=5)) == ["retry"]
     assert router.calls
     async with session_scope() as db:
         rows = (await db.scalars(select(Message).where(Message.role == "user"))).all()

@@ -1716,13 +1716,25 @@ class InboundBridge:
         if ticket:
             await ticket.require_current(self._session)
             previous_input = await ticket.previous_input(
-                self._session, window_id=window.id, subject_id=subject_id, client_turn_id=client_turn_id,
+                self._session, actor_id=self._actor_id, window_id=window.id, subject_id=subject_id,
+                client_turn_id=client_turn_id,
             )
+            if ticket.failed_turn_id and (
+                ticket.retry_attempt is None or await conversation.has_nonrepeatable_action(ticket.failed_turn_id)
+            ):
+                return BridgeResult(
+                    accepted=True, reason="原轮次已失败，未重复生成", subject_id=subject_id, window_id=window.id,
+                    turn_id=ticket.failed_turn_id, decision="reply", handled_as="failed",
+                    processing_status="failed", processing_reason="turn_failed", processing_stage="generation",
+                )
         decision_endpoint = effective.speech_endpoint
         decision: TurnChoice | None
         with collect_calls("group_choice" if is_group else "decision", decision_endpoint) as decision_calls:
             if previous_input is not None:
-                decision = TurnChoice(respond=True, reason=previous_input.handled_reason or "")
+                decision = TurnChoice(
+                    respond=True, reason="沿用先前的回应决定" if previous_input.handled_as == "failed"
+                    else previous_input.handled_reason or "",
+                )
             elif audio and audio.restored:
                 decision = TurnChoice(respond=True, reason=audio.restored.handled_reason or "") if not group_browse else None
             else:
@@ -2121,6 +2133,13 @@ class InboundBridge:
         if group_browse or wake_source is not None or retry_source or (audio and audio.restored) or reply_attempt != 1:
             received_at = None
         receipts = _ReceiptTimes.start(received_at)
+        if ticket and pilot_dispatch.get() is None and not (
+            media_ids or envelope.attachments or envelope.reply_to or shared_watch or command
+        ):
+            if previous_input is not None or (decision and decision.model_participated):
+                ticket.outage_step = "generation"
+            elif decision and decision.choice_unavailable:
+                ticket.outage_step = "choice"
         turn_result = TurnResult(text=control_reply, state="completed") if control_reply else await self._run_turn(
             window_id=window.id,
             subject_id=subject_id,
@@ -2283,7 +2302,17 @@ class InboundBridge:
                 processing_status="waiting", processing_reason="generation_timeout_pending_delivery",
                 processing_stage="generation", processing_pending_id=pending_id,
             )
-        if not reply_text and not turn_result.actions and not (turn_result.expression or {}).get("sticker"):
+        if turn_result.state == "stopped":
+            await conversation.correct_handled_for_turn(turn.id, outcome="stopped", reason="轮次已停止")
+            return BridgeResult(
+                accepted=True, reason="轮次已停止", subject_id=subject_id, window_id=window.id,
+                turn_id=turn.id, decision="reply", handled_as="stopped",
+                processing_status="ignored", processing_reason="turn_stopped", processing_stage="generation",
+            )
+        # 失败时保存的片段仅供核对，不能作为完整的平台回复发送。
+        if turn_result.state == "failed" or not (
+            reply_text or turn_result.actions or (turn_result.expression or {}).get("sticker")
+        ):
             # 轮次跑完了却没产出文本：这是"她说不出话"，与"决定不说"不同。
             #
             # ``error`` 是**为什么**（code + 原因）。它必须同时进结构化事件
@@ -3418,6 +3447,11 @@ class InboundBridge:
             return existing
         if existing.state in {"pending", "stopping", "failed"} and await conversation.has_nonrepeatable_action(existing.id):
             return existing
+        if self._ticket and existing.state == TurnState.failed:
+            if self._ticket.failed_turn_id != existing.id or self._ticket.retry_attempt is None:
+                return existing
+            await self._ticket.require_current(self._session)
+            await conversation.bump_attempt(existing.id, expected_attempt=self._ticket.retry_attempt)
         if existing.state in {
             TurnState.failed.value,
             TurnState.pending.value,
@@ -3883,7 +3917,7 @@ class InboundBridge:
             .where(
                 Message.id.in_(list(self._merged_message_ids)),
                 Message.role == "user",
-                or_(Message.attention_state == "unseen", Message.handled_as == "deferred"),
+                or_(Message.attention_state == "unseen", Message.handled_as.in_(("deferred", "failed"))),
             )
             .values(
                 attention_state=case((or_(viewed, Message.seen_at.is_not(None)), "seen"), else_=pending_state),
@@ -4317,7 +4351,7 @@ class InboundBridge:
                 operation_unconfirmed = data.get("operation_unconfirmed") is True
                 if name == "turn.completed" and data.get("decision") == "recall":
                     recall_result = data.get("recall_result")
-                state = str(data.get("state") or name)
+                state = name.removeprefix("turn.")
                 message = data.get("message") or {}
                 reply_message_id = message.get("message_id")
                 reply_text = str(message.get("text") or "")

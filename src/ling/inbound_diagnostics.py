@@ -780,7 +780,7 @@ async def recent_inbound(
             and ticket
             and ticket.state == "pending"
             and ticket.errored
-            and current["status"] in {"delivery_unknown", "send_failed", "processing_failed"}
+            and current["status"] in {"delivery_unknown", "send_failed", "processing_failed", "provider_failed"}
         ):
             overlay = _phase(
                 "waiting", "ticket_retry", ticket.updated_at, next_check_at=ticket.due_at

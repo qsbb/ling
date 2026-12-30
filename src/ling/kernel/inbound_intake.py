@@ -845,6 +845,10 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                     ticket=_ticket_resume[3],
                 )
                 await _ticket_resume[3].require_current(session)
+                if result.turn_id and result.window_id and result.subject_id:
+                    await _ticket_resume[3].settle_merged(
+                        session, window_id=result.window_id, subject_id=result.subject_id, turn_id=result.turn_id,
+                    )
             elif _asr_resume:
                 result = await bridge.handle(
                     envelope,

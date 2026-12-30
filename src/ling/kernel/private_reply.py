@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import TurnState
@@ -14,7 +14,7 @@ from ling.domains.conversation.service import (
     ReplyReceiptTarget,
     visible_to_model,
 )
-from ling.infra.models import Message, Turn, TurnControlRow
+from ling.infra.models import ActorEvent, Message, Turn, TurnControlRow, utcnow
 
 
 class TicketClaimLost(Exception):
@@ -33,24 +33,79 @@ class TicketResume:
     confirmed: str = ""
     single_received_at: datetime | None = None
     previous_turn_id: str | None = None
+    outage_step: str | None = None
+    retry_outage: bool = False
+    failed_turn_id: str | None = None
+    retry_attempt: int | None = None
+
+    async def settle_merged(
+        self, session: AsyncSession, *, window_id: str, subject_id: str, turn_id: str,
+    ) -> None:
+        """按本轮末条原件的实际结局校正连发消息，不改变各自的已读证据和轮次归属。"""
+        if len(self.message_ids) < 2 or self.followup_id:
+            return
+        scope = (
+            Message.window_id == window_id, Message.role == "user", Message.sender_subject_id == subject_id,
+            Message.retracted_at.is_(None), visible_to_model(),
+        )
+        last = (await session.execute(select(Message.handled_as, Message.handled_reason).where(
+            *scope, Message.id == self.message_ids[-1], Message.turn_id == turn_id,
+        ))).one_or_none()
+        if last is None or last.handled_as not in {"failed", "replied", "stopped", "ignored", "recall", "deferred"}:
+            return
+        await session.execute(update(Message).where(
+            *scope, Message.id.in_(self.message_ids[:-1]), Message.handled_as.is_distinct_from(last.handled_as),
+        ).values(
+            handled_as=last.handled_as, handled_reason=f"连发合并，与后一条一起处理：{last.handled_reason or ''}"[:200],
+        ))
 
     async def previous_input(
-        self, session: AsyncSession, *, window_id: str, subject_id: str, client_turn_id: str,
+        self, session: AsyncSession, *, actor_id: str, window_id: str, subject_id: str, client_turn_id: str,
     ) -> Message | None:
         """只有同一封信已经采用的原件才能沿用选择及未发出的正文。"""
         if self.claim.generation <= 1:
             return None
-        source = await session.scalar(
-            select(Message).join(Turn, Turn.id == Message.turn_id).where(
+        pair = (await session.execute(
+            select(Message, Turn).join(Turn, Turn.id == Message.turn_id).where(
                 Message.id == self.message_ids[-1], Message.window_id == window_id,
                 Message.role == "user", Message.sender_subject_id == subject_id,
-                or_(Message.handled_as == "replied", (Message.handled_as == "failed") & (Turn.state == "completed")),
                 Message.retracted_at.is_(None), visible_to_model(),
                 Turn.window_id == window_id, Turn.client_turn_id == client_turn_id[:128],
             )
-        )
-        if source:
-            self.previous_turn_id = source.turn_id
+        )).one_or_none()
+        if not pair:
+            return None
+        source, turn = pair
+        if turn.state == TurnState.failed:
+            # 租约过期、连接器暂缺或进程退出都不能把既有失败变成重试许可。
+            self.failed_turn_id = turn.id
+            if turn.error_code != "provider_unavailable":
+                return None
+            events = await session.scalars(select(ActorEvent.payload).where(
+                ActorEvent.causation_id == turn.id, ActorEvent.window_id == window_id,
+                ActorEvent.actor_id == actor_id, ActorEvent.subject_id == subject_id,
+                ActorEvent.type == "turn.failed",
+                ActorEvent.valid_until.is_(None) | (ActorEvent.valid_until > utcnow()),
+            ))
+            facts = [e for e in events if isinstance(e, dict)
+                     and type(e.get("attempt")) is int and e["attempt"] == turn.attempt]
+            if len(facts) != 1:
+                return None
+            data = facts[0]
+            step = data.get("ticket_retry")
+            if (step not in ("choice", "generation") or data.get("turn_id") != turn.id
+                    or data.get("window_id") != window_id or data.get("error") != turn.error_code
+                    or data.get("chars") != 0 or data.get("message_id") or data.get("operation_unconfirmed")):
+                return None
+            stop = await session.get(TurnControlRow, (turn.id, turn.attempt))
+            if stop and stop.stop_requested_at:
+                return None
+            self.retry_attempt = turn.attempt
+            if step == "choice":
+                return None
+        elif source.handled_as != "replied" and not (source.handled_as == "failed" and turn.state == "completed"):
+            return None
+        self.previous_turn_id = turn.id
         return source
 
     async def recover_generation(

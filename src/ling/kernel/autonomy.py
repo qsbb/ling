@@ -190,6 +190,7 @@ class TurnChoice:
     focus: int | None = None
     observed_setting: str | None = None
     relationship_sources: tuple[str, ...] = ()
+    choice_unavailable: bool = False
 
     @property
     def decision(self) -> TurnDecision:
@@ -392,6 +393,7 @@ class AutonomyTurnService:
             # can still choose silence, and a failed generation remains a failure.
             return TurnChoice(
                 respond=True, choose_in_reply=True, reason="私聊判断未完成，交给主对话选择",
+                choice_unavailable=details.get("unavailable") is True,
                 model_status=self._last_status, baseline=baseline.decision.value, baseline_hard=False,
                 availability=situation.availability, load_band=situation.load_band,
             )
@@ -496,6 +498,7 @@ class AutonomyTurnService:
         # Ownership loss is not a model failure. Do not swallow it in the fallback below.
         if self._before_model_call is not None:
             await self._before_model_call()
+        received = False
         try:
             async for chunk, outcome in self._router.stream(  # type: ignore[attr-defined]
                 effective,
@@ -507,10 +510,13 @@ class AutonomyTurnService:
                 allow_fallback=fallback,
             ):
                 if outcome.error is not None:
-                    raise ModelError(outcome.error.kind, outcome.error.message)
+                    raise outcome.error
+                received = True
                 response.feed(chunk, outcome)
             raw = response.text()
         except ModelError as exc:
+            if details is not None and not received and exc.transient_unavailability:
+                details["unavailable"] = True
             # 没绑定职责走这里。**不要**因为拿不到就假装模型参与过。
             self._last_status = (
                 ModelStatus.unbound

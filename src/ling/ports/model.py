@@ -570,6 +570,12 @@ class ModelError(Exception):
         self.http_status = http_status
 
     @property
+    def transient_unavailability(self) -> bool:
+        """临时断连或熔断。限流、额度查询失败、配置问题和超时各有自己的处理方式。"""
+        return (self.kind is ModelErrorKind.unavailable and self.retriable
+                and self.http_status is None and not self.diagnostic_code)
+
+    @property
     def deadline_phase(self) -> Literal["first_response", "total"] | None:
         """仅标明路由实际触发的期限，供应商主动返回超时保持原始分类。"""
         if self.kind == ModelErrorKind.timeout:

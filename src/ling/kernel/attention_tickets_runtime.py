@@ -318,10 +318,12 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     if resume.followup_id and not outcome.get("parts_sent") and outcome.get("accepted"):
         return "merged"
     async with session_scope() as session:
-        if outcome.get("retry"):
+        retry_provider = resume.retry_outage and outcome.get("accepted") and outcome.get("handled_as") == "failed"
+        if outcome.get("retry") or retry_provider:
             return await retry_later(
                 session, claim.ticket_id, claim.generation,
-                error=str(outcome.get("reason") or "retry")[:200], now=utcnow(),
+                error="provider_unavailable" if retry_provider else str(outcome.get("reason") or "retry")[:200],
+                now=utcnow(),
             ) or "lost"
         done = await finish(
             session, claim.ticket_id, claim.generation, state="done",

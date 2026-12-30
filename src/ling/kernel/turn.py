@@ -2792,6 +2792,12 @@ class TurnCoordinator:
                     # **只叠加不覆盖**：`stopped=True` 也可能是上面那两处
                     # `token.stopped` 早退设的，生成层没有理由把它们抹掉。
                     stopped = stopped or stream_state.stopped
+                    # 只允许在主生成尚无任何响应时恢复，含思考、工具、空帧在内的流一旦开始就不重跑。
+                    if (self._private_ticket and self._private_ticket.outage_step
+                            and error and error.transient_unavailability
+                            and not (stopped or token.stopped or delivered or stream_state.outcomes
+                                     or stream_state.operation_unconfirmed or tool_ledger.executed or tool_ledger.batches)):
+                        self._private_ticket.retry_outage = True
                 except ModelError as exc:
                     error = exc
                 finally:
@@ -4882,6 +4888,14 @@ class TurnCoordinator:
                     await MemoryService(conversation.session).reinforce(list(recalled_keys))
             except SQLAlchemyError as exc:
                 logger.warning("记忆使用记录写入失败 type=%s", type(exc).__name__)
+        # 接手方只读这次失败本身的凭据。票据的最近错误可能被连接器失败覆盖。
+        retry_step = None
+        if self._private_ticket and self._private_ticket.retry_outage:
+            if (state is TurnState.failed and error and error.transient_unavailability
+                    and not (raw_chars or actor_message or operation_unconfirmed or suppressed or actions)
+                    and not await conversation.has_nonrepeatable_action(turn_id)):
+                retry_step = self._private_ticket.outage_step
+            self._private_ticket.retry_outage = retry_step is not None
         saved_event = await sequencer.commit_event(
             type=f"turn.{state.value}",
             payload={
@@ -4894,6 +4908,7 @@ class TurnCoordinator:
                 "message_id": actor_message.message_id if actor_message else None,
                 "model": target_label,
                 "error": code.value if code else None,
+                **({"ticket_retry": retry_step} if retry_step else {}),
                 **interaction_output,
                 "attempt": attempt,
                 **({"recall_result": recall_result} if recall_result else {}),
