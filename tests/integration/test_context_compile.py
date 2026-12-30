@@ -572,9 +572,9 @@ async def test_persona_habit_is_separate_from_evidence_of_progress(logged_in: Te
             subject_id=sid, window_id=wid, user_text="上次写到哪里了？", is_group=False,
         )
     assert habit in _lane_text(compiled, "persona")
-    [rule] = [c for c in compiled.contributions if "人设里的爱好、习惯和打算只说明倾向" in c.text]
+    [rule] = [c for c in compiled.contributions if "爱好、习惯和打算只说明倾向" in c.text]
     assert rule.lane == "constraints" and rule.origin == Origin.verified_source
-    assert habit not in rule.text
+    assert habit not in rule.text and "人设" not in rule.text
     assert not any(habit in c.text for c in compiled.contributions if c.origin != Origin.user_statement)
 
 

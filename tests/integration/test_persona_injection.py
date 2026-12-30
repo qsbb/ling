@@ -211,7 +211,7 @@ async def test_written_persona_reaches_the_model(logged_in: TestEnv) -> None:
     assert "自然、略带温度" in first
     # 同属静态前缀的几段可能合成一条 system 消息。
     assert "叙事边界：不编造现实履历" in _system_text(provider)
-    assert _system_text(provider).count("只说到可见经历和回执能确认的那一步") == 1
+    assert _system_text(provider).count("只说到确实经历过或得到确认的那一步") == 1
 
 
 # ---------------------------------------------------------------- 2. 改 traits 后下一轮生效
@@ -357,7 +357,7 @@ async def test_empty_persona_injects_absolutely_nothing(logged_in: TestEnv) -> N
     joined = _system_text(provider)
     # 1. 没有人设正文，也没有默认 traits
     assert "性格倾向" not in joined
-    assert "人设里的爱好、习惯和打算只说明倾向" not in joined
+    assert "爱好、习惯和打算只说明倾向" not in joined
     # 2. 没有角色名 / 叙事边界这一段
     assert "角色名：" not in joined
     assert "叙事边界：" not in joined
