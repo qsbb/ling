@@ -84,7 +84,7 @@ def _group(*, mentioned: bool = False, recent: int = 0, budget: int = 3) -> Deci
 # ---------------------------------------------------------------- 模型真的被调用
 
 
-async def test_private_calls_model_by_default(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_private_calls_model_by_default() -> None:
     """私聊默认会问模型——这是"人不是句句有回应"的开关。
 
     断言 `calls` 非空是关键：只断言"返回了 reply"抓不住"模型从未被调用"
@@ -101,7 +101,7 @@ async def test_private_calls_model_by_default(logged_in: TestEnv) -> None:  # no
     assert choice.model_status is ModelStatus.ok
 
 
-async def test_private_can_stay_silent(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_private_can_stay_silent() -> None:
     """模型说不回，就真的不回——私聊也一样。"""
     router = _Router(reply='{"respond": false, "reason": "不想接", "length": "normal"}')
     choice = await AutonomyTurnService(router=router, config_reader=_Config()).choose(
@@ -151,7 +151,7 @@ async def test_failed_group_mention_never_suggests_sending(status: ModelStatus) 
     assert not choice.skip_code and choice.silent_ack is None
 
 
-async def test_unbound_role_falls_back_and_says_so(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_unbound_role_falls_back_and_says_so() -> None:
     """职责没绑定时退回基线，**但状态如实标记**。
 
     不能因为"有回退很安全"就把 unbound 显示成 ok——那正是上一版 bug 的成因：
@@ -169,7 +169,7 @@ async def test_unbound_role_falls_back_and_says_so(logged_in: TestEnv) -> None: 
 
 
 @pytest.mark.parametrize("finish", [None, "length", "content_filter", "stop", "duplicate_key"])
-async def test_only_a_finished_unambiguous_choice_is_silence(logged_in: TestEnv, finish) -> None:  # noqa: ARG001
+async def test_only_a_finished_unambiguous_choice_is_silence(finish) -> None:
     from ling.models.router import StreamOutcome
 
     class Interrupted(_Router):
@@ -186,7 +186,7 @@ async def test_only_a_finished_unambiguous_choice_is_silence(logged_in: TestEnv,
     assert result.choose_in_reply is (finish != "stop")
 
 
-async def test_garbage_output_falls_back(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_garbage_output_falls_back() -> None:
     router = _Router(reply="我觉得应该回一下吧")
     choice = await AutonomyTurnService(router=router, config_reader=_Config()).choose(
         _private(), text="你好"
@@ -195,7 +195,7 @@ async def test_garbage_output_falls_back(logged_in: TestEnv) -> None:  # noqa: A
     assert choice.model_status is ModelStatus.error
 
 
-async def test_missing_router_marks_unbound(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_missing_router_marks_unbound() -> None:
     choice = await AutonomyTurnService(router=None, config_reader=_Config()).choose(
         _private(), text="你好"
     )
@@ -219,7 +219,7 @@ async def test_choice_requires_one_complete_document(raw, group):
     assert choice.model_status is ModelStatus.error
 
 
-async def test_json_wrapped_in_code_fence_is_accepted(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_json_wrapped_in_code_fence_is_accepted() -> None:
     """模型常把 JSON 包在 ``` 里。剥掉即可，但不要"猜"别的格式。"""
     router = _Router(
         reply='```json\n{"respond": false, "reason": "不相关", "length": "brief"}\n```'
@@ -234,7 +234,7 @@ async def test_json_wrapped_in_code_fence_is_accepted(logged_in: TestEnv) -> Non
 # ---------------------------------------------------------------- L0 硬约束
 
 
-async def test_frequency_cap_is_never_overridden(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_frequency_cap_is_never_overridden() -> None:
     """防刷屏上限是 L0。模型说"要回"也没用。
 
     "再像人也不能刷屏"——这条不能因为要显得自主就放开。
@@ -249,7 +249,7 @@ async def test_frequency_cap_is_never_overridden(logged_in: TestEnv) -> None:  #
     assert "上限" in choice.reason
 
 
-async def test_plain_group_message_asks_model(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_plain_group_message_asks_model() -> None:
     """群里没点名 → 弹性区间 → 模型参与（这条路径以前在 QQ 上根本不存在）。"""
     router = _Router(reply='{"respond": true, "reason": "这个话题我懂"}')
     choice = await AutonomyTurnService(router=router, config_reader=_Config()).choose(
@@ -321,7 +321,7 @@ async def test_low_energy_leaves_both_choices_open(respond: bool) -> None:
     assert choice.availability == "resting"
 
 
-async def test_resting_skip_can_be_turned_off(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_resting_skip_can_be_turned_off() -> None:
     """关掉开关就交回模型判断——有人希望她休息也回。"""
     router = _Router(reply='{"respond": true, "reason": "想聊", "length": "normal"}')
     choice = await AutonomyTurnService(
@@ -333,7 +333,7 @@ async def test_resting_skip_can_be_turned_off(logged_in: TestEnv) -> None:  # no
     assert choice.respond is True
 
 
-async def test_urgent_is_never_eaten_by_rest(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_urgent_is_never_eaten_by_rest() -> None:
     """紧急求助不能被"在休息"吃掉。
 
     这不是语气问题，是**功能失败**：把一条求救默默吞掉，和"语气不好"
@@ -350,7 +350,7 @@ async def test_urgent_is_never_eaten_by_rest(logged_in: TestEnv) -> None:  # noq
         assert choice.model_status is ModelStatus.ok
 
 
-async def test_situation_reaches_the_prompt(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_situation_reaches_the_prompt() -> None:
     """处境要进 prompt——只陈述状态，**不规定语气**。
 
     用户要求行为风格由人设决定，所以这里只给"我此刻：当前可用于交流的精力有限"这类事实，
@@ -370,7 +370,7 @@ async def test_situation_reaches_the_prompt(logged_in: TestEnv) -> None:  # noqa
         assert forbidden not in prompt, f"prompt 里出现了语气指令：{forbidden}"
 
 
-async def test_situation_failure_is_neutral(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_situation_failure_is_neutral() -> None:
     """处境读不到时按中性处理，不假设忙也不假设闲。"""
 
     async def _boom() -> Situation:
@@ -412,7 +412,7 @@ def test_choice_prompt_has_no_behavioural_rules() -> None:
         assert phrase not in CHOICE_PROMPT, f"提示词里写死了行为规定：{phrase}"
 
 
-async def test_persona_is_injected_into_choice_prompt(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_persona_is_injected_into_choice_prompt() -> None:
     """人设要进决策 prompt——否则"要不要开口"是在没有性格的情况下判断的。"""
     router = _Router(reply='{"respond": false, "reason": "懒得说"}')
     await AutonomyTurnService(
@@ -426,7 +426,7 @@ async def test_persona_is_injected_into_choice_prompt(logged_in: TestEnv) -> Non
     assert "喜欢吐槽" in system
 
 
-async def test_persona_reaches_group_silence_decision(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_persona_reaches_group_silence_decision() -> None:
     """人设和"回不回"的结论在同一段 system 里，不是分开两条 message。
 
     模型对单条 system 的遵循度明显更高，而这里最需要它真的按人设来。
@@ -441,7 +441,7 @@ async def test_persona_reaches_group_silence_decision(logged_in: TestEnv) -> Non
     assert choice.respond is True
 
 
-async def test_no_persona_does_not_invent_one(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_no_persona_does_not_invent_one() -> None:
     """读不到人设就**不编默认性格**。
 
     编默认性格比"没有人设"更糟：没人会想到去改它，而它会一直生效。
@@ -460,7 +460,7 @@ async def test_no_persona_does_not_invent_one(logged_in: TestEnv) -> None:  # no
 # ---------------------------------------------------------------- traits 进决策
 
 
-async def test_traits_reach_the_choice_prompt(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_traits_reach_the_choice_prompt() -> None:
     """`traits` 必须进"要不要开口"的判断。
 
     它一直是**存了但没人读**的字段：人设页有专门的 JSON 编辑器，
@@ -481,7 +481,7 @@ async def test_traits_reach_the_choice_prompt(logged_in: TestEnv) -> None:  # no
     assert "爱搭话" in system
 
 
-async def test_empty_traits_add_nothing(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_empty_traits_add_nothing() -> None:
     """没有 traits 时不能凭空多一段空话。"""
     router = _Router(reply='{"respond": false, "reason": "x"}')
     await AutonomyTurnService(
@@ -534,7 +534,7 @@ def test_affect_is_a_situation_field() -> None:
     assert "affect_text" in names, f"Situation 里没有情绪：{names}"
 
 
-async def test_affect_reaches_the_choice_prompt(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_affect_reaches_the_choice_prompt() -> None:
     """有情绪时要在判断依据里出现，且**只陈述状态**、不规定该怎么用。"""
     router = _Router(reply='{"respond": false, "reason": "累"}')
     await AutonomyTurnService(
@@ -594,7 +594,8 @@ async def test_context_line_does_not_forbid_affect_from_affecting_judgement(
     (',"followup":{"after_minutes":1,"goal":"话题\\u0000"}', "invalid"),
     (',"followup":{"after_minutes":5,"goal":"下次说的私事"}', "parsed"),
 ])
-async def test_followup_choice_reports_only_status(logged_in, respond, field, status, caplog):
+async def test_followup_choice_reports_only_status(respond, field, status, caplog):
+    caplog.set_level("INFO", logger="ling.kernel.autonomy")
     router = _Router(reply='{"respond":' + str(respond).lower() + field + '}')
     result = await AutonomyTurnService(router=router, config_reader=_Config()).choose(
         _private(), text="下次说的私事",
