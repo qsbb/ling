@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable, Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -294,7 +294,7 @@ def _gap_choices(
     else:
         add("keep", "留一句感受或疑问", note=True)
     if readable:
-        add("read", "补看一件 readable 里的作品", ref=next(iter(readable)))
+        add("read", "补看一项 readable 里的材料", ref=next(iter(readable)))
     if options:
         add("choose", "想把原先那句话另存为私人片段，用 options 中对应的编号", ref=next(iter(options)))
     if can_remember:
@@ -372,6 +372,7 @@ async def reflect_gap(
     from ling.domains.agenda.observation_sources import observation_dependencies, read_observation
     from ling.domains.desktop import local_workshop
     from ling.kernel import life_association, life_boundary
+    from ling.kernel.agenda_observation import readable_goal_notes
     from ling.kernel.independent_activity import _life_persona
 
     started = monotonic()
@@ -445,6 +446,9 @@ async def reflect_gap(
             persona.revision if persona else None, await notes.head_id(db, settings.actor_id, cfg.persona_id), prior,
         )
         readable = association.readable if association else originals.readable(settings, skip={m.key for m in material})
+        goal_notes = await readable_goal_notes(db, observation_request, observation) if (
+            len(refs) + 1 < originals.MAX_SOURCES
+        ) else {}
         draft_allowed = bool(
             prior and prior.kind != "question" and local_workshop.writable(settings.data_dir, settings.actor_id)
             and not await originals.verified_draft(db, settings, prior_id=prior.activity_id, now=now)
@@ -481,6 +485,10 @@ async def reflect_gap(
         prev_id = f"{prefix}n1" if prior else None
         previous = [{"id": prev_id, "text": prior.text, "kind": prior.kind}] if prior else []
         may_read = {f"r{i}": file for i, file in enumerate(readable, 1)} if not round_two else {}
+        menu = [{"id": alias, "text": "另一件本人获准回看的作品"} for alias in may_read]
+        if not round_two:
+            menu.extend({"id": alias, "text": f"补看 {item.alias} 的目标备注"} for alias, item in goal_notes.items())
+        lookups = [option["id"] for option in menu]
         options = {}
         if draft_allowed:
             options[f"{prefix}o1"] = "在专属作品区另存这一句，只给自己留一个写作起点。"
@@ -488,14 +496,14 @@ async def reflect_gap(
         writable_aliases = {
             f"{prefix}mw{n}": motive for n, motive in enumerate(motive_drafts, 1)
         }
-        choices = _gap_choices(prev_id, may_read, options, motive_aliases, writable_aliases, projection.can_remember)
+        choices = _gap_choices(prev_id, lookups, options, motive_aliases, writable_aliases, projection.can_remember)
         prompt = _gap_prompt(choices, life_association.PROMPT if phase_two else "")
         reverse_aliases = {motive.ident: alias for alias, motive in motive_aliases.items()}
         data = {
             "persona": persona_data, "now": now.astimezone(resolve_zone(entry["timezone"])).isoformat(),
             "question": "这一刻有什么想留给自己，或想换一种做法吗？也可以什么都不做。",
             "facts": facts, "previous": previous,
-            "readable": [{"id": alias, "text": "另一件本人获准回看的作品"} for alias in may_read],
+            "readable": menu,
             "options": [{"id": alias, "text": text} for alias, text in options.items()] + [
                 {"id": alias, "text": "把这条已保留的话实存到专属写作区作为私人片段。",
                  "motive": reverse_aliases[motive.ident]} for alias, motive in writable_aliases.items()
@@ -507,7 +515,7 @@ async def reflect_gap(
         basis = {str(fact["id"]) for fact in facts} | ({prev_id} if prev_id else set())
         basis.update(motive_aliases)
         return data, {
-            "allowed": set(choices) - motives.ACTIONS - {"write_motive"}, "basis": basis, "readable": set(may_read),
+            "allowed": set(choices) - motives.ACTIONS - {"write_motive"}, "basis": basis, "readable": set(lookups),
             "options": set(options), "previous": prev_id,
         }, may_read, motive_aliases, writable_aliases, prompt
 
@@ -547,14 +555,27 @@ async def reflect_gap(
             async with session_scope() as db:
                 if not await _gap_eligible(db, settings, selected, refs, now=present()):
                     raise ReflectionFailure("source_changed")
-                extra = originals.one_work(settings, aliases[result[1]])
-                if extra and extra.digest not in {m.digest for m in materials}:
-                    refs[extra.key] = extra.digest
-                    materials.append(extra)
+                if detail := goal_notes.get(result[1]):
+                    # Bind the full note before showing it, including when the model later
+                    # omits it from basis. The first title proof remains independently valid.
+                    refs.update(observation_dependencies(
+                        replace(observation, facts=(detail,)), observation_request,
+                    ))
+                    base_facts = [
+                        detail.fact.model_value(detail.alias) if item["id"] == detail.alias else item
+                        for item in base_facts
+                    ]
+                    found = True
+                else:
+                    extra = originals.one_work(settings, aliases[result[1]])
+                    found = bool(extra)
+                    if extra and extra.digest not in {m.digest for m in materials}:
+                        refs[extra.key] = extra.digest
+                        materials.append(extra)
                 if not await _gap_eligible(db, settings, selected, refs, now=present()):
                     raise ReflectionFailure("source_changed")
             data, rules, _, motive_aliases, writable_aliases, prompt = packet(True)
-            if not extra:
+            if not found:
                 data["lookup_status"] = "未读取到，不能把没看到当作没有发生"
             result = interpret(await decide(data, prompt), rules, motive_aliases, writable_aliases)
     except ReflectionFailure as exc:

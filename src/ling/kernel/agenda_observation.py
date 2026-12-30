@@ -10,7 +10,13 @@ from sqlalchemy import or_, select
 
 from ling.domains.activity_phrasing import displayed_evidence, simulation_text
 from ling.domains.activity_sources import source_current
-from ling.domains.agenda.observation import ObservationSource, ObserveRequest, OfferedFact
+from ling.domains.agenda.observation import (
+    Observation,
+    ObservationSource,
+    ObservedFact,
+    ObserveRequest,
+    OfferedFact,
+)
 from ling.domains.agenda.observation_sources import guarded_source, register_agenda_source
 from ling.domains.evidence import EvidenceKind, parse_completion_evidence
 from ling.domains.evidence_kinds import schedule_choice, schedule_outcome
@@ -20,6 +26,7 @@ from ling.infra.agenda_source_refs import source_timestamp
 from ling.infra.models import (
     ActivityRow,
     AffectState,
+    GoalRow,
     Message,
     ProactiveOpportunity,
 )
@@ -37,6 +44,45 @@ _installed = False
 
 def _clip(value: object, limit: int) -> str:
     return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+_HEADING = "heading:"
+_DETAIL = "detail:"
+
+
+def _goal_fact(row: GoalRow, part: str) -> OfferedFact:
+    # A title in the first packet and a deliberately opened note are separate
+    # permissions. Keep the exact old shape for previously retained full cards.
+    heading = part == _HEADING
+    note = (row.note or "").strip() if part else _clip(row.note, 120)
+    return OfferedFact(
+        part + row.id, row.actor_id, "仍在意的目标",
+        source_timestamp(row.created_at if part else row.updated_at),
+        text=row.title.strip() if part else _clip(row.title, 100),
+        explanation="" if heading else note,
+        observed_at=row.updated_at,
+    )
+
+
+async def readable_goal_notes(
+    db: AsyncSession, request: ObserveRequest, observation: Observation,
+) -> dict[str, ObservedFact]:
+    """Offer notes only behind headings actually visible in this gap."""
+    if request.mode != "solitude" or request.audience != "actor" or request.subject_id:
+        return {}
+    heads = {item.fact.key.removeprefix(_HEADING): item for item in observation.facts
+             if item.source == "goals" and item.fact.key.startswith(_HEADING) and item.fact.status == "known"}
+    if not heads:
+        return {}
+    result: dict[str, ObservedFact] = {}
+    for goal in await MaterialReader(db, request).goals(frozenset(heads)):
+        base = heads[goal.id]
+        if not (goal.note or "").strip() or _goal_fact(goal, _HEADING) != base.fact:
+            continue
+        detail = _goal_fact(goal, _DETAIL)
+        if detail.readable(request) and detail.at(request) == detail:
+            result[f"g{len(result) + 1}"] = ObservedFact(base.alias, "goals", detail)
+    return result
 
 
 def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, ObservationSource]:
@@ -104,12 +150,14 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
         )]
 
     async def goals(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
+        if keys is not None and q.mode == "solitude":
+            ids = frozenset(k.removeprefix(_HEADING).removeprefix(_DETAIL) for k in keys)
+            rows = await MaterialReader(db, q).goals(ids)
+            return [_goal_fact(row, part) for row in rows for part in ("", _HEADING, _DETAIL)
+                    if part + row.id in keys and row.title.strip()]
         rows = await MaterialReader(db, q).goals(keys)
-        return [OfferedFact(
-            row.id, q.actor_id, "仍在意的目标", source_timestamp(row.updated_at),
-            text=_clip(row.title, 100),
-            explanation=_clip(row.note, 120), observed_at=row.updated_at,
-        ) for row in rows if _clip(row.title, 100)]
+        headings = q.mode == "solitude" and settings and settings.life_motives_enabled and settings.autonomous_life_enabled
+        return [_goal_fact(row, _HEADING if headings else "") for row in rows if row.title.strip()]
 
     def plan_caption(row: ActivityRow) -> str:
         if schedule_choice(row) == "simulate" and row.simulation_action and row.simulation_action != "固定安排":

@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from ling import worker
 from ling.api.deps import get_settings_dep
 from ling.api.routes import activity_continuity
+from ling.domains.goals.service import GoalsService
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, Message, SelfExperienceRow
 from ling.infra.motives import LifeMotive
@@ -54,6 +55,104 @@ async def _visible(env):
     assert response.status_code == 200, response.text
     assert response.json()["enabled"]
     return {row["text"]: row for row in response.json()["items"]}
+
+
+MAP = "整理老街的地图"
+PRIVATE = "还要核对藏在折痕里的那条小巷"
+BIRD = "想弄清鹭鸟为什么总停在歪石上"
+
+
+async def _direction(env, ident=None, **changes):
+    async with session_scope() as db:
+        service = GoalsService(db, actor_id=env.settings.actor_id)
+        if ident:
+            return await service.update_goal(ident, **changes)
+        return await service.create_goal(title=MAP, note=PRIVATE, horizon="long")
+
+
+@pytest.mark.parametrize("change,survives", [
+    ({"note": "改用另一份底图"}, True), ({"note": ""}, True), ({"progress": 0.6}, True),
+    ({"title": "新方向"}, False), ({"state": "dropped"}, False),
+])
+async def test_thought_keeps_its_actual_goal_dependencies_without_inheriting_unread_notes(
+    logged_in, motive_gap, route, change, survives,
+):
+    goal = await _direction(logged_in)
+    wire = await motive_gap({"decision": "remember_motive", "note": BIRD, "basis": []})
+    assert MAP in wire and BIRD in await _visible(logged_in)
+    await _direction(logged_in, goal.goal_id, **change)
+    assert (BIRD in await _visible(logged_in)) is survives
+    later = await motive_gap({"decision": "pass", "basis": []})
+    assert (BIRD in later) is survives
+    assert PRIVATE not in wire and goal.goal_id not in wire
+    assert "g1" in wire and "目标备注" in wire
+
+
+async def test_reading_a_goal_note_binds_even_an_uncited_motive_to_that_exact_note(logged_in, motive_gap, route):
+    goal = await _direction(logged_in)
+    route.answers.append({"decision": "read", "ref": "g1", "basis": []})
+    wire = await motive_gap({"decision": "remember_motive", "note": BIRD, "basis": []})
+    assert len(route.entries) == 2 and PRIVATE not in route.entries[0]
+    assert wire.count(PRIVATE) == 1 and goal.goal_id not in wire
+    assert not json.loads(route.last_observation)["readable"]
+    assert BIRD in await _visible(logged_in)
+    await _direction(logged_in, goal.goal_id, progress=0.4)
+    assert BIRD in await _visible(logged_in)
+    await _direction(logged_in, goal.goal_id, note="原备注需要更正")
+    assert BIRD not in await _visible(logged_in)
+    assert BIRD not in await motive_gap({"decision": "pass", "basis": []})
+
+
+async def test_goal_changed_during_read_rejects_the_stale_motive(logged_in, motive_gap, route):
+    goal = await _direction(logged_in)
+    route.answers.append({"decision": "read", "ref": "g1", "basis": []})
+
+    async def edit(n):
+        if n == 2:
+            await _direction(logged_in, goal.goal_id, note="新资料")
+
+    route.before_reply = edit
+    await motive_gap({"decision": "remember_motive", "note": BIRD, "basis": []})
+    assert len(route.entries) == 2 and PRIVATE in route.entries[1]
+    assert not await _visible(logged_in)
+
+
+async def test_forget_and_recreate_cannot_restore_a_link_from_a_similar_direction(logged_in, motive_gap, route):
+    goal = await _direction(logged_in)
+    await motive_gap({"decision": "remember_motive", "note": BIRD, "basis": []})
+    assert BIRD in await _visible(logged_in)
+    async with session_scope() as db:
+        await GoalsService(db, actor_id=logged_in.settings.actor_id).forget_goal(
+            goal.goal_id, expected=goal.revision,
+        )
+    assert (await _direction(logged_in)).goal_id != goal.goal_id
+    assert BIRD not in await _visible(logged_in)
+    assert BIRD not in await motive_gap({"decision": "pass", "basis": []})
+
+
+async def test_previously_read_complete_goal_cannot_downgrade_to_a_title_after_an_update(logged_in, motive_gap, route):
+    from ling.domains.agenda.observation import ObserveRequest
+    from ling.domains.agenda.observation_sources import (
+        observation_dependencies,
+        observation_dependencies_current,
+        read_observation,
+    )
+
+    goal = await _direction(logged_in)
+    current = worker.get_settings()
+    old = replace(current, life_motives_enabled=False)
+    request = ObserveRequest(
+        actor_id=current.actor_id, mode="solitude", now=route.now, timezone="UTC",
+        scope_start=route.now, scope_end=route.now + timedelta(hours=1), budget=None, strict_time=True,
+    )
+    async with session_scope() as db:
+        packet = await read_observation(db, request, old)
+        assert PRIVATE in str(packet.model_facts())
+        links = observation_dependencies(packet, request)
+        assert links and await observation_dependencies_current(db, current, links, now=route.now)
+    await _direction(logged_in, goal.goal_id, note="收回旧说明")
+    async with session_scope() as db:
+        assert await observation_dependencies_current(db, current, links, now=route.now) is False
 
 
 async def test_gap_explains_only_executable_choices_with_the_current_targets(logged_in, motive_gap, route):
