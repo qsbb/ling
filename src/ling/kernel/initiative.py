@@ -36,13 +36,14 @@ async def run_initiative(
             id=turn_id, window_id=window.id, client_turn_id=turn_id.removeprefix("turn_"),
             config_revision=snapshot.config.revision,
         ))
+    speech = snapshot.config.for_window(window)
     queue = await coordinator.run_turn(
         window_id=window.id, subject_id=subject, turn_id=turn_id, user_text=query,
-        config=snapshot.config, persona_id=snapshot.persona, channel_capabilities=channel_capabilities,
+        config=speech, persona_id=snapshot.persona, channel_capabilities=channel_capabilities,
     )
     async for event in platform_events(
         queue, target=ReplyReceiptTarget(window.id, turn_id, 1, None),
-        actor_id=window.actor_id, subject_id=subject, timeout=turn_wait_seconds(snapshot.config),
+        actor_id=window.actor_id, subject_id=subject, timeout=turn_wait_seconds(speech),
     ):
         if event.event in {"turn.timeout", "turn.checking", "turn.failed", "turn.stopped"}:
             return event.event, None

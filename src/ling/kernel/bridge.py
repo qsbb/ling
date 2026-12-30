@@ -1145,9 +1145,10 @@ class InboundBridge:
         card_mentioned = bool(mentioned_card_kinds(text))
         incoming_openable = any(a.kind in openable_kinds for a in envelope.attachments)
         quoted_openable = bool(reply_reference and any(a.kind in openable_kinds for a in reply_reference.attachments))
+        effective = runtime_snapshot.config.for_window(window, self._trusted_instance_key)
         browse = QQBrowse.create(
             window, envelope.receiver_account_ref, self._connector,
-            cast("ModelRouter | None", self._router), runtime_snapshot.config,
+            cast("ModelRouter | None", self._router), effective,
             secret_box=cast("SecretBox | None", self._secret_box),
             timezone=self._settings.user_timezone if self._settings else None,
             group_media_turn=is_group and (incoming_openable or quoted_openable or card_mentioned),
@@ -1444,7 +1445,6 @@ class InboundBridge:
             record_group_interest,
         )
 
-        effective = runtime_snapshot.config.for_window(window, self._trusted_instance_key)
         if is_group and not observe:
             # 重投沿用当时已经决定的分段计划，不能重新判断一次或再写一条用户消息。
             previous_turn = await self._session.scalar(select(Turn).where(
@@ -1704,7 +1704,7 @@ class InboundBridge:
 
         # 直入群聊先登记本条原件，再固定请求前的未读边界。原生 QQ 视窗在成功打开时自行记录。
         opened_through = 0 if group_browse else await conversation.latest_sequence(window.id)
-        decision_endpoint = runtime_snapshot.config.for_window(window, self._trusted_instance_key).speech_endpoint
+        decision_endpoint = effective.speech_endpoint
         with collect_calls("group_choice" if is_group else "decision", decision_endpoint) as decision_calls:
             if audio and audio.restored:
                 decision = TurnChoice(respond=True, reason=audio.restored.handled_reason or "") if not group_browse else None
@@ -1715,9 +1715,7 @@ class InboundBridge:
                         not is_group and window.channel in {"qqbot", "onebot"}
                         and ticket is None and resume_message_id is None and command is None
                         and not (has_new_audio or media_ids or media_note or share_hint)
-                        and reply_reference is None and can_share_dialogue(
-                            runtime_snapshot, text, runtime_snapshot.config.for_window(window, self._trusted_instance_key),
-                        )
+                        and reply_reference is None and can_share_dialogue(runtime_snapshot, text, effective)
                     ),
                     observed_input=share_hint,
                     channel_mentioned=envelope.mentions_actor or bool(self._mention_ids),

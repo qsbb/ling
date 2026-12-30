@@ -3394,7 +3394,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     else:
         subject_id = result.speaker_subject_id or window.subject_id
     snapshot = runtime_snapshot or await runtime_window_snapshot(config, window.id)
-    effective = snapshot.config
+    effective = snapshot.config.for_window(window)
     from ling.kernel.qq_browse import QQBrowse
 
     qq_browse = await QQBrowse.for_group_batch(
@@ -4801,34 +4801,36 @@ async def handle_attention_tick(payload: dict) -> None:
                     session=session, window_id=window_id, router=router, config=snapshot.config,
                     persona_id=snapshot.persona, readiness=readiness, live=mode == "on",
                 )
+            # Browsing is a speech turn. A separate group chooser keeps its own assignment.
+            speech = snapshot.config.for_window(window) if snapshot and window else None
+            request_lease = snapshot.config.model_lease(GROUP_PROFILE) if snapshot else None
             browse = None
-            if window is not None and window.channel == "onebot" and snapshot is not None and mode == "off":
+            if window is not None and window.channel == "onebot" and speech is not None and mode == "off":
                 from ling.kernel.qq_browse import QQBrowse
 
                 connector = await _connector_for_window(window)
                 identity = getattr(connector, "verified_recovery_receiver", None)
-                if callable(identity) and QQBrowse.profile_encodes_tools(router, snapshot.config, "dialogue.fast"):
+                if callable(identity) and QQBrowse.profile_encodes_tools(router, speech, "dialogue.fast"):
                     try:
                         receiver = await identity()
                         browse = QQBrowse.create(
-                            window, receiver, connector, router, snapshot.config,
+                            window, receiver, connector, router, speech,
                             secret_box=SecretBox(settings), timezone=settings.user_timezone,
                         )
+                        if browse is not None:
+                            request_lease = speech.model_lease("dialogue.fast")
                     except Exception as exc:  # noqa: BLE001 - another live window must still be polled
                         logger.info("QQ window view unavailable type=%s", type(exc).__name__)
             from ling.kernel.onebot_group_pilot import current_worker_source
             from ling.models.call_evidence import collect_calls, record_delivery
 
-            endpoint = snapshot.config.for_window(window).speech_endpoint if snapshot and window else None
+            endpoint = speech.speech_endpoint if speech else None
             with collect_calls("group_choice", endpoint) as selection_calls:
                 result = await scheduler.poll_window(
                     window_id, chooser=_chooser, recheck_interest=_recheck,
                     focused_chooser=selection, focused_readiness=readiness,
                     browse_current=browse is not None,
-                    request_lease=(
-                        snapshot.config.model_lease("dialogue.fast" if browse is not None else GROUP_PROFILE)
-                        if snapshot else None
-                    ),
+                    request_lease=request_lease,
                     phone_sources=selected.message_ids if selected else None,
                     phone_authorized=partial(selected.authorized, session, actor_id) if selected else None,
                     exchange_authorized=partial(current_worker_source, session, window) if window else None,
