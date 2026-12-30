@@ -738,6 +738,10 @@ class CancelRegistry:
             self._watchers.add(watcher)
             watcher.add_done_callback(self._watchers.discard)
 
+    async def wait_for_turns(self) -> None:
+        """Wait for already registered turns after the caller has stopped new intake."""
+        await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+
     async def shutdown(self) -> None:
         """Cancel turn work and wait for its database cleanup before engine disposal."""
         tasks = (*self._force_cancel_tasks.values(), *self._watchers, *self._tasks.values())

@@ -93,16 +93,35 @@ async def test_run_forever_actually_dispatches_periodic_jobs(monkeypatch: pytest
     signals: dict[int, Callable[[], None]] = {}
     remaining = iter(ticks[1:])
 
+    # 主循环与延后回复各自计时。只有模拟时间走满一次间隔才唤醒后者。
+    scanned, wake = asyncio.Event(), asyncio.Event()
+    wait = worker_module._wait_or_stop
+
+    async def wait_tick(stop: asyncio.Event, seconds: float) -> None:
+        if seconds != sweep.interval:
+            await wait(stop, seconds)
+            return
+        scanned.set()
+        await wake.wait()
+        wake.clear()
+
     async def advance(**kwargs: object) -> int:
         nonlocal now
+        if now in (ticks[0], ticks[-1]):
+            await scanned.wait()
+            scanned.clear()
         try:
             now = next(remaining)
+            if now == sweep.interval:
+                wake.set()
         except StopIteration:
             signals[signal.SIGTERM]()
+            wake.set()
         return 0
 
     monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", signals.__setitem__)
     monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(worker_module, "_wait_or_stop", wait_tick)
     monkeypatch.setattr(worker_module, "drain_outbox", advance)
     monkeypatch.setattr(worker_module, "get_settings", lambda: SimpleNamespace(env="test", phone_shadow_enabled=False))
     monkeypatch.setattr(worker_module, "init_engine", Mock())

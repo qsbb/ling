@@ -54,6 +54,28 @@ async def test_diagnostics_follow_active_addresses_and_drop_retired_checks(monke
     ]
 
 
+@pytest.mark.parametrize("stopping", [False, True])
+async def test_deferred_empty_or_stopping_never_starts_generation(monkeypatch, stopping):
+    from ling.kernel.turn import CancelRegistry
+
+    stop = asyncio.Event()
+    claim = AsyncMock(return_value=None)
+    refresh = AsyncMock()
+
+    async def cleanup():
+        if stopping:
+            stop.set()
+        return {"expired": 0, "requeued": 0, "failed": 0}
+
+    monkeypatch.setattr(worker, "_recheck_deferred", AsyncMock())
+    monkeypatch.setattr(worker, "_deferred_sweep_once", cleanup)
+    monkeypatch.setattr(worker, "_claim_one_deferred", claim)
+    monkeypatch.setattr(worker, "refresh_memory_router_if_stale", refresh)
+    await worker.handle_deferred_reply_sweep({"_deferred_run": worker._DeferredRun(stop, CancelRegistry())})
+    assert claim.await_count == (0 if stopping else 1)
+    refresh.assert_not_awaited()
+
+
 async def test_media_shutdown_during_preparation_never_claims(monkeypatch):
     stop = asyncio.Event()
     claim = AsyncMock(return_value=None)
@@ -119,6 +141,9 @@ async def test_due_receipts_have_priority_at_serial_boundaries(monkeypatch):
     async def other(_):
         timeline.append("other")
 
+    async def deferred(_):
+        timeline.append("deferred")
+
     async def run_claim(claim):
         timeline.append(claim.event_id)
         clock.now += worker.DELIVERY_RECONCILE_SECONDS if claim.event_id == "first" else 0
@@ -129,7 +154,7 @@ async def test_due_receipts_have_priority_at_serial_boundaries(monkeypatch):
     monkeypatch.setattr(worker, "reclaim_expired_outbox_leases", AsyncMock(return_value=0))
     monkeypatch.setattr(worker, "_run_claim", run_claim)
     monkeypatch.setattr(worker, "claim_next_outbox_event", AsyncMock(side_effect=[*claims, asyncio.CancelledError]))
-    replacements = {"delivery.reconcile": check, "attention.tick": slow}
+    replacements = {"delivery.reconcile": check, "attention.tick": slow, "deferred.reply.sweep": deferred}
     jobs = []
     for job in worker.PERIODIC_JOBS:
         run = replacements.get(job.topic, other)
@@ -143,8 +168,9 @@ async def test_due_receipts_have_priority_at_serial_boundaries(monkeypatch):
     finally:
         release.set()
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=3)
-    assert during == ["check", "enter"], timeline
-    assert timeline[:5] == ["check", "enter", "leave", "check", "other"]
+    assert during == ["check", "enter", "deferred"], timeline
+    assert timeline[:6] == ["check", "enter", "deferred", "leave", "check", "other"]
+    assert timeline.count("deferred") == 1
     assert timeline[-3:] == ["first", "check", "next"]
     assert timeline.count("check") == 3
     assert task.cancelled()

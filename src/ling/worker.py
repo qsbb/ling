@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from ling.domains.speech.orchestration import SpeechOrchestrator
     from ling.infra.models import Window
     from ling.kernel.continuity_sharing import ContactContinuation
+    from ling.kernel.turn import CancelRegistry
     from ling.models.router import ModelRouter
     from ling.ports.config import EffectiveConfig
 
@@ -1859,6 +1860,12 @@ async def _send_onebot_deferred(
     return "delivered", "", turn_id
 
 
+@dataclass(frozen=True)
+class _DeferredRun:
+    stop: asyncio.Event
+    cancels: CancelRegistry
+
+
 async def _run_deferred_turn(
     *,
     reply_id: str,
@@ -1868,6 +1875,7 @@ async def _run_deferred_turn(
     claim_generation: int,
     deadline_at: datetime,
     delivery_target: dict[str, str] | None = None,
+    cancels: CancelRegistry | None = None,
 ) -> tuple[str, str, str]:
     """到点后跑一个**新的逻辑轮次**并投递。返回 ``(结果, 原因, 消息 id)``。
 
@@ -2002,7 +2010,7 @@ async def _run_deferred_turn(
         async with session_scope() as current:
             return await resumed.current(current)
 
-    cancels = CancelRegistry()
+    cancels = cancels or CancelRegistry()
     coordinator = TurnCoordinator(
         unified_actions=True,
         # No channel action resolver without a fresh inbound turn. Local tools still apply.
@@ -2108,7 +2116,7 @@ async def _run_deferred_turn(
     return "delivered", "", turn_id
 
 
-async def _recheck_deferred() -> None:
+async def _recheck_deferred(stop: asyncio.Event | None = None) -> None:
     """Revisit the same generated turn; never claim it as another model request."""
     from ling.domains.conversation.service import ReplyReceiptTarget
     from ling.domains.deferred import service as deferred
@@ -2124,6 +2132,8 @@ async def _recheck_deferred() -> None:
             DeferredReply.reason.in_(("turn_checking", "turn_dispatching")),
         ).order_by(DeferredReply.updated_at).limit(RECONCILE_BATCH)))
     for job_id in jobs:
+        if stop is not None and stop.is_set():
+            return
         async with session_scope() as session:
             row = await session.scalar(select(DeferredReply).where(
                 DeferredReply.id == job_id, DeferredReply.state.in_(("claimed", "uncertain")),
@@ -2194,7 +2204,7 @@ async def _recheck_deferred() -> None:
 
 
 @handler("deferred.reply.sweep")
-async def handle_deferred_reply_sweep(payload: dict) -> None:  # noqa: ARG001
+async def handle_deferred_reply_sweep(payload: dict) -> None:
     """到点就把她答应过的回复真的回出去。
 
     ## 这个 handler 的三段，以及为什么是这个顺序
@@ -2217,7 +2227,10 @@ async def handle_deferred_reply_sweep(payload: dict) -> None:  # noqa: ARG001
     5 秒跑一次，一旦因为某个 bug 每次调一次模型，账单会以 17280 次/天 烧。
     """
 
-    await _recheck_deferred()
+    context = payload.get("_deferred_run")
+    run = context if isinstance(context, _DeferredRun) else None
+    stop = run.stop if run else None
+    await _recheck_deferred(stop)
     counts = await _deferred_sweep_once()
     if counts["expired"]:
         logger.info("延后回复：%d 条到硬截止仍未交付，已终结", counts["expired"])
@@ -2228,10 +2241,15 @@ async def handle_deferred_reply_sweep(payload: dict) -> None:  # noqa: ARG001
             counts["failed"],
         )
 
+    if stop is not None and stop.is_set():
+        return
     claimed = await _claim_one_deferred()
     if claimed is None:
         return
 
+    if run:
+        # 主队列的路由刷新可能还在等待别的任务。无到期回复时不另查版本。
+        await refresh_memory_router_if_stale()
     outcome, reason, delivered_turn_id = await _run_deferred_turn(
         reply_id=claimed.id,
         window_id=claimed.window_id,
@@ -2240,6 +2258,7 @@ async def handle_deferred_reply_sweep(payload: dict) -> None:  # noqa: ARG001
         claim_generation=int(claimed.claim_generation),
         deadline_at=min(claimed.hard_deadline_at, claimed.lease_until),
         delivery_target=claimed.delivery_target,
+        cancels=run.cancels if run else None,
     )
     await _settle_deferred(
         claimed, outcome=outcome, reason=reason, delivered_turn_id=delivered_turn_id
@@ -2314,6 +2333,11 @@ async def _settle_deferred(  # noqa: ANN001
     )
 
 
+async def _wait_or_stop(stop: asyncio.Event, seconds: float) -> None:
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+
+
 async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) -> None:
     """媒体 worker 的**循环本体**，转发视频读取和表情打标，并发固定为 1。
 
@@ -2370,10 +2394,7 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
         except Exception as exc:  # noqa: BLE001 - 不能因一次失败退出
             diag.record("service", "worker", "failed", stage="media_poll", code="poll_failed")
             logger.error("媒体 outbox 轮询异常: %s", type(exc).__name__)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
-        except TimeoutError:
-            continue
+        await _wait_or_stop(stop, poll_seconds)
 
 
 @_provider_diagnostics()
@@ -6192,9 +6213,8 @@ SELF_TIMELINE_SECONDS = 300.0
 # 延后回复的到期扫描。**必须明显小于她可能选择的最短延后时长**，否则"她选了
 # 5 秒"会变成"实际 20 秒后才动"。
 #
-# 为什么是 5 秒而不是 1 秒：扫描本身零模型、只查一次索引的短事务，但每秒醒一次
-# 在空转上纯属浪费（同一进程还有别的循环）。5 秒的最坏误差对"她自己说等 90 秒"
-# 这种量级完全可接受，对她可能选择的最小值也不至于明显违约。
+# 空闲时每 5 秒查一次到期记录，不调用模型。处理中的回复按原期限收尾，
+# 下一次扫描要等这条回复完成，所以这个间隔不保证每条消息都能在 5 秒内领取。
 DEFERRED_REPLY_SWEEP_SECONDS = 5.0
 
 # 过期登录会话清理。小时级足够：过期会话多留一小时没有任何风险，
@@ -7928,6 +7948,7 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
     await recover_dangling_turns()
     stop = asyncio.Event()
     receipt_task: asyncio.Task[None] | None = None
+    deferred_task: asyncio.Task[None] | None = None
     receipt_run: _ReceiptRun | None = None
 
     def _stop(*_: object) -> None:
@@ -8001,6 +8022,7 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         # 在结构上就不可能——media.describe 和 self.timeline 就是这么白躺的。
         last_run: dict[str, float] = {}
         reconcile = next((job for job in PERIODIC_JOBS if job.topic == "delivery.reconcile"), None)
+        deferred = next((job for job in PERIODIC_JOBS if job.topic == "deferred.reply.sweep"), None)
 
         async def dispatch(job: PeriodicJob, payload: dict) -> None:
             now = time.monotonic()
@@ -8014,6 +8036,24 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
                     diag.record("task", "periodic", "failed" if failure is not None else "succeeded",
                                 stage="dispatch", code="handler_failed" if failure else "",
                                 duration_ms=int((time.monotonic() - now) * 1000))
+
+        async def watch_deferred(job: PeriodicJob) -> None:
+            # 到期时间来自原来登记的回复。图片描述、群聊判断或队列中的长请求
+            # 都不能把整段生成时间占掉。同一进程只串行认领，慢一轮也不补跑积欠的扫描。
+            from ling.kernel.turn import CancelRegistry
+
+            run = _DeferredRun(stop, CancelRegistry())
+            try:
+                while not stop.is_set():
+                    started = time.monotonic()
+                    await dispatch(job, {**job.payload, "_deferred_run": run})
+                    remaining = job.interval - (time.monotonic() - started)
+                    if remaining > 0 and not stop.is_set():
+                        await _wait_or_stop(stop, remaining)
+                # 收到终态时，轮次可能还在释放发言权或写入后续记录。
+                await run.cancels.wait_for_turns()
+            finally:
+                await run.cancels.shutdown()
 
         async def run_due(job: PeriodicJob) -> None:
             now = time.monotonic()
@@ -8055,6 +8095,8 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
                 except TimeoutError:
                     await check_receipts(background=True)
 
+        if deferred is not None and not stop.is_set():
+            deferred_task = asyncio.create_task(watch_deferred(deferred), name="deferred-replies")
         await check_receipts()
         if reconcile is not None and not stop.is_set():
             receipt_task = asyncio.create_task(watch_receipts(), name="delivery-receipts")
@@ -8073,7 +8115,7 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
             for job in PERIODIC_JOBS:
                 if stop.is_set():
                     break
-                if job is not reconcile:
+                if job is not reconcile and job is not deferred:
                     await check_receipts()
                     if not stop.is_set():
                         await run_due(job)
@@ -8103,13 +8145,15 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
             except Exception as exc:  # noqa: BLE001 - worker 不能因一次失败退出
                 diag.record("service", "worker", "failed", stage="main_poll", code="poll_failed")
                 logger.error("outbox 轮询异常: %s", type(exc).__name__)
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
-            except TimeoutError:
-                continue
+            await _wait_or_stop(stop, poll_seconds)
     finally:
         graceful = stop.is_set()
         _stop()
+        if deferred_task is not None:
+            if not graceful:
+                deferred_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await deferred_task
         await notifications.close()
         if receipt_task is not None:
             with contextlib.suppress(asyncio.CancelledError):

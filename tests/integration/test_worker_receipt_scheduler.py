@@ -12,8 +12,16 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.infra.db import independent_session_scope, session_scope
-from ling.infra.models import DeliveryReceiptRow, Operation, OutboxEvent, utcnow
+from ling.infra.models import DeferredReply, DeliveryReceiptRow, Operation, OutboxEvent, utcnow
 from ling.ops.worker_progress import worker_progress
+from tests.integration.test_deferred_reply_flow import (
+    _actor_messages,
+    _CountingRouter,
+    _schedule,
+    _turns_in,
+    _user_message,
+    _web_window,
+)
 from tests.integration.test_delivery import FakeConnector
 from tests.integration.test_window_summary import ORIGINAL, _read, _seed
 
@@ -256,6 +264,119 @@ async def test_startup_lookup_stops_before_disposing_engine(logged_in, monkeypat
         op = await db.get(Operation, "first")
         assert op.state == "uncertain" and "reconcile_claim_until" not in op.payload
         assert not await db.scalar(select(DeliveryReceiptRow))
+
+
+@pytest.mark.parametrize("topic", ["media.describe", "attention.tick"])
+async def test_deferred_deadline_survives_a_blocked_periodic_job(logged_in, monkeypatch, topic):
+    """在前一个任务运行期间才到期。清理或领取均走实际后台入口。"""
+    job = next(j for j in worker.PERIODIC_JOBS if j.topic == "deferred.reply.sweep")
+    connector = FakeConnector()
+    signals = _install(monkeypatch, logged_in, connector)
+    router = _CountingRouter()
+    # 主队列尚未走到它的配置刷新。延后任务必须用领取时可用的模型。
+    async def reload():
+        monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+
+    refresh = AsyncMock(side_effect=reload)
+    monkeypatch.setattr(worker, "refresh_memory_router_if_stale", refresh)
+    monkeypatch.setattr(worker, "drain_outbox", AsyncMock(return_value=0))
+    entered, release, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    await _web_window()
+    await _user_message("win_def", sequence=1)
+
+    async def slow(payload):
+        entered.set()
+        await release.wait()
+
+    async def sweep(payload):
+        await job.run(payload)
+        async with independent_session_scope() as db:
+            state = await db.scalar(select(DeferredReply.state))
+        if state in {"delivered", "failed", "cancelled"}:
+            settled.set()
+
+    jobs = (*worker.PERIODIC_JOBS, worker.PeriodicJob(topic, slow, {}, 60),
+            replace(job, interval=0.05, run=sweep))
+    monkeypatch.setattr(worker, "PERIODIC_JOBS", jobs)
+    task = asyncio.create_task(worker.run_forever(poll_seconds=0.01))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=4)
+        scheduled = await _schedule(now=utcnow() - timedelta(seconds=45))
+        try:
+            await asyncio.wait_for(settled.wait(), timeout=4)
+        except TimeoutError:
+            # 前一任务占满了已经登记的窗口，模拟它在截止时才结束。
+            monkeypatch.setattr(worker, "utcnow", lambda: scheduled.hard_deadline_at)
+            release.set()
+            await asyncio.wait_for(settled.wait(), timeout=3)
+        async with independent_session_scope() as db:
+            row = await db.get_one(DeferredReply, scheduled.id)
+            assert row.state == "delivered", row.reason
+        assert not release.is_set()
+    finally:
+        signals[signal.SIGTERM]()
+        release.set()
+        await asyncio.wait_for(task, timeout=4)
+    refresh.assert_awaited_once()
+    assert router.calls == 1 and await _turns_in("win_def") == 1
+    assert await _actor_messages("win_def") == [router.reply]
+    assert not connector.sent
+
+
+@pytest.mark.parametrize("shutdown", ["signal", "cancel"])
+async def test_deferred_turn_shuts_down_before_database_disposal(logged_in, monkeypatch, shutdown):
+    job = next(j for j in worker.PERIODIC_JOBS if j.topic == "deferred.reply.sweep")
+    signals = _install(monkeypatch, logged_in, FakeConnector())
+    monkeypatch.setattr(worker, "PERIODIC_JOBS", (replace(job, interval=0.05),))
+    entered, release, polled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    active = []
+
+    class Router(_CountingRouter):
+        async def stream(self, *args, **kwargs):
+            active.append(asyncio.current_task())
+            entered.set()
+            await release.wait()
+            async for item in super().stream(*args, **kwargs):
+                yield item
+
+    async def poll(**kwargs):
+        if entered.is_set():
+            polled.set()
+        return 0
+
+    disposed = []
+
+    async def dispose():
+        disposed.append(all(t.done() for t in active))
+
+    router = Router()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    monkeypatch.setattr(worker, "drain_outbox", poll)
+    monkeypatch.setattr(worker, "dispose_engine", dispose)
+    await _web_window()
+    await _user_message("win_def", sequence=1)
+    await _schedule(now=utcnow() - timedelta(seconds=45))
+    task = asyncio.create_task(worker.run_forever(poll_seconds=0.01))
+    try:
+        await asyncio.wait_for(polled.wait(), timeout=4)
+        if shutdown == "signal":
+            signals[signal.SIGTERM]()
+            release.set()
+            await asyncio.wait_for(task, timeout=4)
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=4)
+        assert disposed == [True]
+        assert len(active) == 1
+        assert await _actor_messages("win_def") == ([router.reply] if shutdown == "signal" else [])
+    finally:
+        if not task.done():
+            task.cancel()
+        for running in active:
+            if not running.done():
+                running.cancel()
+        await asyncio.gather(task, *active, return_exceptions=True)
 
 
 async def test_slow_periodic_handler_does_not_delay_or_duplicate_lookups(logged_in, monkeypatch):
