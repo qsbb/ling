@@ -111,7 +111,15 @@ class TurnControlStore:
         async with session_scope() as session:
             stmt = delete(TurnControlRow).where(TurnControlRow.turn_id == turn_id)
             if attempt is not None:
-                stmt = stmt.where(TurnControlRow.attempt == int(attempt))
+                # 返回的任务可能已失去处理权。数据库里这一尝试若还在运行，
+                # 接手者仍须看到已提交的停止请求。
+                stmt = stmt.where(
+                    TurnControlRow.attempt == int(attempt),
+                    ~exists().where(
+                        Turn.id == turn_id, Turn.attempt == int(attempt),
+                        Turn.state.in_(("pending", "streaming", "stopping")),
+                    ),
+                )
             await session.execute(stmt)
 
     async def watch(self, turn_id: str, token: object, attempt: int = 1) -> None:
@@ -199,6 +207,15 @@ async def _lock_or_create_lease(
         if row is not None:
             return row
         # 冲突的租约可能在取得行锁前被释放并删除，需要重新尝试建行。
+
+
+async def _same_attempt(
+    session: AsyncSession, window_id: str, turn_id: str, attempt: int | None,
+) -> bool:
+    # 在取得发言租约行锁之后读取。新尝试复用 turn_id，旧任务不得代它续租、离队或释放。
+    return attempt is None or await session.scalar(select(Turn.attempt).where(
+        Turn.id == turn_id, Turn.window_id == window_id,
+    )) == attempt
 
 
 class SpeakLeaseStore:
@@ -321,7 +338,9 @@ class SpeakLeaseStore:
             # 哪怕我是队首，也不许抢 —— 抢走会让两个窗口同时外发。
             return False
 
-    async def leave(self, *, actor_id: str, window_id: str, turn_id: str) -> bool:
+    async def leave(
+        self, *, actor_id: str, window_id: str, turn_id: str, attempt: int | None = None,
+    ) -> bool:
         """放弃排队（等超时的轮次必须调用）。
 
         不调用会造成**死锁**：`release()` 把队列头提升为持有者，
@@ -337,7 +356,7 @@ class SpeakLeaseStore:
                     .with_for_update()
                 )
             ).scalar_one_or_none()
-            if row is None:
+            if row is None or not await _same_attempt(session, window_id, turn_id, attempt):
                 return False
             key = f"{window_id}#{turn_id}"
             queue = [k for k in (row.queue or []) if k != key]
@@ -347,7 +366,9 @@ class SpeakLeaseStore:
             await session.flush()
             return True
 
-    async def release(self, *, actor_id: str, window_id: str, turn_id: str) -> bool:
+    async def release(
+        self, *, actor_id: str, window_id: str, turn_id: str, attempt: int | None = None,
+    ) -> bool:
         """释放并提升队首。"""
         async with session_scope() as session:
             row = (
@@ -357,7 +378,7 @@ class SpeakLeaseStore:
                     .with_for_update()
                 )
             ).scalar_one_or_none()
-            if row is None:
+            if row is None or not await _same_attempt(session, window_id, turn_id, attempt):
                 return False
             if row.window_id != window_id or row.turn_id != turn_id:
                 return False
@@ -378,7 +399,9 @@ class SpeakLeaseStore:
             await session.flush()
             return True
 
-    async def extend(self, *, actor_id: str, window_id: str, turn_id: str) -> bool:
+    async def extend(
+        self, *, actor_id: str, window_id: str, turn_id: str, attempt: int | None = None,
+    ) -> bool:
         async with session_scope() as session:
             # UPDATE 也可能等待行锁，先取得锁再计算新的期限。
             row = (
@@ -392,7 +415,7 @@ class SpeakLeaseStore:
                     .with_for_update()
                 )
             ).scalar_one_or_none()
-            if row is None:
+            if row is None or not await _same_attempt(session, window_id, turn_id, attempt):
                 return False
             expires = datetime.now(UTC) + timedelta(seconds=self._lease_seconds)
             result = await session.execute(

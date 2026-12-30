@@ -19,8 +19,9 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Literal
 
-from sqlalchemy import ColumnElement, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -55,7 +56,7 @@ MAX_BURST_WAIT = timedelta(seconds=3)
 MAX_BURST_COUNT = 4
 #: 再忙也会在这么久之内看到（防止"休息/睡着"变成无限期黑洞）。
 MAX_WAIT = timedelta(hours=12)
-#: 认领租约：一次续跑（上下文 + 模型 + 分段投递）必须在它之内完成。
+#: 认领后若运行者停止续租，其他副本最迟在这个间隔后可接手。
 LEASE = timedelta(seconds=300)
 #: 续跑失败（渠道暂不可用、可重投的处理失败）最多重试几次。
 MAX_ATTEMPTS = 5
@@ -107,6 +108,38 @@ class TicketNote:
 class ClaimedTicket:
     ticket_id: str
     generation: int
+
+    def owns(self, row: AttentionTicketRow, *, now: datetime) -> bool:
+        until = _utc(row.lease_until)
+        return (
+            row.id == self.ticket_id and row.state == "claimed" and row.claim_generation == self.generation
+            and until is not None and until > now
+        )
+
+    def _active(self, moment: datetime) -> ColumnElement[bool]:
+        return and_(
+            AttentionTicketRow.id == self.ticket_id,
+            AttentionTicketRow.state == "claimed",
+            AttentionTicketRow.claim_generation == self.generation,
+            AttentionTicketRow.lease_until > moment,
+        )
+
+    async def current(self, session: AsyncSession, *, now: datetime | None = None) -> bool:
+        """重新查库，避免沿用模型调用前载入的 ORM 对象。"""
+        return await session.scalar(
+            select(AttentionTicketRow.id).where(self._active(now or utcnow()))
+        ) is not None
+
+    async def renew(self, session: AsyncSession, *, now: datetime | None = None) -> bool:
+        """只延长仍有效的本次认领，不复活过期票据，也不改变重试次数。"""
+        moment = now or utcnow()
+        renewed = await session.scalar(
+            update(AttentionTicketRow)
+            .where(self._active(moment))
+            .values(lease_until=func.greatest(AttentionTicketRow.lease_until, moment + LEASE))
+            .returning(AttentionTicketRow.id)
+        )
+        return renewed is not None
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -299,7 +332,7 @@ async def claim_due(
 
 
 async def _owned(
-    session: AsyncSession, ticket_id: str, generation: int
+    session: AsyncSession, ticket_id: str, generation: int, *, now: datetime | None = None,
 ) -> AttentionTicketRow | None:
     row = await session.scalar(
         select(AttentionTicketRow)
@@ -307,7 +340,7 @@ async def _owned(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if row is None or row.state != "claimed" or int(row.claim_generation or 0) != generation:
+    if row is None or not ClaimedTicket(ticket_id, generation).owns(row, now=now or utcnow()):
         return None
     return row
 
@@ -327,11 +360,7 @@ async def finish(
     moment = now or utcnow()
     result = await session.execute(
         update(AttentionTicketRow)
-        .where(
-            AttentionTicketRow.id == ticket_id,
-            AttentionTicketRow.state == "claimed",
-            AttentionTicketRow.claim_generation == generation,
-        )
+        .where(ClaimedTicket(ticket_id, generation)._active(moment))
         .values(
             state=state,
             lease_until=None,
@@ -420,7 +449,7 @@ async def postpone_ticket(
 ) -> AttentionTicketRow | None:
     """她瞄了一眼时仍在睡/休息：消息保持未读，推迟到 ``due_at`` 再看。"""
     moment = now or utcnow()
-    row = await _owned(session, ticket_id, generation)
+    row = await _owned(session, ticket_id, generation, now=moment)
     if row is None:
         return None
     row.postponed = int(row.postponed or 0) + 1
@@ -443,12 +472,12 @@ async def retry_later(
     *,
     error: str,
     now: datetime | None = None,
-) -> bool:
-    """续跑失败：按次数退避后重试；超过上限就作废（消息保持未读，可在后台看到）。"""
+) -> Literal["retry", "merged", "cancelled"] | None:
+    """返回实际去向。认领已失效时不改动票据，返回 None。"""
     moment = now or utcnow()
-    row = await _owned(session, ticket_id, generation)
+    row = await _owned(session, ticket_id, generation, now=moment)
     if row is None:
-        return False
+        return None
     row.last_error = str(error)[:200]
     attempts = int(row.attempts or 0)
     if attempts >= MAX_ATTEMPTS:
@@ -457,10 +486,10 @@ async def retry_later(
         row.updated_at = moment
         await session.flush()
         logger.warning("待看票据重试次数用尽，已作废 ticket=%s error=%s", ticket_id, error)
-        return True
+        return "cancelled"
     backoff = timedelta(seconds=min(300, 5 * (2 ** max(0, attempts - 1))))
-    await _return_to_pending(session, row, due_at=moment + backoff, now=moment)
-    return True
+    pending = await _return_to_pending(session, row, due_at=moment + backoff, now=moment)
+    return "retry" if pending.id == ticket_id else "merged"
 
 
 async def wake_busy(

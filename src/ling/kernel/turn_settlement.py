@@ -12,6 +12,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import ErrorCode, Origin, TurnState
+from ling.domains.attention.tickets import ClaimedTicket
 from ling.domains.conversation.service import (
     ConversationService,
     ReplyReceiptTarget,
@@ -187,6 +188,7 @@ class TurnSettlement:
     deferred: TurnStreamEvent | None = None
     event_id: str | None = None
     live_reply: LiveReply | None = field(default=None, init=False, repr=False)
+    ticket_claim: ClaimedTicket | None = field(default=None, init=False, repr=False)
     device_options: tuple = field(default=(), init=False, repr=False)
     source_ids: tuple[str, ...] = field(default=(), init=False, repr=False)
     draft: DraftSelection | None = field(default=None, init=False, repr=False)
@@ -205,6 +207,8 @@ class TurnSettlement:
 
     async def check_attempt(self, session: AsyncSession, *, lock: bool = False) -> None:
         """One snapshot per outgoing batch. Only lock for dispatch or final settlement."""
+        if self.ticket_claim and not await self.ticket_claim.current(session):
+            raise TurnAttemptChanged(self.target.turn_id)
         scope, target = self._inputs, self.target
         if scope is None:
             return

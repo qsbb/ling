@@ -1202,9 +1202,12 @@ class TurnCoordinator:
         started_at = time.monotonic()
         settlement = TurnSettlement(ReplyReceiptTarget(window_id, turn_id, attempt, None), queue)
         settlement.live_reply = live_reply
+        if self._private_ticket:
+            settlement.ticket_claim = self._private_ticket.claim
         # A call reserves the floor through device playback. Late receipts cannot
         # extend or release a different output, even when its turn ID is reused.
         floor_id = live_reply.floor_id if live_reply is not None else turn_id
+        floor_check: dict[str, Any] = {"attempt": attempt} if self._private_ticket else {}
         expression_env: TurnEnvironment | None = None
         compile_ms: float | None = None
         first_delta_ms: float | None = None
@@ -1214,7 +1217,7 @@ class TurnCoordinator:
             nonlocal floor_wait_ms
             before = time.monotonic()
             try:
-                return await self._wait_for_floor(window_id=window_id, turn_id=floor_id, token=token)
+                return await self._wait_for_floor(window_id=window_id, turn_id=floor_id, token=token, **floor_check)
             finally:
                 floor_wait_ms = (floor_wait_ms or 0.0) + (time.monotonic() - before) * 1000
 
@@ -2102,7 +2105,7 @@ class TurnCoordinator:
                             may_recall = held_by_me and not cancelled()
                             if may_recall and self._speak_lease is not None:
                                 may_recall = await self._speak_lease.extend(  # type: ignore[attr-defined]
-                                    actor_id=self._actor_id, window_id=window_id, turn_id=floor_id,
+                                    actor_id=self._actor_id, window_id=window_id, turn_id=floor_id, **floor_check,
                                 )
                             elif may_recall and self._arbiter is not None:
                                 may_recall = self._arbiter.extend(window_id=window_id, turn_id=floor_id)
@@ -2550,8 +2553,16 @@ class TurnCoordinator:
                         renewed = await self._speak_lease.extend(  # type: ignore[attr-defined]
                             actor_id=self._actor_id,
                             window_id=window_id,
-                            turn_id=floor_id,
+                            turn_id=floor_id, **floor_check,
                         )
+                        if (not renewed and self._private_ticket and first_delta_ms is None
+                                and not floor_settled and not token.stopped):
+                            # 等首字时原占用可能已过期，其他窗口也已说完。按首次排队的
+                            # 规则再等一次，绝不抢占有效持有者，也不续接已经公开的片段。
+                            floor_settled = True
+                            async with session_scope() as current:
+                                await settlement.check_attempt(current)
+                            renewed = await wait_for_floor()
                         if not renewed:
                             # 续约失败 = 这条租约已经不属于我了（被别人抢走、
                             # 过期被接管、或行被删）。**不能再装成还持有**：
@@ -2562,8 +2573,6 @@ class TurnCoordinator:
                             #
                             # 处理：立刻交出持有标志并停止对外输出（文字继续
                             # 累积在 delivered，最终仍落库，只是不对外交付）。
-                            # 若还拿得回来（只是被别人短暂改写又释放），下面
-                            # 的 `_wait_for_floor` 会重新争取。
                             logger.warning(
                                 "发言租约续约失败，停止对外输出 turn=%s window=%s",
                                 turn_id,
@@ -2667,7 +2676,7 @@ class TurnCoordinator:
                         scope: _StreamPrivacyOptions, *, initiative: Initiative | None = self._initiative,
                     ) -> None:
                         await ensure_current(initiative)
-                        if polling or self._resumed_reply or needs_recheck(sources) or (
+                        if polling or self._resumed_reply or self._private_ticket or needs_recheck(sources) or (
                             initiative and initiative.recheck_authorization
                         ):
                             scope["recheck_authorization"] = partial(ensure_current, initiative)
@@ -3311,7 +3320,7 @@ class TurnCoordinator:
             if self._speak_lease is not None:
                 if held_by_me:
                     released = await self._speak_lease.release(  # type: ignore[attr-defined]
-                        actor_id=self._actor_id, window_id=window_id, turn_id=floor_id
+                        actor_id=self._actor_id, window_id=window_id, turn_id=floor_id, **floor_check,
                     )
                     if not released:
                         logger.warning(
@@ -3325,7 +3334,7 @@ class TurnCoordinator:
                     # 先离队：`acquire()` 只要没拿到就一定把我塞进了队列。
                     with contextlib.suppress(Exception):
                         left = await self._speak_lease.leave(  # type: ignore[attr-defined]
-                            actor_id=self._actor_id, window_id=window_id, turn_id=floor_id
+                            actor_id=self._actor_id, window_id=window_id, turn_id=floor_id, **floor_check,
                         )
                         if not left:
                             # 离队没命中 = 我不在队列里。可能的原因之一：
@@ -3337,7 +3346,7 @@ class TurnCoordinator:
                             recovered = await self._speak_lease.release(  # type: ignore[attr-defined]
                                 actor_id=self._actor_id,
                                 window_id=window_id,
-                                turn_id=floor_id,
+                                turn_id=floor_id, **floor_check,
                             )
                             if recovered:
                                 logger.warning(
@@ -3669,7 +3678,7 @@ class TurnCoordinator:
             await clearer(turn_id, attempt)
 
     async def _wait_for_floor(
-        self, *, window_id: str, turn_id: str, token: StopToken
+        self, *, window_id: str, turn_id: str, token: StopToken, attempt: int | None = None,
     ) -> bool:
         """真正要说话时才等发言权。
 
@@ -3695,7 +3704,8 @@ class TurnCoordinator:
         if self._speak_lease is not None:
             with contextlib.suppress(Exception):
                 await self._speak_lease.leave(  # type: ignore[attr-defined]
-                    actor_id=self._actor_id, window_id=window_id, turn_id=turn_id
+                    actor_id=self._actor_id, window_id=window_id, turn_id=turn_id,
+                    **cast(Any, {"attempt": attempt} if attempt is not None else {}),
                 )
         return False
 
@@ -4424,6 +4434,8 @@ class TurnCoordinator:
                         active = await conversation.session.scalar(select(Turn.state).where(
                             Turn.id == turn_id, Turn.window_id == window_id, Turn.attempt == attempt,
                         ))
+                        if self._private_ticket and not await self._private_ticket.claim.current(conversation.session):
+                            return False
                         if voice_state.token.stopped or active != TurnState.streaming:
                             stopped = True
                             return False

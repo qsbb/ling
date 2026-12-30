@@ -30,10 +30,11 @@ import logging
 import time
 from datetime import datetime, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 
 from ling.domains.attention.availability import FREE, SLEEP_RECHECK, Availability
 from ling.domains.attention.tickets import (
+    LEASE,
     MAX_WAIT,
     ClaimedTicket,
     claim_due,
@@ -43,7 +44,7 @@ from ling.domains.attention.tickets import (
     saved_ordinary_kind,
     wake_busy,
 )
-from ling.infra.db import session_scope
+from ling.infra.db import independent_session_scope, session_scope
 from ling.infra.models import AttentionTicketRow, Message, utcnow
 from ling.kernel.ticket_availability import current_ticket_availability as _current_availability
 
@@ -61,6 +62,8 @@ logger = logging.getLogger("ling.kernel.attention_tickets")
 POLL_SECONDS = 0.5
 #: 同时处理几张票据（每张可能是一整轮生成 + 分段投递）。
 MAX_CONCURRENT = 4
+# 给短暂的数据库故障预留第二次续约机会。睡眠、休息和待认领阶段不续租。
+_RENEW_INTERVAL = LEASE.total_seconds() / 3
 #: 多久复查一次「她忙完了没」，忙完就让所有因忙在等的票据立刻到期。
 BUSY_RECHECK_SECONDS = 60.0
 #: 休息中瞄到消息时的推迟间隔（"休息时可以先不回"开着）。
@@ -157,6 +160,17 @@ def _connector_for(app, row: AttentionTicketRow):  # noqa: ANN001, ANN202
     return connector, None
 
 
+async def _renew_while_processing(claim: ClaimedTicket) -> None:
+    while True:
+        await asyncio.sleep(_RENEW_INTERVAL)
+        try:
+            async with independent_session_scope() as session:
+                if not await claim.renew(session):
+                    return
+        except Exception as exc:  # noqa: BLE001 - 发送与落库仍分别检查有效期
+            logger.warning("待看票据续租失败 ticket=%s error=%s", claim.ticket_id, type(exc).__name__)
+
+
 async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> str:  # noqa: ANN001
     """处理一张已认领的票据，返回结局（done / merged / postponed / retry / cancelled / lost）。"""
     from ling.contracts.v1 import InteractionEnvelope
@@ -167,7 +181,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     moment = now or utcnow()
     async with session_scope() as session:
         row = await session.get(AttentionTicketRow, claim.ticket_id, populate_existing=True)
-        if row is None or row.state != "claimed" or int(row.claim_generation) != claim.generation:
+        if row is None or not claim.owns(row, now=moment):
             return "lost"
         ids = list(row.message_ids or [])
         base_filter = (
@@ -177,36 +191,41 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
             Message.retracted_at.is_(None),
             visible_to_model(),
         )
-        visible = list(
-            (
-                await session.scalars(
-                    select(Message.id)
-                    .where(*base_filter, or_(
-                        Message.attention_state == "unseen",
-                        (Message.attention_state == "seen") & (Message.handled_as == "deferred"),
-                    ))
-                    .order_by(Message.sequence)
-                )
-            ).all()
+        # 同批可能同时有已读与未读的原件。只取处置状态，正文仍由桥接层按权限读取。
+        candidates = (await session.execute(
+            select(Message.id, Message.attention_state, Message.handled_as, Message.turn_id)
+            .where(*base_filter).order_by(Message.sequence)
+        )).all()
+        retrying = int(row.attempts or 0) > 1
+        if retrying and candidates and all(
+            handled in {"ignored", "stopped", "recall"} or (handled == "deferred" and turn_id)
+            for _, _, handled, turn_id in candidates
+        ):
+            # 已经选择沉默、停止或交给独立延后任务，只剩下收尾，不再问一次。
+            done = await finish(session, claim.ticket_id, claim.generation, now=moment)
+            return "done" if done else "lost"
+        visible = [
+            mid for mid, attention, handled, _ in candidates
+            if attention == "unseen" or (attention == "seen" and (retrying or handled == "deferred"))
+        ]
+        resuming_seen = retrying and any(
+            attention == "seen" and handled != "deferred" for _, attention, handled, _ in candidates
         )
-        resuming_seen = False
-        if not visible and int(row.attempts or 0) > 1:
-            # 续跑失败/进程崩溃可能发生在消息已标 seen 并提交之后；
-            # 重试时允许捞回仍未撤回的已读消息，以便进入 _resume_delivery。
-            visible = list(
-                (
-                    await session.scalars(
-                        select(Message.id)
-                        .where(*base_filter, Message.attention_state == "seen")
-                        .order_by(Message.sequence)
-                    )
-                ).all()
+        changed = False
+        if visible and claim.generation > 1 and (missing := set(ids) - set(visible)):
+            # 已参与这份原稿的任意一条被撤回或屏蔽，就不能把旧稿当作剩余消息的回答。
+            # 首次处理之前已经撤回的消息未参与生成，仍可按可见原件继续。
+            untouched = await session.scalars(select(Message.id).where(
+                Message.id.in_(missing), Message.window_id == row.window_id, Message.role == "user",
+                Message.handled_as.is_(None), Message.turn_id.is_(None), Message.retracted_at.is_not(None),
+            ))
+            changed = set(untouched) != missing
+        if not visible or changed:
+            cancelled = await finish(
+                session, claim.ticket_id, claim.generation, state="cancelled",
+                error="ticket_source_changed" if changed else "no_visible_messages", now=moment,
             )
-            resuming_seen = bool(visible)
-        if not visible:
-            await finish(session, claim.ticket_id, claim.generation, state="cancelled",
-                         error="no_visible_messages", now=moment)
-            return "cancelled"
+            return "cancelled" if cancelled else "lost"
         window_id = str(row.window_id)
         actor_id = str(row.actor_id)
         first_at = _utc(row.first_at)
@@ -240,8 +259,9 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
                 status="waiting", reason=reason,
                 ticket_id=active.id, next_check_at=active.due_at, settings=flags,
             )
-        logger.info("待看票据推迟 ticket=%s", claim.ticket_id)
-        return "postponed"
+            logger.info("待看票据推迟 ticket=%s", claim.ticket_id)
+            return "postponed" if active.id == claim.ticket_id else "merged"
+        return "lost"
 
     note = attention_note_for(
         availability=availability.ordinary if reply_when_available else FREE,
@@ -252,16 +272,16 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     )
     async with session_scope() as session:
         row = await session.get(AttentionTicketRow, claim.ticket_id, populate_existing=True)
-        if row is None or int(row.claim_generation) != claim.generation:
+        if row is None or not claim.owns(row, now=now or utcnow()):
             return "lost"
         connector, trusted_key = _connector_for(app, row)
         envelope_data = dict(row.envelope or {})
         latest_message_id = row.latest_message_id
     if connector is None:
         async with session_scope() as session:
-            await retry_later(session, claim.ticket_id, claim.generation,
-                              error="connector_unavailable", now=moment)
-        return "retry"
+            return await retry_later(
+                session, claim.ticket_id, claim.generation, error="connector_unavailable", now=moment,
+            ) or "lost"
 
     envelope = InteractionEnvelope.model_validate(envelope_data)
     if latest_message_id and visible[-1] != latest_message_id:
@@ -272,13 +292,18 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         single_received_at=envelope.received_at if ids == visible == [latest_message_id] else None,
     )
     started = time.monotonic()
-    outcome = await process_inbound_payload(
-        app,
-        connector,
-        {},
-        trusted_instance_key=trusted_key,
-        _ticket_resume=(envelope, visible[-1], window_id, resume),
-    )
+    renewal = asyncio.create_task(_renew_while_processing(claim), name=f"ticket-renew:{claim.ticket_id}")
+    try:
+        outcome = await process_inbound_payload(
+            app,
+            connector,
+            {},
+            trusted_instance_key=trusted_key,
+            _ticket_resume=(envelope, visible[-1], window_id, resume),
+        )
+    finally:
+        renewal.cancel()
+        await asyncio.gather(renewal, return_exceptions=True)
     logger.info(
         "私聊处理 ticket=%s turn=%s count=%d wait_ms=%d overdue_ms=%d processing_ms=%d "
         "decision=%s followup=%s parts=%d/%d",
@@ -288,17 +313,21 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         int((time.monotonic() - started) * 1000), outcome.get("decision"), resume.followup_id,
         outcome.get("parts_sent", 0), outcome.get("parts_total", 0),
     )
+    if outcome.get("claim_lost"):
+        return "lost"
     if resume.followup_id and not outcome.get("parts_sent") and outcome.get("accepted"):
         return "merged"
     async with session_scope() as session:
         if outcome.get("retry"):
-            await retry_later(session, claim.ticket_id, claim.generation,
-                              error=str(outcome.get("reason") or "retry")[:200], now=utcnow())
-            return "retry"
-        await finish(session, claim.ticket_id, claim.generation, state="done",
-                     error=None if outcome.get("accepted") else str(outcome.get("reason") or ""),
-                     now=utcnow())
-    return "done"
+            return await retry_later(
+                session, claim.ticket_id, claim.generation,
+                error=str(outcome.get("reason") or "retry")[:200], now=utcnow(),
+            ) or "lost"
+        done = await finish(
+            session, claim.ticket_id, claim.generation, state="done",
+            error=None if outcome.get("accepted") else str(outcome.get("reason") or ""), now=utcnow(),
+        )
+    return "done" if done else "lost"
 
 
 async def process_due_tickets(app, *, now: datetime | None = None, limit: int = 5) -> list[str]:  # noqa: ANN001
@@ -312,9 +341,10 @@ async def process_due_tickets(app, *, now: datetime | None = None, limit: int = 
         except Exception as exc:  # noqa: BLE001 - 一张失败不能拖垮其余
             logger.exception("待看票据处理异常 ticket=%s", claim.ticket_id)
             async with session_scope() as session:
-                await retry_later(session, claim.ticket_id, claim.generation,
-                                  error=f"{type(exc).__name__}", now=utcnow())
-            results.append("retry")
+                result = await retry_later(
+                    session, claim.ticket_id, claim.generation, error=type(exc).__name__, now=utcnow(),
+                )
+            results.append(result or "lost")
     return results
 
 

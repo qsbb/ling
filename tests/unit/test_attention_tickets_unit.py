@@ -211,26 +211,21 @@ def _sample_envelope(*, reply_to: str | None = "plat_quote_99") -> dict:
     ).model_dump(mode="json")
 
 
-class _FakeScalarResult:
-    def __init__(self, items: list[str]) -> None:
+class _FakeResult:
+    def __init__(self, items: list[tuple]) -> None:
         self._items = items
 
-    def all(self) -> list[str]:
+    def all(self) -> list[tuple]:
         return list(self._items)
 
 
-def _eval_visible_query(stmt, messages: list[dict]) -> list[str]:  # noqa: ANN001
+def _eval_visible_query(stmt, messages: list[dict]) -> list[tuple]:  # noqa: ANN001
     """按 SQLAlchemy WHERE 子句真实过滤假消息行，防止假绿。"""
     criteria = list(getattr(stmt, "_where_criteria", ()))
     compiled_parts = [str(c.compile(compile_kwargs={"literal_binds": True})) for c in criteria]
-    required_state: str | None = None
     require_not_retracted = False
     has_visible_to_model = False
     for text in compiled_parts:
-        if "messages.attention_state = 'unseen'" in text:
-            required_state = "unseen"
-        elif "messages.attention_state = 'seen'" in text:
-            required_state = "seen"
         if text.strip() == "messages.retracted_at IS NULL":
             require_not_retracted = True
         if "messages.memory_hidden_at IS NULL" in text:
@@ -239,8 +234,6 @@ def _eval_visible_query(stmt, messages: list[dict]) -> list[str]:  # noqa: ANN00
     matched: list[dict] = []
     for msg in messages:
         if msg.get("role", "user") != "user":
-            continue
-        if required_state is not None and msg.get("attention_state") != required_state:
             continue
         if require_not_retracted and msg.get("retracted_at") is not None:
             continue
@@ -251,7 +244,7 @@ def _eval_visible_query(stmt, messages: list[dict]) -> list[str]:  # noqa: ANN00
                 continue
         matched.append(msg)
     matched.sort(key=lambda m: m["sequence"])
-    return [m["id"] for m in matched]
+    return [(m["id"], m["attention_state"], m.get("handled_as"), m.get("turn_id")) for m in matched]
 
 
 @pytest.mark.asyncio
@@ -280,6 +273,7 @@ async def test_flush_retry_after_seen_commit_resumes_instead_of_cancelling(
         wait_reason="burst",
         busy_kind=None,
         state="claimed",
+        lease_until=NOW + timedelta(minutes=5),
         claim_generation=2,
         attempts=2,
     )
@@ -292,8 +286,8 @@ async def test_flush_retry_after_seen_commit_resumes_instead_of_cancelling(
         async def get(self, model, pk, **_kw):  # noqa: ANN001, ANN003
             return row if pk == row.id else None
 
-        async def scalars(self, stmt):  # noqa: ANN001
-            return _FakeScalarResult(_eval_visible_query(stmt, messages))
+        async def execute(self, stmt):  # noqa: ANN001
+            return _FakeResult(_eval_visible_query(stmt, messages))
 
     @contextlib.asynccontextmanager
     async def _fake_scope():
@@ -360,6 +354,7 @@ async def test_flush_retry_still_cancels_when_all_seen_messages_were_recalled(
         wait_reason="burst",
         busy_kind=None,
         state="claimed",
+        lease_until=NOW + timedelta(minutes=5),
         claim_generation=2,
         attempts=2,
     )
@@ -372,8 +367,8 @@ async def test_flush_retry_still_cancels_when_all_seen_messages_were_recalled(
         async def get(self, model, pk, **_kw):  # noqa: ANN001, ANN003
             return row if pk == row.id else None
 
-        async def scalars(self, stmt):  # noqa: ANN001
-            return _FakeScalarResult(_eval_visible_query(stmt, messages))
+        async def execute(self, stmt):  # noqa: ANN001
+            return _FakeResult(_eval_visible_query(stmt, messages))
 
     @contextlib.asynccontextmanager
     async def _fake_scope():
@@ -523,6 +518,7 @@ async def test_flush_clears_stale_reply_to_when_latest_message_recalled(
         wait_reason="burst",
         busy_kind=None,
         state="claimed",
+        lease_until=NOW + timedelta(minutes=5),
         claim_generation=1,
         attempts=1,
     )
@@ -535,8 +531,8 @@ async def test_flush_clears_stale_reply_to_when_latest_message_recalled(
         async def get(self, model, pk, **_kw):  # noqa: ANN001, ANN003
             return row if pk == row.id else None
 
-        async def scalars(self, stmt):  # noqa: ANN001
-            return _FakeScalarResult(_eval_visible_query(stmt, messages))
+        async def execute(self, stmt):  # noqa: ANN001
+            return _FakeResult(_eval_visible_query(stmt, messages))
 
     @contextlib.asynccontextmanager
     async def _fake_scope():

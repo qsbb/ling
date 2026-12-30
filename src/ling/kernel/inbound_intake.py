@@ -45,6 +45,7 @@ from ling.kernel.inbound_aggregator import (
     merge_inbound_items,
     resolve_reverse_wake,
 )
+from ling.kernel.private_reply import TicketClaimLost
 from ling.kernel.visibility import GROUP_VISIBILITY, group_id_from_window_ref, is_group_window_ref
 from ling.ports.channel import ChannelConnector, GroupJargonAudience
 
@@ -835,6 +836,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                     resume_window_id=_ticket_resume[2],
                     ticket=_ticket_resume[3],
                 )
+                await _ticket_resume[3].require_current(session)
             elif _asr_resume:
                 result = await bridge.handle(
                     envelope,
@@ -868,6 +870,9 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             # Pure media leaves the write pending in this session. Commit before reporting
             # success, inside the same retry boundary as the rest of inbound processing.
             await session.commit()
+        except TicketClaimLost:
+            await session.rollback()
+            return {"accepted": False, "claim_lost": True}
         except AudioClaimLost:
             await session.rollback()
             return {"accepted": False, "reason": "这次重投已失效或原消息已不可用"}

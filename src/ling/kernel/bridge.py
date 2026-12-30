@@ -1704,9 +1704,18 @@ class InboundBridge:
 
         # 直入群聊先登记本条原件，再固定请求前的未读边界。原生 QQ 视窗在成功打开时自行记录。
         opened_through = 0 if group_browse else await conversation.latest_sequence(window.id)
+        previous_input = None
+        if ticket:
+            await ticket.require_current(self._session)
+            previous_input = await ticket.previous_input(
+                self._session, window_id=window.id, subject_id=subject_id, client_turn_id=client_turn_id,
+            )
         decision_endpoint = effective.speech_endpoint
+        decision: TurnChoice | None
         with collect_calls("group_choice" if is_group else "decision", decision_endpoint) as decision_calls:
-            if audio and audio.restored:
+            if previous_input is not None:
+                decision = TurnChoice(respond=True, reason=previous_input.handled_reason or "")
+            elif audio and audio.restored:
                 decision = TurnChoice(respond=True, reason=audio.restored.handled_reason or "") if not group_browse else None
             else:
                 decision = await self._decide(
@@ -1726,6 +1735,8 @@ class InboundBridge:
                     recent_exchange=exchange.note if exchange else "",
                     attention_note=ticket.note if ticket is not None else scene_note,
                 ) if not group_browse else None
+        if ticket is not None:
+            await ticket.require_current(self._session)
         if is_group and decision is not None and decision.model_status in (ModelStatus.error, ModelStatus.unbound):
             # 与后台一致，职责未绑定和供应商暂时不可用都保留原件，不能代替角色作答。
             if resume_message_id:
@@ -1737,7 +1748,12 @@ class InboundBridge:
                 processing_stage="decision", processing_message_id=resume_message_id,
             )
         # 规则跳过、模型未绑定和请求失败也会返回决策。只有有效决策才证明角色看过。
-        if not decision or not decision.model_participated:
+        if previous_input is not None and ticket:
+            decision_ids = set(await self._session.scalars(select(Message.id).where(
+                Message.window_id == window.id, Message.id.in_(ticket.message_ids),
+                Message.attention_state == "seen",
+            )))
+        elif not decision or not decision.model_participated:
             decision_ids = set()
         else:
             await conversation.record_platform_open(window.id, through_sequence=opened_through)
@@ -1837,19 +1853,20 @@ class InboundBridge:
             )
 
         pending_choice = bool(decision and decision.choose_in_reply)
-        emit_event(
-            logger,
-            logging.INFO,
-            event_name="reply_decision_pending" if pending_choice else "reply_decision_made",
-            message="本轮选择是否参与" if pending_choice or group_browse else "决定回应",
-            attributes={
-                "decision": "pending" if pending_choice else decision.decision.value if decision else "browse",
-                "skip_code": decision.skip_code if decision else "",
-                "hard_rule": decision.hard if decision else False,
-                "is_group": is_group,
-                "reason": decision.reason if decision else "已打开当前 QQ 窗口",
-            },
-        )
+        if previous_input is None:
+            emit_event(
+                logger,
+                logging.INFO,
+                event_name="reply_decision_pending" if pending_choice else "reply_decision_made",
+                message="本轮选择是否参与" if pending_choice or group_browse else "决定回应",
+                attributes={
+                    "decision": "pending" if pending_choice else decision.decision.value if decision else "browse",
+                    "skip_code": decision.skip_code if decision else "",
+                    "hard_rule": decision.hard if decision else False,
+                    "is_group": is_group,
+                    "reason": decision.reason if decision else "已打开当前 QQ 窗口",
+                },
+            )
 
         # 4) 建轮次 + 落用户消息
         if is_group and not effective.dialogue.group_reply_delivery_enabled:
@@ -1896,30 +1913,36 @@ class InboundBridge:
                 turn_id=turn.id, decision="reply", handled_as="pending", processing_status="waiting",
                 processing_reason="turn_checking", processing_pending_id=checking,
             )
-        await decision_calls.save(turn.id, attempt=int(turn.attempt or 1), sources=self._merged_message_ids + self._mention_ids)
+        if ticket:
+            await ticket.recover_generation(self._session, conversation, turn)
+        if previous_input is None:
+            await decision_calls.save(
+                turn.id, attempt=int(turn.attempt or 1), sources=self._merged_message_ids + self._mention_ids,
+            )
         if interest is not None:
             turn.group_interest = interest.telemetry()
             record_group_interest(interest, window_id=window.id, turn_id=turn.id)
-        emit_event(
-            logger,
-            logging.INFO,
-            event_name="turn_started",
-            message="轮次开始",
-            attributes={
-                "turn_id": turn.id,
-                "window_id": window.id,
-                "is_group": is_group,
-                "source": "connector",
-                "config_revision": effective.revision,
-                "direct_inbound_debug": self.direct_inbound_debug,
-            },
-        )
+        if previous_input is None or turn.state == "pending":
+            emit_event(
+                logger,
+                logging.INFO,
+                event_name="turn_started",
+                message="轮次开始",
+                attributes={
+                    "turn_id": turn.id,
+                    "window_id": window.id,
+                    "is_group": is_group,
+                    "source": "connector",
+                    "config_revision": effective.revision,
+                    "direct_inbound_debug": self.direct_inbound_debug,
+                },
+            )
         self.diagnostic_turn_id = turn.id
         # 重投（事件认领被释放后 OneBot 重发）时，这一轮可能**已经生成过正文、
         # 也已经发出去几段**。那种情况只续发剩下的段：**不再调一次模型**
         # （二次生成会让同一轮出现两版不同的话，而段级幂等键是按第一版记的），
         # 也不重复落一条用户消息。
-        resumed = await self._resumable_reply(turn) if not is_group else None
+        resumed = await self._resumable_reply(turn, subject_id=subject_id) if not is_group else None
         resume_sticker = None
         if not is_group and not resumed and turn.state == "completed":
             previous = await self._sticker_operation(f"plan_{turn.id}")
@@ -1985,11 +2008,11 @@ class InboundBridge:
                 handled_as="replied", handled_reason=decision.reason, viewed_ids=decision_ids,
             )
         pending_quote = None
-        if not (audio and audio.restored):
+        if previous_input is None and not (audio and audio.restored):
             if command is None:
                 pending_quote = await self._note_continuity_input(window, user_row, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(user_row, envelope, subject_id, text, quoted_id)
-        if decision is not None:
+        if decision is not None and previous_input is None:
             await self._record_followup(
                 decision, subject_id=subject_id, window_id=window.id, message_id=user_row.message_id,
             )
@@ -2128,6 +2151,8 @@ class InboundBridge:
         reply_text = turn_result.text
         if ticket and ticket.followup_id:
             return self._interrupted_reply(turn, subject_id)
+        if ticket is not None:
+            await ticket.require_current(self._session)
         if turn_result.state in {"checking", "superseded", "receipts"}:
             from ling.kernel.platform_turn import remember_check
 
@@ -2911,7 +2936,7 @@ class InboundBridge:
             await queue_for_target(self._session, receipt)
 
     async def _resumable_reply(
-        self, turn: Turn, *, sealed_only: bool = False,
+        self, turn: Turn, *, sealed_only: bool = False, subject_id: str | None = None,
     ) -> tuple[str, ReplyReceiptTarget] | None:
         """继续已写入的语音回复，或已有分段投递记录的文字回复。"""
         from ling.capabilities.delivery import PART_SCOPE
@@ -2949,7 +2974,17 @@ class InboundBridge:
                 .limit(1)
             )
         ).scalar_one_or_none()
-        return (str(message.text), receipt) if claimed else None
+        if claimed:
+            return str(message.text), receipt
+        if subject_id and self._ticket and self._ticket.previous_turn_id == turn.id and turn.state == "completed":
+            # 接手时首段可能还没有认领。只有同一人、同一尝试确实准许发出的稿件才可续发。
+            from ling.kernel.platform_turn import recheck
+
+            saved = await recheck(receipt, self._actor_id, subject_id=subject_id)
+            draft = saved.data.get("message")
+            if saved.event == "turn.completed" and isinstance(draft, dict) and draft.get("message_id") == message.id:
+                return str(message.text), receipt
+        return None
 
     async def _sticker_operation(self, plan_id: str) -> Operation | None:
         from ling.capabilities.delivery import PART_SCOPE
@@ -4177,6 +4212,7 @@ class InboundBridge:
             window_id=window_id,
             subject_id=subject_id,
             turn_id=turn_id,
+            attempt=attempt,
             user_text=text,
             config=effective,
             persona_id=persona_id,
@@ -4397,6 +4433,8 @@ class InboundBridge:
         projection: tuple[str, tuple[str, ...]] | None = None
 
         async def projection_allowed() -> bool:
+            if self._ticket and not await self._ticket.claim.current(self._session):
+                return False
             route = getattr(self, "_verified_private_path", None)
             if not is_group and route and (
                 getattr(self._connector, "_ling_runtime_active", True) is False
@@ -4543,7 +4581,7 @@ class InboundBridge:
                         window_ref=envelope.window_ref,
                         subject_id=subject_id,
                         is_group=is_group,
-                        **cast(Any, {"before_send": before_send} if projection or first_group_check else {}),
+                        **cast(Any, {"before_send": before_send} if projection or first_group_check or self._ticket else {}),
                         **cast(Any, {"actions": actions} if actions else {}),
                         **cast(Any, {"reply_target": reply_target} if reply_target else {}),
                     )
