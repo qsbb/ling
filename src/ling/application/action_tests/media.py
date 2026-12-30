@@ -19,7 +19,7 @@ from ling.domains.media.video import VideoReadError
 from ling.domains.media.watch import video_quota_denial
 from ling.domains.speech.asr_providers import build_asr_provider
 from ling.domains.speech.audio_input import prepare_audio
-from ling.domains.speech.orchestration import SpeechOrchestrator
+from ling.domains.speech.orchestration import SpeechOrchestrator, SynthesisClaimLost
 from ling.infra.db import session_scope
 from ling.kernel.qq_voice_open import transcribe_once
 from ling.ports.model import ModelError, ModelErrorKind
@@ -43,19 +43,25 @@ async def synthesize(settings, config, run):
         if job is None:
             return run.block("今日合成字符额度不足")
         run.steps.append(f"音色已就绪 · {voice.provider_id} / {voice.model_id}")
-        speech = SpeechOrchestrator(db, tts=voice.provider, media=service.media)
+        speech = SpeechOrchestrator(
+            db, tts=voice.provider, media=service.media, request_policy=voice.request_policy,
+        )
         try:
-            async with service._provider_scope(job), asyncio.timeout(90):
+            async with service._provider_scope(job):
                 run.called = True
                 _, data, _ = await speech._collect(
                     TtsRequest(voice.model_id, PHRASE, voice.voice, "wav"), voice.voice
                 )
             run.steps.append("已收到完整音频流")
             decoded = await prepare_audio(data)
-        except TimeoutError:
-            job.state = "uncertain"
-            return run.result("unknown", "合成超时，计费结果未知")
+        except SynthesisClaimLost as lost:
+            if isinstance(lost.__context__, asyncio.CancelledError):
+                raise lost.__context__ from None
+            return run.result("unknown", "语音合成任务已由其他进程接管，未确认完成")
         except Exception as exc:
+            if isinstance(exc, TimeoutError) or getattr(exc, "kind", None) == SpeechErrorKind.timeout:
+                job.state = "uncertain"
+                return run.result("unknown", "合成超时，计费结果未知")
             job.state = "failed"
             return run.result("failed", failure_reason(exc, stage="语音合成或解码"))
         if decoded.silent:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from ling.capabilities.voice_reply import VoiceReplyService
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Operation, SpeechSynthesisJob
 from ling.models.router import StreamOutcome
+from ling.ports.config import RequestPolicy
 from ling.ports.model import ModelChunk
 from ling.ports.speech import AudioSpec, SpeechUsage, TtsChunk, TtsEnd, TtsStart
 from tests.integration.test_activity_boundaries import _at, _choose_simulation, _seed_day, _tick
@@ -58,6 +60,52 @@ async def test_owner_only_and_confirmation(logged_in):
     ).status_code == 403
 
 
+@pytest.mark.parametrize("path", ["action", "reply", "recovered"])
+async def test_tts_provider_limit_is_enforced_without_publishing_partial_audio(logged_in, monkeypatch, path):
+    from tests.integration.test_voice_reply_acceptance import (
+        VOICE_PROVIDER,
+        _completed_message,
+        _event_text,
+        _install_voice_runtime,
+        _publish_voice_settings,
+        _start_web_turn,
+        _VoiceModelEndpoint,
+        _VoiceTtsEndpoint,
+    )
+
+    monkeypatch.setitem(VOICE_PROVIDER, "timeout_seconds", 1)
+    tts = _VoiceTtsEndpoint()
+    model = _VoiceModelEndpoint("<<动作 {code} 语音>>\n合成尚未结束。")
+    _install_voice_runtime(logged_in, monkeypatch, model, tts)
+    await _publish_voice_settings(logged_in)
+
+    async def slow(_body):
+        if path == "recovered":
+            from datetime import timedelta
+
+            from ling.capabilities.voice_reply import recover_synthesis_jobs
+            from ling.infra.models import utcnow
+
+            async with session_scope() as db:
+                assert await recover_synthesis_jobs(db, cutoff=utcnow() + timedelta(minutes=1)) == 1
+        else:
+            await asyncio.sleep(1.5)
+
+    tts.on_request = slow
+    if path != "reply":
+        result = await run(logged_in, "tts")
+        assert result["status"] == "unknown" and "audio" not in result
+        assert (await run(logged_in, "tts"))["status"] == "unknown"
+    else:
+        _, events = await _start_web_turn(logged_in)
+        message = _completed_message(events)
+        assert message["speech_state"] == "failed" and not message["audio_asset_id"]
+        assert "合成尚未结束" not in _event_text(events)
+    assert len(tts.calls) == 1
+    async with session_scope() as db:
+        assert (await db.scalars(select(SpeechSynthesisJob.state))).one() == "uncertain"
+
+
 async def test_voice_budget_replay_and_failed_count(logged_in, monkeypatch):
     calls = []
 
@@ -71,6 +119,7 @@ async def test_voice_budget_replay_and_failed_count(logged_in, monkeypatch):
 
     prepared = SimpleNamespace(
         provider=TTS(),
+        request_policy=RequestPolicy(),
         voice=object(),
         model_id="voice",
         provider_id="speaker",

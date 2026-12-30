@@ -101,8 +101,10 @@ from ling.domains.speech.natural_voice import (
     normalize_speech_text,
 )
 from ling.infra.models import IdempotencyKey, utcnow
+from ling.infra.request_limits import MAX_MODEL_LEASE_SECONDS
 from ling.infra.security import new_id
 from ling.ops.diagnostics import record
+from ling.ports.config import RequestPolicy
 from ling.ports.speech import (
     ExpressionIntent,
     FishAudioVoice,
@@ -158,13 +160,8 @@ logger = logging.getLogger("ling.domains.speech.orchestration")
 #: scope 会让投递的失败状态被读成合成的失败状态。
 SYNTHESIS_SCOPE = "speech_synthesis"
 
-#: `in_progress` 超过这么久视为**前任死了**，允许重新抢占。
-#:
-#: 为什么不永久占着：一个 worker 在合成中途被 kill，键就永远停在 `in_progress`，
-#: 这条消息**永远发不出语音**，而且没有任何报错——用户只会觉得"她今天怎么不
-#: 发语音了"。给一个远大于最长合成耗时的租期（TTS 一般几秒，取 5 分钟），
-#: 过期即视为放弃。
-STALE_CLAIM_SECONDS = 300
+#: 旧请求可能用了不同修订，按最长时限判断中断。中断时厂商可能已计费。
+STALE_CLAIM_SECONDS = MAX_MODEL_LEASE_SECONDS
 
 
 class SynthesisState(StrEnum):
@@ -462,8 +459,10 @@ class SpeechOrchestrator:
         *,
         tts: TtsProvider,
         media: MediaSink,
+        request_policy: RequestPolicy = RequestPolicy(),
         provider_scope: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
     ) -> None:
+        self._request_policy = request_policy
         self._provider_scope = provider_scope
         self._session = session
         self._tts = tts
@@ -563,8 +562,8 @@ class SpeechOrchestrator:
         三种走向：
 
         1. **没有键** → 插入并合成（正常路径）；
-        2. **有键、状态可继续**（`failed`，或过期的 `in_progress`）→ 重置后合成；
-        3. **有键、状态不可继续**（`succeeded` / `uncertain` / 新鲜的
+        2. **有键、状态可继续**（`failed`）→ 重置后合成；
+        3. **有键、状态不可继续**（`succeeded` / `uncertain` /
            `in_progress`）→ **不合成**，返回一个表达该状态的 outcome。
         """
         key = f"{request.turn_id}:{request.message_id}"
@@ -640,6 +639,9 @@ class SpeechOrchestrator:
             await self._session.flush()
             return SpeechOrchestrator._Claim(row=row)
 
+        if state is SynthesisState.in_progress and _is_stale(row):
+            # Do not overwrite the original worker's receipt. Durable recovery owns settlement.
+            state, detail = SynthesisState.uncertain, "interrupted"
         if state is SynthesisState.uncertain:
             # **绝不重新合成**。上游可能已经计费，再合成一次就是花第二遍钱。
             # 也不能说它失败：我们不知道它成没成。
@@ -657,7 +659,7 @@ class SpeechOrchestrator:
                 )
             )
 
-        if state is SynthesisState.in_progress and not _is_stale(row):
+        if state is SynthesisState.in_progress:
             # 另一个 worker 正在合成同一段。不抢、不重复合成。
             logger.info("语音合成已被其他执行者处理中，跳过 key=%s", key)
             return SpeechOrchestrator._Claim(
@@ -669,7 +671,7 @@ class SpeechOrchestrator:
                 )
             )
 
-        # `failed`，或过期的 `in_progress`：可以重来。
+        # 只有明确失败、未发生计费时允许重试。
         _reset_claim(row)
         await self._session.flush()
         return SpeechOrchestrator._Claim(row=row)
@@ -765,17 +767,30 @@ class SpeechOrchestrator:
         start: TtsStart | None = None
         end: TtsEnd | None = None
 
-        stream = await self._call_provider(tts_request, voice)
-        async for event in stream:
-            if isinstance(event, TtsStart):
-                start = event
-            elif isinstance(event, TtsEnd):
-                end = event
-            elif isinstance(event, TtsChunk):
-                if event.audio:
-                    chunks.append(event.audio)
-            else:  # pragma: no cover - 端口只有三种事件
-                logger.warning("忽略未知的 TTS 事件类型：%s", type(event).__name__)
+        # 整段返回的供应商无法报告真实的首段音频，按整体时限等待。
+        capabilities = getattr(self._tts, "capabilities", None)
+        native = callable(capabilities) and capabilities(tts_request.model_id).streaming == "native"
+        policy = self._request_policy
+        now = asyncio.get_running_loop().time()
+        total = now + policy.timeout_seconds
+        first = min(now + policy.first_response_seconds, total) if native else total
+        try:
+            async with asyncio.timeout_at(first) as deadline:
+                stream = await self._call_provider(tts_request, voice)
+                async for event in stream:
+                    if isinstance(event, TtsStart):
+                        start = event
+                    elif isinstance(event, TtsEnd):
+                        end = event
+                    elif isinstance(event, TtsChunk):
+                        if event.audio:
+                            if not chunks and first < total:
+                                deadline.reschedule(total)
+                            chunks.append(event.audio)
+                    else:  # pragma: no cover - 端口只有三种事件
+                        logger.warning("忽略未知的 TTS 事件类型：%s", type(event).__name__)
+        except TimeoutError as exc:
+            raise SpeechError(SpeechErrorKind.timeout, "语音合成响应超时") from exc
 
         if start is None:
             raise SpeechError(

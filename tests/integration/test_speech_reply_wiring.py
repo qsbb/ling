@@ -123,7 +123,7 @@ class FakeTts:
     def capabilities(self, model_id: str):  # noqa: ANN001,ANN201
         from ling.ports.speech import TtsCapabilities
 
-        return TtsCapabilities(formats=frozenset({"mp3"}), streaming="buffered")
+        return TtsCapabilities(formats=frozenset({"mp3"}), streaming="buffered", cancellable_transport=True)
 
     async def cancel(self, *, attempt_id: str) -> None:
         return None

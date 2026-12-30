@@ -37,7 +37,12 @@ from ling.infra.security import load_signing_root_key, new_id
 from ling.logging_setup import emit_event
 from ling.ops.diagnostics import record, scope
 from ling.ports.channel import ChannelConnector
-from ling.ports.config import EffectiveConfig, VoiceWillingness, voice_requirement_issue
+from ling.ports.config import (
+    EffectiveConfig,
+    RequestPolicy,
+    VoiceWillingness,
+    voice_requirement_issue,
+)
 from ling.ports.model import normalize_provider_kind
 from ling.ports.speech import (
     AudioInput,
@@ -160,6 +165,7 @@ class PreparedVoice:
     provider_id: str
     model_id: str
     daily_characters: int = 0
+    request_policy: RequestPolicy = RequestPolicy()
 
 
 class VoiceReplyService:
@@ -211,6 +217,7 @@ class VoiceReplyService:
             ),
             provider_id=tts.provider_id,
             model_id=tts.model_id,
+            request_policy=RequestPolicy(**effective.providers[tts.provider_id].request_fields()),
             daily_characters=int(
                 effective.providers[tts.provider_id].extra.get("tts_daily_characters") or 0
             ),
@@ -355,6 +362,7 @@ class VoiceReplyService:
                 outcome = await SpeechOrchestrator(
                     self.session,
                     tts=prepared.provider,
+                    request_policy=prepared.request_policy,
                     media=self.media,
                     provider_scope=lambda: self._provider_scope(job),
                 ).synthesize(

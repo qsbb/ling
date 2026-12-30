@@ -4103,6 +4103,7 @@ async def _build_speech_reply(*, effective: EffectiveConfig, session) -> _Speech
         orchestrator=SpeechOrchestrator(
             session,
             tts=tts.provider,
+            request_policy=effective.providers.get(tts.provider_id) or effective.request_policy,
             media=media,  # type: ignore[arg-type]
         ),
         media=media,

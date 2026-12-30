@@ -29,9 +29,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
@@ -64,6 +65,7 @@ from ling.infra.db import session_scope
 from ling.infra.media_assets import MediaAssetRow
 from ling.infra.models import IdempotencyKey
 from ling.ports.channel import ChannelError
+from ling.ports.config import RequestPolicy
 from ling.ports.speech import (
     AudioSpec,
     ExpressionIntent,
@@ -130,7 +132,7 @@ class FakeTts:
         from ling.ports.speech import TtsCapabilities
 
         return TtsCapabilities(
-            formats=frozenset({"mp3", "wav"}), streaming="buffered"
+            formats=frozenset({"mp3", "wav"}), streaming="buffered", cancellable_transport=True
         )
 
     async def cancel(self, *, attempt_id: str) -> None:
@@ -170,7 +172,7 @@ class AdapterStyleTts:
     def capabilities(self, model_id: str):  # noqa: ANN201
         from ling.ports.speech import TtsCapabilities
 
-        return TtsCapabilities(formats=frozenset({"mp3"}), streaming="buffered")
+        return TtsCapabilities(formats=frozenset({"mp3"}), streaming="buffered", cancellable_transport=True)
 
     async def cancel(self, *, attempt_id: str) -> None:
         return None
@@ -197,7 +199,7 @@ class TruncatedTts:
     def capabilities(self, model_id: str):  # noqa: ANN201
         from ling.ports.speech import TtsCapabilities
 
-        return TtsCapabilities(formats=frozenset({"mp3"}), streaming="buffered")
+        return TtsCapabilities(formats=frozenset({"mp3"}), streaming="buffered", cancellable_transport=True)
 
     async def cancel(self, *, attempt_id: str) -> None:
         return None
@@ -296,13 +298,13 @@ def text_intent() -> ExpressionIntent:
     return ExpressionIntent(output_modality="text", source="default", config_revision=1)
 
 
-async def _orchestrate(tmp_path, tts, request: SynthesisRequest):  # noqa: ANN001,ANN202
+async def _orchestrate(tmp_path, tts, request: SynthesisRequest, **options):  # noqa: ANN001,ANN202
     """在一段 session_scope 里跑一次合成，返回 (outcome, 会话外可见的键状态)。"""
     async with session_scope() as session:
         media = GeneratedMediaService(
             session, data_dir=tmp_path, root_key=ROOT_KEY, base_url=BASE_URL
         )
-        orchestrator = SpeechOrchestrator(session, tts=tts, media=media)
+        orchestrator = SpeechOrchestrator(session, tts=tts, media=media, **options)
         outcome = await orchestrator.synthesize(request)
         await session.commit()
         key = await session.execute(
@@ -435,6 +437,57 @@ async def test_合成失败不重复计费的类型允许重来(web_env, tmp_pat
     second, _ref2 = await _orchestrate(tmp_path, tts, request)
     assert tts.calls == 2, "failed 状态必须允许重新合成"
     assert second.ready is True
+
+
+@pytest.mark.parametrize("age", [310, 3600])
+async def test_合成中途不能凭时间重新计费(web_env, tmp_path, age):
+    request = make_request()
+    async with session_scope() as session:
+        session.add(IdempotencyKey(
+            id="prior", scope=SYNTHESIS_SCOPE, key=f"{request.turn_id}:{request.message_id}",
+            created_at=datetime.now(UTC) - timedelta(seconds=age),
+            result_ref=encode_state(SynthesisState.in_progress),
+        ))
+    tts = FakeTts()
+    result, _ = await _orchestrate(tmp_path, tts, request)
+    assert tts.calls == 0 and result.failed
+    assert result.billed_uncertain == (age == 3600)
+
+
+@pytest.mark.parametrize("pause", ["empty", "partial", "complete", "buffered"])
+async def test_首段有效音频和全程分别计时(web_env, tmp_path, pause):
+    class Delayed(FakeTts):
+        def capabilities(self, model_id):
+            from dataclasses import replace
+
+            caps = super().capabilities(model_id)
+            return caps if pause == "buffered" else replace(caps, streaming="native")
+
+        async def synthesize(self, request, *, call):
+            async for event in super().synthesize(request, call=call):
+                if isinstance(event, TtsChunk):
+                    if pause in {"empty", "buffered"}:
+                        yield TtsChunk(sequence=0, audio=b"")
+                        await asyncio.sleep(0.08)
+                    yield event
+                    if pause == "partial":
+                        await asyncio.Event().wait()
+                    await asyncio.sleep(0.08)
+                else:
+                    yield event
+
+    tts = Delayed()
+    request = make_request()
+    policy = RequestPolicy(first_response_seconds=0.04, timeout_seconds=0.5)
+    async with asyncio.timeout(3):
+        result, ref = await _orchestrate(tmp_path, tts, request, request_policy=policy)
+    if pause in {"complete", "buffered"}:
+        assert result.ready
+    else:
+        assert result.failed and result.billed_uncertain and result.artifact is None
+        assert decode_state(ref) == (SynthesisState.uncertain, "timeout")
+        await _orchestrate(tmp_path, tts, request)
+    assert tts.calls == 1
 
 
 async def test_超时绝不重新合成避免重复计费(web_env, tmp_path) -> None:
