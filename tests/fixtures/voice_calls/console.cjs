@@ -23,8 +23,9 @@ async function main() {
       errors.push([path, res.status()]);
     }
   });
+  const isCall = socket => socket.url().endsWith('/v1/voice-calls/media');
   page.on('websocket', socket => {
-    if (!socket.url().endsWith('/v1/voice-calls/media')) return;
+    if (!isCall(socket)) return;
     socket.on('framereceived', ({payload}) => {
       if (typeof payload !== 'string') return;
       const {type, state, confirmed_until, code, reason} = JSON.parse(payload);
@@ -106,8 +107,18 @@ async function main() {
     const dialog = page.getByTestId('voice-call-overlay');
     await dialog.getByText(/暮雨/).waitFor();
     await dialog.getByText('本次显示实时字幕').click();
-    await button('开麦拨号', dialog).click();
-    await dialog.getByText(/周日去哪里/).waitFor();
+    // A final transcript is visible before the turn is accepted. Muting then can discard it.
+    const accepted = page.waitForEvent('websocket', isCall).then(socket =>
+      socket.waitForEvent('framereceived', ({payload}) => {
+        if (typeof payload !== 'string') return false;
+        const event = JSON.parse(payload);
+        return event.type === 'input.accepted' && event.source === 'asr';
+      }));
+    await Promise.all([
+      accepted,
+      button('开麦拨号', dialog).click(),
+      dialog.getByText(/周日去哪里/).waitFor(),
+    ]);
     await button('静音', dialog).click();
     await dialog.getByText(/去河边吧/).waitFor();
     const waitForQuiet = async () => {
