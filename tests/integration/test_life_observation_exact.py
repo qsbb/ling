@@ -56,6 +56,31 @@ async def test_verified_result_remains_a_bounded_source_past_preview_cutoff(logg
         assert await observation_dependencies_current(db, settings, bound, now=later) is False
 
 
+async def test_phone_verifies_a_moving_reading_at_its_original_sample_but_checks_access_now(logged_in):
+    from ling.kernel.phone_attention import PhoneObservation, _fact_versions
+
+    settings = replace(logged_in.settings, autonomous_life_enabled=True, agenda_observation_enabled=True)
+    actor = settings.actor_id
+    start = datetime(2030, 5, 5, 6, tzinfo=UTC)
+    req = ObserveRequest(actor, "phone", start, "UTC", start, start + timedelta(minutes=10),
+                         budget=None, strict_time=True)
+    async with session_scope() as db:
+        db.add(AffectState(
+            id="feel-phone", actor_id=actor, emotion="好奇", scope="global", window_id="",
+            intensity=0.8, decay_per_hour=0.9, updated_at=start,
+        ))
+    async with session_scope() as db:
+        observed = await read_observation(db, req, settings)
+        assert any(item.source == "affect" for item in observed.facts)
+        choice = PhoneObservation(settings, req, _fact_versions(observed))
+        later = start + timedelta(seconds=40)
+        assert await choice.current(db, later)
+        row = await db.get_one(AffectState, "feel-phone")
+        row.scope, row.window_id = "window", "another-room"
+    async with session_scope() as db:
+        assert not await choice.current(db, later)
+
+
 async def test_fading_feeling_does_not_withdraw_the_same_readable_snapshot(logged_in):
     settings = replace(logged_in.settings, autonomous_life_enabled=True, agenda_observation_enabled=True)
     actor = settings.actor_id

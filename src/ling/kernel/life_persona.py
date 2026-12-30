@@ -7,14 +7,9 @@ from collections.abc import Sequence
 
 from ling.domains.persona.profile import legacy_narrative, render_entries, visible_entries
 from ling.domains.persona.service import PersonaView
-from ling.models.request_limits import (
-    estimate_input_tokens,
-    estimate_text_tokens,
-    input_capacity,
-    tool_tokens,
-)
+from ling.models.request_limits import estimate_text_tokens, json_headroom
 from ling.ports.config import EffectiveConfig
-from ling.ports.model import ChatMessageIn, ModelTarget, ToolDefinition
+from ling.ports.model import ModelTarget, ToolDefinition
 
 
 def project(persona: PersonaView | None) -> dict:
@@ -60,31 +55,21 @@ def fit(
     # Preserve the usual text format for the model, independent of how many
     # entries survived. Never parse the text back into preferences.
     full = packet(render(original))
-    binding = target or cfg.resolve_profile(profile)
-    provider = cfg.providers.get(binding.provider_id or "")
-    if not provider or not binding.model_id:
-        return full
-    available, _ = input_capacity(provider, binding.model_id)
-    if available is None:
-        return full
-    available -= tool_tokens(tools, parallel=False)
     separators = (",", ":") if compact else (", ", ": ")
 
-    def cost(candidate: dict) -> int:
-        return estimate_input_tokens((
-            ChatMessageIn("system", prompt),
-            ChatMessageIn("user", json.dumps(candidate, ensure_ascii=False, separators=separators)),
-        ))
+    def remaining_input(candidate: dict) -> int | None:
+        return json_headroom(cfg, profile, prompt, candidate, target=target, tools=tools, compact=compact)
 
-    if cost(full) <= available:
+    available = remaining_input(full)
+    if available is None or available >= 0:
         return full
     optional = {"角色", "适用设定", "兴趣性格"}
     kept = {key: value for key, value in original.items() if key not in optional}
     kept["人设范围"] = "窗口有限，只展示放得下的完整设定。未展示的内容不能推断为偏好或许可。"
     # Deadline and capacity are still enforced by the router. A mandatory
     # observation that is too big cannot become a different, smaller fact.
-    room = available - cost(packet(kept))
-    if room < 0:
+    room = remaining_input(packet(kept))
+    if room is None or room < 0:
         kept.pop("人设范围")
         return packet(kept)
 

@@ -12,15 +12,22 @@ from ling.domains.agenda.observation import ObservationRegistry, ObservationSour
 from ling.kernel import phone_attention as phone
 from ling.kernel.attention_state import AttentionNow
 from ling.kernel.visibility import GROUP_VISIBILITY
+from ling.models.request_limits import estimate_input_tokens
+from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig, ProviderModel
 
 
-@pytest.mark.parametrize(("enabled", "paused"), [(True, False), (True, True), (False, False)])
-async def test_phone_opening_receives_only_current_actor_observations(monkeypatch, enabled, paused):
+@pytest.mark.parametrize(("enabled", "paused", "tokens"), [
+    (True, False, None), (True, False, 16384), (True, False, 1200), (True, True, None), (False, False, None),
+])
+async def test_phone_opening_receives_only_current_actor_observations(monkeypatch, enabled, paused, tokens):
     at = datetime(2026, 12, 18, 10, tzinfo=UTC)
     settings = SimpleNamespace(actor_id="self", autonomous_life_enabled=enabled,
                                agenda_observation_enabled=True)
-    effective = SimpleNamespace(revision=1, persona_id="p", model_timeout=lambda _: 90, dialogue=SimpleNamespace(
-        quiet_start=(0, 0), quiet_end=(0, 0)), life=None)
+    effective = EffectiveConfig(
+        revision=1, persona_id="p", test_mode=True,
+        providers={"p": ProviderConfig("p", "fake", models=(ProviderModel("a", context_window_tokens=tokens),))},
+        profiles={"life.action": ProfileBinding("life.action", "p", "a")},
+    )
     cfg = SimpleNamespace(effective=AsyncMock(return_value=effective))
     window = SimpleNamespace(id="private-window-id", actor_id="self", visibility=GROUP_VISIBILITY,
                              archived=False, contact_unavailable=False, trusted_instance_key=("onebot", "private"),
@@ -44,9 +51,12 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
     monkeypatch.setattr(phone, "current_attention", attention)
     monkeypatch.setattr(phone, "autonomous_life_paused", AsyncMock(return_value=paused))
 
-    fact = OfferedFact("private-key", "self", "作者观察", "v1", label="空余位置", value=0)
+    fact = OfferedFact("private-key", "self", "作者观察", "v1", label="空余位置", value=0, required=True)
     other = OfferedFact("other-key", "other", "作者观察", "v1", text="other actor secret")
-    offered = [fact, other]
+    optional = [OfferedFact(
+        f"optional-{i}", "self", "作者观察", "v1", text=f"雨停以后留意{i}" + "书架上的信。" * 40,
+    ) for i in range(8)]
+    offered = [fact, other, *optional]
     requests = []
 
     async def read(request):
@@ -102,12 +112,26 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
         assert model["facts"][0]["value"] == 0 and "精力" not in model
         assert requests[0].mode == "phone" and requests[0].audience == "actor"
         assert requests[0].subject_id is None and requests[0].strict_time
+        shown = {f["text"] for f in model["facts"] if "text" in f}
+        assert shown and shown <= {o.text for o in optional}
+        if tokens == 1200:
+            assert len(shown) < len(optional)
+            assert estimate_input_tokens(serialized[0]) <= 900
+            skipped = next(item for item in optional if item.text not in shown)
+            offered.remove(skipped)
+            assert await picked.authorized(session, settings.actor_id)
+        else:
+            assert len(shown) == len(optional)
+        visible = next(item for item in optional if item.text in shown)
+        offered.remove(visible)
+        assert not await picked.authorized(session, settings.actor_id)
+        offered.append(visible)
         offered.remove(fact)
         assert not await picked.authorized(session, settings.actor_id)
-        assert session.scalars.await_count == 2  # denied before touching the notice the third time
+        assert session.scalars.await_count == 2 + int(tokens == 1200)  # only successful checks read messages
         offered.append(fact)
     else:
         assert "facts" not in model and model["精力"] == 50 and not requests
     attention.return_value = AttentionNow(version=("different-activity",))
     assert not await picked.authorized(session, settings.actor_id)
-    assert session.scalars.await_count == 2
+    assert session.scalars.await_count == 2 + int(tokens == 1200)

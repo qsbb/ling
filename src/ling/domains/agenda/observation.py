@@ -300,18 +300,25 @@ class Observation:
                 return False
         return True
 
+    def select(self, aliases: frozenset[str]) -> Observation:
+        """Thin an already authorized view without changing evidence identifiers or dropping required input."""
+        kept = tuple(item for item in self.facts if item.fact.required or item.alias in aliases)
+        if len(kept) == len(self.facts):
+            return self
+        omitted = {item.source for item in self.facts if not item.fact.required and item.alias not in aliases}
+        return replace(
+            self, facts=kept, deferred_count=self.deferred_count + len(self.facts) - len(kept),
+            coverage=tuple(
+                (source, "partial" if source in omitted and status == "complete" else status)
+                for source, status in self.coverage
+            ),
+        )
+
     def trim_one(self) -> Observation:
         """Remove the lowest-priority optional fact, keeping surviving aliases."""
-        for index in range(len(self.facts) - 1, -1, -1):
-            if not self.facts[index].fact.required:
-                return replace(
-                    self, facts=(*self.facts[:index], *self.facts[index + 1:]),
-                    deferred_count=self.deferred_count + 1,
-                    coverage=tuple(
-                        (source, "partial" if source == self.facts[index].source and status == "complete" else status)
-                        for source, status in self.coverage
-                    ),
-                )
+        for item in reversed(self.facts):
+            if not item.fact.required:
+                return self.select(self.aliases - {item.alias})
         return self
 
 

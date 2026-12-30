@@ -8,12 +8,13 @@ from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from typing import Any
 
-from ling.ports.config import ProviderConfig
+from ling.ports.config import EffectiveConfig, ProviderConfig
 from ling.ports.model import (
     ChatMessageIn,
     ModelError,
     ModelErrorKind,
     ModelRequest,
+    ModelTarget,
     ProviderKind,
     ToolDefinition,
     media_request_error,
@@ -141,6 +142,23 @@ def input_capacity(provider: ProviderConfig, model_id: str) -> tuple[int | None,
 def estimate_input_tokens(messages: Sequence[ChatMessageIn]) -> int:
     """与发送时一致的纯消息费用，不含工具声明。"""
     return _MESSAGE_OVERHEAD + sum(map(_message_tokens, messages))
+
+
+def json_headroom(
+    config: EffectiveConfig, profile: str, prompt: str, data: dict, *,
+    target: ModelTarget | None = None, tools: Sequence[ToolDefinition] = (), compact: bool = False,
+) -> int | None:
+    """Remaining input for a system message and one JSON observation. Negative means over budget."""
+    binding = target or config.resolve_profile(profile)
+    provider = config.providers.get(binding.provider_id or "")
+    if not provider or not binding.model_id:
+        return None
+    available, _ = input_capacity(provider, binding.model_id)
+    if available is None:
+        return None
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":") if compact else None)
+    messages = (ChatMessageIn("system", prompt), ChatMessageIn("user", payload))
+    return available - estimate_input_tokens(messages) - tool_tokens(tools, parallel=False)
 
 
 def tool_headroom(
