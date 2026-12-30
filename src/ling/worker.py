@@ -28,7 +28,7 @@ import os
 import signal
 import socket
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -140,6 +140,7 @@ _MEMORY_ROUTER: ModelRouter | None = None
 # None 表示本进程尚未启动模型路由，-1 表示加载失败，下一轮应当重试。
 _SECRET_CACHE_REVISION: int | None = None
 _ROUTER_REFRESH_LOCK = asyncio.Lock()
+_PROVIDER_CHECK: Callable[[EffectiveConfig], None] | None = None
 
 
 async def init_memory_router() -> bool:
@@ -175,7 +176,8 @@ async def init_memory_router() -> bool:
                 session, box, test_mode_default=settings.test_mode,
                 persona_id=settings.persona_id,
             )
-            enabled = set((await svc.effective()).providers)
+            effective = await svc.effective()
+            enabled = set(effective.providers)
             for pid in list(staged):
                 if pid not in enabled:
                     staged.pop(pid, None)
@@ -213,7 +215,8 @@ async def init_memory_router() -> bool:
 
     # 可达性只用于诊断。探测错误不能丢掉已经加载的路由。
     try:
-        await _probe_provider_reachability()
+        if _PROVIDER_CHECK is not None:
+            _PROVIDER_CHECK(effective)
     except Exception as exc:  # noqa: BLE001
         logger.info("供应商可达性探测跳过: %s", type(exc).__name__)
     return True
@@ -394,46 +397,57 @@ async def _extract_candidates(
         return fallback_candidates(user_text)
 
 
-async def _probe_provider_reachability() -> None:
-    """探测本进程能否连到已绑定的模型供应商。
+@contextlib.asynccontextmanager
+async def _provider_diagnostics() -> AsyncIterator[None]:
+    """进程托管一次只跑一轮的连接诊断，配置刷新只交接已启用的地址。"""
+    from urllib.parse import urlsplit
 
-    只做 TCP 连接（不发业务请求）：目的是区分"配置错了"和"这个进程压根
-    出不了网"。连不上就报 WARNING 并指明 host——这类故障不会让进程退出，
-    只会让能力悄悄变差，所以必须显式喊出来。
-    """
-    import socket
-    from urllib.parse import urlparse
+    global _PROVIDER_CHECK
+    previous: set[tuple[str, int]] = set()
+    checks: set[asyncio.Task[None]] = set()
+    task: asyncio.Task[None] | None = None
 
+    def changed(config: EffectiveConfig) -> None:
+        nonlocal previous, task
+        targets: set[tuple[str, int]] = set()
+        for provider in config.providers.values():
+            if not provider.enabled or not provider.base_url:
+                continue
+            try:
+                url = urlsplit(provider.base_url)
+                if url.hostname and url.scheme in {"http", "https"}:
+                    targets.add((url.hostname, url.port or (443 if url.scheme == "https" else 80)))
+            except ValueError:
+                continue
+        if targets == previous:
+            return
+        previous = targets
+        if task:
+            task.cancel()
+        if targets:
+            task = asyncio.create_task(_probe_provider_reachability(targets), name="provider-diagnostics")
+            checks.add(task)
+            task.add_done_callback(checks.discard)
+
+    _PROVIDER_CHECK = changed
     try:
-        settings = get_settings()
-        from ling.infra.security import SecretBox
-        from ling.settings.service import ConfigService
-
-        async with session_scope() as session:
-            effective = await ConfigService(
-                session,
-                SecretBox(settings),
-                test_mode_default=settings.test_mode,
-                persona_id=settings.persona_id,
-            ).effective()
-            targets = {
-                (getattr(p, "base_url", None) or "")
-                for p in effective.providers.values()
-            }
-    except Exception as exc:  # noqa: BLE001 - 探测本身失败不该影响启动
-        logger.info("供应商可达性探测跳过: %s", type(exc).__name__)
-        return
+        yield
+    finally:
+        _PROVIDER_CHECK = None
+        for pending in checks:
+            pending.cancel()
+        if checks:
+            await asyncio.gather(*checks, return_exceptions=True)
 
 
-    for base_url in sorted(t for t in targets if t):
-        parsed = urlparse(base_url)
-        host = parsed.hostname
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if not host:
-            continue
+async def _probe_provider_reachability(targets: set[tuple[str, int]]) -> None:
+    """仅检查 TCP 连接。慢连接和诊断失败均不得妨碍领取消息。"""
+    for host, port in sorted(targets):
         try:
-            with socket.create_connection((host, port), timeout=3):
-                pass
+            async with asyncio.timeout(3):
+                _, writer = await asyncio.open_connection(host, port)
+                writer.close()
+                await writer.wait_closed()
         except OSError as exc:
             emit_event(
                 logger,
@@ -448,6 +462,9 @@ async def _probe_provider_reachability() -> None:
                     "hint": "检查该容器是否同时接入了可出网网络（compose networks）",
                 },
             )
+            continue
+        except Exception as exc:
+            logger.info("供应商可达性探测跳过: %s", type(exc).__name__)
             continue
         logger.info("供应商可达：%s:%d", host, port)
 
@@ -2339,7 +2356,7 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
                     await refresh_memory_router_if_stale()
                     if stop.is_set():
                         break
-                claim = await claim_next_outbox_event(only_topic=topic)
+                claim = await claim_next_outbox_event(only_topic=topic, exclude_topics=frozenset())
                 refresh = claim is not None
                 if claim:
                     count += int(await _dispatch_claim(claim))
@@ -2359,6 +2376,7 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
             continue
 
 
+@_provider_diagnostics()
 async def run_media_worker_forever(poll_seconds: float = 2.0) -> None:
     """**独立进程**入口：自己初始化、自己装信号，然后跑 :func:`_media_worker_loop`。
 
@@ -7891,6 +7909,7 @@ async def _run_claim(claim: OutboxClaim) -> bool:
     return error is None
 
 
+@_provider_diagnostics()
 async def run_forever(poll_seconds: float = 2.0) -> None:
     from ling.kernel.agenda_observation import install_default_agenda_sources
 

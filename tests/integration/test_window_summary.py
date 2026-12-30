@@ -305,6 +305,47 @@ def test_handler_and_scheduler_agree_on_topic() -> None:
     assert "window.summary" in HANDLERS
 
 
+async def test_router_refresh_never_waits_for_connection_diagnostics(logged_in, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from ling import worker
+    from ling.ports.config import EffectiveConfig, ProviderConfig
+    from ling.settings.service import ConfigService
+
+    entered, finished = asyncio.Event(), asyncio.Event()
+
+    async def slow_check(targets):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    config = EffectiveConfig(revision=4, providers={
+        "p": ProviderConfig(provider_id="p", kind="openai_compatible", base_url="https://fixture.invalid/v1"),
+    })
+    monkeypatch.setattr(ConfigService, "effective", AsyncMock(return_value=config))
+
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", None)
+    monkeypatch.setattr(worker, "_SECRET_CACHE", {})
+    monkeypatch.setattr(worker, "_SECRET_CACHE_REVISION", -1)
+    monkeypatch.setattr(worker, "_ROUTER_REFRESH_LOCK", asyncio.Lock())
+    check = AsyncMock(side_effect=slow_check)
+    monkeypatch.setattr(worker, "_probe_provider_reachability", check)
+    async with worker._provider_diagnostics():
+        await asyncio.wait_for(worker.refresh_memory_router_if_stale(), timeout=2)
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        assert worker._MEMORY_ROUTER is not None
+        assert not worker._ROUTER_REFRESH_LOCK.locked()
+        worker._SECRET_CACHE_REVISION = -1
+        await asyncio.wait_for(worker.refresh_memory_router_if_stale(), timeout=2)
+        check.assert_awaited_once_with({("fixture.invalid", 443)})
+    assert finished.is_set()
+    assert worker._PROVIDER_CHECK is None
+
+
 @pytest.mark.parametrize("startup", [True, False])
 async def test_router_recovers_without_new_publish_or_restart(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, startup: bool,

@@ -11,6 +11,49 @@ import pytest
 from ling import worker
 
 
+async def test_diagnostic_lifecycle_preserves_worker_exceptions():
+    with pytest.raises(RuntimeError, match="worker failed"):
+        async with worker._provider_diagnostics():
+            raise RuntimeError("worker failed")
+    assert worker._PROVIDER_CHECK is None
+
+
+async def test_diagnostics_follow_active_addresses_and_drop_retired_checks(monkeypatch):
+    first = asyncio.Event()
+    retired = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def connect(host, port):
+        if host == "slow.invalid":
+            first.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                retired.set()
+        return None, SimpleNamespace(close=closed.set, wait_closed=AsyncMock())
+
+    def config(*urls):
+        return SimpleNamespace(providers={
+            url: SimpleNamespace(base_url=url, enabled=enabled) for url, enabled in urls
+        })
+
+    connections = AsyncMock(side_effect=connect)
+    monkeypatch.setattr(asyncio, "open_connection", connections)
+    async with worker._provider_diagnostics():
+        worker._PROVIDER_CHECK(config(("https://slow.invalid/api", True)))
+        await asyncio.wait_for(first.wait(), timeout=2)
+        worker._PROVIDER_CHECK(config(
+            ("https://slow.invalid/api", False), ("https://disabled.invalid", False),
+            ("http://example.invalid/v1", True), ("http://EXAMPLE.invalid:80/other", True),
+            ("http://invalid:bad/v1", True),
+        ))
+        await asyncio.wait_for(closed.wait(), timeout=2)
+        assert retired.is_set()
+    assert [item.args for item in connections.await_args_list] == [
+        ("slow.invalid", 443), ("example.invalid", 80),
+    ]
+
+
 async def test_media_shutdown_during_preparation_never_claims(monkeypatch):
     stop = asyncio.Event()
     claim = AsyncMock(return_value=None)

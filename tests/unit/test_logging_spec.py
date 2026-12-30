@@ -254,15 +254,15 @@ async def test_unreachable_provider_is_reported_not_silent(monkeypatch) -> None:
     记忆提炼降级成正则，日志里只有一句"降级"，api 那边一切正常——
     几天都没人发现"她怎么记不住事"。
     """
+    import asyncio
     import logging as _logging
-    import socket
 
     from ling import worker
 
-    def _boom(*_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202
+    async def _boom(*_args, **_kwargs):
         raise OSError("Network is unreachable")
 
-    monkeypatch.setattr(socket, "create_connection", _boom)
+    monkeypatch.setattr(asyncio, "open_connection", _boom)
 
     records: list[_logging.LogRecord] = []
 
@@ -274,35 +274,7 @@ async def test_unreachable_provider_is_reported_not_silent(monkeypatch) -> None:
     worker.logger.addHandler(handler)
     worker.logger.setLevel(_logging.INFO)
     try:
-        # 直接测探测函数对"连不上"的处理：用一个必然连不上的地址
-
-        class _P:
-            base_url = "http://127.0.0.1:1/v1"
-
-        class _Eff:
-            providers = {"p": _P()}
-
-        class _Svc:
-            def __init__(self, *_a, **_k) -> None:
-                pass
-
-            async def effective(self):  # noqa: ANN201
-                return _Eff()
-
-
-        class _Scope:
-            async def __aenter__(self):  # noqa: ANN204
-                return None
-
-            async def __aexit__(self, *_exc):  # noqa: ANN002
-                return False
-
-        monkeypatch.setattr(worker, "session_scope", lambda: _Scope())
-        monkeypatch.setattr("ling.settings.service.ConfigService", _Svc)
-        monkeypatch.setattr(
-            "ling.infra.security.SecretBox", lambda *_a, **_k: object()
-        )
-        await worker._probe_provider_reachability()
+        await worker._probe_provider_reachability({("fixture.invalid", 1)})
     finally:
         worker.logger.removeHandler(handler)
 
