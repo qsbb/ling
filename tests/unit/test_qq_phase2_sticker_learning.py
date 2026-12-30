@@ -48,6 +48,7 @@ from ling.domains.media.stickers import (
 from ling.infra.db import Base, dispose_engine, init_engine, session_scope
 from ling.infra.models import (
     IdempotencyKey,
+    MediaReadJob,
     OneBotRecoveryReceiver,
     OutboxEvent,
     Subject,
@@ -97,8 +98,11 @@ async def settings(tmp_path: Path):
         async with engine.begin() as conn:
             await conn.run_sync(
                 lambda sync_conn: Base.metadata.create_all(
-                    sync_conn, tables=[StickerCandidate.__table__, OutboxEvent.__table__, IdempotencyKey.__table__,
-                            Subject.__table__, OneBotRecoveryReceiver.__table__],
+                    sync_conn,
+                    tables=[
+                        StickerCandidate.__table__, OutboxEvent.__table__, IdempotencyKey.__table__,
+                        Subject.__table__, OneBotRecoveryReceiver.__table__, MediaReadJob.__table__,
+                    ],
                 )
             )
         yield config
