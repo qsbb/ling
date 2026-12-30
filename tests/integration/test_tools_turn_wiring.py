@@ -1306,8 +1306,10 @@ async def test_video_tool_does_not_persist_description_if_consent_is_revoked_dur
 
 
 async def test_video_tool_checks_the_shared_token_budget_before_fetching(
-    logged_in: TestEnv,
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig, RequestPolicy
+
     response = await logged_in.client.post(
         "/v1/sessions", json={"title": "媒体工具额度闸"}
     )
@@ -1326,18 +1328,14 @@ async def test_video_tool_checks_the_shared_token_budget_before_fetching(
             source_event_id="tool-budget-video",
         )
 
-    class ConfigReader:
-        async def effective(self):  # noqa: ANN201
-            return SimpleNamespace(
-                resolve_profile=lambda _profile: SimpleNamespace(
-                    provider_id="video-provider"
-                ),
-                providers={
-                    "video-provider": SimpleNamespace(
-                        daily_limit_effective=lambda: 100
-                    )
-                },
-            )
+    def config(local, shared):
+        return EffectiveConfig(
+            revision=1, request_policy=RequestPolicy(daily_token_limit=shared),
+            providers={"video-provider": ProviderConfig(
+                provider_id="video-provider", kind="openai_compatible", daily_token_limit=local,
+            )},
+            profiles={"perception.video": ProfileBinding("perception.video", "video-provider", "vision")},
+        )
 
     quota = TokenQuotaStore(get_session_factory(), timezone="UTC")
     async with session_scope() as session:
@@ -1357,12 +1355,16 @@ async def test_video_tool_checks_the_shared_token_budget_before_fetching(
         fetches.append(media_ref)
         return b"video bytes", "video/mp4"
 
+    async with session_scope() as session:
+        session.add(ProviderTokenUsage(
+            id="other-budget", provider_id="retired-provider", day=quota.today(), tokens=60, estimated=False,
+        ))
+    ask = AsyncMock(return_value="画面中有辆车。")
+    monkeypatch.setattr(MediaDescriber, "_ask", ask)
+    effective = AsyncMock(return_value=config(100, None))
     callback = make_watch_callback(
-        fetch_media=fetch_media,
-        router=object(),
-        config_reader=ConfigReader(),
-        actor_id="actor_ling",
-        quota=quota,
+        fetch_media=fetch_media, router=object(), config_reader=SimpleNamespace(effective=effective),
+        actor_id="actor_ling", quota=quota, mode_reader=AsyncMock(return_value="native"),
     )
     registry = build_default_registry(
         media_window_id=window_id,
@@ -1377,6 +1379,25 @@ async def test_video_tool_checks_the_shared_token_budget_before_fetching(
     assert result.outcome.value == "failed"
     assert "额度用完" in (result.detail or "")
     assert fetches == []
+
+    effective.return_value = config(101, 160)
+    shared = await registry.call(
+        MEDIA_WATCH_VIDEO_TOOL_ID, {"ref": short_ref_for(evidence.evidence_id)},
+        internal_call_id="shared-budget",
+    )
+    assert shared.outcome.value == "failed"
+    assert "全局" in shared.detail and "160" in shared.detail
+    assert fetches == []
+    ask.assert_not_awaited()
+
+    effective.return_value = config(101, 161)
+    allowed = await registry.call(
+        MEDIA_WATCH_VIDEO_TOOL_ID, {"ref": short_ref_for(evidence.evidence_id)},
+        internal_call_id="within-budget",
+    )
+    assert allowed.outcome.value == "succeeded", allowed
+    assert fetches == ["object/quota.mp4"]
+    ask.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
