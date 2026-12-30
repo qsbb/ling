@@ -244,6 +244,15 @@ def _system_cuts(messages: list[ChatMessageIn]) -> Iterator[tuple[int, ChatMessa
         yield i, block, [s.lane for s in layout.sections if s.priority == priority]
 
 
+def required_input_tokens(messages: Sequence[ChatMessageIn]) -> int:
+    """Cost after optional recall and old turns yield to the current input."""
+    required = [m for m in messages if m.history_turn is None]
+    cuts = {i: block for i, block, _ in _system_cuts(required)}
+    return estimate_input_tokens([
+        kept for i, item in enumerate(required) if (kept := cuts.get(i, item)) is not None
+    ])
+
+
 def limit_request(
     request: ModelRequest, provider: ProviderConfig, *, evidence: dict[str, Any] | None = None,
 ) -> ModelRequest:

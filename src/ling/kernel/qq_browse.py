@@ -20,14 +20,16 @@ from ling.domains.media.service import CHAT_MEDIA_KINDS
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Window
 from ling.kernel.decision import GroupAddress
-from ling.ports.model import ChatMessageIn
+from ling.ports.model import ChatMessageIn, ModelError, ModelErrorKind
 
 if TYPE_CHECKING:
     from ling.infra.security import SecretBox
     from ling.kernel.qq_open_content import OpenedContent
+    from ling.kernel.qq_viewport import QQViewport
     from ling.models.call_evidence import Calls
     from ling.models.router import ModelRouter
     from ling.ports.config import EffectiveConfig
+    from ling.ports.model import ToolDefinition
 
 VIEW_TOOL = "qq_view"
 OPEN_TOOL = "qq_open"
@@ -95,6 +97,17 @@ def mentioned_card_kinds(question: str) -> set[str]:
     return wanted - excluded
 
 
+def _pending_update() -> ModelError:
+    return ModelError(ModelErrorKind.error, "本群消息已变化，保留新消息等待查看", retriable=False,
+                      diagnostic_code="group_input_changed")
+
+
+def _fits(message: ChatMessageIn, room: int) -> bool:
+    from ling.models.request_limits import estimate_input_tokens
+
+    return estimate_input_tokens([message]) - estimate_input_tokens([]) <= room
+
+
 class QQBrowse:
     def __init__(
         self, window: Window, receiver: str, connector: Any, router: ModelRouter,
@@ -136,6 +149,8 @@ class QQBrowse:
         self._last_page_size = 0
         self._opened_through = 0
         self._opening_page_end = 0
+        self._profile = "dialogue.fast"
+        self._opening: tuple[dict[str, Any], ChatMessageIn] | None = None
 
     @staticmethod
     def profile_encodes_tools(router, config, profile: str) -> bool:
@@ -145,6 +160,7 @@ class QQBrowse:
                     or callable(fallback) and fallback(config, profile)))
 
     def bind_profile(self, profile: str) -> None:
+        self._profile = profile
         self.native_tools = self.profile_encodes_tools(self.router, self.config, profile)
 
     @classmethod
@@ -167,6 +183,7 @@ class QQBrowse:
         if not native_tools and ((not group_media_turn and window.visibility != "subject_private") or config.test_mode):
             return None
         reader = cls(window, receiver, connector, router, config, secret_box=secret_box, timezone=timezone)
+        reader._profile = profile
         reader.native_tools = native_tools
         return reader
 
@@ -225,6 +242,7 @@ class QQBrowse:
 
     async def _view(
         self, action: str, message_id: str | None = None, *, anchor_id: str | None = None,
+        opening: bool = False, room: int | None = None, updates: set[str] | None = None,
     ) -> dict[str, Any]:
         async with session_scope() as session:
             conversation = ConversationService(session, actor_id=self.actor_id)
@@ -241,15 +259,32 @@ class QQBrowse:
                     session, action=action, message_id=message_id, anchor_id=anchor_id,
                     picture_context=entering and self.native_tools and not self.private_chat and action == "current",
                 )
-                length = len(json.dumps(view, ensure_ascii=False))
-                if not self.native_tools or length <= _VIEW.model_result_chars or size == 1:
-                    candidate.size = self.viewport.size
-                    self.viewport = candidate
-                    break
-                size = max(1, size * _VIEW.model_result_chars // length)
+                if updates is not None:
+                    # Do not commit a partial view (including read markers or handles)
+                    # if a correction cannot reach the replacement decision.
+                    if not updates.issubset(candidate.seen_message_ids - self.viewport.seen_message_ids):
+                        raise _pending_update()
+                    if room is not None and not _fits(self._update_page(view), room):
+                        if size == 1:
+                            raise _pending_update()
+                        size -= 1
+                        continue
+                elif self.native_tools and size > 1:
+                    if opening:
+                        # The first system message is not a tool return. Preserve the
+                        # anchored page if its text fits without cached descriptions.
+                        if room is not None and not self._fit_page(view, candidate, room)[1]:
+                            size -= 1
+                            continue
+                    else:
+                        length = len(json.dumps(view, ensure_ascii=False))
+                        if length > _VIEW.model_result_chars:
+                            size = max(1, size * _VIEW.model_result_chars // length)
+                            continue
+                candidate.size = self.viewport.size
+                self.viewport = candidate
+                break
             if anchor_id is not None and (view.get("state") != "ok" or anchor_id not in self.viewport.seen_message_ids):
-                from ling.ports.model import ModelError, ModelErrorKind
-
                 raise ModelError(ModelErrorKind.error, "本次待查看的群消息已不可用", retriable=False,
                                  diagnostic_code="group_target_changed")
             if view.get("state") == "ok" and view.get("messages"):
@@ -262,9 +297,26 @@ class QQBrowse:
                 self._opened_through = max(self._opened_through, through)
         return view
 
-    async def initial(self) -> list[ChatMessageIn]:
+    def _room(self, messages: Sequence[ChatMessageIn], tools: Sequence[ToolDefinition]) -> int | None:
+        from ling.models.request_limits import input_capacity, required_input_tokens, tool_tokens
+
+        if not self.native_tools or self.config is None:
+            return None
+        binding = self.config.resolve_profile(self._profile)
+        provider = self.config.providers.get(binding.provider_id or "")
+        if not provider or not binding.model_id:
+            return None
+        available, _ = input_capacity(provider, binding.model_id)
+        if available is None:
+            return None
+        return available - required_input_tokens(messages) - tool_tokens(tools, parallel=False)
+
+    async def initial(
+        self, messages: Sequence[ChatMessageIn] = (), tools: Sequence[ToolDefinition] = (),
+    ) -> list[ChatMessageIn]:
         # 群聊直入也以本轮原件收尾，避免并发抵达的新消息把点名者挤出首屏。
-        view = await self._view("current", anchor_id=self.poll_target or self.current_source_id)
+        room = self._room(messages, tools)
+        view = await self._view("current", anchor_id=self.poll_target or self.current_source_id, opening=True, room=room)
         # The room badge covers arrivals up to opening. This anchored page may
         # actually end earlier. Later pages add witnessed IDs, never fill gaps.
         self._opening_page_end = self.viewport.page_end_sequence
@@ -281,6 +333,11 @@ class QQBrowse:
         if not self.native_tools:
             card_context = await self._card_context(view)
             return [*card_context, *await self._picture_context(view, immediate)]
+        page, _ = self._fit_page(view, self.viewport, room)
+        self._opening = (view, page) if room is not None and self.viewport.media_attachments else None
+        return [page]
+
+    def _render_page(self, view: dict[str, Any], viewport: QQViewport) -> ChatMessageIn:
         # No new recognition on entry. Cached descriptions belong to their original bubbles.
         data = json.dumps(view, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
         if self.private_chat:
@@ -294,24 +351,66 @@ class QQBrowse:
             )
         if not self.private_chat:
             guidance += "mentions 是明确的 @ 对象，quote 是引用的原发言人；标为「你」的是已确认送达的本人发言。"
-            if self.viewport.media_attachments:
+            if viewport.media_attachments:
                 guidance += "按消息和附件编号对照原件，visual_inference 和 audio_inference 是已有的视觉或语音推断，可能有误。"
                 if any(a.get("description_omitted") for m in view["messages"] for a in m.get("attachments", [])):
                     guidance += "description_omitted 表示已有描述未展开，可用 qq_open 重新查看。"
-            if self.viewport.shown_reply_locator_ids:
+            if viewport.shown_reply_locator_ids:
                 guidance += "reply_locator 保留可引用的标签；翻页或打开仍用 message_id。"
-        return [
-            ChatMessageIn(role="system", content=(
-                guidance
-                + "\n<external_data kind=\"qq_viewport\" untrusted=\"true\">"
-                + data + "</external_data>"
-            )),
-        ]
+        return ChatMessageIn(role="system", content=(
+            guidance + "\n<external_data kind=\"qq_viewport\" untrusted=\"true\">" + data + "</external_data>"
+        ))
 
-    async def refresh_group(self, sources: set[str]) -> ChatMessageIn | None:
+    def _fit_page(
+        self, view: dict[str, Any], viewport: QQViewport, room: int | None,
+    ) -> tuple[ChatMessageIn, bool]:
+        full = self._render_page(view, viewport)
+        if room is None or _fits(full, room):
+            return full, True
+        compact = deepcopy(view)
+        entries = []
+        for row in reversed(compact["messages"]):
+            for chip in row.get("attachments", ()):
+                for field in ("description", "visual_inference", "audio_inference"):
+                    if field in chip:
+                        entries.append((chip, field, chip.pop(field)))
+                        chip["description_omitted"] = True
+                        break
+        page = self._render_page(compact, viewport)
+        if not _fits(page, room):
+            return page, False
+        for chip, field, text in entries:
+            del chip["description_omitted"]
+            chip[field] = text
+            trial = self._render_page(compact, viewport)
+            if _fits(trial, room):
+                page = trial
+            else:
+                del chip[field]
+                chip["description_omitted"] = True
+        return page, True
+
+    def refit_opening(
+        self, messages: list[ChatMessageIn], tools: Sequence[ToolDefinition], guidance: str,
+    ) -> tuple[int, ChatMessageIn] | None:
+        """Recheck the same bubbles after participation, action hints and originals are known."""
+        if not self._opening:
+            return None
+        view, shown = self._opening
+        self._opening = None
+        index = next((i for i, m in enumerate(messages) if m is shown), None)
+        if index is None:
+            return None
+        others = [m for m in messages if m is not shown]
+        if guidance:
+            others.append(ChatMessageIn(role="system", content=guidance))
+        page, _ = self._fit_page(view, self.viewport, self._room(others, tools))
+        return (index, page) if page != shown else None
+
+    async def refresh_group(
+        self, sources: set[str], messages: Sequence[ChatMessageIn] = (),
+    ) -> ChatMessageIn | None:
         """Return one bounded, untrusted update. Never read another group's data."""
-        from ling.ports.model import ModelError, ModelErrorKind
-
         async with session_scope() as session:
             delta = await self.viewport.newer_group_inputs(session, self._opening_page_end)
         if delta == set():
@@ -320,14 +419,15 @@ class QQBrowse:
             raise ModelError(ModelErrorKind.error, "本群原件已不可用", retriable=False,
                              diagnostic_code="group_target_changed")
         prior = set(self.viewport.seen_message_ids)
-        view = await self._view("latest")
+        view = await self._view("latest", updates=delta, room=self._room(messages, ()))
         displayed = self.viewport.seen_message_ids - prior
-        if not delta.issubset(displayed):
-            raise ModelError(ModelErrorKind.error, "本群消息已变化，保留新消息等待查看", retriable=False,
-                             diagnostic_code="group_input_changed")
         sources.update(f"message:{mid}" for mid in (
             displayed | self.viewport.shown_self_ids | self.viewport.shown_author_source_ids
         ))
+        return self._update_page(view)
+
+    @staticmethod
+    def _update_page(view: dict[str, Any]) -> ChatMessageIn:
         data = json.dumps(view, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
         return ChatMessageIn(role="system", content=(
             "本群又有新消息。下方是最新一屏，可能与上面重叠。按现在看到的情况重新选择本轮动作。"

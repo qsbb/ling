@@ -1872,7 +1872,8 @@ class TurnCoordinator:
                         if (locator_source := line.source_message_id) and (locator_token := line.source_reply_token)
                         and (locator_raw := replyable_ids.get(locator_token))
                     }
-                    viewport = await qq_browse.initial()
+                    browsing_tools = tuple(_definition_from_spec(spec) for spec, _ in qq_browse.specs())
+                    viewport = await qq_browse.initial(messages, browsing_tools)
                     native_group_screen = bool(
                         is_group_window and qq_browse.native_tools and viewport and qq_browse.viewport.seen_message_ids
                     )
@@ -2215,6 +2216,14 @@ class TurnCoordinator:
                             insert_at += 1
                         compiled.meta["system_message_count"] = insert_at
                     stream_state.candidate = Candidate(menu)
+
+                if qq_browse is not None and native_group_screen:
+                    fitted_page = qq_browse.refit_opening(messages, browsing_tools, group_guidance)
+                    if fitted_page:
+                        page_index, new_page = fitted_page
+                        messages[page_index] = new_page
+                        if page_index < len(compiled.annotated) and compiled.annotated[page_index].lane == "qq_viewport":
+                            compiled.annotated[page_index] = replace(compiled.annotated[page_index], content=new_page.content)
 
                 if session.in_transaction():
                     # Only the action menu and contact candidates have been read.
@@ -2661,10 +2670,10 @@ class TurnCoordinator:
 
                     tool_ledger.before_call = ensure_current
 
-                    async def refresh_group() -> ChatMessageIn | None:
+                    async def refresh_group(prior: Sequence[ChatMessageIn]) -> ChatMessageIn | None:
                         assert qq_browse is not None
                         await ensure_current()
-                        return await qq_browse.refresh_group(sources)
+                        return await qq_browse.refresh_group(sources, prior)
 
                     with collect_wire() as wire_rows:
                         purpose = "combined" if choose_in_reply else "group_reply" if is_group_window else "reply"
@@ -5332,7 +5341,7 @@ class TurnCoordinator:
         allow_fallback: bool = True,
         request_guard: Callable[[_StreamPrivacyOptions], Awaitable[None]] | None = None,
         note_request: Callable[[Sequence[ChatMessageIn]], None] | None = None,
-        refresh_group: Callable[[], Awaitable[ChatMessageIn | None]] | None = None,
+        refresh_group: Callable[[Sequence[ChatMessageIn]], Awaitable[ChatMessageIn | None]] | None = None,
     ) -> None:
         """一次主生成：普通轮次与工具轮次共用**同一个出口**。
 
@@ -5717,7 +5726,7 @@ class TurnCoordinator:
                     candidate = state.candidate
                     if (refresh_group and not refreshed_group and not stop_active and not ledger.explicit_tool_id
                             and candidate and candidate.menu.prompt and not candidate.truncated):
-                        update = await refresh_group()
+                        update = await refresh_group(request_messages)
                         if update is not None:
                             # Keep the same trusted menu and any tool results. The abandoned
                             # draft never enters the next prompt, history or delivery plan.

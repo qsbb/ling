@@ -5,6 +5,7 @@ existing platform-ID mapping; do not copy message/attachment bodies or create a 
 """
 from __future__ import annotations
 
+import os
 import re
 from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Any
@@ -327,7 +328,7 @@ class QQViewport:
         ).with_only_columns(
             Message.id, a.id, e.id, e.kind, e.description_origin, e.description,
         ).order_by(Message.sequence.desc(), a.ordinal))
-        remaining = DEFAULT_BUDGETS["media"]
+        remaining = DEFAULT_BUDGETS["media"] if os.environ.get("LING_CONTEXT_BUDGET_SCALE") else None
         allowed: dict[str, bool] = {}
         previews: dict[str, dict[str, Any]] = {}
         for message_id, aid, evidence_id, media_kind, origin, body in rows:
@@ -340,6 +341,9 @@ class QQViewport:
             field = "description"
             if origin == ORIGIN_MODEL:
                 field = "audio_inference" if media_kind == "audio" else "visual_inference"
+            if remaining is None:
+                previews[aid] = {field: text}
+                continue
             cost = estimate_tokens(text)
             if cost <= remaining:
                 previews[aid] = {field: text}

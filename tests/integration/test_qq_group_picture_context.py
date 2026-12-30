@@ -50,9 +50,9 @@ def _open(mid, number):
 
 
 @pytest.fixture
-async def group(logged_in, endpoint, monkeypatch, enabled_group_replies):
+async def group(logged_in, endpoint, monkeypatch, enabled_group_replies, request):
     env = logged_in
-    await _bind_model(env, enabled=False)
+    await _bind_model(env, enabled=False, context_window=getattr(request, "param", None))
     await _publish(env, await _draft(env, {
         "test_mode": False,
         "profiles": [
@@ -396,12 +396,41 @@ async def test_picture_after_scrolling_offscreen_still_requires_the_original_eve
             assert f"media:{attachment.evidence_id}" in (reply.context_sources or ())
 
 
+@pytest.mark.parametrize("group,full", [(None, True), (32768, True), (8192, False)], indirect=["group"])
+async def test_long_inference_shares_real_screen_space_without_hiding_the_bubble(group, full):
+    await group.post(21437, [pic(), pic("boots.png")], _answer(LISTEN))
+    long = "堤边的灯。" + "檐下还有 <两只> 小鸟。" * 900 + "最后看清是木雕。"
+    async with session_scope() as db:
+        album = (await db.execute(
+            select(MessageAttachment, MediaEvidenceRow)
+            .join(MediaEvidenceRow, MediaEvidenceRow.id == MessageAttachment.evidence_id)
+            .order_by(MessageAttachment.ordinal)
+        )).all()
+        assert len(album) == 2
+        for (_, evidence), description in zip(album, [long, "短描述，蓝色鞋带。"], strict=True):
+            evidence.description, evidence.description_origin = description, "model_inference"
+            evidence.describe_failed_at = None
+    await group.post(21438, "刚才的第二张。", _answer(LISTEN))
+    screen = _screen(group.calls[0]["messages"])
+    assert [m["message_id"] for m in screen] == ["21437", "21438"]
+    first, second = screen[0]["attachments"]
+    assert first["number"] == 1 and second["number"] == 2
+    assert second["visual_inference"] == "短描述，蓝色鞋带。"
+    if full:
+        assert first["visual_inference"] == long
+    else:
+        assert first["description_omitted"] and "visual_inference" not in first
+        assert "qq_open" in str(group.calls[0])
+    assert not group.fetched and not group.sent
+
+
 async def test_omitted_description_keeps_its_number_and_can_be_reopened(group, monkeypatch):
     from ling.kernel.context import DEFAULT_BUDGETS, estimate_tokens
 
     other = "黑色胶鞋。"
     await group.post(21437, [pic(), pic("boots.png")], _open(21437, 1), _answer(BLUE),
                      _open(21437, 2), _answer(other), _answer(LISTEN))
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
     monkeypatch.setitem(DEFAULT_BUDGETS, "media", estimate_tokens(BLUE))
     await group.post(21438, "再看第二张。", _open(21437, 2), _answer(LISTEN))
     first = group.calls[0]["messages"]

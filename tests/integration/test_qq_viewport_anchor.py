@@ -159,6 +159,82 @@ async def test_anchor_cannot_fall_back_to_unrelated_messages_or_open_a_private_p
         assert (await reader.navigate(db))["messages"][0]["text"] == dm.text
 
 
+@pytest.mark.parametrize("tokens", [None, 4096, 32768])
+async def test_initial_screen_uses_model_capacity_instead_of_the_paging_tool_limit(
+    postgres_session_factory, monkeypatch, tokens,
+):
+    from types import SimpleNamespace
+
+    from ling.kernel.qq_browse import QQBrowse
+    from ling.models.request_limits import estimate_input_tokens, input_capacity
+    from tests.integration.conftest import dialogue_config
+
+    monkeypatch.setattr("ling.kernel.qq_browse.session_scope", postgres_session_factory)
+    async with postgres_session_factory() as db:
+        group = _window("100200312")
+        db.add(group)
+        await db.flush()
+        rows = [await _post(db, group, seq) for seq in range(1, 10)]
+        for row in rows:
+            row.text += "站牌更换 <&>。" * 100
+        await db.commit()
+        config = dialogue_config(tokens)
+        reader = QQBrowse(group, RECEIVER, SimpleNamespace(instance_id=INSTANCE), None, config)
+        reader.poll_target = rows[-2].id
+        initial = await reader.initial()
+        assert rows[-1].text[:6] not in initial[0].content
+        assert rows[-2].text[:6] in initial[0].content
+        shown = {row.id for row in rows if row.text[:6] in initial[0].content}
+        assert reader.viewport.seen_message_ids == shown
+        available, _ = input_capacity(config.providers["p"], "m")
+        if available:
+            assert estimate_input_tokens(initial) <= available
+        if tokens == 4096:
+            assert 0 < len(shown) < 8
+        else:
+            assert len(shown) == 8
+
+
+@pytest.mark.parametrize("tokens", [None, 4096, 32768])
+async def test_new_messages_while_deciding_use_remaining_model_room(postgres_session_factory, monkeypatch, tokens):
+    from types import SimpleNamespace
+
+    from ling.kernel.qq_browse import QQBrowse
+    from ling.models.request_limits import estimate_input_tokens, input_capacity
+    from ling.ports.model import ModelError
+    from tests.integration.conftest import dialogue_config
+
+    monkeypatch.setattr("ling.kernel.qq_browse.session_scope", postgres_session_factory)
+    async with postgres_session_factory() as db:
+        group = _window("100200313")
+        db.add(group)
+        await db.flush()
+        opening = await _post(db, group, 1)
+        await db.commit()
+        config = dialogue_config(tokens)
+        reader = QQBrowse(group, RECEIVER, SimpleNamespace(instance_id=INSTANCE), None, config)
+        reader.poll_target = opening.id
+        intro = await reader.initial()
+        later = [await _post(db, group, seq) for seq in range(2, 10)]
+        for row in later:
+            row.text += "更正，换到新楼。" * 155
+        await db.commit()
+        sources = set()
+        if tokens == 4096:
+            with pytest.raises(ModelError, match="保留新消息"):
+                await reader.refresh_group(sources, intro)
+            assert not sources and reader.viewport.seen_message_ids == {opening.id}
+            assert not await reader.group_inputs_current()
+        else:
+            update = await reader.refresh_group(sources, intro)
+            assert update and all(row.text in update.content for row in later)
+            assert sources == {f"message:{m.id}" for m in later}
+            available, _ = input_capacity(config.providers["p"], "m")
+            if available:
+                assert estimate_input_tokens([*intro, update]) <= available
+            assert await reader.group_inputs_current()
+
+
 async def test_encoded_page_only_records_shown_rows_and_always_advances(postgres_session_factory, monkeypatch):
     import json
     from types import SimpleNamespace

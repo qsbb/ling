@@ -620,10 +620,10 @@ async def test_correction_between_registration_and_first_screen_is_visible(room,
     original = QQBrowse.initial
     change = "集合改到周六了。"
 
-    async def arrive_before_view(browse):
+    async def arrive_before_view(browse, *args, **kwargs):
         later = await asyncio.wait_for(room.offer(70651, change), 8)
         assert later["decision"] == "deferred_attention"
-        return await original(browse)
+        return await original(browse, *args, **kwargs)
 
     monkeypatch.setattr(QQBrowse, "initial", arrive_before_view)
     await room.choose(
