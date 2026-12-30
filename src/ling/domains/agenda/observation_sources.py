@@ -230,7 +230,7 @@ async def observe_agenda(
     subject_id: str | None = None,
     audience: Audience = "actor",
     target: str | None = None,
-    budget: int | None = 420,
+    budget: int | None = None,
     binding_time: datetime | None = None,
     settings: Settings | None = None,
     include_contacts: bool = True, merged_activities: frozenset[str] = frozenset(),

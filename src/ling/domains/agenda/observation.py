@@ -47,7 +47,7 @@ class ObserveRequest:
     subject_id: str | None = None
     audience: Audience = "actor"
     target: str | None = None
-    budget: int | None = 420
+    budget: int | None = None
     strict_time: bool = False
     # Exact verification can reconstruct an explicitly time-derived projection.
     binding_time: datetime | None = None
@@ -66,7 +66,7 @@ class ObserveRequest:
             raise ValueError("recipient observation requires an exact authorized subject")
         if not self.actor_id or not all(_timestamp(t) for t in (self.now, self.scope_start, self.scope_end)):
             raise ValueError("observation requires role and aware times")
-        if self.scope_end <= self.scope_start or (self.budget is not None and not 0 <= self.budget <= 4096):
+        if self.scope_end <= self.scope_start or (self.budget is not None and self.budget < 0):
             raise ValueError("invalid scope or budget")
         if self.binding_time is not None and (
             not _timestamp(self.binding_time) or self.binding_time > self.now
@@ -477,7 +477,7 @@ class ObservationRegistry:
         required_omitted = False
         for source, item in distinct:
             alias = f"f{len(chosen) + 1}"
-            # 日程在装配完整请求后统一按实际模型容量取舍，保留显式限制的投影。
+            # 默认由最终请求按实际模型容量取舍，保留调用方明确请求的预览预算。
             if request.budget is None or estimate_fact_tokens([
                 *(x.fact.model_value(x.alias) for x in chosen), item.model_value(alias),
             ]) <= request.budget:

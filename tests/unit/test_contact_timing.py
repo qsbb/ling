@@ -258,6 +258,36 @@ async def test_read_the_complete_choice_before_considering_a_legacy_explanation(
     ) == expected
 
 
+@pytest.mark.parametrize("alias", ["f1", "f2", "f3"])
+async def test_contact_cannot_name_a_fact_missing_from_the_actual_request(alias):
+    from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig, ProviderModel
+
+    cfg = EffectiveConfig(
+        revision=1, test_mode=True, profiles={"dialogue.fast": ProfileBinding("dialogue.fast", "p", "m")},
+        providers={"p": ProviderConfig("p", "fake", models=(ProviderModel("m", context_window_tokens=1300),))},
+    )
+    seen = []
+
+    async def stream(_cfg, **kwargs):
+        seen.append(json.loads(kwargs["messages"][-1].content))
+        answer = {"decision": "pass", "based_on": [alias]}
+        yield ModelChunk(delta=json.dumps(answer)), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+
+    material = [{"id": "f1", "text": "只给自己看的备忘" * 280}, {"id": "f2", "text": "一件短事"},
+                {"id": "f3", "text": "待核实回执"}]
+    activity = ActivityDraftInput({}, {"topic": "读书会"}, decision_context={
+        "target": "c1", "now": NOW.isoformat(), "facts": material,
+    })
+    answer = await decide_window_contact(
+        opportunity=SimpleNamespace(id="test", expires_at=END), activity=activity,
+        router=SimpleNamespace(stream=stream), config=cfg,
+    )
+    assert [m["id"] for m in seen[0]["facts"]] == ["f2", "f3"]
+    assert answer == (None if alias == "f1" else WindowDecision("pass"))
+    assert len(activity.decision_context["facts"]) == 3
+
+
 @pytest.mark.parametrize("reason", [REASON_ACTIVITY_DONE, REASON_SCHEDULE_CONTACT])
 @pytest.mark.parametrize("minutes", [2, 17, 53])
 async def test_reconsideration_uses_the_chosen_time_without_suggesting_a_default(reason, minutes):

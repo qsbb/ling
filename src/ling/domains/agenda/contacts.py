@@ -171,8 +171,9 @@ def _fact_need_ref(item: ObservedFact) -> str | None:
     return "need:" + hashlib.sha256(data.encode()).hexdigest()
 
 
-def known_contact_need(observation: Observation, reference: str) -> bool:
-    return any(_fact_need_ref(item) == reference for item in observation.facts)
+def contact_need_alias(observation: Observation, reference: str) -> str | None:
+    """A live need must remain visible to the role considering its original request."""
+    return next((item.alias for item in observation.facts if _fact_need_ref(item) == reference), None)
 
 
 class PlanningReader(Protocol):

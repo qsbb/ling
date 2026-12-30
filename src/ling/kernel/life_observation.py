@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 from ling.domains.agenda.observation import Observation, ObserveRequest
 from ling.domains.agenda.observation_sources import observation_dependencies
 from ling.kernel import life_persona
-from ling.models.request_limits import estimate_text_tokens, json_headroom
+from ling.models.request_limits import fit_json_items
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import ModelTarget, ToolDefinition
 
@@ -59,22 +58,8 @@ def fit(
     )
     if base is batch:
         return packet, batch
-    remaining = json_headroom(cfg, profile, prompt, packet, target=target, tools=tools, compact=compact)
-    if remaining is None:
-        return {**packet, key: batch.model_facts()}, batch
-
-    selected: set[str] = set()
-    for item in batch.facts:
-        if remaining <= 0:
-            break
-        if item.fact.required:
-            continue
-        value = json.dumps(item.fact.model_value(item.alias), ensure_ascii=False,
-                           separators=(",", ":") if compact else None)
-        separator = ("," if compact else ", ") if selected or base.facts else ""
-        size = estimate_text_tokens(separator + value)
-        if size <= remaining:
-            remaining -= size
-            selected.add(item.alias)
-    shown = batch.select(frozenset(selected))
-    return {**packet, key: shown.model_facts()}, shown
+    fitted = fit_json_items(
+        cfg, profile, prompt, {**packet, key: batch.model_facts()},
+        key=key, required=base.aliases, target=target, tools=tools, compact=compact,
+    )
+    return fitted, batch.select(frozenset(item["id"] for item in fitted[key]))

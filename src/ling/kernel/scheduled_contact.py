@@ -24,10 +24,11 @@ from ling.domains.agenda.contacts import (
     PlanningContext,
     PlanningReader,
     contact_cue,
-    known_contact_need,
+    contact_need_alias,
 )
 from ling.domains.agenda.contacts import edit_planned_window as edit_planned_window
 from ling.domains.agenda.intents import IntentService
+from ling.domains.agenda.observation import Observation
 from ling.domains.agenda.original_expression import (
     authorized_originals,
     invitation_need,
@@ -87,7 +88,7 @@ from ling.settings.user_preferences import load_user_timezone
 
 if TYPE_CHECKING:
     from ling.config import Settings
-    from ling.domains.agenda.observation import Audience, Observation
+    from ling.domains.agenda.observation import Audience
 
 
 @dataclass(frozen=True)
@@ -1160,13 +1161,12 @@ async def _window_input(
         return await observe_agenda(
             db, actor_id=row.actor_id, mode="contact", now=now, timezone=timezone,
             scope_start=row.not_before, scope_end=row.expires_at, subject_id=person.id,
-            target=hint, budget=550, settings=get_settings(), audience=audience,
+            target=hint, budget=None, settings=get_settings(), audience=audience,
         )
 
     actor = None if clean_basis else await observe("actor", topic or metadata["cue"])
-    if life and not clean_basis and (
-        actor is None or actor.required_omitted or not known_contact_need(actor, metadata["need"])
-    ):
+    need = contact_need_alias(actor, metadata["need"]) if actor and life else None
+    if life and not clean_basis and (not actor or actor.required_omitted or not need):
         # There is still an authorized topic, but the reason to consider this
         # request can no longer be checked. It's not a decision to abandon it.
         return ShareDecision("原需求的现状暂不可核实，先不联系")
@@ -1240,8 +1240,10 @@ async def _window_input(
     if life:
         binding += [topic_ref, inbound_version, purpose_revision, row.not_before.isoformat(), row.expires_at.isoformat()]
     context_hash = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    required = actor.select(frozenset()).aliases if isinstance(actor, Observation) else frozenset()
     return ActivityDraftInput(
         {"action": row.id, "context": context_hash, "agenda_control": await _control_revision(db, row.actor_id),
          **({"relationship_setting": setting.source} if setting else {})},
         recipient_context, decision_context=decision_context,
+        decision_required=required | {need} if need else required,
     )

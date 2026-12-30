@@ -165,6 +165,81 @@ async def test_topic_boundary_applies_to_the_contact_not_serialized_identifiers(
         assert len(router.requests) == 2 and await _sent() == [("b", "想问问你用漆针时会注意什么。")]
 
 
+@pytest.mark.parametrize("window", [None, 16384, 2800])
+async def test_contact_prices_the_final_request_and_preserves_the_live_need(logged_in, monkeypatch, window):
+    from ling.domains.agenda.observation import (
+        ObservationRegistry,
+        ObservationSource,
+        ObserveRequest,
+    )
+    from ling.models.request_limits import estimate_input_tokens
+    from ling.ports.config import ProfileBinding, ProviderModel
+    from ling.settings.service import ConfigService
+    from tests.integration.test_life_schedule_worker import _usable_config
+
+    settings, _ = await _request_env(logged_in, monkeypatch)
+    async with session_scope() as db:
+        await _register(db, settings)
+    labels = [f"日记{i}：" + "在街角听雨，看树上的小鸟。" * 19 for i in range(9)]
+    original = "当初想了解漆针的私人需要还在。" + "这是我自己的顾虑。" * 27
+    pending = "另一个操作的结果还没有确定"
+    cfg = _usable_config()
+    provider = replace(cfg.providers["fake-main"], models=(ProviderModel("plan-lite", context_window_tokens=window),))
+    cfg = replace(cfg, providers={"fake-main": provider}, profiles={
+        **cfg.profiles, "dialogue.fast": ProfileBinding("dialogue.fast", "fake-main", "plan-lite"),
+    })
+    original_config = ConfigService.effective
+
+    async def effective(self):
+        base = await original_config(self)
+        return replace(base, profiles=cfg.profiles, providers=cfg.providers, test_mode=True)
+
+    monkeypatch.setattr(ConfigService, "effective", effective)
+
+    async def read(q):
+        return [
+            OfferedFact("pending", ACTOR, "操作回执", "1", text=pending, required=True),
+            *(OfferedFact(f"memo.{i}", ACTOR, "私人手记", "1", text=label, observed_at=q.now)
+              for i, label in enumerate(labels)),
+            OfferedFact("repair.1", ACTOR, "activity", "1", text=original),
+        ]
+
+    registry = ObservationRegistry([ObservationSource("project", "自己的打算", read)])
+
+    async def observe(_db, *, actor_id, mode, now, timezone, scope_start, scope_end, subject_id,
+                      budget, audience, **_kwargs):
+        assert audience == "actor" and mode == "contact"
+        return await registry.observe(ObserveRequest(
+            actor_id, mode, now, timezone, scope_start, scope_end, subject_id=subject_id,
+            budget=budget, strict_time=True,
+        ))
+
+    monkeypatch.setattr(agenda_observation, "observe_agenda", observe)
+
+    class Capture(ContactRouter):
+        async def stream(self, config, **kwargs):
+            if not self.requests:
+                self.size = estimate_input_tokens(kwargs["messages"])
+            async for chunk in super().stream(config, **kwargs):
+                yield chunk
+
+    router = Capture()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert len(router.requests) == 2
+    decision, wording = router.requests
+    shown = {fact["text"] for fact in decision["facts"]}
+    assert {pending, original} <= shown and decision["releasable_topic"]["text"] == OFFER
+    if window == 2800:
+        assert 0 < len(shown & set(labels)) < len(labels)
+        assert router.size <= window * 3 // 4
+    else:
+        assert set(labels) <= shown
+    assert OFFER in str(wording) and not any(s in str(wording) for s in (*labels, pending, original, MOTIVE))
+    assert len(await _sent()) == 1
+
+
 async def test_contact_uses_the_whole_offered_topic_through_both_model_calls(logged_in, monkeypatch):
     offer = OFFER + "，" + "旧工具留在工作室。" * 34 + "最后说一下，只聊漆针，不聊价格。"
     monkeypatch.setitem(globals(), "OFFER", offer)

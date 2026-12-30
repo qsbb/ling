@@ -161,6 +161,35 @@ def json_headroom(
     return available - estimate_input_tokens(messages) - tool_tokens(tools, parallel=False)
 
 
+def fit_json_items(
+    config: EffectiveConfig, profile: str, prompt: str, data: dict, *,
+    key: str, required: frozenset[str], target: ModelTarget | None = None,
+    tools: Sequence[ToolDefinition] = (), compact: bool = False,
+) -> dict:
+    """Fit a ranked list of complete, aliased facts. Keep the surrounding packet and required items."""
+    items = data[key]
+    if not items:
+        return data
+    full = json_headroom(config, profile, prompt, data, target=target, tools=tools, compact=compact)
+    if full is None or full >= 0:
+        return data
+    base = {**data, key: [item for item in items if item["id"] in required]}
+    remaining = json_headroom(config, profile, prompt, base, target=target, tools=tools, compact=compact)
+    if remaining is None or remaining <= 0:
+        return base
+    selected = set(required)
+    for item in items:
+        if item["id"] in required:
+            continue
+        text = json.dumps(item, ensure_ascii=False, separators=(",", ":") if compact else None)
+        separator = ("," if compact else ", ") if selected else ""
+        size = estimate_text_tokens(separator + text)
+        if size <= remaining:
+            selected.add(item["id"])
+            remaining -= size
+    return {**data, key: [item for item in items if item["id"] in selected]}
+
+
 def tool_headroom(
     provider: ProviderConfig, model_id: str, messages: Sequence[ChatMessageIn],
 ) -> int | None:
