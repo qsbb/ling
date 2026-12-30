@@ -189,7 +189,9 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
                 explanation=caption,
                 previous_text=_clip(original, 120) if original != summary or caption else None,
             ))
-            simulated_count += 1
+            # A coalesced meal must not displace another result and appear to change the day.
+            if activity.id not in q.merged_activities:
+                simulated_count += 1
             if keys is None and simulated_count >= 3:
                 break
         return items

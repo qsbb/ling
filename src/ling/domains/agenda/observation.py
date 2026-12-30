@@ -52,6 +52,8 @@ class ObserveRequest:
     # Exact verification can reconstruct an explicitly time-derived projection.
     binding_time: datetime | None = None
     excluded_sources: frozenset[str] = frozenset()
+    # These are still real evidence. Their activity lifecycle belongs to a meal decision.
+    merged_activities: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -444,6 +446,7 @@ class ObservationRegistry:
              fact.status)
             for source, fact in distinct
             if self._sources[source].change_tracked and not fact.volatile
+            and not (source == "actual" and fact.key in request.merged_activities)
         ]
         distinct = [(source, item) for source, item in distinct
                     if request.mode not in self._sources[source].projected_elsewhere]

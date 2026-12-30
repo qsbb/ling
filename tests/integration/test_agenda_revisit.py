@@ -357,6 +357,7 @@ async def test_due_time_is_a_single_decision_even_when_nothing_changed(enabled, 
     assert len(router.material) == 1 and router.material[0]["day_focus"] == FOCUS
     trigger = router.material[0]["revisit"]
     assert trigger["note"] == NOTE and trigger["due"] and "evidence" not in trigger
+    assert "自选时刻" in router.prompts[0] and "revisit.evidence" not in router.prompts[0]
     assert not await _saved()
     assert await _scan(router, 652) == "unchanged" and len(router.material) == 1
 
@@ -434,6 +435,8 @@ async def test_simulated_meal_waits_for_attention_and_consumes_only_one_decision
     assert await _scan(router, 580) == "kept"
     trigger = router.material[0]["revisit"]
     assert trigger["due"] and trigger["evidence"] == "有过部分模拟进食"
+    assert "revisit.evidence" in router.prompts[0] and "已经核验" in router.prompts[0]
+    assert "没有模拟进食证据" not in router.prompts[0] and router.prompts[0].count("有过部分模拟进食") == 1
     assert "私下动作" not in router.prompts[0] and seg.id not in router.prompts[0]
     assert await _scan(router, 600) == "unchanged" and not await _saved()
     assert len(router.material) == 1
@@ -445,6 +448,34 @@ async def test_drinking_clears_a_meal_request_without_asking_the_question(enable
     router = _Reply(KEEP)
     await _scan(router, 566)
     assert not await _saved() and all(NOTE not in str(item) for item in router.material)
+
+
+@pytest.mark.parametrize("during", [False, True])
+@pytest.mark.parametrize("independent", [False, True])
+async def test_drink_and_activity_end_do_not_request_another_opinion_by_themselves(enabled, during, independent):
+    await _outline(enabled, _breakfast())
+    aid = await _record(enabled, kind="drink", finish=not during)
+    router = _Reply(KEEP, KEEP)
+    if during:
+        await _scan(router, 565)
+        assert not router.prompts and not await _saved()
+        seg = (await _meal())[0]
+        async with session_scope() as db:
+            assert await ActivityService(db, actor_id=ACTOR).advance_simulation(seg.id, now=seg.end_at, active=False)
+    if independent:
+        await _new_fact()
+    await _scan(router, 605)
+    assert not await _saved()
+    assert len(router.material) == int(independent)
+    if independent:
+        assert "铅笔已经削好了" in router.prompts[0] and "喝了一部分水" in router.prompts[0]
+        assert NOTE not in router.prompts[0] and aid not in router.prompts[0]
+    assert await _scan(router, 611) == "unchanged"
+    assert len(router.material) == int(independent)
+    if not independent:
+        await _new_fact()
+        assert await _scan(router, 615) == "kept"
+        assert "铅笔已经削好了" in router.prompts[0] and "喝了一部分水" in router.prompts[0]
 
 
 async def test_failed_return_waits_for_manual_or_new_evidence_after_one_retry(enabled):

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import array
 
 from ling.domains.agenda.day_context import _stamp, valid_sources
 from ling.domains.evidence_kinds import schedule_choice
@@ -245,18 +246,43 @@ async def read(
     )
 
 
+async def meal_activities(db: AsyncSession, plan: DayPlanRow) -> frozenset[str]:
+    """Never match the next breakfast by time, title or another actor's activity."""
+    value = pending(plan)
+    if not value or not isinstance(segment_id := value.get("segment"), str):
+        return frozenset()
+    row = await db.get(ScheduleSegmentRow, segment_id, populate_existing=True)
+    if (not row or row.plan_id != plan.id or row.actor_id != plan.actor_id or row.kind != "meal"
+            or row.status != "current" or row.parent_id or _meal(row) != value.get("meal")):
+        return frozenset()
+    return frozenset(await db.scalars(select(ActivityRow.id).where(
+        ActivityRow.actor_id == plan.actor_id, ActivityRow.origin == "simulated",
+        ActivityRow.schedule_segment_id == row.id,
+    )))
+
+
+def merged_activities(plan: DayPlanRow) -> frozenset[str]:
+    keys = (plan.outline or {}).get("merged_activities")
+    return frozenset(k for k in keys if isinstance(k, str)) if isinstance(keys, list) else frozenset()
+
+
 async def retire_expired(db: AsyncSession, actor: str, now: datetime) -> None:
     """Never run yesterday's question, even if the worker was stopped at midnight."""
     await db.execute(update(DayPlanRow).where(
         DayPlanRow.actor_id == actor, DayPlanRow.window_end_at <= now,
-        DayPlanRow.outline.has_key("revisit"),  # noqa: W601
-    ).values(outline=DayPlanRow.outline.delete_path(["revisit"])).execution_options(synchronize_session=False))
+        DayPlanRow.outline.has_any(array(["revisit", "merged_activities"])),
+    ).values(outline=DayPlanRow.outline.delete_path(["revisit"]).delete_path(["merged_activities"]))
+    .execution_options(synchronize_session=False))
 
 
 async def retire_invalid(db: AsyncSession, plan: DayPlanRow, now: datetime) -> bool:
     """Don't let a read of a cancelled meal erase a replacement submitted concurrently."""
     values = dict(plan.outline or {})
     values.pop("revisit", None)
+    # A drink can close the question while its activity is still running. Keep just
+    # the matching identities until midnight so its completion won't wake it again.
+    if ids := await meal_activities(db, plan):
+        values["merged_activities"] = sorted(merged_activities(plan) | ids)
     result = await db.execute(update(DayPlanRow).where(
         DayPlanRow.id == plan.id, DayPlanRow.revision == plan.revision, DayPlanRow.outline == plan.outline,
     ).values(outline=values or None, updated_at=now).execution_options(synchronize_session=False))

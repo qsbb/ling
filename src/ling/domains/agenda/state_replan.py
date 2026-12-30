@@ -331,7 +331,14 @@ def _render(observed, targets, now, end, timezone, persona, *, start, free, head
     if question:
         material["revisit"] = question.material(zone)
         if question.due:
-            instructions = "这是你自己留待现在再想的一件事，结合现在的情况作一次选择。没有模拟进食证据时不推断吃过。"
+            instructions = "这是你自己留待现在再想的一件事，结合现在的情况作一次选择。"
+            if question.receipt:
+                instructions += (
+                    "revisit.evidence 是已经核验的模拟进食记录，条件已满足，这条记录在 facts 中不再重复。"
+                    "以回执中的实际程度为准，不能据此断定已经吃饱。"
+                )
+            else:
+                instructions += "到了你的自选时刻，时间本身不能证明活动发生过。"
         else:
             instructions = "revisit 中的条件还没满足，不能视为已经发生。"
     if review is not None and offered:
@@ -349,9 +356,9 @@ def _render(observed, targets, now, end, timezone, persona, *, start, free, head
         "free_windows 是保留现有安排时的完整空档。读数只代表采样时刻，不能当成目标日预测。"
         + ("contact 独立于占时，不能把等待结果当成完成。" if review is None and not question else "")
         + "只返回 JSON，decision=revise|keep|leave_open|need_info、items 数组和一句内部 reason；"
-        "非 revise 的 items 必须为空。每项 based_on 是本次 facts 内代号数组。"
-        "可用 release(ref,based_on)、move(ref,window,based_on)、"
-        "reserve_time(kind,title,window,based_on，可选 detail 写一句具体下一步)，最多四项；不得猜代号，"
+        "非 revise 的 items 必须为空。每项用 op 指定操作，based_on 只列 facts 中的代号，没有就填 []。"
+        "release 另填 ref，move 另填 ref 和 window，reserve_time 另填 kind、title 和 window，"
+        "可选 detail 写一句具体下一步。最多四项；不得猜代号，"
         "window 是同一时区带偏移的 ISO 时间对，左闭右开。可用 kind："
         + ", ".join(sorted(MODEL_KINDS)) + "\n"
         + json.dumps(material, ensure_ascii=False, separators=(",", ":"))
@@ -747,6 +754,9 @@ async def _consider(
 
     targets = await _targets(session, actor_id, plan_id, start, end, review=ordinary)
     hint = " ".join(t.title for t in targets.values())[:300]
+    merged = revisit.merged_activities(plan)
+    if question and question.segment and not due:
+        merged |= await revisit.meal_activities(session, plan)
 
     async def observe(at):
         if not observing:
@@ -754,7 +764,7 @@ async def _consider(
         return await observe_agenda(
             session, actor_id=actor_id, mode="replan", now=at, timezone=tz, scope_start=start,
             scope_end=end, audience="actor", target=hint, budget=None, settings=settings, binding_time=now,
-            include_contacts=not ordinary,
+            include_contacts=not ordinary, merged_activities=merged,
         )
 
     facts = await observe(now)

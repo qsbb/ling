@@ -212,8 +212,8 @@ async def bind_heading(db: AsyncSession, plan: DayPlanRow) -> None:
 
 
 def clear_heading(plan: DayPlanRow) -> None:
-    pending = (plan.outline or {}).get("revisit")
-    plan.outline = {"revisit": pending} if pending else None
+    plan.outline = {key: value for key, value in (plan.outline or {}).items()
+                    if key in {"revisit", "merged_activities"}} or None
 
 
 @dataclass(frozen=True)
