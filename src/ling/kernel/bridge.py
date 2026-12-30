@@ -1050,8 +1050,6 @@ class InboundBridge:
         has_new_audio = resume_message_id is None and any(
             part.modality.value == "audio" for part in envelope.parts
         )
-        if not has_new_audio:
-            await self._session.commit()
 
         # envelope.parts 是契约里的 InputPart，只有 text 段进正文
         text = "".join(
@@ -1063,6 +1061,14 @@ class InboundBridge:
         from ling.kernel.continuity_commands import read_command
 
         command = read_command(text) if window.channel in {"onebot", "qqbot"} else None
+        enter_ticket = ticket is None and self._should_ticket(
+            is_group=is_group,
+            command=command,
+            resume_message_id=resume_message_id,
+            has_new_audio=has_new_audio,
+        )
+        if not has_new_audio and not enter_ticket:
+            await self._session.commit()
         decision_ids: set[str] | None = None
         if ticket is not None:
             # 决策与生成使用同一批仍可见的完整原文。
@@ -1179,6 +1185,10 @@ class InboundBridge:
             make_quote_source,
         )
 
+        audio = self._audio_claim
+        # 引用的录音可能在重投前撤回。即使不需要再问，也先确认当前消息仍属原发送者与窗口。
+        if not has_new_audio and audio and audio.reference:
+            await audio.begin(envelope, window, subject_id)
         audio_ids: list[dict[str, str]] = []
         quoted_source = None
         if (
@@ -1202,6 +1212,8 @@ class InboundBridge:
                     subject_id=subject_id, namespace=envelope.connector_instance,
                 )
                 if voice is not None and voice.items and resume_message_id is None:
+                    if enter_ticket and audio and not audio.started:
+                        await audio.begin(envelope, window, subject_id)
                     await self._session.commit()
                     router = cast("ModelRouter | None", self._router)
                     if await choose_to_listen(router, runtime_snapshot.config, readable):
@@ -1230,7 +1242,9 @@ class InboundBridge:
                 evidence = await svc.get(eid, window_id=window.id)
                 if evidence is not None and evidence.kind == "audio":
                     audio_ids.append({"evidence_id": eid, "ref": evidence.media_ref})
-        audio = self._audio_claim
+        # 结束占位与登记转写作业或票据在同一事务中。丢失处理权的旧判断不能交付。
+        if not has_new_audio and audio and audio.started:
+            await audio.finish()
         if not (audio and audio.reference) and not group_browse and audio_ids and can_auto_transcribe(
             is_group=is_group,
             mentions_actor=envelope.mentions_actor,
@@ -1439,6 +1453,18 @@ class InboundBridge:
                 processing_hard_rule=True,
             )
 
+        # 先提交私聊原件与票据。共同群核验等外部查询只在实际处理消息时执行。
+        if enter_ticket:
+            return await self._enter_ticket(
+                envelope,
+                window=window,
+                subject_id=subject_id,
+                text=text,
+                display_text=display_text,
+                media_ids=media_ids,
+                media_note=media_note,
+            )
+
         from ling.kernel.inbound_intake import (
             group_jargon_audience,
             plan_group_interest,
@@ -1644,24 +1670,6 @@ class InboundBridge:
                     if not observe and not resting_group else None
                 ),
                 processing_message_id=observed_row.message_id,
-            )
-
-        # 3.5) 私聊待看票据：先收下、标未读，交给票据循环到点再一起看。
-        # 有空时只等对方把话说完（连发合并）；忙时等她瞄一眼通知或忙完。
-        if ticket is None and self._should_ticket(
-            is_group=is_group,
-            command=command,
-            resume_message_id=resume_message_id,
-            has_new_audio=has_new_audio,
-        ):
-            return await self._enter_ticket(
-                envelope,
-                window=window,
-                subject_id=subject_id,
-                text=text,
-                display_text=display_text,
-                media_ids=media_ids,
-                media_note=media_note,
             )
 
         # When attention has admitted this window, looking is not a decision to speak.
@@ -3781,7 +3789,7 @@ class InboundBridge:
             urgent=_looks_urgent(text),
             now=moment,
         )
-        await self._session.commit()
+        # 由统一入站事务连同事件认领一起提交。
         emit_event(
             logger,
             logging.INFO,

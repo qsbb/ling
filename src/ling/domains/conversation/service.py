@@ -2915,7 +2915,7 @@ class ConversationService:
 
     # ---------------------------------------------------------- 入站幂等
 
-    async def release_event(self, *, scope: str, key: str) -> bool:
+    async def release_event(self, *, scope: str, key: str, claim_id: str | None = None) -> bool:
         """撤销一次事件认领，让 OneBot 的重投能重新处理。
 
         为什么需要：`claim_event` 先落库是为了防并发重复处理，
@@ -2925,21 +2925,21 @@ class ConversationService:
         """
         from sqlalchemy import delete
 
-        result = await self._session.execute(
-            delete(IdempotencyKey).where(
-                IdempotencyKey.scope == scope, IdempotencyKey.key == key
-            )
-        )
+        remove = delete(IdempotencyKey).where(IdempotencyKey.scope == scope, IdempotencyKey.key == key)
+        if claim_id is not None:
+            # 先前的事务可能已回滚，等待这把唯一键的重投可能已提交新的认领。
+            remove = remove.where(IdempotencyKey.id == claim_id)
+        result = await self._session.execute(remove)
         await self._session.flush()
         return bool(getattr(result, "rowcount", 0))
 
-    async def claim_event(self, *, scope: str, key: str) -> str | None:
+    async def claim_event(self, *, scope: str, key: str, claim_id: str | None = None) -> str | None:
         """登记入站事件。返回已有 result_ref 表示重复事件（调用方应短路）。"""
         from sqlalchemy.dialects.postgresql import insert
 
         inserted = await self._session.execute(
             insert(IdempotencyKey)
-            .values(id=new_id("idem"), scope=scope, key=key)
+            .values(id=claim_id or new_id("idem"), scope=scope, key=key)
             .on_conflict_do_nothing(
                 index_elements=[IdempotencyKey.scope, IdempotencyKey.key]
             )

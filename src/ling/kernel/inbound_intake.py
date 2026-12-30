@@ -614,6 +614,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
         }
 
     from ling.domains.conversation.service import ConversationService
+    from ling.infra.security import new_id
     from ling.kernel.access import OBSERVE_ONLY
     from ling.kernel.bridge import BridgeResult, InboundBridge, WindowOriginConflictError
 
@@ -668,13 +669,17 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                     or getattr(connector, "_ling_runtime_active", True) is False):
                 cast(Any, connector)._ling_stale_inputs = getattr(connector, "_ling_stale_inputs", 0) + 1
                 return {"accepted": False, "reason": "instance_generation_changed"}
-        claimed = None if _resume or preclaimed else await conversation.claim_event(
-            scope=event_scope,
-            key=envelope.external_event_id,
+        claim_id = None if _resume or preclaimed else new_id("idem")
+        claimed = None if claim_id is None else await conversation.claim_event(
+            scope=event_scope, key=envelope.external_event_id, claim_id=claim_id,
         )
         has_audio = any(part.modality.value == "audio" for part in envelope.parts)
+        tickets_active = bool(getattr(state, "attention_tickets_active", False))
+        hold_for_ticket = claim_id is not None and tickets_active and not is_group_window_ref(envelope.window_ref)
+        # 引用旧录音的私聊也可能在登记票据前先做一次“听不听”的选择。
+        quote_candidate = hold_for_ticket and envelope.reply_to and getattr(connector, "connector_id", "") == "onebot"
         audio = None
-        if has_audio and not _resume and not preclaimed:
+        if claim_id is not None and (has_audio or quote_candidate):
             audio = MixedAudioClaim(session, event_scope, envelope.external_event_id, claimed)
         if claimed is not None:
             if claimed == "wake_source_unavailable":
@@ -705,7 +710,9 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 platform_id=str(payload["message_id"]), event_time=payload["time"],
             )
             return {"accepted": ok, "verification": "received" if ok else "unmatched"}
-        if not has_audio or _resume:
+        # 普通私聊先保留未提交的认领，窗口配置决定走直入时再释放事务。
+        # 否则进程若在票据落库前退出，平台重投只会遇到一枚空的去重键。
+        if _resume or (not has_audio and not hold_for_ticket):
             await session.commit()
 
         # 协调器默认**每条消息新建一个**。这没有问题，因为 `TurnCoordinator`
@@ -794,7 +801,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             managed_receivers=managed, actor_id=settings.actor_id, verified_group_event=verified_event,
             audio_claim=audio,
             # 有没有票据循环在跑：没有就绝不把私聊消息放进票据（收下了没人看）。
-            attention_tickets=bool(getattr(state, "attention_tickets_active", False)),
+            attention_tickets=tickets_active,
         )
         # Diagnostics use the normalized envelope and only boolean raw-protocol evidence.
         # In particular, no raw QQ account/target/user ID is written into the projection.
@@ -825,6 +832,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 processing_reason="inbound_processing", processing_observed_at=utcnow(),
             ))
 
+        ticket_ready = False
         try:
             enrich_display = getattr(connector, "enrich_inbound_display", None)
             if not _resume and callable(enrich_display):
@@ -845,6 +853,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 )
             else:
                 result = await bridge.handle(envelope)
+                ticket_ready = bool(result.processing_ticket_id)
             uncertain = bool(audio and audio.started and result.delivery_uncertain)
             if audio and result.accepted and not uncertain:
                 await audio.finish()
@@ -854,7 +863,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 and not uncertain and not (is_group_window_ref(envelope.window_ref) and result.delivery_uncertain)
             )
             if not _resume and not preclaimed and (retry_choice or retry_delivery):
-                await conversation.release_event(scope=event_scope, key=envelope.external_event_id)
+                await conversation.release_event(scope=event_scope, key=envelope.external_event_id, claim_id=claim_id)
             elif (not _resume and not preclaimed and not audio
                   and result.processing_reason == "wake_source_unavailable"):
                 # Keep the terminal outcome on the event. A later bare mention replay
@@ -881,8 +890,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             await session.rollback()
             if not _resume and not preclaimed and not (audio and (audio.reference or audio.started)):
                 await conversation.release_event(
-                    scope=event_scope,
-                    key=envelope.external_event_id,
+                    scope=event_scope, key=envelope.external_event_id, claim_id=claim_id,
                 )
             await session.commit()
             await publish(BridgeResult(
@@ -898,10 +906,10 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             await session.rollback()
             if audio and (audio.reference or "").startswith(audio.UNCERTAIN):
                 return {"accepted": False, "state": "uncertain", "reason": "处理结果未确认，已停止重复处理"}
-            if not _resume and not preclaimed and not (audio and (audio.reference or audio.started)):
+            # 票据与认领在同一事务。提交回执丢失时，由数据库中的唯一键裁决重投。
+            if not ticket_ready and claim_id is not None and not (audio and (audio.reference or audio.started)):
                 await conversation.release_event(
-                    scope=event_scope,
-                    key=envelope.external_event_id,
+                    scope=event_scope, key=envelope.external_event_id, claim_id=claim_id,
                 )
             await session.commit()
             failed: dict = {
