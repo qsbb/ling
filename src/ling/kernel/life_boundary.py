@@ -43,7 +43,7 @@ def _listen_until(now: datetime, endpoint: datetime, start: datetime) -> datetim
 
 
 async def _window(
-    db: AsyncSession, settings: Settings, now: datetime, *, lock: bool,
+    db: AsyncSession, settings: Settings, now: datetime, *, lock: bool, require_idle: bool = True,
 ) -> tuple[str, str, datetime, int] | None:
     actor = settings.actor_id
     if not settings.autonomous_life_enabled:
@@ -51,7 +51,7 @@ async def _window(
     epoch = await autonomous_life_epoch(db, actor, lock=lock)
     if epoch is None:
         return None
-    if await idle_attention(db, actor, now) is None:
+    if require_idle and await idle_attention(db, actor, now) is None:
         return None
     timezone, _ = await resolve_plan_timezone(db)
     day = plan_day_for(now, timezone)
@@ -158,9 +158,10 @@ async def origin(db: AsyncSession, settings: Settings, boundary_id: str) -> dict
 
 
 async def live(
-    db: AsyncSession, settings: Settings, boundary_id: str, now: datetime, *, lock: bool = False,
+    db: AsyncSession, settings: Settings, boundary_id: str, now: datetime, *,
+    lock: bool = False, require_idle: bool = True,
 ) -> dict | None:
-    window = await _window(db, settings, now, lock=lock)
+    window = await _window(db, settings, now, lock=lock, require_idle=require_idle)
     if window is None:
         return None
     timezone, day, end, epoch = window

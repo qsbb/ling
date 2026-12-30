@@ -20,15 +20,17 @@ from ling.infra.models import (
     Turn,
     utcnow,
 )
-from ling.kernel.behavior import request_behavior
+from ling.kernel.behavior import request_behavior, transient_model_error
 from ling.models.router import ModelRouter
 from ling.ports.config import EffectiveConfig
+from ling.ports.model import ModelErrorKind
 
 
 class ReflectionFailure(Exception):
     """A classified failure, never a copy of model output or a query."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, retryable: bool = False):
+        self.retryable = retryable
         self.reason = reason
         super().__init__(reason)
 
@@ -42,6 +44,12 @@ async def request_reflection(
         raise ReflectionFailure(config.reflection_mode)
 
     failures: list[str] = []
+    retryable: bool | None = None
+
+    def model_error(kind: ModelErrorKind, retriable: bool) -> None:
+        nonlocal retryable
+        retryable = transient_model_error(kind, retriable)
+
     try:
         if recheck_authorization:
             # First provider choice can have no quota wait. Fence it here, then
@@ -49,7 +57,8 @@ async def request_reflection(
             await recheck_authorization()
         answer = await request_behavior(
             router, config, profile="reflection", prompt=prompt, observation=observation,
-            require_stop=True, on_failure=failures.append, recheck_authorization=recheck_authorization,
+            require_stop=True, on_failure=failures.append, on_model_error=model_error,
+            recheck_authorization=recheck_authorization,
         )
     except ReflectionFailure:
         raise
@@ -57,7 +66,9 @@ async def request_reflection(
         # In particular, don't propagate provider diagnostics containing raw input.
         raise ReflectionFailure("transport") from None
     if failures:
-        raise ReflectionFailure(failures[0])
+        raise ReflectionFailure(
+            failures[0], retryable=failures[0] in {"invalid", "timeout"} if retryable is None else retryable,
+        )
     return answer
 
 

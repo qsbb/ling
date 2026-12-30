@@ -7,13 +7,15 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.agenda.timeline import resolve_plan_timezone, resolve_zone
+from ling.domains.delivery_keys import digest
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
+from ling.domains.presence.availability import idle_attention
 from ling.domains.understanding import motives
 from ling.domains.understanding import solitude as notes
 from ling.infra.db import session_scope
@@ -26,6 +28,7 @@ from ling.models.call_evidence import track_calls
 from ling.models.quota import local_day
 from ling.models.router import ModelRouter
 from ling.ops import diagnostics as diag
+from ling.ports.agenda import SlotWait
 from ling.ports.config import EffectiveConfig
 from ling.settings.service import ConfigService
 from ling.settings.window_policy import lock_dialogue_config
@@ -74,8 +77,12 @@ async def _on_later_day(db: AsyncSession, since: datetime, now: datetime) -> boo
     return local_day(since, timezone) < local_day(now, timezone)
 
 
+def _enabled(cfg: EffectiveConfig) -> bool:
+    return cfg.reflection_mode in {"follow", "explicit"} and cfg.memory.max_injected_memories > 0
+
+
 async def may_offer(db: AsyncSession, cfg: EffectiveConfig, activity_id: str) -> bool:
-    if cfg.reflection_mode not in {"follow", "explicit"} or cfg.memory.max_injected_memories <= 0:
+    if not _enabled(cfg):
         return False
     return not await db.scalar(select(IdempotencyKey.id).where(
         IdempotencyKey.scope == TRIGGER, IdempotencyKey.key == activity_id,
@@ -355,8 +362,7 @@ async def _gap_eligible(
     cfg = await config(db, settings)
     persona = await PersonaService(db).get_or_none(PersonaIdSnapshot(cfg.persona_id))
     return (
-        cfg.reflection_mode in {"follow", "explicit"} and cfg.memory.max_injected_memories > 0
-        and cfg.revision == selected.config_revision and cfg.persona_id == selected.persona_id
+        _enabled(cfg) and cfg.revision == selected.config_revision and cfg.persona_id == selected.persona_id
         and (persona.revision if persona else None) == selected.persona_revision
         and await generation(db) == selected.generation
         and await notes.head_id(db, settings.actor_id, selected.persona_id) == selected.head_id
@@ -364,9 +370,36 @@ async def _gap_eligible(
     )
 
 
+async def consume_repair(db: AsyncSession, source: str, resume: dict) -> bool:
+    """Spend a correction once, after idle checks but before another model call.
+
+    A crash between that call and the queue ack must not authorize a third
+    request. Never hold the queue lock while waiting for the model.
+    """
+    from ling.kernel.independent_activity import CONSIDER
+
+    lease = active_lease.get()
+    if not lease or lease.event_id != f"offer_{source}" or not await lease.valid(db, topic=CONSIDER):
+        return False
+    event = await db.get_one(OutboxEvent, lease.event_id, populate_existing=True)
+    if resume.get("spent") or event.payload.get("resume_slot") != resume:
+        return False
+    event.payload = {**event.payload, "resume_slot": {**resume, "spent": True}}
+    return True
+
+
+async def _reclaim_gap(db: AsyncSession, boundary_id: str) -> str | None:
+    # Only the same queued event can carry a repair. A successful decision or a
+    # concurrent claimant keeps the original idempotency key closed.
+    return await db.scalar(update(IdempotencyKey).where(
+        IdempotencyKey.scope == TRIGGER, IdempotencyKey.key == boundary_id,
+        IdempotencyKey.result_ref.in_(("timeout", "error", "invalid", "invalid_response")),
+    ).values(result_ref="started").returning(IdempotencyKey.id))
+
+
 async def reflect_gap(
-    settings: Settings, router: ModelRouter, *, boundary_id: str, now: datetime,
-) -> None:
+    settings: Settings, router: ModelRouter | None, *, boundary_id: str, now: datetime,
+) -> SlotWait | None:
     """A single private decision at a real gap. The gap itself isn't an activity."""
     from time import monotonic
 
@@ -383,12 +416,25 @@ async def reflect_gap(
         return now + timedelta(seconds=monotonic() - started)
 
     async with session_scope() as db:
-        entry = await life_boundary.live(db, settings, boundary_id, now)
+        entry = await life_boundary.live(db, settings, boundary_id, now, require_idle=False)
         if not entry:
-            return
+            return None
+        event = originals.gap_original(settings, boundary_id, entry)
+        end = _time_field(entry, "end_at")
+        resume = entry.get("resume_slot", {})
+        if not isinstance(resume, dict) or resume.get("spent") or (resume and active_lease.get() is None):
+            return None
+        repairing = resume.get("repair") is True
+        initial = resume.get("basis", event.digest)
+        if not isinstance(initial, str) or (not repairing and initial != event.digest):
+            return None
         cfg = await config(db, settings)
-        if not await may_offer(db, cfg, boundary_id):
-            return
+        if not _enabled(cfg) or (not repairing and not await may_offer(db, cfg, boundary_id)):
+            return None
+        if not await idle_attention(db, settings.actor_id, now):
+            return SlotWait("slot_busy", end, initial)
+        if router is None:
+            return SlotWait("slot_unavailable", end, initial)
         paused_video = await video_worker.paused_choice(db, settings, now)
         persona = await PersonaService(db).get_or_none(PersonaIdSnapshot(cfg.persona_id))
         prior = await notes.current(
@@ -396,7 +442,6 @@ async def reflect_gap(
             validate=lambda refs: originals.available(db, settings, refs, now=now),
             shelved_due=lambda since: _on_later_day(db, since, now),
         )
-        event = originals.gap_original(settings, boundary_id, entry)
         observation_request = ObserveRequest(
             actor_id=settings.actor_id, mode="solitude", now=now, timezone=entry["timezone"],
             scope_start=_time_field(entry, "start_at"), scope_end=_time_field(entry, "end_at"),
@@ -412,7 +457,7 @@ async def reflect_gap(
             )
         observation = association.observation if association else await read_observation(db, observation_request, settings)
         if observation.required_omitted:
-            return
+            return None
         material = [] if association else originals.works(settings)
         refs = {
             **(association.refs if association else observation_dependencies(observation, observation_request)),
@@ -443,7 +488,7 @@ async def reflect_gap(
         else:
             refs.update(projection.refs)
         if len(refs) >= originals.MAX_SOURCES:
-            return
+            return None
         selected = GapPacket(
             boundary_id, event, await generation(db), cfg.revision, cfg.persona_id,
             persona.revision if persona else None, await notes.head_id(db, settings.actor_id, cfg.persona_id), prior,
@@ -463,10 +508,18 @@ async def reflect_gap(
                     motive_drafts.append(motive)
         if not (await _gap_eligible(db, settings, selected, refs, now=now)
                 and await life_motives.current(db, settings, projection, now=now, cfg=cfg)):
-            return
-        ticket = await claim(db, boundary_id)
+            return None
+        # A fresh prompt uses the new time, but must still belong to this
+        # role, gap and set of private sources. Store only the digest.
+        basis = digest([
+            event.digest, selected.generation, selected.config_revision, selected.persona_id,
+            selected.persona_revision, selected.head_id, refs, projection.versions,
+        ])
+        if repairing and (initial != basis or not await consume_repair(db, boundary_id, resume)):
+            return None
+        ticket = await _reclaim_gap(db, boundary_id) if repairing else await claim(db, boundary_id)
         if not ticket:
-            return
+            return None
 
     base_facts = observation.model_facts()
     persona_data = _life_persona(persona)
@@ -560,10 +613,15 @@ async def reflect_gap(
             return action, writable_aliases[ref]
         return notes.gap_decision(answer, **rules)
 
+    first = True
     try:
         data, rules, aliases, motive_aliases, writable_aliases, prompt = packet()
-        result = interpret(await decide(data, prompt), rules, motive_aliases, writable_aliases)
+        if repairing:
+            prompt += "\n上次未能取得有效决定。按现在的情况重新选，只写对应格式的字段，仍可选 pass。"
+        answer = await decide(data, prompt)
+        result = interpret(answer, rules, motive_aliases, writable_aliases)
         if result and result[0] == "read":
+            first = False
             async with session_scope() as db:
                 if not await _gap_eligible(db, settings, selected, refs, now=present()):
                     raise ReflectionFailure("source_changed")
@@ -592,10 +650,16 @@ async def reflect_gap(
             result = interpret(await decide(data, prompt), rules, motive_aliases, writable_aliases)
     except ReflectionFailure as exc:
         await finish(ticket, exc.reason, "denied" if exc.reason == "source_changed" else "degraded")
-        return
+        return SlotWait("slot_no_decision", end, basis) if first and exc.retryable else None
     if not result:
         await finish(ticket, "invalid_response", "degraded")
-        return
+        # An extra note cannot be written as a draft or silently discarded as
+        # authorization. It only identifies a malformed first choice.
+        wrong_format = (
+            answer.get("decision") in ("choose", "write_motive") and "note" in answer
+            and interpret({k: v for k, v in answer.items() if k != "note"}, rules, motive_aliases, writable_aliases)
+        )
+        return SlotWait("slot_no_decision", end, basis) if first and (not answer or wrong_format) else None
     decision, line = result
     async with session_scope() as db:
         key = await db.get_one(IdempotencyKey, ticket)
@@ -604,12 +668,12 @@ async def reflect_gap(
                 and await life_motives.current(db, settings, projection, now=final_at, cfg=cfg, lock=True)):
             key.result_ref = "source_changed"
             report("source_changed", "denied")
-            return
+            return None
         if decision == "resume_video":
             if not paused_video or not await video_worker.reconsider(db, settings, paused_video, final_at):
                 key.result_ref = "source_changed"
                 report("source_changed", "denied")
-                return
+                return None
         elif decision == "choose":
             decision = await _save_gap_draft(db, settings, selected, refs, now=final_at)
         elif isinstance(line, motives.MotiveChange):
@@ -634,6 +698,9 @@ async def reflect_gap(
                 )
         key.result_ref = decision
     report(decision, "denied" if decision == "draft_unavailable" else "succeeded")
+    return None
+
+
 def _motive_artifact(motive: life_motives.MotiveView) -> str:
     return f"{motive.ident}:{motive.revision}"
 

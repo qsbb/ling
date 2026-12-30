@@ -5566,8 +5566,8 @@ async def handle_activity_intent_consider(payload: dict) -> SlotWait | None:
     if "life_boundary_id" in payload:
         from ling.kernel.solitude import reflect_gap
 
-        if _MEMORY_ROUTER is not None and isinstance(payload["life_boundary_id"], str):
-            await reflect_gap(
+        if isinstance(payload["life_boundary_id"], str):
+            return await reflect_gap(
                 get_settings(), _MEMORY_ROUTER, boundary_id=payload["life_boundary_id"], now=utcnow(),
             )
         return None
@@ -7611,17 +7611,17 @@ async def claim_next_outbox_event(
     return claim
 
 
-def _scheduled_offer(row: OutboxEvent) -> bool:
+def _timed_choice(row: OutboxEvent) -> bool:
     source = row.payload.get("source_activity_id")
     return (
         row.topic == "activity.intent.consider" and isinstance(source, str) and row.id == f"offer_{source}"
-        and "life_boundary_id" not in row.payload and "request_id" not in row.payload
+        and row.payload.get("life_boundary_id", source) == source and "request_id" not in row.payload
     )
 
 
 def _defer_slot(row: OutboxEvent, wait: SlotWait, now: datetime) -> bool:
     """Keep the original offer. No second job, consumed attempt or copied model input."""
-    if not _scheduled_offer(row):
+    if not _timed_choice(row):
         return False
     previous = row.payload.get("resume_slot") or {}
     unchosen = wait.reason in {"slot_no_decision", "slot_interrupted"}
@@ -7666,7 +7666,7 @@ async def settle_outbox_event(
         # 两个 worker 互相覆盖状态。
         if (str(row.state) != "in_flight" or str(row.processed_by or "") != WORKER_ID
                 or (claim.lease_until is not None and row.available_at != claim.lease_until)
-                or (row.available_at <= now and _scheduled_offer(row))):
+                or (row.available_at <= now and _timed_choice(row))):
             diag.record("task", "outbox", "skipped", stage="ack", code="lease_lost")
             logger.info("outbox 的租约已不属于本实例，跳过确认")
             return
@@ -7696,7 +7696,8 @@ async def settle_outbox_event(
                     retryable=True, next_retry_at=retry_at)
     elif ok:
         if slot_wait:
-            diag.record("activity", "activity_decision", "degraded", stage="consider",
+            stage = "reflect" if "life_boundary_id" in claim.payload else "consider"
+            diag.record("activity", "activity_decision", "degraded", stage=stage,
                         code="decision_unavailable", owner_only=True)
         diag.record("task", "outbox", "recovered" if claim.attempts else "succeeded",
                     stage="ack", code="queue_acknowledged")

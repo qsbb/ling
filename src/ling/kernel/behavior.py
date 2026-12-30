@@ -18,6 +18,11 @@ from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelErrorKin
 logger = logging.getLogger(__name__)
 
 
+def transient_model_error(kind: ModelErrorKind, retriable: bool) -> bool:
+    """Only a temporary failure may reopen a local decision."""
+    return retriable and kind in {ModelErrorKind.unavailable, ModelErrorKind.timeout, ModelErrorKind.error}
+
+
 class _StreamChecks(TypedDict, total=False):
     pinned_target: ModelTarget
     recheck_authorization: Callable[[], Awaitable[None]]

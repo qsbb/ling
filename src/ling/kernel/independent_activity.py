@@ -65,7 +65,12 @@ from ling.kernel import (
 )
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
-from ling.kernel.behavior import BehaviorResponse, _StreamChecks, request_behavior
+from ling.kernel.behavior import (
+    BehaviorResponse,
+    _StreamChecks,
+    request_behavior,
+    transient_model_error,
+)
 from ling.kernel.private_practice import emergency_stopped
 from ling.models.router import ModelRouter
 from ling.models.tool_wire import collect_wire
@@ -578,7 +583,7 @@ async def consider(
         if not offered:
             return None
         basis = offered.retry_basis(epoch if autonomous else None)
-        if resume is not None and (not isinstance(resume, dict) or resume.get("basis") != basis):
+        if resume is not None and (not isinstance(resume, dict) or resume.get("basis") != basis or resume.get("spent")):
             return None
         activity = await session.get_one(ActivityRow, source_activity_id)
         segment = await session.get_one(ScheduleSegmentRow, offered.occurrence.segment_id)
@@ -673,6 +678,8 @@ async def consider(
                     and await solitude.valid_lease(session, menu))
         from ling.kernel import relationship_reread
         can_reread = can_read and (not autonomous or await relationship_reread.has_candidates(session, settings.actor_id))
+        if resume and resume.get("repair") and not await solitude.consume_repair(session, source_activity_id, resume):
+            return None
     motive = MOTIVE + (FACT_INSTRUCTION + life_association.PROMPT if autonomous else "")
     if can_read:
         motive += '想独处时回顾生活和作品用 {"action":"reflect"}，有具体问题时可加 question。'
@@ -736,7 +743,7 @@ async def consider(
 
     def model_error(kind: ModelErrorKind, retriable: bool) -> None:
         nonlocal can_reconsider
-        can_reconsider = retriable and kind in {ModelErrorKind.unavailable, ModelErrorKind.timeout, ModelErrorKind.error}
+        can_reconsider = transient_model_error(kind, retriable)
 
     if resume and resume.get("repair"):
         motive += "上一次没能取得有效决定。按现在的时间重新选择，只给本次允许的动作和字段。"
