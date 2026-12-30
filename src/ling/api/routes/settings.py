@@ -29,6 +29,7 @@ from ling.contracts.v1 import (
 )
 from ling.infra.group_limits import GroupLimit
 from ling.infra.models import DEFAULT_INSTANCE_ID, utcnow
+from ling.infra.request_limits import MAX_MODEL_TIMEOUT_SECONDS
 from ling.models.quota import total_tokens
 from ling.ports.config import (
     MAX_INJECTED_MEMORIES,
@@ -107,8 +108,8 @@ class ModelIn(BaseModel):
 
 
 class RequestPolicyIn(BaseModel):
-    first_response_seconds: float = Field(default=DEFAULT_FIRST_RESPONSE_SECONDS, strict=True, ge=1, le=600)
-    timeout_seconds: float = Field(default=DEFAULT_MODEL_TIMEOUT_SECONDS, strict=True, ge=1, le=600)
+    first_response_seconds: float = Field(default=DEFAULT_FIRST_RESPONSE_SECONDS, strict=True, ge=1, le=MAX_MODEL_TIMEOUT_SECONDS)
+    timeout_seconds: float = Field(default=DEFAULT_MODEL_TIMEOUT_SECONDS, strict=True, ge=1, le=MAX_MODEL_TIMEOUT_SECONDS)
     max_output_tokens: int | None = Field(default=None, strict=True)
     daily_token_limit: int | None = Field(default=None, strict=True)
 

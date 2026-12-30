@@ -20,24 +20,49 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, exists, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.db import session_scope
-from ling.infra.models import SpeakLeaseRow, TurnControlRow, utcnow
+from ling.infra.models import SpeakLeaseRow, Turn, TurnControlRow, utcnow
+from ling.infra.request_limits import MAX_MODEL_LEASE_SECONDS
+from ling.infra.voice_calls import CallOutput
 
-# 启动恢复与前景注意力按同一时限判断一个轮次是否仍活跃。
-DANGLING_TURN_MINUTES = 10
+# 启动恢复与前景注意力共享阈值，至少容纳一次最长请求和收尾事务。
+DANGLING_TURN_MINUTES = math.ceil(MAX_MODEL_LEASE_SECONDS / 60)
 DEFAULT_LEASE_SECONDS = 180
 # 排队上限：超过说明有轮次放弃后没调 leave()。
 # 丢最旧而不是拒绝新的——新的还在等，旧的早走了。
 MAX_QUEUE_LENGTH = 32
 # 停止信号轮询间隔：越短响应越快，但查询越频繁。0.5s 是对话场景的合理折中。
 STOP_POLL_SECONDS = 0.5
+
+
+async def fail_interrupted_turns(session: AsyncSession, *, cutoff: datetime) -> int:
+    """保留同一次通话尚未结算的播放前缀，由通话恢复流程核对真实回执。"""
+    result = await session.execute(
+        update(Turn)
+        .where(
+            Turn.state.in_(["pending", "streaming", "stopping"]),
+            Turn.updated_at < cutoff,
+            ~exists().where(
+                CallOutput.turn_id == Turn.id,
+                CallOutput.attempt == Turn.attempt,
+                CallOutput.state == "open",
+            ),
+        )
+        .values(
+            state="failed",
+            error_code="cancelled",
+            error_detail=f"超过 {DANGLING_TURN_MINUTES} 分钟无更新，判定为中断",
+        )
+    )
+    return int(getattr(result, "rowcount", 0) or 0)
 
 
 # ------------------------------------------------------------------ 停止信号

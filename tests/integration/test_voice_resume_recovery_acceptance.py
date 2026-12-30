@@ -213,6 +213,9 @@ async def test_startup_recovers_old_synthesis_intents_without_touching_fresh_wor
         created_at=cutoff - timedelta(seconds=1),
         with_turn=False,
     )
+    still_finishing = await _seed_running_intent(
+        env, created_at=RECOVERY_NOW - timedelta(seconds=601),
+    )
     boundary = await _seed_running_intent(env, created_at=cutoff)
     fresh = await _seed_running_intent(env, created_at=RECOVERY_NOW)
     for intent in (old, proactive_old, boundary, fresh):
@@ -226,7 +229,7 @@ async def test_startup_recovers_old_synthesis_intents_without_touching_fresh_wor
         assert await _intent_state(intent) == ("uncertain", "cancelled"), (
             "超过既有恢复阈值的持久语音意图仍未结算，或丢失可能已计费的不确定性"
         )
-    for intent in (boundary, fresh):
+    for intent in (boundary, fresh, still_finishing):
         assert await _intent_state(intent) == ("running", "synthesizing"), (
             "尚未严格早于恢复 cutoff 的任务被启动恢复误杀"
         )
@@ -236,6 +239,6 @@ async def test_startup_recovers_old_synthesis_intents_without_touching_fresh_wor
     await recover()
     for intent in (old, proactive_old):
         assert await _intent_state(intent) == ("uncertain", "cancelled")
-    for intent in (boundary, fresh):
+    for intent in (boundary, fresh, still_finishing):
         assert await _intent_state(intent) == ("running", "synthesizing")
     assert tts.calls == []

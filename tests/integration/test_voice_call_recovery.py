@@ -8,6 +8,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
+from ling import worker
 from ling.app import _recover_dangling_turns
 from ling.contracts.v1 import TurnState
 from ling.contracts.voice_calls import Playback
@@ -76,10 +77,11 @@ async def recover(env):
     return await recover_expired(env.app.state.secret_box, env.settings.actor_id)
 
 
-async def test_old_live_turn_is_not_failed_then_two_workers_settle_only_once(logged_in):
+@pytest.mark.parametrize("startup", [_recover_dangling_turns, worker.recover_dangling_turns])
+async def test_old_live_turn_is_not_failed_then_two_workers_settle_only_once(logged_in, startup):
     env = logged_in
     wid, call_id, out, model = await abandoned(env)
-    await _recover_dangling_turns()
+    await startup()
     assert await recover(env) == 0
     async with session_scope() as db:
         assert (await db.get(Turn, out.turn_id)).state == "streaming"

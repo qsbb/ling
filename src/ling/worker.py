@@ -5951,23 +5951,12 @@ async def recover_dangling_turns() -> int:
     from datetime import timedelta
 
     from ling.capabilities.voice_reply import recover_synthesis_jobs
+    from ling.infra.coordination import fail_interrupted_turns
 
     cutoff = utcnow() - timedelta(minutes=DANGLING_TURN_MINUTES)
     async with session_scope() as session:
         recovered_speech = await recover_synthesis_jobs(session, cutoff=cutoff)
-        result = await session.execute(
-            update(Turn)
-            .where(
-                Turn.state.in_(["pending", "streaming", "stopping"]),
-                Turn.updated_at < cutoff,
-            )
-            .values(
-                state="failed",
-                error_code="cancelled",
-                error_detail=f"超过 {DANGLING_TURN_MINUTES} 分钟无更新，判定为中断",
-            )
-        )
-        count = int(getattr(result, "rowcount", 0) or 0)
+        count = await fail_interrupted_turns(session, cutoff=cutoff)
     if count:
         logger.warning("恢复 %d 个长时间无更新的轮次为 failed", count)
     if recovered_speech:

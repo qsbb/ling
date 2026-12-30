@@ -11,6 +11,7 @@ from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
 from ling.infra.group_limits import GroupLimit
+from ling.infra.request_limits import MODEL_LEASE_GRACE_SECONDS
 from ling.ports.model import (
     DEFAULT_FIRST_RESPONSE_SECONDS,
     DEFAULT_MODEL_TIMEOUT_SECONDS,
@@ -488,7 +489,7 @@ class RequestPolicy:
     max_output_tokens: int | None = None
     daily_token_limit: int | None = None
 
-    def request_lease(self, *, grace_seconds: float = 30) -> timedelta:
+    def request_lease(self, *, grace_seconds: float = MODEL_LEASE_GRACE_SECONDS) -> timedelta:
         """请求处理中保留执行名额，并给结果落库留出时间。"""
         return timedelta(seconds=self.timeout_seconds + grace_seconds)
 
@@ -762,7 +763,7 @@ class EffectiveConfig:
     def model_timeout(self, profile: str) -> float:
         return self._model_policy(profile).timeout_seconds
 
-    def model_lease(self, profile: str, *, grace_seconds: float = 30) -> timedelta:
+    def model_lease(self, profile: str, *, grace_seconds: float = MODEL_LEASE_GRACE_SECONDS) -> timedelta:
         """一个模型请求的执行占用，另留事务收尾时间。不能用它延长来源或操作授权。"""
         return self._model_policy(profile).request_lease(grace_seconds=grace_seconds)
 

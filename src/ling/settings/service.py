@@ -21,6 +21,7 @@ from ling.api.errors import LingError
 from ling.contracts.v1 import ErrorCode, ModelRole
 from ling.infra.group_limits import GroupLimit, valid_limit
 from ling.infra.models import ConfigRevision, ProviderCredential, utcnow
+from ling.infra.request_limits import MAX_MODEL_TIMEOUT_SECONDS
 from ling.infra.security import SecretBox, new_id
 from ling.models.bailian_call import workspace
 from ling.models.registry import bootstrap_config
@@ -169,8 +170,8 @@ def _request_issues(prefix: str, raw: dict) -> list[ValidationIssue]:
     total = raw.get("timeout_seconds", DEFAULT_MODEL_TIMEOUT_SECONDS)
     first = raw.get("first_response_seconds", DEFAULT_FIRST_RESPONSE_SECONDS)
     for key, value in (("first_response_seconds", first), ("timeout_seconds", total)):
-        if type(value) not in (float, int) or not 1 <= value <= 600:
-            issues.append(ValidationIssue(f"{prefix}.{key}", "等待时间须在 1 到 600 秒之间"))
+        if type(value) not in (float, int) or not 1 <= value <= MAX_MODEL_TIMEOUT_SECONDS:
+            issues.append(ValidationIssue(f"{prefix}.{key}", f"等待时间须在 1 到 {MAX_MODEL_TIMEOUT_SECONDS} 秒之间"))
     if not issues and "first_response_seconds" in raw and first > total:
         issues.append(ValidationIssue(f"{prefix}.first_response_seconds", "首次响应时间不能超过整体请求时间"))
     for key, label in (("max_output_tokens", "单次输出上限"), ("daily_token_limit", "日限额")):

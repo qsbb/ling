@@ -60,35 +60,14 @@ async def _recover_dangling_turns() -> None:
     """
     from datetime import timedelta
 
-    from sqlalchemy import exists, update
-
     from ling.capabilities.voice_reply import recover_synthesis_jobs
-    from ling.infra.models import Turn, utcnow
-    from ling.infra.voice_calls import CallOutput
+    from ling.infra.coordination import fail_interrupted_turns
+    from ling.infra.models import utcnow
 
     cutoff = utcnow() - timedelta(minutes=DANGLING_TURN_MINUTES)
     async with session_scope() as session:
         recovered_speech = await recover_synthesis_jobs(session, cutoff=cutoff)
-        result = await session.execute(
-            update(Turn)
-            .where(
-                Turn.state.in_(["pending", "streaming", "stopping"]),
-                Turn.updated_at < cutoff,
-                # A call can spend the entire interval playing validated speech.
-                # Its lease owner or the prefix recovery worker will settle it.
-                ~exists().where(
-                    CallOutput.turn_id == Turn.id,
-                    CallOutput.attempt == Turn.attempt,
-                    CallOutput.state == "open",
-                ),
-            )
-            .values(
-                state="failed",
-                error_code="cancelled",
-                error_detail="长时间无更新，判定为中断",
-            )
-        )
-        affected = int(getattr(result, "rowcount", 0) or 0)
+        affected = await fail_interrupted_turns(session, cutoff=cutoff)
         if affected:
             logger.warning("重启恢复：%d 个中断轮次已标记为 failed", affected)
         if recovered_speech:
