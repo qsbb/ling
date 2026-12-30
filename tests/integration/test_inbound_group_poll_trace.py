@@ -27,13 +27,16 @@ from tests.integration.test_onebot_loop import (
 @pytest.mark.parametrize(("mode", "delivery", "choice", "fail", "status", "reason", "sent"), [
     ("on", False, "speak", False, "rule_skip", "group_reply_delivery_disabled", None),
     ("shadow", True, "speak", False, "rule_skip", "group_focus_shadow", None),
+    ("on", False, "react", False, "rule_skip", "group_reply_delivery_disabled", None),
+    ("shadow", True, "react", False, "rule_skip", "group_focus_shadow", None),
+    ("on", None, "speak", False, "unknown", "group_reply_config_unavailable", None),
     ("on", True, "speak", False, "delivered", "delivery_confirmed", 1),
     ("on", True, "speak", True, "send_failed", "delivery_not_confirmed", 0),
     ("on", True, "react", False, "delivered", "delivery_confirmed", 1),
     ("on", True, "pass", False, "model_silence", "model_chose_silence", None),
 ])
 async def test_group_poll_publishes_only_selected_delivery(
-    logged_in, monkeypatch, mode, delivery, choice, fail, status, reason, sent,
+    logged_in, monkeypatch, caplog, mode, delivery, choice, fail, status, reason, sent,
 ):
     fake = FakeOneBot(fail_after=1 if fail else None)
     connector = _install(logged_in, fake)
@@ -61,7 +64,12 @@ async def test_group_poll_publishes_only_selected_delivery(
 
     from tests.integration.conftest import publish_group_reply_delivery
 
-    await publish_group_reply_delivery(logged_in, enabled=delivery)
+    await publish_group_reply_delivery(logged_in, enabled=delivery is not False)
+    if delivery is None:
+        async def unavailable(config):
+            return None
+
+        monkeypatch.setattr(worker, "_group_reply_delivery_enabled", unavailable)
 
     async def connector_for(window):
         assert window.id == window_id
@@ -104,7 +112,9 @@ async def test_group_poll_publishes_only_selected_delivery(
     assert selected["current"]["reason"] == reason
     assert selected["current"].get("parts_sent") == sent
     assert selected["current"].get("parts_total") == (None if sent is None else 1)
-    if not delivery:
+    if delivery is None:
+        assert not selected["current"].get("settings")
+    if delivery is False:
         assert selected["current"]["settings"] == [
             {"key": "dialogue.group_reply_delivery_enabled", "source": "global", "value": False}
         ]
@@ -113,11 +123,17 @@ async def test_group_poll_publishes_only_selected_delivery(
     assert other["reason"] == ("model_chose_silence" if choice == "pass" else "group_poll_not_selected")
     assert "parts_sent" not in other and "turn_id" not in other
     assert len(fake.sent) == (0 if sent is None else 1)
+    completed = [record.attributes for record in caplog.records
+                 if getattr(record, "event_name", "") == "attention_tick_completed"
+                 and record.attributes.get("windows_polled")]
+    assert len(completed) == 1
+    assert completed[0]["confirmed_deliveries"] == int(status == "delivered")
+    assert completed[0]["reply_delivery_enabled"] is delivery
     assert "那家店关了" not in snapshot.text and "今晚去开黑" not in snapshot.text
     panel = await logged_in.client.get("/v1/onebot/instances/default/recovery")
     assert panel.is_success
     participation = panel.json()["participation"]
-    assert participation["mode"] == ("choice" if delivery else "muted")
+    assert participation["mode"] == ("choice" if delivery is not False else "muted")
     # Most recent message was not selected. Never borrow the first message's delivery.
     assert participation["last"]["status"] == other["status"]
     async def model_calls(entry):
@@ -133,3 +149,6 @@ async def test_group_poll_publishes_only_selected_delivery(
     if choice == "speak" and mode == "on" and delivery:
         assert [call["purpose"] for call in first_calls] == ["group_reply", "group_choice"]
         assert {call["delivery"] for call in first_calls} == {status}
+    elif not delivery or mode == "shadow":
+        assert [call["purpose"] for call in first_calls] == ["group_choice"]
+        assert first_calls[0]["delivery"] is None

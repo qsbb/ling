@@ -4688,7 +4688,7 @@ async def handle_attention_tick(payload: dict) -> None:
         return
 
     settings = get_settings()
-    polls = calls = baseline = replied = reply_failed = 0
+    polls = calls = baseline = replied = reply_failed = confirmed_deliveries = 0
     diagnostic_updates: list[dict[str, Any]] = []
     async with session_scope() as session:
         from ling.domains.attention.participation import expire_intentions
@@ -4908,6 +4908,16 @@ async def handle_attention_tick(payload: dict) -> None:
                             result = await scheduler.mark_reply_failed(
                                 result, reason=failure or "未送达"
                             )
+            # 只做选择的路径没有进入生成。普通 QQ 浏览即使静音也可能真实调用
+            # 模型，只改写明确抵达投递闸门的结果，保留失败、等待及主动沉默。
+            if not can_send and (
+                result.decision != "browse" or delivery_evidence.reason == "group_reply_delivery_disabled"
+            ):
+                delivery_evidence.status = "rule_skip"
+                delivery_evidence.reason = (
+                    "group_reply_config_unavailable" if reply_delivery_enabled is None else
+                    "group_reply_delivery_disabled" if not reply_delivery_enabled else "group_focus_shadow"
+                )
             if result.decision == "browse" and browse is not None:
                 from dataclasses import replace
 
@@ -4943,7 +4953,7 @@ async def handle_attention_tick(payload: dict) -> None:
                     result = await scheduler.confirm_focused_action(result)
             elif watched_reaction:
                 light_delivered = False
-                if reply_delivery_enabled:
+                if can_send:
                     # Persist the watch verdict before performing the network action.
                     await session.commit()
                     try:
@@ -4956,6 +4966,9 @@ async def handle_attention_tick(payload: dict) -> None:
                         delivery_evidence.status, delivery_evidence.reason = "delivery_unknown", "delivery_uncertain"
                         logger.exception("延后轻互动投递异常 window=%s", window_id)
                     reaction_delivery = light_delivered
+            if delivery_evidence.reason == "group_reply_config_unavailable":
+                delivery_evidence.status = "unknown"
+            confirmed_deliveries += int(delivery_evidence.status == "delivered")
             if diagnostic_channel:
                 common = {"channel": diagnostic_channel, "is_group": True, "observed_at": utcnow()}
                 if result.diagnostic_expired:
@@ -4973,12 +4986,6 @@ async def handle_attention_tick(payload: dict) -> None:
                 if target and target in candidates:
                     setting = ([{"key": "dialogue.group_reply_delivery_enabled", "source": "global",
                                  "value": reply_delivery_enabled}] if reply_delivery_enabled is not None else None)
-                    if not can_send and delivery_evidence.status not in {"model_silence", "generation_failed", "provider_failed"}:
-                        delivery_evidence.status = "rule_skip" if reply_delivery_enabled is not None else "unknown"
-                        delivery_evidence.reason = (
-                            "group_reply_config_unavailable" if reply_delivery_enabled is None else
-                            "group_reply_delivery_disabled" if not reply_delivery_enabled else "group_focus_shadow"
-                        )
                     if delivery_evidence.turn_id:
                         await record_delivery(delivery_evidence.turn_id, delivery_evidence.status, attempt=1)
                     diagnostic_updates.append(dict(
@@ -5025,7 +5032,7 @@ async def handle_attention_tick(payload: dict) -> None:
                     "llm_calls": result.llm_calls,
                     "baseline_calls": result.baseline_calls,
                     "reply_failure": failure,
-                    "reply_delivery_enabled": bool(reply_delivery_enabled),
+                    "reply_delivery_enabled": reply_delivery_enabled,
                     "focus_strategy": mode if result.focused else "legacy",
                     **result.observation(text_delivered=text_delivered, light_delivered=reaction_delivery),
                     **({"light_delivered": light_delivered} if light_delivered is not None else {}),
@@ -5054,9 +5061,11 @@ async def handle_attention_tick(payload: dict) -> None:
             "llm_calls": calls,
             "baseline_calls": baseline,
             "saved_calls": saved,
+            # replied 沿用仅选择时也计数的旧口径。按回执查文字和轻互动用此项。
+            "confirmed_deliveries": confirmed_deliveries,
             "replied": replied,
             "reply_failed": reply_failed,
-            "reply_delivery_enabled": bool(reply_delivery_enabled),
+            "reply_delivery_enabled": reply_delivery_enabled,
         },
     )
 
