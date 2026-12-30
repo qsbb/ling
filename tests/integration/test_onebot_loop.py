@@ -71,6 +71,23 @@ class FakeOneBot:
         )
 
 
+def _simulate_send_intervals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """仅用于顺序收发的 FakeOneBot 用例，保留每个窗口的限速和真实回执时钟。"""
+    import ling.kernel.bridge as bridge
+
+    # 只让本用例的令牌桶看到段间等待。下一次补充令牌时仍走实际的计算。
+    gates: dict[str, bridge.WindowSendGate] = {}
+
+    async def advance(seconds: float) -> None:
+        assert seconds >= 0
+        for gate in gates.values():
+            gate._stamp -= seconds
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(bridge, "_SEND_GATES", gates)
+    monkeypatch.setattr(bridge, "_sleep", advance)
+
+
 def _install(env: TestEnv, fake: FakeOneBot) -> OneBotV11Connector:
     connector = OneBotV11Connector(CFG, http=httpx.AsyncClient(
         transport=httpx.MockTransport(fake.handler)
@@ -225,8 +242,9 @@ async def test_window_is_channel_scoped(logged_in: TestEnv) -> None:
 
 
 async def test_private_chat_focus_keeps_history_available_for_explicit_references(
-    logged_in: TestEnv, caplog: pytest.LogCaptureFixture,
+    logged_in: TestEnv, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _simulate_send_intervals(monkeypatch)
     _install(logged_in, FakeOneBot())
     await _bind(logged_in)
     old_text = "橙色天文台的四项改造计划"

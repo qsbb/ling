@@ -30,24 +30,25 @@
 
 ## 本地检查
 
-后端测试使用隔离 PostgreSQL。使用 `scripts/dev_pg.sh start` 的默认配置时，它会创建 `ling` 和 `ling_test` 两个库；**不要把任一测试变量指向真实业务库**。不同测试进程应使用相互隔离的数据库，避免互相干扰。
+日常修改先验证受影响的行为和相邻场景，跨模块改动覆盖调用双方。下列完整检查可用于扩大回归范围，正式发布见[发布流程](docs/UPDATES.md#6-release-流程)。
+
+后端测试使用隔离 PostgreSQL。`scripts/dev_pg.sh start` 默认创建 `ling` 和 `ling_test` 两个库。**不要把任一测试变量指向真实业务库**。并行测试进程应使用相互隔离的数据库。
 
 ```bash
 export LING_TEST_DATABASE_URL='postgresql+asyncpg://ling@127.0.0.1:55432/ling_test'
 export LING_DATABASE_URL="$LING_TEST_DATABASE_URL"
-ruff check . && mypy src connectors && python -m pytest tests
-git diff --check
+python -m pytest tests/unit/test_config_wiring.py
 ```
 
-语音编解码测试另需 `ffmpeg` 与 `.[dev,speech-codecs]`。Web 改动可从仓库根目录执行：
+将示例路径替换为相关测试。完整检查用 `ruff check . && mypy src connectors && python -m pytest tests`。语音编解码测试另需 `ffmpeg` 与 `.[dev,speech-codecs]`。
 
-```bash
-(cd clients/web-console && pnpm install --frozen-lockfile && pnpm exec playwright install chromium && pnpm typecheck && pnpm test && pnpm build)
-```
+Web 在 `clients/web-console` 下首次安装或依赖变化时执行 `pnpm install --frozen-lockfile`。浏览器缺失或 Playwright 版本变化时执行 `pnpm exec playwright install chromium`。构建已包含类型检查，只查类型时可单独用 `pnpm typecheck`。
 
-提交说明标明实际执行的检查，不把 stub 测试、真实浏览器验收和生产部署混为一谈。CI 入口见 [ci.yml](.github/workflows/ci.yml)。
+Web 选测示例为 `pnpm exec vitest run src/dashboard.test.ts`，完整检查用 `pnpm test && pnpm build`。
 
-## 改行为之前先改契约
+提交前运行 `git diff --check`。提交说明标明实际执行的检查，区分 stub 测试、真实浏览器验收和生产部署。CI 入口见 [ci.yml](.github/workflows/ci.yml)。
+
+## 变更对外契约
 
 [v1 模型](src/ling/contracts/v1.py)中需要导出的契约在 [contracts](contracts) 保存 JSON Schema。轮次续传与停止、近期入站回执等接口另有[专用响应模型](src/ling/contracts)。变更这些接口时，同时核对真实 HTTP 或事件流、客户端读取和旧版样本。
 

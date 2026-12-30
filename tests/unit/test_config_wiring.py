@@ -71,49 +71,31 @@ def _derived_names(cls: type, field: str) -> list[str]:
     return names
 
 
-def _references(names: list[str], field: str) -> list[str]:
-    """在存储层之外找引用。返回命中的位置，便于失败时定位。
-
-    ``ports/config.py`` 在 ``STORAGE_ONLY`` 里（它是**定义处**，字段名当然
-    出现在那），但那里也可能有**真正的消费者**：策略类自己提供的派生方法
-    （如 ``DialoguePolicy.voice_prompt()`）就是字段的唯一使用入口。所以：
-
-    - 存储层里，**只认派生名**（`voice_prompt`），不认字段名本身
-      （`voice_willingness` 在 `ports/config.py` 里出现是定义，不是使用）；
-    - 其他文件里，派生名和字段名都认。
-    """
-    derived = [n for n in names if n != field]
-    pattern = re.compile(r"\b(" + "|".join(map(re.escape, names)) + r")\b")
-    derived_only = (
-        re.compile(r"\b(" + "|".join(map(re.escape, derived)) + r")\b")
-        if derived
-        else None
-    )
-    hits: list[str] = []
+@pytest.fixture(scope="module")
+def policy_references() -> tuple[set[str], set[str]]:
+    """按原有的整词匹配规则扫描一次，区分存储层和其他模块。"""
+    consumers: set[str] = set()
+    storage: set[str] = set()
     for path in SRC.rglob("*.py"):
         rel = path.relative_to(SRC).as_posix()
-        text = path.read_text(encoding="utf-8")
-        if rel in STORAGE_ONLY:
-            if derived_only is None:
-                continue
-            matcher = derived_only
-        else:
-            matcher = pattern
-        for match in matcher.finditer(text):
-            line_no = text[: match.start()].count("\n") + 1
-            hits.append(f"{rel}:{line_no}")
-    return hits
+        words = storage if rel in STORAGE_ONLY else consumers
+        words.update(re.findall(r"\w+", path.read_text(encoding="utf-8")))
+    return consumers, storage
 
 
 @pytest.mark.parametrize(
     ("policy", "field"),
     [(cls, f.name) for cls in POLICIES for f in dataclasses.fields(cls)],
 )
-def test_policy_field_is_actually_read(policy: type, field: str) -> None:
+def test_policy_field_is_actually_read(
+    policy: type, field: str, policy_references: tuple[set[str], set[str]]
+) -> None:
     """每个策略字段都要有人读——否则界面上设了也没有任何效果。"""
     names = _derived_names(policy, field)
-    hits = _references(names, field)
-    assert hits, (
+    consumers, storage = policy_references
+    # 存储层只认派生属性或方法，字段的定义和回显不代表它被使用。
+    derived = set(names) - {field}
+    assert consumers.intersection(names) or storage.intersection(derived), (
         f"{policy.__name__}.{field} 没有任何地方读取。"
         f"界面上设了它不会有任何效果——这正是本项目反复出现的那类 bug。\n"
         f"要么把它接进真正的判断，要么删掉它。"

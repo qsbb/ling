@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
+import { layoutReady } from './layout.browser.test-helpers';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const NOW = '2026-11-08T02:30:00Z';
@@ -161,12 +162,9 @@ async function openDashboard(
   });
 
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: 'domcontentloaded' });
-  // Vite 开发态下样式是模块注入的：等**样式真的生效**再量，否则量到的是注入前
-  // 的裸 DOM（会得出"提示撑破卡片"这种假结论）。
   await page.getByRole('button', { name: '查看今天' }).click({ timeout: 20_000 });
   await page.getByTestId('dash-此刻').waitFor();
-  await page.waitForFunction(() => document.styleSheets.length > 3, undefined, { timeout: 20_000 });
-  await page.waitForTimeout(400);
+  await page.waitForFunction(layoutReady, '.dash-board', { timeout: 20_000 });
   return page;
 }
 
