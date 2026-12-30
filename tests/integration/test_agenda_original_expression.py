@@ -107,6 +107,42 @@ async def _collect():
         return list(await db.scalars(select(ProactiveOpportunity)))
 
 
+async def test_pending_approvals_recheck_only_unregistered_opportunities(logged_in, monkeypatch):
+    await _environment(logged_in, monkeypatch)
+    for i in range(32):
+        response = await logged_in.client.post(ROUTE, json={**_body(), "original_text": f"我想记下第{i}种花的样子。"})
+        assert response.status_code == 201
+    extra = await logged_in.client.post(ROUTE, json=_body())
+    assert extra.status_code == 422
+    assert "已到上限" in extra.text
+
+    rows = await _collect()
+    assert len(rows) == 32
+    assert {r.target_window_id for r in rows} == {"b"}
+    lookups = []
+    resolve = scheduled_contact.original_expression_recipient
+
+    async def track(*args, **kwargs):
+        lookups.append(kwargs["window_id"])
+        return await resolve(*args, **kwargs)
+
+    monkeypatch.setattr(scheduled_contact, "original_expression_recipient", track)
+    assert {r.id for r in await _collect()} == {r.id for r in rows}
+    assert not lookups
+
+    # A newly approved expression among 31 known ones still needs a fresh
+    # ownership and consent check. Its authorization is not a send receipt.
+    proof = response.json()["id"]
+    assert (await logged_in.client.delete(f"{ROUTE}/{proof}")).status_code == 200
+    new_proof = await _approve(logged_in)
+    lookups.clear()
+    fresh = [r for r in await _collect() if r.id not in {old.id for old in rows}]
+    assert lookups == ["b"]
+    assert len(fresh) == 1 and new_proof in fresh[0].reason
+    assert fresh[0].state == "candidate"
+    assert not await _sent()
+
+
 async def _outline(monkeypatch, *, negative=None, private_trigger=True):
     model = Router()
 

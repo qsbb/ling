@@ -167,6 +167,32 @@ async def _prepare(env, monkeypatch):
     return router
 
 
+@pytest.mark.parametrize("source", ["schedule", "public"])
+async def test_recipient_search_continues_after_many_windows_for_one_person(logged_in, monkeypatch, source):
+    from ling.kernel import scheduled_contact
+
+    await _prepare(logged_in, monkeypatch)
+    async with session_scope() as db:
+        expected = {logged_in.subject_id: "a", "friend": "b"}
+        for owner, wid in expected.items():
+            (await db.get_one(Window, wid)).last_message_at = EVENING
+            db.add_all([
+                Window(id=f"older-{wid}-{offset}", actor_id=ACTOR, subject_id=owner,
+                       persona_id=logged_in.settings.persona_id, visibility="subject_private",
+                       last_message_at=EVENING - timedelta(days=offset + 1))
+                for offset in range(64)
+            ])
+        await db.flush()
+        if source == "schedule":
+            cards, routes = await scheduled_contact._contacts(db, ACTOR, TOMORROW, EVENING, logged_in.settings)
+        else:
+            cards = await scheduled_contact._public_contact_options(db, ACTOR, "new-outing", EVENING)
+            routes = {alias: row[0] for alias, row in cards.items()}
+        assert len(cards) == 2
+        assert {r.subject: r.window for r in routes.values()} == expected
+        assert all(secret not in str(cards) for secret in ("甲私聊原文", "未授权印象", "群印象"))
+
+
 async def _plan():
     await worker.handle_life_schedule({})
     event, = await _outbox("schedule.outline")

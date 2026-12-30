@@ -14,6 +14,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from ling.config import get_settings
 from ling.domains.agenda.calendar import CALENDAR_SOURCE
@@ -157,6 +158,31 @@ async def invitation_windows(db: AsyncSession, *, actor: str, subject: str, now:
     ]
 
 
+async def _contact_rows(
+    db: AsyncSession, query, order_key: str, now: datetime, *, limit: int,
+) -> list[tuple[Window, Subject, int, int | None, Any]]:
+    # One person can have more windows than a fetch batch, including old
+    # receivers that no longer prove ownership. Limit people after verification.
+    rows = await db.stream(query.order_by(
+        func.md5(Subject.id + order_key), Window.last_message_at.desc().nulls_last(), Window.id,
+    ).execution_options(yield_per=64))
+    selected = []
+    seen: set[str] = set()
+    try:
+        async for window, subject, grant, policy, extra in rows:
+            if subject.id in seen or not await _owned(db, window):
+                continue
+            seen.add(subject.id)
+            if (await share_pause(db, subject.id, now=now)).paused:
+                continue
+            selected.append((window, subject, grant, policy, extra))
+            if len(selected) >= limit:
+                break
+    finally:
+        await rows.close()
+    return selected
+
+
 async def _contacts(
     db: AsyncSession, actor: str, day: date, now: datetime, settings: Settings,
     *, subject_id: str | None = None,
@@ -166,21 +192,13 @@ async def _contacts(
         NaturalPersonProfile.actor_view,
     ).outerjoin(NaturalPersonProfile, and_(
         NaturalPersonProfile.actor_id == actor, NaturalPersonProfile.subject_id == Subject.id,
-    )).order_by(
-        func.md5(Subject.id + day.isoformat()), Window.last_message_at.desc().nulls_last(), Window.id,
-    )
+    ))
     if subject_id is not None:
         query = query.where(Subject.id == subject_id)
-    query = query.limit(64)
     cards: dict[str, dict[str, object]] = {}
     routes: dict[str, Recipient] = {}
-    seen: set[str] = set()
-    for window, person, grant, policy, view in await db.execute(query):
-        if person.id in seen or not await _owned(db, window):
-            continue
-        seen.add(person.id)
-        if (await share_pause(db, person.id, now=now)).paused:
-            continue
+    rows = await _contact_rows(db, query, day.isoformat(), now, limit=1 if subject_id else 8)
+    for window, person, grant, policy, view in rows:
         alias = f"p{len(cards) + 1}"
         zone, _ = await load_user_timezone(db, subject_id=person.id, env=settings.user_timezone)
         card: dict[str, object] = {"时区": zone}
@@ -207,8 +225,6 @@ async def _contacts(
             card["最近联系意向"] = [last.state, str(last.sent_at or last.not_before)]
         cards[alias] = card
         routes[alias] = _recipient(window, person, grant, policy)
-        if len(cards) >= 8:
-            break
     return cards, routes
 
 
@@ -303,24 +319,13 @@ async def _public_contact_options(
         Message.state == "completed", Message.created_at <= now, Message.created_at > now - timedelta(days=30),
         or_(Message.attention_state == "seen", Message.seen_at.is_not(None)),
     ).correlate(Window, Subject).exists()
-    rows = await db.execute(_eligible(actor, now).add_columns(prior).order_by(
-        func.md5(Subject.id + source_key), Window.last_message_at.desc().nulls_last(), Window.id,
-    ).limit(64))
+    rows = await _contact_rows(db, _eligible(actor, now).add_columns(prior), source_key, now, limit=6)
     options: dict[str, tuple[Recipient, dict[str, object]]] = {}
-    seen = set()
     for window, subject, revision, policy, interacted in rows:
-        if (
-            subject.id in seen or not await _owned(db, window)
-            or (await share_pause(db, subject.id, now=now)).paused
-        ):
-            continue
-        seen.add(subject.id)
         card: dict[str, object] = {"近来在原私聊有过已见互动": bool(interacted)}
         if subject.trust_level != "stranger" and (name := normalize_display_name(subject.display_name)):
             card["称呼"] = name
         options[f"p{len(options) + 1}"] = (_recipient(window, subject, revision, policy), card)
-        if len(options) == 6:
-            break
     return options
 
 
@@ -496,15 +501,29 @@ async def collect_independent_contact_opportunities(
         return False
     actor = settings.actor_id
 
-    grants = await db.scalars(select(AgendaOriginalExpressionRow).where(
+    grants = await db.scalars(select(AgendaOriginalExpressionRow).options(
+        defer(AgendaOriginalExpressionRow.approved_text),
+    ).where(
         AgendaOriginalExpressionRow.actor_id == actor, AgendaOriginalExpressionRow.revoked_at.is_(None),
         AgendaOriginalExpressionRow.starts_at <= now, AgendaOriginalExpressionRow.expires_at > now,
     ).order_by(AgendaOriginalExpressionRow.expires_at, AgendaOriginalExpressionRow.id).limit(32))
+    # The approval endpoint permits at most 32 live grants. Skip registered
+    # requests in one read, without loading their text or locking each source.
+    requests = []
     for grant in grants:
+        reference = source_ref(grant)
+        if need := original_need(reference):
+            target = Recipient(grant.subject_id, grant.window_id, grant.consent_revision, grant.target_fingerprint)
+            requests.append((_independent_key(actor, target, need), grant, reference))
+    registered = set(await db.scalars(select(ProactiveOpportunity.dedupe_key).where(
+        ProactiveOpportunity.dedupe_key.in_([key for key, _, _ in requests]),
+    ))) if requests else set()
+    for key, grant, reference in requests:
+        if key in registered:
+            continue
         route = await original_expression_recipient(
             db, actor=actor, window_id=grant.window_id, subject_id=grant.subject_id, now=now,
         )
-        reference = source_ref(grant)
         if route and await authorized_originals(
             db, actor_id=actor, window_id=route.window, subject_id=route.subject,
             consent_revision=route.revision, target_fingerprint=route.fingerprint, now=now, reference=reference,
