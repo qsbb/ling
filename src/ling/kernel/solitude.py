@@ -485,7 +485,11 @@ async def reflect_gap(
         prev_id = f"{prefix}n1" if prior else None
         previous = [{"id": prev_id, "text": prior.text, "kind": prior.kind}] if prior else []
         may_read = {f"r{i}": file for i, file in enumerate(readable, 1)} if not round_two else {}
-        menu = [{"id": alias, "text": "另一件本人获准回看的作品"} for alias in may_read]
+        menu = []
+        for rank, (alias, file) in enumerate(may_read.items(), 1):
+            # Inventory is ordered by mtime. Describe the offered set without opening a file.
+            form = "Python 脚本" if file.endswith(".py") else "Markdown 文稿"
+            menu.append({"id": alias, "text": f"本人作品，{form}，按修改时间从新到旧排在本组第 {rank} 位"})
         if not round_two:
             menu.extend({"id": alias, "text": f"补看 {item.alias} 的目标备注"} for alias, item in goal_notes.items())
         lookups = [option["id"] for option in menu]

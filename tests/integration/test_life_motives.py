@@ -195,6 +195,18 @@ async def test_missing_motive_projection_keeps_private_reflection_available(moti
     assert json.loads(route.last_observation)["previous"][0]["text"] == FIRST
 
 
+@pytest.mark.parametrize("length", [240, 241, 2420])
+async def test_associated_work_distinguishes_whole_text_from_preview(logged_in, motive_gap, route, length):
+    path = _desk(logged_in)[-1]
+    path.write_text("禾" * (length - 1) + "终", encoding="utf-8")
+    await motive_gap({"decision": "pass", "basis": []})
+    facts = json.loads(route.last_observation)["facts"]
+    work = next(item for item in facts if item.get("摘录", "").startswith("禾"))
+    assert len(work["摘录"]) == 240 and ("终" in work["摘录"]) == (length == 240)
+    assert work["阅读范围"] == ("全文" if length == 240 else "只读到前一部分")
+    assert path.name not in route.last_observation
+
+
 async def test_can_keep_a_new_motive_after_24_and_only_project_a_selection(logged_in, motive_gap, route):
     from ling.domains.understanding import motives
 

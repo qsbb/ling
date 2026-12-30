@@ -154,8 +154,13 @@ async def _stopped(db, activity, *, now: datetime) -> Card | None:
                 {"依据": "已停止此活动，未声称完成", "时间": moment.isoformat()})
 
 def _work_card(item: originals.Original) -> Card:
-    return Card("work", item.key.removeprefix("work:"), "work-content:" + item.digest, item.digest,
-                {"依据": "获准回看的本人作品，情节可能是虚构", "摘录": item.material["自己的作品"][:240]})
+    text = item.material["自己的作品"]
+    excerpt = text[:240]
+    partial = item.material["只读到前一部分"] or len(excerpt) < len(text)
+    return Card("work", item.key.removeprefix("work:"), "work-content:" + item.digest, item.digest, {
+        "依据": "获准回看的本人作品，情节可能是虚构", "摘录": excerpt,
+        "阅读范围": "只读到前一部分" if partial else "全文",
+    })
 
 
 def _dest(card: Card) -> str:

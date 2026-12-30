@@ -1,6 +1,7 @@
 """Actual gap offer/worker/owner route; no live model, users, or desktop."""
 
 import json
+import os
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -161,6 +162,25 @@ async def test_owner_edit_shelve_and_no_grant_choose(logged_in, gap, route):
     await gap({"decision": "revise", "basis": ["n1"], "ref": "n1", "note": "今天还是想再听一会儿。"})
     assert head["text"] in route.entries[-1]
     assert (await client.get(REFLECTION)).json()["text"] == "今天还是想再听一会儿。"
+
+
+async def test_work_menu_describes_candidates_without_opening_their_content(logged_in, gap, route):
+    paths = _desk(logged_in)
+    script = paths[0].with_name("work-" + "a" * 24 + ".py")
+    script.write_text("print('留到真正打开才看')", encoding="utf-8")
+    os.utime(script, (0, 0))
+    await gap({"decision": "pass", "basis": []})
+    packet = json.loads(route.last_observation)
+    first, second = packet["readable"]
+    assert first["id"] == "r1" and second["id"] == "r2"
+    assert "Markdown" in first["text"] and "Python" in second["text"]
+    assert "修改时间" in first["text"] and "修改时间" in second["text"]
+    assert "木桥那次" not in route.last_observation and "真正打开" not in route.last_observation
+    assert not any(p.name in route.last_observation for p in (*paths, script))
+    route.now += timedelta(days=1)
+    await gap({"decision": "read", "ref": "r2", "basis": []}, {"decision": "pass", "basis": []})
+    assert "真正打开" in route.last_observation and "木桥那次" not in route.last_observation
+    assert not json.loads(route.last_observation)["readable"]
 
 
 async def test_exactly_one_bounded_work_lookup_and_reissued_aliases(logged_in, gap, route):
