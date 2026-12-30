@@ -243,6 +243,7 @@
       "plan_window_start_at": "string",
       "reason_explanation": "null",
       "revision": "integer",
+      "revisit_note": "null",
       "schema_version": "string",
       "segments": [],
       "state": "string",
@@ -322,6 +323,7 @@
       "plan_window_start_at": "string",
       "reason_explanation": "null",
       "revision": "integer",
+      "revisit_note": "null",
       "schema_version": "string",
       "segments": [
         {
