@@ -2,7 +2,7 @@
 
 在独占环境运行 pytest -s tests/integration/benchmark_media_read.py。
 真实 ASGI 和 PostgreSQL，固定模型输出。双方各预热一次，交替先后顺序，
-按最近秩计算 40 对样本的额外延迟 P95，同时报告两组各自的 P95 和差值。
+每组 40 次。按最近秩分别求两组请求的 P95，再计算相对无任务基线的增量。
 """
 
 from contextlib import nullcontext
@@ -62,9 +62,13 @@ async def test_extra_latency_with_held_video(logged_in: TestEnv) -> None:
     for index, name in enumerate(("普通对话", "登记")):
         idle = [a[index] for a, _ in pairs]
         busy = [b[index] for _, b in pairs]
-        extra[name] = _p95([b - a for a, b in zip(idle, busy, strict=True)])
+        # 每次请求都用新窗口。交替采样可平衡先后顺序，但相邻请求并非同一个
+        # 请求的两次执行，逐对相减会把无任务时也存在的抖动算成视频开销。
+        baseline, held = _p95(idle), _p95(busy)
+        extra[name] = held - baseline
+        paired = _p95([b - a for a, b in zip(idle, busy, strict=True)])
         print(
-            f"{name} {len(pairs)} 对 (ms) 无任务 P95={_p95(idle):.2f}，挂起 P95={_p95(busy):.2f}，"
-            f"两组 P95 之差={_p95(busy) - _p95(idle):.2f}，配对差值 P95={extra[name]:.2f}"
+            f"{name} 每组 {len(pairs)} 次 (ms) 无任务 P95={baseline:.2f}，挂起 P95={held:.2f}，"
+            f"P95 增量={extra[name]:.2f}，相邻样本差值 P95（诊断）={paired:.2f}"
         )
     assert max(extra.values()) <= 200, extra
