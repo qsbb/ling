@@ -1,5 +1,6 @@
 """Replay idle and continuous private conversations through the OneBot entry."""
 
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -16,6 +17,7 @@ from tests.integration.test_onebot_loop import (
     _install,
     _post,
     _prompt_for,
+    _simulate_send_intervals,
 )
 
 pytestmark = pytest.mark.w0_web
@@ -101,3 +103,50 @@ async def test_recent_history_cuts_at_gap_inside_a_continuing_conversation(
     assert any(earlier_current in line for line in history)
     assert any(later_current in line for line in history)
     assert all(older_topic not in line for line in history)
+
+
+@pytest.mark.parametrize(("query", "confirmed", "wanted"), [
+    ("风铃前奏这个想法之前在哪里聊过、具体说过什么？要是记不清就照实说。", True, True),
+    ("上回在哪儿提过这首曲子？", True, True),
+    ("我们之前聊过什么？", False, False),
+    ("请把“我们之前聊过什么？”译成英文。", True, False),
+    ("不用回查之前我们聊过的事。", True, False),
+    ("今天去哪里聊音乐？", True, False),
+])
+async def test_past_speech_only_uses_available_history_after_a_gap(logged_in, monkeypatch, query, confirmed, wanted):
+    _simulate_send_intervals(monkeypatch)
+    _install(logged_in, FakeOneBot())
+    await _bind(logged_in)
+
+    async def send(number, text):
+        return await _prompt_for((await _post(
+            logged_in, _event_body(message_id=number, message=text, raw_message=text),
+        )).json())
+
+    marker = "我想录屋檐下的风铃，写一小段三拍子的前奏。"
+    await send(860, "你打算录点什么？")
+    async with session_scope() as db:
+        window = await db.scalar(select(Window.id).where(Window.channel == "onebot"))
+        previous = (await db.scalars(select(Message).where(Message.window_id == window))).all()
+        [reply] = [row for row in previous if row.role == "actor"]
+        assert reply.delivery_confirmed_at
+        reply.text = marker
+        if not confirmed:
+            reply.delivery_confirmed_at = None
+        for row in previous:
+            row.created_at -= timedelta(days=2)
+    result = await send(861, query)
+    speakers = [m["role"] for m in result["messages"] if marker in m["content"]]
+    assert speakers == (["assistant"] if wanted else [])
+    if wanted:
+        assert result["context"]["history_scope"] == "earlier"
+        [line] = [m["content"] for m in result["messages"] if marker in m["content"]]
+        assert re.search(r"本次私聊中你发过的话，记录于 \d{4}-\d{2}-\d{2} 周[一二三四五六日] \d\d:\d\d", line)
+        if "具体说过什么" in query:
+            # The archival search starts from the other speaker. Its miss does
+            # not invalidate this independently confirmed message.
+            assert result["context"]["experience_recall"] == "no_match"
+            assert any("按对方的陈述检索" in m["content"] and "直接可见的发言" in m["content"]
+                       for m in result["messages"])
+        assert any(m["lane"] == "history" and m["role"] == "user" and "你打算录点什么" in m["content"]
+                   for m in result["messages"])

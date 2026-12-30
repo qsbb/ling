@@ -20,6 +20,7 @@ async def _save_first_draft(logged_in, monkeypatch, *, separate, goal="试写一
     trace = {"days": [], "requests": []}
 
     chats = []
+    dialogue_prompts = []
     choices = {"memory.extract": "remember"}
     if separate:
         choices.update({"life.plan": "calendar", "life.action": "workshop"})
@@ -53,8 +54,7 @@ async def _save_first_draft(logged_in, monkeypatch, *, separate, goal="试写一
             prompt = "\n".join(message["content"] for message in body["messages"])
             choose = CHOICE_PROMPT in prompt
             if not choose:
-                assert PERSONA in prompt
-                assert prompt.count("动手、完成、保存和送达各有各的依据") == 1
+                dialogue_prompts.append(prompt)
             chats.append((body["model"], choose, PRIVATE_CHOICE_PROMPT in prompt))
             text = '{"respond":true,"reason":"想接着聊","length":"normal"}' if choose else "我在听。"
         delta = ({"tool_calls": [{"index": 0, "type": "function", "id": "save1",
@@ -68,6 +68,10 @@ async def _save_first_draft(logged_in, monkeypatch, *, separate, goal="试写一
     await replay(logged_in, monkeypatch, trace, base="https://model.example.test/v1",
                  key="fixture", model="fixture", days=1, transport=httpx.MockTransport(respond),
                  overrides=choices)
+    [dialogue] = dialogue_prompts
+    assert f"你是谁（角色设定）：\n{PERSONA}" in dialogue
+    assert dialogue.count("动手、完成、保存和送达各有各的依据") == 1
+    assert dialogue.count("谁在哪里说过什么") == 1
     return trace, chats
 
 

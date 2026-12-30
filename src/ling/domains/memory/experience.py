@@ -25,6 +25,7 @@ from ling.domains.memory.recall import MemoryHit, RecallResult, platform_proof
 from ling.domains.memory.recall_query import (
     needs_recent_topic,
     opens_new_topic,
+    request_frame,
     should_skip_automatic_recall,
 )
 from ling.domains.memory.service import MemoryService, _topic_tokens, active_source
@@ -73,18 +74,9 @@ _OTHER_SPEAKER = re.compile(
 )
 _SELF_PREFERENCE = re.compile(r"我(?:现在|目前|最后|以前|过去|曾经|原来|确认|最|更)*喜欢")
 
-# A question inside supplied material belongs to the material, not to the
-# speaker. The complete input still goes to the dialogue model.
-_SUPPLIED = re.compile(r"(?:这|以下|下面|下)(?:一)?(?:段|句|篇|条)(?:原文|文字|话|内容|材料)?")
-_QUOTED = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"')
-
 
 def _request_frame(text: str) -> str:
-    frame = _QUOTED.sub(" ", text)
-    parts = re.split(r"[：:\n]", frame, maxsplit=1)
-    if len(parts) > 1 and _SUPPLIED.search(parts[0]) and not _ORIGINALS.search(parts[0]):
-        return ""
-    return frame
+    return request_frame(text, keep_request=_ORIGINALS)
 
 
 def lookup_cue(text: str) -> str:
@@ -745,7 +737,9 @@ def _passage(text: str, cues: tuple[str, ...], available: int) -> str:
 
 def render_experience(result: OriginalSearch, *, budget_chars: int | None) -> str:
     if not result.items:
-        return "本次回查没有可核对的记录。这不代表事情没有发生。"
+        # This lookup is anchored on a statement by the other speaker. A miss
+        # does not supersede the independently verified dialogue in this window.
+        return "按对方的陈述检索，未找到补充记录。对话中直接可见的发言仍可核对。未命中不代表事情没有发生。"
     labels = {
         "user": "用户原话", "actor": "Ling 已发出的回复", "commitment": "承诺",
         "past_fact": "曾经有效的本人陈述", "current_fact": "目前有效的本人陈述",

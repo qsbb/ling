@@ -205,7 +205,7 @@ async def test_written_persona_reaches_the_model(logged_in: TestEnv) -> None:
     first = _first_system(provider)
 
     assert first, "第一条 system 消息是空的——人设根本没有发出去"
-    assert "你是心夏，一个在旧书店打工的姑娘。" in first
+    assert "你是谁（角色设定）：\n你是心夏，一个在旧书店打工的姑娘。" in first
     # 至少一个 trait（traits 是"写了就生效"的自由字段，必须真的进去）
     assert "tone：" in first
     assert "自然、略带温度" in first
@@ -358,6 +358,8 @@ async def test_empty_persona_injects_absolutely_nothing(logged_in: TestEnv) -> N
     # 1. 没有人设正文，也没有默认 traits
     assert "性格倾向" not in joined
     assert "爱好、习惯和打算只说明倾向" not in joined
+    assert "谁在哪里说过什么" not in joined
+    assert "你是谁（角色设定）" not in joined
     # 2. 没有角色名 / 叙事边界这一段
     assert "角色名：" not in joined
     assert "叙事边界：" not in joined

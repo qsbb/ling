@@ -1278,6 +1278,8 @@ class ContextCompiler:
         else:
             history_scope = "recent"
         wants_earlier = history_scope == "earlier"
+        # 追问过往对话时，未确认送达的草稿不能作为角色原话。
+        confirmed_history = records_on_request or is_group or wants_earlier
         nearby = history_scope in {"nearby", "greeting"}
         compiled_meta["history_scope"] = history_scope
         if reply_reference is not None:
@@ -1409,7 +1411,7 @@ class ContextCompiler:
                 contributions.append(
                     ContextContribution(
                         lane="persona",
-                        text=persona_text,
+                        text=f"你是谁（角色设定）：\n{persona_text}",
                         origin=Origin.user_statement,  # 角色设定由管理员/用户配置，不是模型推断
                         visibility=Visibility.subject_private,
                         token_budget=DEFAULT_BUDGETS["persona"],
@@ -1420,8 +1422,9 @@ class ContextCompiler:
                 contributions.append(ContextContribution(
                     lane="constraints",
                     text=(
-                        "爱好、习惯和打算只说明倾向。动手、完成、保存和送达各有各的依据。"
+                        "你自己的爱好、习惯和打算只说明倾向，不是对方的自述。动手、完成、保存和送达各有各的依据。"
                         "谈到实际进展，只说到确实经历过或得到确认的那一步。"
+                        "回忆谁在哪里说过什么，要有那次交流的依据，别把分开的线索拼成一段往事。"
                     ),
                     origin=Origin.verified_source, visibility=Visibility.public,
                     token_budget=DEFAULT_BUDGETS["constraints"],
@@ -2675,7 +2678,7 @@ class ContextCompiler:
                 after_sequence=through,
                 before_sequence=cursor,
                 group_sources=group_memory_sources,
-                confirmed_replies=records_on_request or is_group,
+                confirmed_replies=confirmed_history,
                 speaker_id=speaker_id,
                 setting_source=setting.source if setting else None, speech_origins=origins,
                 awareness_receipts=awareness_receipts,
@@ -2789,7 +2792,7 @@ class ContextCompiler:
             async def first_visible_page(after: int, before: int, limit: int) -> list[MessageView]:
                 rows = await self._conversation.messages_for_prompt(
                     window_id, limit=limit, oldest_first=True, after_sequence=after, before_sequence=before,
-                    group_sources=group_memory_sources, confirmed_replies=records_on_request or is_group,
+                    group_sources=group_memory_sources, confirmed_replies=confirmed_history,
                     speaker_id=speaker_id, setting_source=setting.source if setting else None, speech_origins=origins,
                     awareness_receipts=awareness_receipts,
                 )
@@ -3522,6 +3525,15 @@ class ContextCompiler:
             # 由她自己决定（人设自由度），代码只负责把事实摆出来。
             if role == "assistant":
                 content += msg.generation_note
+                if wants_earlier:
+                    # An assistant history entry can otherwise look like a new draft
+                    # between tool calls. The timestamp is creation, not delivery.
+                    where = "本群" if is_group else "本次私聊"
+                    when = ""
+                    if history_local_now and msg.created_at and msg.created_at.tzinfo:
+                        local = msg.created_at.astimezone(history_local_now.tzinfo)
+                        when = f"，记录于 {_history_stamp(local)}"
+                    content += f"（{where}中你发过的话{when}）"
             if getattr(msg, "retracted_at", None) is not None:
                 content = f"{content}{RETRACTED_NOTE}"
             elif not is_group and role == "user" and msg.handled_as == "ignored":

@@ -120,3 +120,40 @@ def test_past_speech_requires_a_retrospective_question():
     assert asks_for_earlier_conversation("上回比赛，你当时怎么回应的呀？")
     assert not asks_for_earlier_conversation("比赛那次的误会，我现在该怎么解释呢？")
     assert not asks_for_earlier_conversation("我不想再提那次的事。好久不见。")
+
+
+@pytest.mark.parametrize("text", [
+    "这个想法之前在哪里聊过、具体说过什么？",
+    "我俩那天在哪儿提到过这段曲子来着？",
+    "我们最初是在哪个群说的？",
+    "你是在哪儿提过这件事的？",
+    "我们上回在哪提过这个想法？",
+    "之前我们分别说过什么？",
+    "上回我们特别提到过什么？",
+    "昨天我们具体聊了什么？",
+    "这个是上回聊到的，接着说吧。",
+])
+def test_locating_a_past_exchange_is_a_request_for_history(text):
+    from ling.domains.memory.recall_query import asks_for_earlier_conversation
+
+    assert asks_for_earlier_conversation(text)
+
+
+@pytest.mark.parametrize("text", [
+    "他们之前在哪里聊过，我也不知道。",
+    "之前她们在哪聊过我也不知道。",
+    "不必回查上回在哪提过这个想法了。",
+    "我想知道我们明天在哪里聊这段曲子。",
+    "我刚问的是在哪里聊比较方便。",
+    "不用帮我查我们之前聊过什么。",
+    "别回顾我们之前聊过的话，换个话题吧。",
+    "把这段话翻译成英语：你是在哪儿提过这件事的？",
+    "润色“之前在哪里说过这件事”这句台词。",
+    "请把「你还记得上次我们说过什么吗」翻成法语。",
+    "之前在书店看到一个牌子，写着明天来聊聊。",
+    "你想在哪里聊？",
+])
+def test_other_peoples_speech_supplied_text_and_declines_do_not_reopen_history(text):
+    from ling.domains.memory.recall_query import asks_for_earlier_conversation
+
+    assert not asks_for_earlier_conversation(text)

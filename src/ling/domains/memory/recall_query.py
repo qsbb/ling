@@ -29,11 +29,34 @@ _TOPIC_CHANGE = re.compile(
 _EARLIER_CONVERSATION = re.compile(
     r"(?:还记得|记不记得|接着[聊说]).{0,12}(?:昨天|前天|上次|那天|上[周回]|以前|之前)|"
     r"(?:还记得|记不记得).{0,24}(?:聊过|说过|告诉过)|"
-    r"(?:昨天|前天|上次|那天|上[周回]|以前|之前)(?:我们|你|我)?"
+    r"(?<![他她])(?<![他她]们)(?:昨天|前天|上次|那天|上[周回]|以前|之前)(?:我们|你|我)?(?:分别|特别)?"
     r"(?:聊|说|提|谈|讨论|那个)|(?:最早|一开始)(?:我们)?(?:聊|说|谈)|"
     r"(?:那次|那回|那件事|上次|上回|那天|当时)[^。.!?\n]{0,24}"
     r"(?:我们?|你)(?:当时|后来|那时)?是?怎么(?:解释|说|回应|澄清|答复|回复)(?:的|过|来着)"
 )
+
+# 引用或交给角色处理的材料不代表本人的回顾请求。
+_SUPPLIED = re.compile(r"(?:这|以下|下面|下)(?:一)?(?:段|句|篇|条)(?:原文|文字|话|内容|材料)?")
+_QUOTED = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"')
+_DECLINE_HISTORY = re.compile(
+    r"(?:不用|不要|不必|无[须需]|(?<![分特])别|不想|不需要)(?:再|帮我|你|继续|去)*"
+    r"(?:回查|查|翻(?!译)|找|提|回顾|回忆|追问|复述|引用|重复|说|聊|知道)"
+)
+_LOCATION = re.compile(
+    r"(?<![他她])(?<![他她]们)(?:(?:昨天|前天|上次|那天|那次|上[周回]|以前|之前|当时|最初|最早)"
+    r"(?:我们?|我俩|你|咱们)?是?|(?:我们?|我俩|你|咱们)是)"
+    r"(?:在哪(?:里|儿|个(?:群|窗口|会话|频道|地方))?(?:聊|说|提到?|谈|讨论)(?:过|的)"
+    r"|(?:具体|到底)(?:聊|说|提到?|谈|讨论)[了过](?:什么|啥))"
+)
+
+
+def request_frame(text: str, *, keep_request: re.Pattern[str] | None = None) -> str:
+    frame = _QUOTED.sub(" ", text)
+    parts = re.split(r"[：:\n]", frame, maxsplit=1)
+    if len(parts) > 1 and _SUPPLIED.search(parts[0]):
+        return parts[0] if keep_request and keep_request.search(parts[0]) else ""
+    return frame
+
 
 def _plain(text: str) -> str:
     return normalize("NFKC", text).strip().casefold().rstrip(" \t\r\n.!?。~")
@@ -45,7 +68,10 @@ def opens_new_topic(text: str) -> bool:
 
 
 def asks_for_earlier_conversation(text: str) -> bool:
-    return _EARLIER_CONVERSATION.search(_plain(text)) is not None
+    frame = _plain(request_frame(text))
+    if not frame or _DECLINE_HISTORY.search(frame):
+        return False
+    return bool(_EARLIER_CONVERSATION.search(frame) or _LOCATION.search(frame))
 
 
 def should_skip_automatic_recall(text: str) -> bool:
