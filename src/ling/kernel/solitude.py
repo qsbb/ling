@@ -272,7 +272,7 @@ MOTIVES_PROMPT = (
 
 def _gap_choices(
     previous: str | None, readable: Collection[str], options: Collection[str], motive_ids: Collection[str],
-    writable: Collection[str], can_remember: bool,
+    writable: Collection[str], can_remember: bool, *, paused_video: bool = False,
 ) -> dict[str, str]:
     """One menu for the allowed decisions and their wire examples. Only use local aliases here."""
     choices: dict[str, str] = {}
@@ -287,6 +287,8 @@ def _gap_choices(
         choices[action] = label + " " + json.dumps(example, ensure_ascii=False, separators=(",", ":"))
 
     add("pass", "不改变记录")
+    if paused_video:
+        add("resume_video", "回到自己先前暂缓的选片，届时可以另选、再暂停或结束。只传空 basis，不会直接播放")
     if previous:
         add("revise", "改写 previous 里的看法", ref=previous, note=True)
         add("shelve", "把这条看法暂放到以后", ref=previous)
@@ -371,7 +373,7 @@ async def reflect_gap(
     from ling.domains.agenda.observation import ObserveRequest
     from ling.domains.agenda.observation_sources import observation_dependencies, read_observation
     from ling.domains.desktop import local_workshop
-    from ling.kernel import life_association, life_boundary
+    from ling.kernel import life_association, life_boundary, video_worker
     from ling.kernel.agenda_observation import readable_goal_notes
     from ling.kernel.independent_activity import _life_persona
 
@@ -387,6 +389,7 @@ async def reflect_gap(
         cfg = await config(db, settings)
         if not await may_offer(db, cfg, boundary_id):
             return
+        paused_video = await video_worker.paused_choice(db, settings, now)
         persona = await PersonaService(db).get_or_none(PersonaIdSnapshot(cfg.persona_id))
         prior = await notes.current(
             db, settings, cfg, now, prune=False,
@@ -500,7 +503,10 @@ async def reflect_gap(
         writable_aliases = {
             f"{prefix}mw{n}": motive for n, motive in enumerate(motive_drafts, 1)
         }
-        choices = _gap_choices(prev_id, lookups, options, motive_aliases, writable_aliases, projection.can_remember)
+        choices = _gap_choices(
+            prev_id, lookups, options, motive_aliases, writable_aliases, projection.can_remember,
+            paused_video=paused_video is not None,
+        )
         prompt = _gap_prompt(choices, life_association.PROMPT if phase_two else "")
         reverse_aliases = {motive.ident: alias for alias, motive in motive_aliases.items()}
         data = {
@@ -539,6 +545,8 @@ async def reflect_gap(
             allowed = motives.ACTIONS if projection.can_remember else motives.ACTIONS - {"remember_motive"}
             parsed = motives.parse(answer, allowed=set(allowed), candidates=set(motive_aliases), facts=rules["basis"])
             return (parsed.decision, parsed) if parsed and phase_two else None
+        if action == "resume_video":
+            return (action, None) if paused_video and answer == {"decision": action, "basis": []} else None
         if action == "write_motive":
             if set(answer) != {"decision", "ref", "basis"}:
                 return None
@@ -597,7 +605,12 @@ async def reflect_gap(
             key.result_ref = "source_changed"
             report("source_changed", "denied")
             return
-        if decision == "choose":
+        if decision == "resume_video":
+            if not paused_video or not await video_worker.reconsider(db, settings, paused_video, final_at):
+                key.result_ref = "source_changed"
+                report("source_changed", "denied")
+                return
+        elif decision == "choose":
             decision = await _save_gap_draft(db, settings, selected, refs, now=final_at)
         elif isinstance(line, motives.MotiveChange):
             decision = await life_motives.commit(

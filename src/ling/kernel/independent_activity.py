@@ -497,7 +497,7 @@ def _invalid_opening(choice: dict) -> bool:
         return set(choice) != {"action"}
     return set(choice) == {"action"} and action not in (
         "rest", "stop", "skip", "finish", "postpone", "reflect", "reread", "independent",
-        "act", "work", "resume_work", "direction", "body", "browse_groups",
+        "act", "work", "resume_work", "direction", "body", "browse_groups", "resume_video",
     )
 
 
@@ -588,7 +588,7 @@ async def consider(
         if await _initiative_taken(session, settings.actor_id, source_activity_id):
             return None
         from ling.domains.work import service as work
-        from ling.kernel import simulated_life
+        from ling.kernel import simulated_life, video_worker
         from ling.kernel.work import boundaries
 
         focus = await boundaries.attention(session, settings.actor_id, now)
@@ -596,6 +596,7 @@ async def consider(
             return SlotWait("slot_busy", segment_end, basis)
         if router is None:
             return SlotWait("slot_unavailable", segment_end, basis)
+        paused_video = await video_worker.paused_choice(session, settings, now) if not fixed else None
         ongoing = await own_clues(session, settings.actor_id)
         clues: dict = {}
         work_revision, work_policy = await work.policy(session, settings.actor_id)
@@ -727,6 +728,8 @@ async def consider(
         motive += '选择原安排时只返回 {"action":"simulate"}，略过时只返回 {"action":"rest"}。这两种选择都只写 action。'
         if not creative_options:
             decision_input["本次选择"] = _SLOT_MODE
+    if paused_video:
+        motive += '也可以用 {"action":"resume_video"} 回到自己先前暂缓的选片。届时可以另选、再暂停或结束，不会直接播放。'
     if visits:
         motive += group_visit.INVITATION
     can_reconsider = True
@@ -760,6 +763,22 @@ async def consider(
         return None
     inspiration = None
     visit = None
+    if choice.get("action") == "resume_video":
+        if not paused_video or choice != {"action": "resume_video"}:
+            return None
+        async with session_scope() as session:
+            if not await still_open(session, lock=True) or not await solitude.same_menu(
+                session, settings, await solitude.config(session, settings), menu, writing=True,
+            ):
+                return None
+            if enabled and any(initiatives.values()) and not await same_work(session):
+                return None
+            # The public schedule knows only that there was a handoff.
+            await video_worker.reconsider(
+                session, settings, paused_video, moment(),
+                accept=lambda: offered.resolve(session, settings.actor_id, source_activity_id, "resume_activity", moment()),
+            )
+        return None
     if visits and choice == group_visit.BROWSE:
         async def ask_group(prompt, data, page):
             async def check_page():

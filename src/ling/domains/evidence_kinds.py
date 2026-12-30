@@ -59,7 +59,7 @@ def schedule_outcome(row: object) -> ScheduleOutcome | None:
             return "elapsed"
         if choice == "rest":
             return "skipped"
-        if choice in {"act", "work", "direction", "resume_work", "reflect", "reread", "desktop"}:
+        if choice in {"act", "work", "direction", "resume_work", "resume_activity", "reflect", "reread", "desktop"}:
             return "delegated"
     started = getattr(row, "started_at", None)
     if choice in {"simulate", "body"} and started:

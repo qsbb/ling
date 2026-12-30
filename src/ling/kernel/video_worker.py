@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -10,12 +11,14 @@ import sqlalchemy as sa
 
 from ling.domains.activity.service import ActivityService
 from ling.domains.activity_sources import source_current
+from ling.domains.agenda.observation_sources import autonomous_life_epoch
 from ling.domains.media import library
 from ling.domains.media.describe import VIDEO_PROFILE
 from ling.domains.media.slot import DEFAULT_LEASE_SECONDS
 from ling.domains.media.watch import video_quota_denial
 from ling.domains.persona.profile import media_material
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
+from ling.domains.presence.availability import idle_attention
 from ling.domains.presence.body import rest
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, IntentRow
@@ -81,6 +84,11 @@ async def _load(db, settings, activity_id, revision, now, *, lock=False):
 async def _authority(db, settings, row, now):
     video = row.checkpoint[sessions.KEY]
     subject = video["subject"]
+    if "return_epoch" in video and (
+        not settings.autonomous_life_enabled
+        or await autonomous_life_epoch(db, row.actor_id) != video["return_epoch"]
+    ):
+        raise Changed("自主生活已暂停或更新，原进度仍然保留")
     if emergency_stopped(settings):
         raise Changed("自主工具已暂停")
     if not await sessions.owner_current(db, subject):
@@ -117,6 +125,65 @@ async def _authority(db, settings, row, now):
     stamp = Authority(body.generation, await generation(db), cfg.revision, cfg.persona_id,
                       persona.revision if persona else None, consent)
     return cfg, narrative, stamp
+
+
+@dataclass(frozen=True)
+class PausedChoice:
+    """Never serialize this ticket into a prompt. The choice reveals no private material."""
+
+    activity: str
+    revision: int
+    control: int
+    authority: Authority
+    focus: str
+    epoch: int
+
+
+async def paused_choice(db, settings, now: datetime, *, lock: bool = False) -> PausedChoice | None:
+    if not settings.autonomous_life_enabled:
+        return None
+    if lock:
+        await ActivityService(db, actor_id=settings.actor_id)._lock_focus()
+    row = await sessions.active(db, settings.actor_id, lock=lock)
+    if not row or row.state != "paused" or row.checkpoint.get("resume_scheduled"):
+        return None
+    state = row.checkpoint[sessions.KEY]
+    if state.get("manual") or state.get("claim") or state.get("stage") != "paused":
+        return None
+    # Earlier versions also paused on interruption or outage. A reason string
+    # is never proof that she wanted to reconsider.
+    when = state.get("reconsider_after")
+    if not isinstance(when, str):
+        return None
+    try:
+        after = datetime.fromisoformat(when)
+    except ValueError:
+        return None
+    if not after.tzinfo or now <= after:
+        return None
+    focus = await idle_attention(db, settings.actor_id, now)
+    epoch = await autonomous_life_epoch(db, settings.actor_id)
+    if not focus or epoch is None:
+        return None
+    try:
+        _, _, stamp = await _authority(db, settings, row, now)
+    except (Changed, library.ShelfChanged):
+        return None
+    return PausedChoice(row.id, row.checkpoint["step"], state["control"], stamp, focus, epoch)
+
+
+async def reconsider(
+    db, settings, choice: PausedChoice, now: datetime, *,
+    accept: Callable[[], Awaitable[bool]] | None = None,
+) -> bool:
+    """Enqueue a fresh private selection, without loading a clip or recording a viewing."""
+    if await paused_choice(db, settings, now, lock=True) != choice:
+        return False
+    if accept and not await accept():
+        return False
+    row = await db.get_one(ActivityRow, choice.activity)
+    await sessions.command(db, row, "resume", choice.control, now, return_epoch=choice.epoch)
+    return True
 
 
 async def _impressions(db, items, persona, grant):
@@ -339,7 +406,7 @@ async def _decide(settings, router, turn: Turn, clock, check) -> tuple[int, str]
             await sessions.end(db, row, now, "她决定结束这一轮")
             return None
         if response == {"action": "pause"}:
-            await sessions.pause(db, row, "她想晚点再看", now)
+            await sessions.pause(db, row, "她想晚点再看", now, voluntary=True)
             return None
         option = next((c for c in turn.context["候选"] if c["编号"] == number), None)
         if (type(number) is not int or not option or not isinstance(action, str) or action not in option["可选动作"]

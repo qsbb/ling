@@ -235,9 +235,13 @@ def replace_state(row: ActivityRow, video: dict, **fields) -> None:
     row.checkpoint = {**row.checkpoint, KEY: dict(video), **fields}
 
 
-async def pause(db, row, reason: str, now: datetime, *, manual=False, due=None) -> None:
+async def pause(db, row, reason: str, now: datetime, *, manual=False, due=None, voluntary=False) -> None:
     video = dict(row.checkpoint[KEY])
     video.pop("claim", None)
+    video.pop("reconsider_after", None)
+    if voluntary and not manual and due is None:
+        video.pop("return_epoch", None)
+        video["reconsider_after"] = now.isoformat()
     video.update(stage="paused", reason=reason, manual=manual, control=video["control"] + 1)
     cp = {**row.checkpoint, "step": row.checkpoint["step"] + 1, KEY: video}
     cp.pop("not_before", None)
@@ -255,6 +259,7 @@ async def pause(db, row, reason: str, now: datetime, *, manual=False, due=None) 
 async def end(db, row: ActivityRow, now: datetime, reason: str, *, cancelled: bool = False) -> None:
     video = dict(row.checkpoint[KEY])
     video.pop("claim", None)
+    video.pop("reconsider_after", None)
     if popular := video.get("popular"):
         video["popular"] = {"page": popular["page"], "more": bool(popular.get("more")), "cards": []}
     video.update(stage="ended", reason=reason, control=video["control"] + 1)
@@ -276,7 +281,9 @@ async def end(db, row: ActivityRow, now: datetime, reason: str, *, cancelled: bo
             await SelfTimelineService(db, actor_id=row.actor_id).record_completed_activity(row.id)
 
 
-async def command(db, row, action: str, version: int, now: datetime) -> None:
+async def command(
+    db, row, action: str, version: int, now: datetime, *, return_epoch: int | None = None,
+) -> None:
     video = dict(row.checkpoint[KEY])
     if video["control"] != version or row.state not in ACTIVE:
         raise library.ShelfChanged("另一处已更新浏览状态，请刷新")
@@ -285,6 +292,10 @@ async def command(db, row, action: str, version: int, now: datetime) -> None:
     elif action == "pause" and (row.state == "running" or not video.get("manual")):
         await pause(db, row, "你暂停了本轮", now, manual=True)
     elif action == "resume" and row.state == "paused":
+        video.pop("reconsider_after", None)
+        video.pop("return_epoch", None)
+        if return_epoch is not None:
+            video["return_epoch"] = return_epoch
         video.update(control=version + 1, manual=False, stage="queued", reason="", tried=[])
         cp = {**row.checkpoint, "step": row.checkpoint["step"] + 1, KEY: video}
         cp.pop("not_before", None)
