@@ -310,6 +310,12 @@ jobs:
           tests/integration/test_voice_call_console.py
         env:
           LING_TEST_MODE: "1"
+      - name: 媒体额外延迟专项
+        if: matrix.shard == 2
+        # 先独立采样，再启动并行回归，避免在长时间数据库负载后才测延迟。
+        run: pytest -n 0 -rP --show-capture=stdout tests/integration/benchmark_media_read.py
+        env:
+          LING_TEST_MODE: "1"
       - name: 测试
         # 按物理核数启动，进程数不能超过测试数据库实例数。
         #
@@ -373,12 +379,6 @@ jobs:
           --deselect=tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
           --deselect=tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
           --deselect=tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
-        env:
-          LING_TEST_MODE: "1"
-      - name: 媒体额外延迟专项
-        if: matrix.shard == 2
-        # 功能用例参加常规回归。配对测量单独运行，避免同机其他测试干扰采样。
-        run: pytest -n 0 -rP --show-capture=stdout tests/integration/benchmark_media_read.py
         env:
           LING_TEST_MODE: "1"
 
