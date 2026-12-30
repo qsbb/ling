@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from ling.infra.db import session_scope
-from ling.infra.models import IntentRow, WorkRow, utcnow
+from ling.infra.models import IntentRow, WorkEvent, WorkRow, utcnow
 from ling.kernel.independent_activity import consider
 from tests.integration.test_solitude import _start
 from tests.integration.test_work import Model, command, configure, get, post
@@ -18,6 +18,55 @@ async def create_self(e, now, text):
     await consider(e.settings, m, now=now, **await _start(e, now))
     entries = (await e.client.get("/v1/work")).json()
     return next(item["id"] for item in entries if item["objective"] == text)
+
+
+@pytest.mark.parametrize("outcome", ["resume_work", "rest", "source_lost", "pause_during_choice"])
+async def test_newer_stopped_work_does_not_hide_the_only_resumable_project(logged_in, outcome):
+    from ling.domains.work.plan import LIFE_WORK_LIMIT
+
+    e = logged_in
+    base = utcnow() - timedelta(days=LIFE_WORK_LIMIT + 2)
+    original = await create_self(e, base, "听山谷的雨")
+    stopped = []
+    for i in range(LIFE_WORK_LIMIT):
+        wid = await create_self(e, base + timedelta(days=i + 1), f"整理第{i + 1}张便签")
+        await command(e, wid, "cancel")
+        stopped.append(wid)
+
+    now = utcnow()
+    if outcome == "source_lost":
+        async with session_scope() as db:
+            old = await db.get_one(WorkRow, original)
+            old.source = {**old.source, "inspiration": {"selected": "withdrawn", "sources": {}}}
+            old.updated_at = base
+
+    async def decide_work():
+        if outcome == "rest":
+            return dict(action="rest")
+        if outcome == "pause_during_choice":
+            await command(e, original, "pause")
+        return dict(action="resume_work", target=original)
+
+    choice = Model(decide_work)
+    await consider(e.settings, choice, now=now, **await _start(e, now))
+    offered = choice.inputs[0]["自己在做或做过的事"]
+    assert len(offered) == LIFE_WORK_LIMIT
+    if outcome == "source_lost":
+        assert original not in str(offered) and "听山谷的雨" not in str(offered)
+        assert not any(item["可继续"] for item in offered)
+    else:
+        assert [item["id"] for item in offered if item["可继续"]] == [original]
+    assert stopped[-1] in {item["id"] for item in offered}
+    async with session_scope() as db:
+        priorities = await db.scalars(select(WorkEvent.seq).where(
+            WorkEvent.work_id == original, WorkEvent.kind == "priority",
+        ))
+        assert len(priorities.all()) == int(outcome == "resume_work")
+    if outcome == "source_lost":
+        await get(e, original, "/events", code=404)
+    if outcome == "pause_during_choice":
+        assert (await get(e, original))["state"] == "paused"
+    assert (await get(e, stopped[-1]))["state"] == "cancelled"
 
 
 @pytest.mark.parametrize(

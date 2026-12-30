@@ -317,6 +317,17 @@ async def eligible(db, w, now):
     return True
 
 
+def _ready_at(now):
+    # This query only narrows the scan. Jobs, missed occurrences and
+    # source permissions still need the same checks as an individual work.
+    return (
+        WorkRow.state == "ready",
+        WorkRow.wake_at <= now,
+        WorkRow.spent < WorkRow.budget,
+        (WorkRow.deadline.is_(None)) | (WorkRow.deadline > now),
+    )
+
+
 async def choices(db, w, now, *, lock=False):
     from ling.domains.work.service import current
 
@@ -327,11 +338,8 @@ async def choices(db, w, now, *, lock=False):
         WorkRow.actor_id == w.actor_id,
         WorkRow.subject_id == w.subject_id,
         WorkRow.window_id == w.window_id,
-        WorkRow.state == "ready",
         WorkRow.id != w.id,
-        WorkRow.wake_at <= now,
-        WorkRow.spent < WorkRow.budget,
-        (WorkRow.deadline.is_(None)) | (WorkRow.deadline > now),
+        *_ready_at(now),
     )
     # Seek from the previous page and wrap around once. Never store another title or text.
     if after := w.progress.get("choice_after"):
@@ -583,7 +591,7 @@ async def _life_goals(db, actor, linked, now, *, lock):
     return list(await db.scalars(query))
 
 
-async def life_view(db, actor, now, *, lock=False, private_current=None, original_choice=None):
+async def _life_works(db, actor, now, *, lock, private_current):
     from ling.domains.work.service import (
         TERMINAL,
         current,
@@ -598,29 +606,58 @@ async def life_view(db, actor, now, *, lock=False, private_current=None, origina
             WorkRow.actor_id == actor, WorkRow.subject_id.is_(None), WorkRow.state != "forgotten"
         )
         .order_by(WorkRow.updated_at.desc(), WorkRow.id)
-        .limit(LIFE_WORK_LIMIT)
     )
     if lock:
         # A row lock alone does not refresh an instance retained by this session.
         # Re-read both work and direction state for the final handoff.
         work_query = work_query.with_for_update(read=True).execution_options(populate_existing=True)
-    rows = await db.scalars(work_query)
+
+    async def visible(query, limit, *, resume_only=False):
+        result = []
+        rows = await db.stream_scalars(query.execution_options(yield_per=LIFE_WORK_LIMIT))
+        try:
+            async for w in rows:
+                if "inspiration" in w.source and (not private_current or not await private_current(w)):
+                    continue
+                intact = await current(db, w)
+                # A lost draft may leave a record of stopping, never a live choice.
+                if not intact and not (
+                    w.source["kind"] == "life"
+                    and w.state in TERMINAL
+                    and await origin_current(db, w)
+                    and await knowledge_current(db, w)
+                    and await reviews_current(db, w)
+                ):
+                    continue
+                resumable = intact and w.source["kind"] == "life" and await eligible(db, w, now)
+                if resume_only and not resumable:
+                    continue
+                result.append((w, intact, resumable))
+                if len(result) == limit:
+                    break
+        finally:
+            await rows.close()
+        return result
+
+    recent = await visible(work_query, LIFE_WORK_LIMIT)
+    if len(recent) == LIFE_WORK_LIMIT and not any(ready for _, _, ready in recent):
+        # Keep recent feedback. Replace only its oldest entry if an older
+        # project can still be offered, without giving it execution priority.
+        other = work_query.where(
+            WorkRow.source["kind"].as_string() == "life",
+            WorkRow.id.not_in([w.id for w, _, _ in recent]),
+            *_ready_at(now),
+        )
+        if choice := await visible(other, 1, resume_only=True):
+            recent[-1] = choice[0]
+    return recent
+
+
+async def life_view(db, actor, now, *, lock=False, private_current=None, original_choice=None):
     own = []
     linked = {}
-    for w in rows:
-        if "inspiration" in w.source and (not private_current or not await private_current(w)):
-            continue
-        intact = await current(db, w)
-        # A lost draft does not erase the fact of stopping. Never use this
-        # fallback for a withdrawn source, a forgotten work or a live choice.
-        if not intact and not (
-            w.source["kind"] == "life"
-            and w.state in TERMINAL
-            and await origin_current(db, w)
-            and await knowledge_current(db, w)
-            and await reviews_current(db, w)
-        ):
-            continue
+    works = await _life_works(db, actor, now, lock=lock, private_current=private_current)
+    for w, intact, resumable in works:
         summary = await life_summary(db, w, show_results=intact)
         if "inspiration" in w.source:
             # Only the work itself may receive its prose. A later, unrelated
@@ -634,7 +671,7 @@ async def life_view(db, actor, now, *, lock=False, private_current=None, origina
             {
                 **summary,
                 "version": w.cursor,
-                "可继续": intact and w.source["kind"] == "life" and await eligible(db, w, now),
+                "可继续": resumable,
             }
         )
     # Follow real links only after each work and its sources have passed the
