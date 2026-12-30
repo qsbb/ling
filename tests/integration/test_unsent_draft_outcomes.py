@@ -11,7 +11,6 @@ from ling.domains.proactive.unsent_drafts import (
     UnsentDraftStore,
 )
 from ling.infra.db import session_scope
-from ling.kernel import context
 from ling.kernel.context import ContextCompiler
 from ling.models.fake import FakeProvider
 from ling.ports.model import ChatMessageIn, ModelChunk
@@ -51,14 +50,24 @@ async def test_prompt_can_be_used_once_without_mentioning_the_draft(logged_in: T
         yield ModelChunk(done=True, finish_reason="stop")
 
     monkeypatch.setattr(FakeProvider, "stream", reply)
-    for number in (1, 2):
+
+    async def send(number):
         response = await env.client.post(
             f"/v1/sessions/{window}/turns",
             json={"client_turn_id": f"listen-{number}", "text": "能听我说一下今天的烦心事吗？"},
         )
         assert response.status_code == 200 and "event: turn.completed" in response.text
         assert THOUGHT not in response.text
-    assert inputs == [True, False]
+
+    with monkeypatch.context() as patch:
+        patch.setenv("LING_CONTEXT_SOFT_CHARS", "1")
+        patch.setenv("LING_CONTEXT_HARD_CHARS", "1")
+        await send(0)
+    assert inputs == [False]
+    assert not (await _record(env))["selected_for_prompt"]
+    await send(1)
+    await send(2)
+    assert inputs == [False, True, False]
     item = await _record(env)
     assert not item["mentioned"]
     assert item["selected_for_prompt"]
@@ -83,7 +92,8 @@ async def test_preview_and_clipped_draft_are_not_consumed(logged_in: TestEnv, mo
     assert THOUGHT in str(preview.messages)
     assert store.list_drafts(subject_id=env.subject_id)
     with monkeypatch.context() as patch:
-        patch.setattr(context, "_total_soft_hard", lambda: (1, 1))
+        patch.setenv("LING_CONTEXT_SOFT_CHARS", "1")
+        patch.setenv("LING_CONTEXT_HARD_CHARS", "1")
         clipped = await compile_for(private, current_turn_id="clipped")
     assert THOUGHT not in str(clipped.messages)
     assert not (await _record(env))["selected_for_prompt"]
