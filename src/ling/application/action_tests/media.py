@@ -159,9 +159,9 @@ async def describe(app, settings, config, run):
         return run.block(f"{label}的内置样本为空，尚未调用模型")
     effective = await config.effective()
     try:
+        if run.feature == "asr":
+            return await _transcribe(settings, config, effective, run, data)
         async with asyncio.timeout(180):
-            if run.feature == "asr":
-                return await _transcribe(settings, config, effective, run, data)
             return await _visual(app.state.router, settings, effective, run, data)
     except TimeoutError:
         return run.result("unknown", f"{label}超时，未确认完成")

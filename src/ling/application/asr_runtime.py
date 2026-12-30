@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_PREPARE_LEASE = timedelta(seconds=180)
 _TEXT_FALLBACK_STATES = ("failed", "unknown", "unintelligible", "no_speech", "expired")
 _ACCESS_DENIED_CODES = {"forbidden", "cancelled", "unavailable"}
 
@@ -134,7 +135,7 @@ async def _claim(job_id: str | None = None) -> tuple[str, int] | None:
         await lock_scope(session, "asr:workers")
         now = datetime.now(UTC)
         stale = (await session.scalars(select(AsrJob).where(
-            AsrJob.state == "running", AsrJob.lease_until < now
+            AsrJob.state == "running", AsrJob.lease_until <= now
         ).with_for_update())).all()
         for stale_job in stale:
             record("speech", "asr", "unknown", stage="lease", code="lease_expired",
@@ -164,7 +165,7 @@ async def _claim(job_id: str | None = None) -> tuple[str, int] | None:
             return None
         row.state = "running"
         row.attempt += 1
-        row.lease_until = now + timedelta(seconds=180)
+        row.lease_until = now + _PREPARE_LEASE
         return row.id, row.attempt
 
 
@@ -238,11 +239,13 @@ async def _process_audio(
         return {"text": "", "state": "no_speech", "usage": None}
 
     async with session_scope() as session:
-        job = await session.get(AsrJob, job_id, populate_existing=True)
+        job = await session.get(AsrJob, job_id, with_for_update=True)
         if job is None or job.state != "running" or job.attempt != attempt:
             raise TranscriptionError("cancelled", "语音识别已取消")
         await check_access(app, session, job)
         await lock_scope(session, f"asr:budget:{binding.provider_id}")
+        if job.lease_until is None or job.lease_until <= datetime.now(UTC):
+            raise TranscriptionError("timeout", "语音识别任务已过期")
         provider = config.providers[binding.provider_id]
         daily_limit = float(provider.extra.get("asr_daily_seconds") or 0)
         day = await app.state.quota.current_day(session)
@@ -257,12 +260,15 @@ async def _process_audio(
             provider_id=binding.provider_id, day=day, seconds=prepared.duration_seconds,
         ))
         job.charged_seconds += prepared.duration_seconds
-        job.lease_until = datetime.now(UTC) + timedelta(seconds=120)
+        # Each clip starts its own provider request. Keep the original preparation
+        # window for the next clip if this provider has a very short timeout.
+        prepare_next = _PREPARE_LEASE if audio_index + 1 < len(payload["audio"]) else timedelta()
+        job.lease_until = datetime.now(UTC) + provider.request_lease() + prepare_next
 
     # An interrupted request stays charged because the provider may have accepted it.
     with scope(call_id=new_ref(), provider_id=binding.provider_id, model_id=binding.model_id):
-        record("speech", "asr", "started", stage="provider", timeout_ms=90000)
-        async with asyncio.timeout(90):
+        record("speech", "asr", "started", stage="provider", timeout_ms=round(provider.timeout_seconds * 1000))
+        async with asyncio.timeout(provider.timeout_seconds):
             result = await binding.provider.transcribe(AsrRequest(binding.model_id, prepared.audio), call=call)
     recognized = result.text.strip()
     if len(recognized) > 8000:
@@ -316,6 +322,8 @@ async def _run_claimed(app, job_id: str, attempt: int) -> bool:
             ).with_for_update())
             if job is None or job.state != "running" or job.attempt != attempt:
                 return True
+            if job.lease_until is None or job.lease_until <= datetime.now(UTC):
+                raise TranscriptionError("timeout", "语音识别任务已过期")
             await check_access(app, session, job)
             job.text = "\n".join(item["text"] for item in results if item["text"])
             if len(job.text) > 8000:
@@ -340,7 +348,7 @@ async def _run_claimed(app, job_id: str, attempt: int) -> bool:
             ).with_for_update())
             if job is not None and job.state == "running" and job.attempt == attempt:
                 job.error_code = kind
-                job.error_message = str(exc)[:300]
+                job.error_message = "语音识别响应超时" if isinstance(exc, TimeoutError) else str(exc)[:300]
                 if isinstance(exc, TranscriptionError) and kind in _ACCESS_DENIED_CODES:
                     await cancel_job(session, job)
                 else:

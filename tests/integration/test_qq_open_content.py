@@ -215,6 +215,7 @@ async def test_fresh_group_voice_uses_asr_as_read_only_not_send(logged_in, monke
         pytest.skip("the actual QQ audio preparation path depends on ffmpeg")
 
     from ling.infra.asr_jobs import AsrCallReservation, AsrJob
+    from ling.ports.config import EffectiveConfig, ProviderConfig
     from ling.settings.window_policy import FixedConfigReader
 
     fake = FakeOneBot()
@@ -261,8 +262,10 @@ async def test_fresh_group_voice_uses_asr_as_read_only_not_send(logged_in, monke
         result = await open_content(
             session, window=w, receiver_account_ref="10001", connector=connector,
             platform_message_id="77905", attachment_id=a.id, asr_secret_box=logged_in.app.state.secret_box,
-            config_reader=FixedConfigReader(SimpleNamespace(
-                providers={"fixture-tts": SimpleNamespace(extra={"asr_daily_seconds": 2})}, revision=4,
+            config_reader=FixedConfigReader(EffectiveConfig(
+                revision=4, providers={"fixture-tts": ProviderConfig(
+                    provider_id="fixture-tts", kind="siliconflow_asr", extra={"asr_daily_seconds": 2},
+                )},
             )),
         )
         assert result.state == "readable" and "小门" in result.body

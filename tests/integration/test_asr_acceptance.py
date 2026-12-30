@@ -102,12 +102,15 @@ class ChatWire:
 
 async def _setup(
     env: TestEnv, monkeypatch: pytest.MonkeyPatch, *, daily_seconds: float = 0,
+    shared: int | None = None, custom: int | None = None,
 ) -> tuple[str, str, Recognition, ChatWire]:
     granted = await env.client.put("/v1/consents", json={"scope": "media.inbound", "granted": True})
     assert granted.status_code == 200, granted.text
     draft = await env.client.put("/v1/settings/draft", json={
+        **({"request_policy": {"timeout_seconds": shared}} if shared is not None else {}),
         "providers": [
-            {"provider_id": "accept-asr", "kind": "siliconflow_asr",
+            {**({"timeout_seconds": custom} if custom is not None else {}),
+             "provider_id": "accept-asr", "kind": "siliconflow_asr",
              "base_url": "https://asr.example.test/v1", "enabled": True,
              "extra": {"asr_daily_seconds": daily_seconds}, "models": [{"model_id": "recognizer"}]},
             {"provider_id": "accept-chat", "kind": "openai_compatible",
@@ -270,6 +273,125 @@ async def test_late_result_updates_original_without_starting_another_reply(
     assert len(wire.requests) == calls_before_completion
     users = [row for row in await _messages(window) if row.role == "user"]
     assert [row.text for row in users] == [recognition.phrase, later_text]
+
+
+@pytest.mark.parametrize("custom", [None, 510, 1])
+async def test_file_provider_timeout_matches_its_running_claim(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, custom: int | None,
+) -> None:
+    window, asset, recognition, wire = await _setup(logged_in, monkeypatch, shared=320, custom=custom)
+    job_id = (await _create(logged_in, window, asset, mode="draft"))["job_id"]
+    observed = []
+    record = asr_runtime.record
+
+    def capture(*args, **kwargs):
+        if args == ("speech", "asr", "started"):
+            observed.append(kwargs["timeout_ms"])
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(asr_runtime, "record", capture)
+    limit = custom or 320
+    recognition.release = asyncio.Event()
+    work = asyncio.create_task(asr_runtime.process_job(logged_in.app, job_id))
+    try:
+        await asyncio.wait_for(recognition.started.wait(), timeout=5)
+        async with session_scope() as db:
+            job = await db.get_one(AsrJob, job_id)
+            assert job.state == "running" and job.lease_until > datetime.now(UTC) + timedelta(seconds=limit)
+        if limit == 1:
+            await asyncio.wait_for(work, timeout=4)
+    finally:
+        recognition.release.set()
+        await work
+    assert observed == [limit * 1000]
+    state = await _state(logged_in, window, job_id)
+    assert state["state"] == ("unknown" if limit == 1 else "succeeded")
+    assert recognition.calls == len(await _reservations(job_id)) == 1
+    assert not wire.requests
+
+
+async def test_expired_preparation_cannot_start_a_paid_call(logged_in, monkeypatch):
+    window, asset, recognition, _ = await _setup(logged_in, monkeypatch)
+    job_id = (await _create(logged_in, window, asset, mode="draft"))["job_id"]
+    prepare = asr_runtime.prepare_audio
+
+    async def expire(raw):
+        async with session_scope() as db:
+            job = await db.get_one(AsrJob, job_id)
+            job.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+        return await prepare(raw)
+
+    monkeypatch.setattr(asr_runtime, "prepare_audio", expire)
+    await asr_runtime.process_job(logged_in.app, job_id)
+    assert recognition.calls == 0 and not await _reservations(job_id)
+    assert (await _state(logged_in, window, job_id))["state"] == "unknown"
+
+
+@pytest.mark.parametrize("case", ["slow", "timeout", "lost", "cancel", "retracted", "revoked"])
+async def test_listen_once_holds_billed_slot_until_end(logged_in: TestEnv, case: str) -> None:
+    from ling.domains.speech.asr_providers import AsrBindingView
+    from ling.domains.speech.audio_input import prepare_audio
+    from ling.kernel.qq_voice_open import transcribe_once
+    from ling.ports.config import EffectiveConfig, ProviderConfig
+
+    limit = 1 if case == "timeout" else 380
+    config = EffectiveConfig(revision=4, providers={
+        "asr": ProviderConfig(provider_id="asr", kind="siliconflow_asr", timeout_seconds=limit),
+    })
+    recognition = Recognition(release=asyncio.Event())
+    binding = AsrBindingView(provider=recognition, ok=True, provider_id="asr", model_id="fixture")
+    audio = await prepare_audio(_audio())
+
+    async def visible():
+        return case != "retracted" and not (case == "revoked" and recognition.started.is_set())
+
+    async def listen():
+        return await transcribe_once(
+            binding, audio, config=config, timezone="UTC", actor="fixture", author="speaker",
+            scope="private", fingerprint="voice", message_id=None, request_key=None, still_visible=visible,
+        )
+
+    if case == "retracted":
+        assert await listen() == ("unavailable", "")
+        async with session_scope() as db:
+            assert not recognition.calls and not await db.scalar(select(AsrCallReservation.job_id))
+        return
+
+    work = asyncio.create_task(listen())
+    try:
+        await asyncio.wait_for(recognition.started.wait(), timeout=5)
+        async with session_scope() as db:
+            job = (await db.scalars(select(AsrJob))).one()
+            job_id = job.id
+            if case == "slow":
+                assert job.lease_until > datetime.now(UTC) + timedelta(seconds=limit)
+            if case == "lost":
+                job.state = "unknown"
+                job.lease_until = None
+        if case == "slow":
+            assert await listen() == ("busy", "")
+        if case == "cancel":
+            work.cancel()
+        if case == "timeout":
+            async with asyncio.timeout(5):
+                with pytest.raises(TimeoutError):
+                    await work
+    finally:
+        recognition.release.set()
+        await asyncio.gather(work, return_exceptions=True)
+    if case in {"lost", "revoked"}:
+        assert work.result() == ("unavailable", "")
+    elif case == "slow":
+        assert work.result() == ("readable", recognition.phrase)
+    elif case == "timeout":
+        assert isinstance(work.exception(), TimeoutError)
+    else:
+        assert work.cancelled()
+    async with session_scope() as db:
+        job = await db.get_one(AsrJob, job_id)
+        assert job.state == ("succeeded" if case == "slow" else "unknown")
+        assert not job.text and job.lease_until is None
+    assert recognition.calls == len(await _reservations(job_id)) == 1
 
 
 async def test_unknown_call_keeps_budget_reservation_for_retry(

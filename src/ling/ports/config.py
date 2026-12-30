@@ -488,6 +488,10 @@ class RequestPolicy:
     max_output_tokens: int | None = None
     daily_token_limit: int | None = None
 
+    def request_lease(self, *, grace_seconds: float = 30) -> timedelta:
+        """请求处理中保留执行名额，并给结果落库留出时间。"""
+        return timedelta(seconds=self.timeout_seconds + grace_seconds)
+
     def request_fields(self) -> dict:
         return {
             "first_response_seconds": self.first_response_seconds,
@@ -749,15 +753,18 @@ class EffectiveConfig:
             provider.kind, binding.profile
         )
 
-    def model_timeout(self, profile: str) -> float:
+    def _model_policy(self, profile: str) -> RequestPolicy:
         """跟随职责使用实际选中的供应商。不可用的职责仍由路由拒绝。"""
         target = self.resolve_profile(profile)
         provider = self.providers.get(target.provider_id) if target.provider_id else None
-        return provider.timeout_seconds if provider else self.request_policy.timeout_seconds
+        return provider or self.request_policy
+
+    def model_timeout(self, profile: str) -> float:
+        return self._model_policy(profile).timeout_seconds
 
     def model_lease(self, profile: str, *, grace_seconds: float = 30) -> timedelta:
         """一个模型请求的执行占用，另留事务收尾时间。不能用它延长来源或操作授权。"""
-        return timedelta(seconds=self.model_timeout(profile) + grace_seconds)
+        return self._model_policy(profile).request_lease(grace_seconds=grace_seconds)
 
     def slot_of(self, profile: str) -> str | None:
         key = slot_for_profile(profile)

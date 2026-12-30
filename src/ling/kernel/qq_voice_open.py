@@ -1,8 +1,8 @@
 """Listen to one selected QQ voice. Use the existing ASR provider and billing, never send."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,7 +17,7 @@ from ling.infra.models import Window, utcnow
 from ling.infra.security import SecretBox, new_id
 from ling.models.quota import local_day
 from ling.ports.config import EffectiveConfig
-from ling.ports.speech import AsrRequest, SpeechCall
+from ling.ports.speech import AsrRequest, SpeechCall, SpeechError, SpeechErrorKind
 from ling.settings.service import ConfigService
 
 
@@ -47,8 +47,6 @@ async def listen_to_voice(
     prepared = await prepare_audio(data)
     if prepared.silent:
         return "no_speech", ""
-    if not await still_visible():
-        return "unavailable", ""
 
     return await transcribe_once(
         binding, prepared, config=config, timezone=timezone, actor=window.actor_id, author=author,
@@ -76,39 +74,52 @@ async def transcribe_once(
         if len(active) >= 2 or scope in active:
             return "busy", ""
         await lock_scope(billing, f"asr:budget:{binding.provider_id}")
-        limit = float(config.providers[binding.provider_id].extra.get("asr_daily_seconds") or 0)
+        provider = config.providers[binding.provider_id]
+        limit = float(provider.extra.get("asr_daily_seconds") or 0)
         used = await billing.scalar(select(func.sum(AsrCallReservation.seconds)).where(
             AsrCallReservation.provider_id == binding.provider_id, AsrCallReservation.day == day,
         )) or 0
         if limit > 0 and used + prepared.duration_seconds > limit:
             return "quota", ""
+        # Check the local source again after waiting for the locks. A retraction
+        # before dispatch must not create a billable reservation.
+        if still_visible and not await still_visible():
+            return "unavailable", ""
         billing.add(AsrJob(
             id=job_id, mode="observe", state="running", submission="suppressed", request_key=request_key or job_id,
             fingerprint=fingerprint, actor_id=actor, window_id=scope,
             subject_id=author, source_message_id=message_id, attempt=1,
             provider_id=binding.provider_id, config_revision=config.revision,
-            lease_until=utcnow() + timedelta(seconds=90), charged_seconds=prepared.duration_seconds,
+            lease_until=utcnow() + provider.request_lease(), charged_seconds=prepared.duration_seconds,
         ))
         await billing.flush()
         billing.add(AsrCallReservation(
             job_id=job_id, attempt=1, audio_index=0, provider_id=binding.provider_id, day=day,
             seconds=prepared.duration_seconds,
         ))
-    state = "failed"
+    # After dispatch a cancellation cannot prove that the call was not billed.
+    state = "unknown"
+    accepted = False
     try:
-        if still_visible and not await still_visible():
-            return "unavailable", ""
-        result = await binding.provider.transcribe(
-            AsrRequest(binding.model_id, prepared.audio),
-            call=SpeechCall(job_id, f"{job_id}:1", scope, None, config.revision),
-        )
+        async with asyncio.timeout(provider.timeout_seconds):
+            result = await binding.provider.transcribe(
+                AsrRequest(binding.model_id, prepared.audio),
+                call=SpeechCall(job_id, f"{job_id}:1", scope, None, config.revision),
+            )
         if still_visible and not await still_visible():
             return "unavailable", ""
         text = result.text.strip()
         state = "succeeded" if text else "no_speech"
-        return ("readable", text[:2400]) if text else ("no_speech", "")
+    except SpeechError as exc:
+        if exc.kind not in {SpeechErrorKind.timeout, SpeechErrorKind.unavailable}:
+            state = "failed"
+        raise
     finally:
         async with session_scope() as billing:
-            job = await billing.get(AsrJob, job_id)
-            if job is not None and job.state == "running":
-                job.state, job.lease_until = state, None
+            job = await billing.get(AsrJob, job_id, with_for_update=True)
+            if job is not None and job.state == "running" and job.attempt == 1:
+                accepted = job.lease_until is not None and job.lease_until > utcnow()
+                job.state, job.lease_until = state if accepted else "unknown", None
+    if not accepted:
+        return "unavailable", ""
+    return ("readable", text[:2400]) if text else ("no_speech", "")
