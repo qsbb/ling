@@ -70,8 +70,9 @@ from ling.kernel.private_practice import emergency_stopped
 from ling.models.router import ModelRouter
 from ling.models.tool_wire import collect_wire
 from ling.ops import diagnostics as diag
+from ling.ports.agenda import SlotWait
 from ling.ports.config import allows_model_fallback
-from ling.ports.model import ChatMessageIn, ModelError, ModelTarget, ToolDefinition
+from ling.ports.model import ChatMessageIn, ModelError, ModelErrorKind, ModelTarget, ToolDefinition
 from ling.settings.service import ConfigService
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,7 @@ async def _decision(
     discovery_scope: str = "", previous_page: dict | None = None,
     listing_view: tool_discovery.ListingView | None = None,
     visit_readers: frozenset[str] | None = None,
+    on_model_error: Callable[[ModelErrorKind, bool], None] | None = None,
 ) -> dict:
     if router is None:
         return {}
@@ -336,7 +338,7 @@ async def _decision(
         try:
             return await request_behavior(
                 router, cfg, profile=profile, prompt=prompt, observation=context,
-                require_stop=True, allow_fallback=can_retry,
+                require_stop=True, allow_fallback=can_retry, on_model_error=on_model_error,
                 **checks,
             )
         except life_association.Withdrawn:
@@ -433,7 +435,11 @@ async def _decision(
         if parsed.get("action") not in ("finish", "stop", "postpone"):
             return {}
         return parsed
-    except (ValueError, RecursionError, TimeoutError, ModelError, life_association.Withdrawn):
+    except ModelError as exc:
+        if on_model_error:
+            on_model_error(exc.kind, exc.retriable)
+        return {}
+    except (ValueError, RecursionError, TimeoutError, life_association.Withdrawn):
         return {}
 
 
@@ -482,10 +488,23 @@ async def _initiative_context(session, settings, cfg, revision, now):
     )
 
 
+def _invalid_opening(choice: dict) -> bool:
+    """Only repair the opening format. Never retry an invalid target or a refusal."""
+    action = choice.get("action")
+    if not isinstance(action, str) or not action.strip():
+        return True
+    if action == "simulate":
+        return set(choice) != {"action"}
+    return set(choice) == {"action"} and action not in (
+        "rest", "stop", "skip", "finish", "postpone", "reflect", "reread", "independent",
+        "act", "work", "resume_work", "direction", "body", "browse_groups",
+    )
+
+
 async def consider(
     settings: Settings, router: ModelRouter | None, *, source_activity_id: str, now: datetime,
-    reflection_generation: int | None = None,
-) -> None:
+    reflection_generation: int | None = None, resume: dict | None = None,
+) -> SlotWait | None:
     started = monotonic()
     autonomous = settings.autonomous_life_enabled
     epoch: int | None = 0
@@ -554,24 +573,29 @@ async def consider(
         if autonomous:
             epoch = await autonomous_life_epoch(session, settings.actor_id)
             if epoch is None:
-                return
+                return None
         offered = await schedule_activity.slot(session, settings.actor_id, source_activity_id, now)
         if not offered:
-            return
+            return None
+        basis = offered.retry_basis(epoch if autonomous else None)
+        if resume is not None and (not isinstance(resume, dict) or resume.get("basis") != basis):
+            return None
         activity = await session.get_one(ActivityRow, source_activity_id)
         segment = await session.get_one(ScheduleSegmentRow, offered.occurrence.segment_id)
         segment_end = offered.occurrence.end_at
         ref, title = f"segment:{segment.id}", offered.occurrence.title
         fixed = offered.private_calendar
         if await _initiative_taken(session, settings.actor_id, source_activity_id):
-            return
+            return None
         from ling.domains.work import service as work
         from ling.kernel import simulated_life
         from ling.kernel.work import boundaries
 
         focus = await boundaries.attention(session, settings.actor_id, now)
         if not focus:
-            return
+            return SlotWait("slot_busy", segment_end, basis)
+        if router is None:
+            return SlotWait("slot_unavailable", segment_end, basis)
         ongoing = await own_clues(session, settings.actor_id)
         clues: dict = {}
         work_revision, work_policy = await work.policy(session, settings.actor_id)
@@ -625,7 +649,7 @@ async def consider(
             )
             observation = association.observation
             if observation.required_omitted:
-                return
+                return None
             clues["这一刻的观察"] = observation.model_facts()
             clues["本次可回想"] = association.material
             restricted = bool(association.material) or offered.from_wish
@@ -705,17 +729,35 @@ async def consider(
             decision_input["本次选择"] = _SLOT_MODE
     if visits:
         motive += group_visit.INVITATION
+    can_reconsider = True
+
+    def model_error(kind: ModelErrorKind, retriable: bool) -> None:
+        nonlocal can_reconsider
+        can_reconsider = retriable and kind in {ModelErrorKind.unavailable, ModelErrorKind.timeout, ModelErrorKind.error}
+
+    if resume and resume.get("repair"):
+        motive += "上一次没能取得有效决定。按现在的时间重新选择，只给本次允许的动作和字段。"
     checks: _StreamChecks = {"recheck_authorization": recheck}
     choice = await _decision(
         settings, router, motive, decision_input,
         profile="life.action", reflection_menu=None if fixed else menu,
-        **checks,
+        on_model_error=model_error, **checks,
     )
-    if fixed and choice not in ({"action": "simulate"}, {"action": "rest"}):
-        return
     async with session_scope() as session:
-        if not await still_open(session):
-            return
+        if not can_reconsider or not await still_open(session):
+            return None
+        if _invalid_opening(choice):
+            # No downstream action has been selected. Recheck the same private
+            # evidence before offering a fresh decision, not a replay.
+            if not await solitude.same_menu(session, settings, cfg, menu):
+                return None
+            if enabled and any(initiatives.values()) and not await same_work(session):
+                return None
+            return SlotWait("slot_no_decision", segment_end, basis)
+        if choice != {"action": "rest"} and await boundaries.attention(session, settings.actor_id, moment()) != focus:
+            return SlotWait("slot_interrupted", segment_end, basis)
+    if fixed and choice not in ({"action": "simulate"}, {"action": "rest"}):
+        return None
     inspiration = None
     visit = None
     if visits and choice == group_visit.BROWSE:
@@ -733,7 +775,7 @@ async def consider(
 
         destination = await group_visit.choose(visits, ask_group)
         if destination is None:
-            return
+            return None
         if destination == "stop":
             choice = {"action": "rest"}
         else:
@@ -767,12 +809,12 @@ async def consider(
         )
         async with session_scope() as session:
             if not await still_open(session):
-                return
+                return None
     elif creative_options:
         if choice.get("action") in ("act", "work"):
             inspiration = creative_options.select(choice, menu.persona_id)
             if not inspiration:
-                return
+                return None
             choice = {"action": choice["action"], "goal": "试写一份私稿"}
         elif (choice.get("action") == "body" and isinstance(kind := choice.get("kind"), str)
                 and kind in _LOCAL_BODY and set(choice) <= {"action", "kind", "minutes"}):
@@ -784,82 +826,82 @@ async def consider(
             or (can_reread and choice == {"action": "reread"})
             or (choice.get("action") == "resume_work" and set(choice) == {"action", "target"})
         ):
-            return
+            return None
     if choice.get("action") == "body":
         await simulated_life.perform(settings, router, segment=segment.id, activity=source_activity_id,
                                      source=source_activity_id, now=now, choice=choice, cfg=cfg,
                                      baseline=baseline, focus=focus, observation_fence=body_open,
                                      clock=moment, offered=offered)
-        return
+        return None
     async with session_scope() as session:
-        if await boundaries.attention(session, settings.actor_id, now) != focus:
-            return
+        if choice != {"action": "rest"} and await boundaries.attention(session, settings.actor_id, moment()) != focus:
+            return SlotWait("slot_interrupted", segment_end, basis)
     if enabled and choice.get("action") in ("reflect", "reread"):
         async with session_scope() as session:
             if not await same_work(session):
-                return
+                return None
     if can_read and router is not None and choice.get("action") in ("reflect", "reread"):
         if not ((choice["action"] == "reflect" and set(choice) <= {"action", "question"})
                 or (can_reread and set(choice) == {"action"})):
-            return
+            return None
         async with session_scope() as session:
             if (not await still_open(session, lock=True)
                     or not await solitude.same_menu(session, settings, cfg, menu, writing=True)
                     or not await offered.resolve(session, settings.actor_id, source_activity_id, choice["action"], moment())):
-                return
+                return None
         if choice["action"] == "reflect":
             if set(choice) <= {"action", "question"}:
                 await solitude.reflect(settings, router, selected=menu, now=now, question=choice.get("question"))
         elif can_reread and set(choice) == {"action"}:
             await relationship_reread.reconsider(settings, router, now=now, selected=menu)
-        return
+        return None
     goal = choice.get("goal")
     if not isinstance(goal, str):
         goal = ""
     action = choice.get("action")
     if not isinstance(action, str):
-        return
+        return None
     choosing = action == "resume_work" and enabled and context is not None and any(
         item["可继续"] and item["id"] == choice.get("target") for item in initiatives["自己在做或做过的事"]
     )
     remembering = action == "direction" and enabled and context is not None
     if action == "simulate" and choice != {"action": "simulate"}:
-        return
+        return None
     if action not in ("rest", "simulate") and not choosing and not remembering and (
         action not in (("act", "work") if enabled else ("act",)) or not goal.strip()
     ):
         diag.record("activity", "activity_decision", "degraded", stage="consider",
                     code="decision_unavailable", owner_only=True)
         logger.info("活动时段未取得有效决定")
-        return
+        return None
     async with session_scope() as session:
         if not await still_open(session, lock=True):
-            return
+            return None
         await work.serialize(session, "initiative:" + source_activity_id)
         if await _initiative_taken(session, settings.actor_id, source_activity_id):
-            return
+            return None
         await work.serialize(session, settings.actor_id)
         cfg = await solitude.config(session, settings)
-        if await boundaries.attention(session, settings.actor_id, now) != focus:
-            return
+        if choice != {"action": "rest"} and await boundaries.attention(session, settings.actor_id, moment()) != focus:
+            return SlotWait("slot_interrupted", segment_end, basis)
         if (menu.prior or inspiration or action in {"work", "resume_work", "direction"}) and not await solitude.same_menu(
             session, settings, cfg, menu, writing=True,
         ):
-            return
+            return None
         if action in {"resume_work", "work", "direction"} and (
             context is None or context != await _initiative_context(session, settings, cfg, work_revision, now)
         ):
-            return
+            return None
         # Keep only the short handoff transaction locked, never the model call.
         if enabled and not await same_work(session, lock=True):
-            return
+            return None
         if action in ("rest", "simulate") or choosing or remembering:
             # A decision without a new work or intent still consumes this opportunity.
             if remembering:
                 from ling.domains.goals.directions import consider_direction
 
                 if not await consider_direction(session, settings.actor_id, choice, initiatives["长期方向"]):
-                    return
+                    return None
             elif choosing:
                 from ling.infra.models import WorkRow
 
@@ -870,14 +912,14 @@ async def consider(
                             code="chosen_rest", owner_only=True)
             at = moment()
             if not await offered.resolve(session, settings.actor_id, source_activity_id, action, at):
-                return
+                return None
             if action == "simulate":
                 await schedule_activity.scene(session, settings.actor_id, source_activity_id, offered.occurrence, at)
             session.add(IdempotencyKey(id=new_id("idem"), scope="life.initiative",
                                        key=work.digest([settings.actor_id, source_activity_id])))
-            return
+            return None
         if inspiration and not await life_creation.current(session, settings, inspiration, now=now, lock=True):
-            return
+            return None
         if choice["action"] == "work":
             from pydantic import ValidationError
 
@@ -888,10 +930,10 @@ async def consider(
             try:
                 proposal = WorkChoice.model_validate(choice)
             except ValidationError:
-                return
+                return None
             goal_id = proposal.goal_id
             if goal_id and goal_id not in {g["id"] for g in initiatives["长期方向"]}:
-                return
+                return None
             if proposal.direction:
                 item = await GoalsService(session, actor_id=settings.actor_id).create_goal(
                     title=proposal.direction, horizon="long"
@@ -902,23 +944,23 @@ async def consider(
             if inspiration:
                 seed = await life_creation.material(session, settings, cfg, inspiration, now)
                 if not seed:
-                    return
+                    return None
                 title = "私人创作 · " + (seed.get("原文") or seed.get("摘录") or seed["依据"])[:120]
                 material = json.dumps(seed, ensure_ascii=False)
             if not await offered.resolve(session, settings.actor_id, source_activity_id, "work", moment()):
-                return
+                return None
             await work.create(
                 session, settings.actor_id, None, ["life", source_activity_id],
                 Request(objective=title, goal_id=goal_id, material=material), segment=ref, now=now,
                 inspiration=inspiration,
             )
-            return
+            return None
         if inspiration and not local_workshop.writable(settings.data_dir, settings.actor_id):
-            return
+            return None
         if visit and not await group_visit.current_page(session, settings, (visit,), lock=True):
-            return
+            return None
         if not await offered.resolve(session, settings.actor_id, source_activity_id, "act", moment()):
-            return
+            return None
         intents = IntentService(session, actor_id=settings.actor_id)
         intent = await intents.propose(
             source_kind="self",
@@ -941,6 +983,7 @@ async def consider(
                 task.checkpoint = {**task.checkpoint, "visit_permit": visit.permit}
             await intents.handed_off(intent.intent_id, owner)
     diag.record("activity", "activity_decision", "succeeded", stage="consider", owner_only=True)
+    return None
 
 
 async def search_observation(session, query: str) -> dict:

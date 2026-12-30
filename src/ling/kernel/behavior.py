@@ -30,6 +30,7 @@ async def request_behavior(
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
     images: tuple[ImagePart, ...] = (),
     on_failure: Callable[[str], None] | None = None,
+    on_model_error: Callable[[ModelErrorKind, bool], None] | None = None,
     cancelled: Callable[[], bool] | None = None, observe: Callable[[StreamOutcome], None] | None = None,
 ) -> dict:
     """只收一个 JSON 对象。即时外部动作还必须有唯一的正常结束帧。"""
@@ -72,6 +73,8 @@ async def request_behavior(
         return {}
     except ModelError as exc:
         status = "timeout" if exc.kind == ModelErrorKind.timeout else "error"
+        if on_model_error:
+            on_model_error(exc.kind, exc.retriable)
         return {}
     except (ValueError, RecursionError):
         return {}

@@ -17,6 +17,7 @@ from ling.domains.agenda.timeline import (
     boundary_view,
     calendar_occurrence,
 )
+from ling.domains.delivery_keys import digest
 from ling.domains.evidence_kinds import schedule_choice, schedule_outcome, schedule_sources
 from ling.domains.presence.service import SCENE_REFRESH_REASON_SEGMENT, PresenceService
 from ling.infra.agenda_source_refs import stale_schedule_observations
@@ -43,6 +44,14 @@ class Slot:
     @property
     def from_wish(self) -> bool:
         return any(uses_private_wish(item.source_refs) for item in (self.occurrence, *self.steps))
+
+    def retry_basis(self, epoch: int | None) -> str:
+        # The queue needs to identify this occurrence, not keep its private title or agenda.
+        return digest([epoch, [
+            (block.segment_id, block.plan_id, block.start_at.isoformat(), block.end_at.isoformat(),
+             block.title, block.detail, block.kind, block.place_id, block.visibility, block.source_refs)
+            for block in (self.occurrence, *self.steps)
+        ]])
 
     def still_matches(self, view: BoundaryView) -> bool:
         # A new child can add information later without undoing the original decision.

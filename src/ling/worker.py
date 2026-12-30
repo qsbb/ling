@@ -63,6 +63,7 @@ from ling.kernel.visibility import (
 )
 from ling.ops import diagnostics as diag
 from ling.ops.worker_progress import MEDIA_CONSUMER_TOPICS
+from ling.ports.agenda import SlotWait
 from ling.ports.channel import ChannelConnector, ChannelErrorKind, MediaFetchError
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import TEXT_FINISH_REASONS
@@ -450,7 +451,7 @@ async def _probe_provider_reachability() -> None:
         logger.info("供应商可达：%s:%d", host, port)
 
 
-Handler = Callable[[dict], Awaitable[None]]
+Handler = Callable[[dict], Awaitable[SlotWait | None]]
 _Handler = TypeVar("_Handler", bound=Handler)
 
 HANDLERS: dict[str, Handler] = {}
@@ -5559,7 +5560,7 @@ async def handle_bedtime(payload: dict) -> None:
 
 
 @handler("activity.intent.consider")
-async def handle_activity_intent_consider(payload: dict) -> None:
+async def handle_activity_intent_consider(payload: dict) -> SlotWait | None:
     from ling.kernel.independent_activity import consider
 
     if "life_boundary_id" in payload:
@@ -5569,15 +5570,15 @@ async def handle_activity_intent_consider(payload: dict) -> None:
             await reflect_gap(
                 get_settings(), _MEMORY_ROUTER, boundary_id=payload["life_boundary_id"], now=utcnow(),
             )
-        return
+        return None
     if "request_id" in payload:
         from ling.kernel.desktop_activity import decide_activity
 
         await decide_activity(get_settings(), _MEMORY_ROUTER, clock=utcnow, **payload)
-        return
-    await consider(
+        return None
+    return await consider(
         get_settings(), _MEMORY_ROUTER, source_activity_id=payload["source_activity_id"], now=utcnow(),
-        reflection_generation=payload.get("reflection_generation"),
+        reflection_generation=payload.get("reflection_generation"), resume=payload.get("resume_slot"),
     )
 
 
@@ -7610,8 +7611,43 @@ async def claim_next_outbox_event(
     return claim
 
 
+def _scheduled_offer(row: OutboxEvent) -> bool:
+    source = row.payload.get("source_activity_id")
+    return (
+        row.topic == "activity.intent.consider" and isinstance(source, str) and row.id == f"offer_{source}"
+        and "life_boundary_id" not in row.payload and "request_id" not in row.payload
+    )
+
+
+def _defer_slot(row: OutboxEvent, wait: SlotWait, now: datetime) -> bool:
+    """Keep the original offer. No second job, consumed attempt or copied model input."""
+    if not _scheduled_offer(row):
+        return False
+    previous = row.payload.get("resume_slot") or {}
+    unchosen = wait.reason in {"slot_no_decision", "slot_interrupted"}
+    # A local format repair can be tried once on a later life tick, never in
+    # the same drain. Busy checks cost no model call and back off separately.
+    if unchosen and previous.get("repair"):
+        return False
+    delay = LIFE_TICK_SECONDS if wait.reason == "slot_no_decision" else min(
+        MAX_BACKOFF_SECONDS, max(ATTENTION_TICK_SECONDS, 2 * previous.get("delay", 0)),
+    )
+    remaining = (wait.expires - now).total_seconds()
+    if remaining <= ATTENTION_TICK_SECONDS:
+        return False
+    delay = max(ATTENTION_TICK_SECONDS, min(delay, remaining / 2))
+    row.payload = {**row.payload, "resume_slot": {
+        "basis": wait.basis, "repair": bool(unchosen or previous.get("repair")),
+        "delay": 0 if unchosen else delay,
+    }}
+    row.state, row.processed_by, row.processed_at = "pending", None, None
+    row.last_error = wait.reason
+    row.available_at = now + timedelta(seconds=delay)
+    return True
+
+
 async def settle_outbox_event(
-    claim: OutboxClaim, *, ok: bool, error: str | None = None
+    claim: OutboxClaim, *, ok: bool, error: str | None = None, slot_wait: SlotWait | None = None,
 ) -> None:
     """短事务确认：成功→done；失败→按退避重排；到上限→dead。
 
@@ -7629,11 +7665,14 @@ async def settle_outbox_event(
         # 迟到的确认一律丢弃：宁可让这条事件多跑一次（至少一次），也不能让
         # 两个 worker 互相覆盖状态。
         if (str(row.state) != "in_flight" or str(row.processed_by or "") != WORKER_ID
-                or (claim.lease_until is not None and row.available_at != claim.lease_until)):
+                or (claim.lease_until is not None and row.available_at != claim.lease_until)
+                or (row.available_at <= now and _scheduled_offer(row))):
             diag.record("task", "outbox", "skipped", stage="ack", code="lease_lost")
             logger.info("outbox 的租约已不属于本实例，跳过确认")
             return
-        if ok:
+        if ok and slot_wait and _defer_slot(row, slot_wait, now):
+            retry_at = row.available_at.isoformat()
+        elif ok:
             row.state = "done"
             row.processed_at = now
             row.last_error = None
@@ -7652,7 +7691,13 @@ async def settle_outbox_event(
 
     # Only report an acknowledgement after the short transaction commits.
     # Acknowledging the queue never overrides a handler's business result.
-    if ok:
+    if ok and slot_wait and retry_at:
+        diag.record("task", "outbox", "waiting", stage="backoff", code=slot_wait.reason,
+                    retryable=True, next_retry_at=retry_at)
+    elif ok:
+        if slot_wait:
+            diag.record("activity", "activity_decision", "degraded", stage="consider",
+                        code="decision_unavailable", owner_only=True)
         diag.record("task", "outbox", "recovered" if claim.attempts else "succeeded",
                     stage="ack", code="queue_acknowledged")
     elif went_dead:
@@ -7793,7 +7838,8 @@ async def _run_claim(claim: OutboxClaim) -> bool:
     )
     started = time.monotonic()
     try:
-        error = await _guarded(claim.topic, fn, claim.payload)
+        result = await _guarded(claim.topic, fn, claim.payload)
+        error = result if isinstance(result, BaseException) else None
     except asyncio.CancelledError:
         diag.record("task", "outbox", "unknown", stage="execute", code="worker_interrupted")
         raise
@@ -7808,6 +7854,7 @@ async def _run_claim(claim: OutboxClaim) -> bool:
             claim,
             ok=error is None,
             error=None if error is None else type(error).__name__,
+            slot_wait=result if isinstance(result, SlotWait) else None,
         )
     except Exception:
         diag.record("task", "outbox", "unknown", stage="ack", code="ack_unconfirmed")
@@ -8242,17 +8289,19 @@ def dispatch_manifest() -> dict[str, tuple[str, ...]]:
     return manifest
 
 
-async def _guarded(name: str, fn, payload: dict) -> BaseException | None:  # noqa: ANN001
+async def _guarded(name: str, fn, payload: dict) -> BaseException | SlotWait | None:  # noqa: ANN001
     """跑一个后台任务，失败只记日志并**返回**异常（不抛）。
 
     每件事各自隔离：原来四件事共用一个 try，收集器一炸后面全跳过，
     而它们彼此无关。后台任务之间**不该有隐式依赖**。
 
-    返回异常而不是 None/True：outbox 的确认步骤要拿"这次到底成没成"决定
-    done / 退避重排。周期任务的调用方忽略返回值即可，语义不变。
+    异常交给 outbox 退避。尚未取得决定的时段可以在原窗口内再等，
+    已经做出的选择和其他成功任务照常确认。
     """
     try:
-        await fn(payload)
+        result = await fn(payload)
+        if isinstance(result, SlotWait):
+            return result
     except Exception as exc:  # noqa: BLE001 - worker 不能因一次失败退出
         logger.warning("%s异常: %s", name if name in HANDLERS else "后台任务", type(exc).__name__)
         return exc
