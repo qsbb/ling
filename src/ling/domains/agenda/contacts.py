@@ -165,7 +165,7 @@ def contact_need_ref(planning: PlanningContext, alias: str) -> str | None:
 
 
 def _fact_need_ref(item: ObservedFact) -> str | None:
-    if item.fact.status != "known" or item.fact.volatile:
+    if item.source == "life_motive" or item.fact.status != "known" or item.fact.volatile:
         return None
     data = json.dumps([item.fact.actor_id, item.source, item.fact.key], ensure_ascii=False)
     return "need:" + hashlib.sha256(data.encode()).hexdigest()

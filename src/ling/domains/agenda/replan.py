@@ -1184,7 +1184,7 @@ def build_replan_prompt(
         lines.append("结合自己的需要、具体活动、是否需要出门及可用时间权衡。接受、调整或婉拒都可以。")
     lines.append("")
     lines.append("## 可改范围内现在的安排（可以换掉）")
-    private = private_booking_ids((*verdict.targets, *verdict.blocked))
+    private = private_booking_ids((*verdict.targets, *verdict.blocked), conversation=True)
     targets = list(verdict.targets)[:REPLAN_MAX_INPUT_SEGMENTS]
     if targets:
         for item in targets:
@@ -1706,7 +1706,7 @@ async def replan_work(
             session, actor_id=actor_id, mode="replan", now=moment,
             timezone=verdict.plan_timezone or timezone, scope_start=verdict.scope_start,
             scope_end=verdict.scope_end, audience="actor", target=signal.phrase, budget=None,
-            settings=get_settings(),
+            settings=get_settings(), excluded_sources=frozenset({"life_motive"}),
         )
 
     observed = await read_observation()

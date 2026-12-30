@@ -242,6 +242,7 @@ async def correct_motive(
         row.text, row.tension = text, tension
         row.revision += 1
         row.privacy_revision += 1
+        row.prior_sources = None
         row.updated_at = now
         # A previous self reference represented the superseded words, not a
         # dependency on some other party. Keep the independently checked basis.

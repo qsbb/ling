@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.activity.service import ActivityService, ActivityView
 from ling.domains.agenda.calendar import calendar_source_refs, pin_for_plan
+from ling.domains.agenda.planning_projection import uses_private_wish
 from ling.domains.agenda.timeline import (
     BoundarySegment,
     BoundaryView,
@@ -38,6 +39,10 @@ class Slot:
         return bool(self.occurrence.recurrence_id) or any(
             calendar_source_refs(item.source_refs) for item in (self.occurrence, *self.steps)
         )
+
+    @property
+    def from_wish(self) -> bool:
+        return any(uses_private_wish(item.source_refs) for item in (self.occurrence, *self.steps))
 
     def still_matches(self, view: BoundaryView) -> bool:
         # A new child can add information later without undoing the original decision.

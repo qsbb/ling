@@ -31,6 +31,7 @@ from ling.infra.models import (
     ProactiveOpportunity,
 )
 from ling.kernel.agenda_contact_feedback import verified_contact_feedback
+from ling.kernel.agenda_motives import motive_source
 from ling.kernel.agenda_progress import progress_source
 from ling.kernel.materials import MaterialReader
 from ling.ports.agenda import REASON_SCHEDULE_CONTACT, PagePlanningScope
@@ -319,6 +320,7 @@ def install_default_agenda_sources() -> None:
         # plan dependencies can read the very plan being validated.
         register_agenda_source(identity, factory, track_plan_inputs=False)
     register_agenda_source("work_progress", progress_source)
+    register_agenda_source("life_motive", motive_source)
     _installed = True
 
 

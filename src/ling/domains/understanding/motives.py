@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -100,11 +101,16 @@ def remember(
     return row
 
 
+def source_version(sources: dict[str, str]) -> str:
+    return sha256(json.dumps(sources, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def set_state(
     row: LifeMotive, *, change: MotiveChange, now: datetime, sources: dict[str, str],
 ) -> bool:
     if row.state not in VISIBLE:
         return False
+    original = row.sources
     if change.decision == "revise_motive":
         tension = change.tension if change.tension_supplied else row.tension
         if (row.text, row.tension, row.state) == (change.text, tension, "active"):
@@ -118,6 +124,10 @@ def set_state(
         row.text, row.tension, row.sources = None, None, {}
     else:
         return False
+    if original and original != row.sources:
+        # A private plan derived from a previous wish must still check the exact
+        # originals it saw. Later wishes may depend on different material.
+        row.prior_sources = {**(row.prior_sources or {}), source_version(original): original}
     row.revision += 1
     row.updated_at = now
     return True
@@ -125,6 +135,7 @@ def set_state(
 
 def erase(row: LifeMotive, *, now: datetime) -> None:
     row.state, row.text, row.tension, row.sources = "erased", None, None, {}
+    row.prior_sources = None
     row.revision += 1
     row.privacy_revision += 1
     row.updated_at = now
@@ -134,6 +145,6 @@ async def expire(db: AsyncSession, *, actor: str, before: datetime, now: datetim
     await db.execute(update(LifeMotive).where(
         LifeMotive.actor_id == actor, LifeMotive.created_at < before, LifeMotive.state != "erased",
     ).values(
-        state="erased", text=None, tension=None, sources={}, updated_at=now,
+        state="erased", text=None, tension=None, sources={}, prior_sources=None, updated_at=now,
         revision=LifeMotive.revision + 1, privacy_revision=LifeMotive.privacy_revision + 1,
     ))

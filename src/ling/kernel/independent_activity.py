@@ -628,7 +628,7 @@ async def consider(
                 return
             clues["这一刻的观察"] = observation.model_facts()
             clues["本次可回想"] = association.material
-            restricted = bool(association.material)
+            restricted = bool(association.material) or offered.from_wish
             inputs = association.refs
             if life_motives.enabled(settings):
                 motives = await life_motives.read_motive_projection(session, settings, cfg=cfg, now=now)
@@ -748,6 +748,10 @@ async def consider(
     elif creative_options and choice == {"action": "independent"}:
         # A separate, stateless request. Do not copy the mixed packet, its
         # reflection menu, titles, notes or any words returned by that decision.
+        if offered.from_wish:
+            # A derived title or step can paraphrase a wish even after the
+            # original has been shelved or has rotated out of today's selection.
+            slot = {"刚开始的时段": "私人安排", "当前时间": slot["当前时间"], "时段结束": slot["时段结束"]}
         clean = {**slot, "可用能力": clues["可用能力"], "自己的模拟身体": baseline}
         if enabled:
             clean.update(initiatives)

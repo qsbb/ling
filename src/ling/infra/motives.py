@@ -29,5 +29,7 @@ class LifeMotive(Base):
     revision: Mapped[int] = mapped_column(Integer)
     privacy_revision: Mapped[int] = mapped_column(Integer)
     sources: Mapped[dict[str, str]] = mapped_column(JSON)
+    # Retained access proofs only, never old text or old reservations.
+    prior_sources: Mapped[dict[str, dict[str, str]] | None] = mapped_column(JSON(none_as_null=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

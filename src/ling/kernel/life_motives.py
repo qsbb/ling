@@ -86,12 +86,14 @@ def view(row: LifeMotive) -> MotiveView:
 
 async def read_motive_projection(
     db: AsyncSession, settings: Settings, *, cfg: EffectiveConfig, now: datetime,
-    budget: int = 420,
+    budget: int | None = 420, active_only: bool = False,
 ) -> MotiveProjection:
     if not enabled(settings) or not can_retain(cfg):
         return MotiveProjection()
     since = now - timedelta(days=cfg.memory.max_retention_days)
     rows = await motives.live_rows(db, actor=settings.actor_id, persona=cfg.persona_id, since=since)
+    if active_only:
+        rows = [row for row in rows if row.state == "active"]
     if not rows:
         return MotiveProjection((), True, cfg.persona_id, cfg.revision)
     timezone, _ = await resolve_plan_timezone(db)
@@ -114,7 +116,9 @@ async def read_motive_projection(
         if any(k in bound and bound[k] != v for k, v in candidate_refs.items()):
             continue
         packet = [v.model_fact(f"m{n}") for n, v in enumerate([*entries, item], 1)]
-        if len(set(candidate_refs) | set(bound)) >= originals.MAX_SOURCES or estimate_fact_tokens(packet) > budget:
+        if len(set(candidate_refs) | set(bound)) >= originals.MAX_SOURCES:
+            continue
+        if budget is not None and estimate_fact_tokens(packet) > budget:
             continue
         entries.append(item)
         bound.update(candidate_refs)
