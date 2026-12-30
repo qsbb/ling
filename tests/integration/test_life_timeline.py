@@ -677,12 +677,10 @@ def _freeze_dashboard(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
 
 
 async def _core(client: AsyncClient) -> dict:
+    """分区可独立降级。这里只核对请求成功，各场景检查自己使用的分区。"""
     response = await client.get("/v1/dashboard?scope=core")
     assert response.status_code == 200, response.text
-    sections = response.json()["sections"]
-    for key in ("today_outline", "phone", "intent_teaser", "activity", "presence", "agenda"):
-        assert sections[key]["status"] in {"empty", "ok"}, key
-    return sections
+    return response.json()["sections"]
 
 
 async def test_dashboard_adds_today_outline_and_intent_teaser(
@@ -922,6 +920,8 @@ async def test_private_calendar_ancestor_does_not_change_member_summary_scene_or
         after = await _core(client)
         assert [item["segment_id"] for item in after["today_outline"]["data"]["items"]] == [public]
         for key in ("activity", "today_outline", "presence", "phone"):
+            # 两次都不可用也会得到相同数据，不能据此证明隐私隔离。
+            assert before[key]["status"] in {"empty", "ok"}, key
             assert after[key]["status"] == before[key]["status"]
             assert after[key]["data"] == before[key]["data"], key
 

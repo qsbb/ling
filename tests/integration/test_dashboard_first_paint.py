@@ -7,6 +7,7 @@ from unittest.mock import ANY, AsyncMock
 
 from ling.api.routes import dashboard
 from ling.capabilities import channels
+from tests.integration.test_life_timeline import _core
 
 CORE = {
     "activity", "affect", "presence", "agenda", "today_outline", "intent_teaser", "phone", "media",
@@ -65,15 +66,13 @@ async def test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards(log
     monkeypatch.setattr(dashboard, "load_actor_day", blocked)
     read = AsyncMock(wraps=dashboard.read_within_budget)
     monkeypatch.setattr(dashboard, "read_within_budget", read)
-    response = await asyncio.wait_for(
-        logged_in.client.get("/v1/dashboard?scope=core"), timeout=2.0,
-    )
-    assert response.status_code == 200, response.text
+    sections = await asyncio.wait_for(_core(logged_in.client), timeout=2.0)
     read.assert_awaited_once_with(ANY, upstream="schedule", budget=0.3)
     assert was_cancelled.is_set()
     assert calls == [logged_in.settings.actor_id]
-    sections = response.json()["sections"]
     assert sections["today_outline"]["status"] == "unavailable"
+    assert sections["presence"]["status"] == "ok"
+    assert sections["presence"]["data"]["scene"]["state"] == "unknown"
     assert sections["phone"]["status"] in ("empty", "ok")
     assert sections["phone"]["data"]["fallback"]["state"] == "unavailable"
     assert sections["phone"]["data"]["fallback"]["used"] is True
