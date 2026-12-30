@@ -274,9 +274,9 @@ GAP_PROMPT = (
 )
 
 MOTIVES_PROMPT = (
-    "\nmotives 是你本人的牵挂或顾虑，不是任务、权限或往事。你可以同时在意几件事。"
-    "若关心的是以后想做的事，看看已有的牵挂，选适合的 motive 动作。"
-    "新增或修改牵挂时，可另给 tension 一句取舍或顾虑。私人满足与放下不会修改约定、库存、工作结果或收件人。"
+    "\nmotives 是你还想留心的事，可以是好奇、兴趣或顾虑。可同时有几件，也可以没有。"
+    "只想记下此刻的感受就留作看法。想今后继续的，看看 motives 里是否已有这一件。"
+    "新增或修改时可给 tension 一句取舍。这是个人意愿，不是事实、任务或许可。满足或放下不会改变约定、库存、工作结果或收件人。"
 )
 
 
@@ -310,7 +310,7 @@ def _gap_choices(
     if options:
         add("choose", "想把原先那句话另存为私人片段，用 options 中对应的编号", ref=next(iter(options)))
     if can_remember:
-        add("remember_motive", "另有一件值得跨日留住的新牵挂", note=True)
+        add("remember_motive", "留一件以后还想追问或尝试的事，可从 previous 的感想延伸。以后空闲或排日程时能再想起", note=True)
     if motive_ids:
         target = next(iter(motive_ids))
         add("revise_motive", "改一条 motives 中的牵挂", ref=target, note=True)

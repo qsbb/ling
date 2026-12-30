@@ -179,6 +179,26 @@ async def test_gap_explains_only_executable_choices_with_the_current_targets(log
     assert set(await _visible(logged_in)) == {SECOND}
 
 
+async def test_curiosity_can_remain_a_thought_or_be_carried_into_future_choices(logged_in, motive_gap, route):
+    curiosity = "一场雨里听到的敲击声，忽快忽慢，挺有意思。"
+    wish = "下回雨天想分辨敲到瓦面和敲到木框的声音。"
+    await motive_gap({"decision": "keep", "basis": [], "note": curiosity})
+    assert await _visible(logged_in) == {}
+    wire = await motive_gap({"decision": "pass", "basis": []})
+    assert await _visible(logged_in) == {}
+    packet = json.loads(route.last_observation)
+    assert packet["previous"][0]["text"] == curiosity
+    assert {"pass", "revise", "remember_motive"} <= set(packet["allowed"])
+    instructions = wire.removesuffix(route.last_observation)
+    option = next(line for line in instructions.splitlines() if '"decision":"remember_motive"' in line)
+    assert "previous" in option and "日程" in option
+    await motive_gap({"decision": "remember_motive", "basis": ["n1"], "note": wish})
+    assert set(await _visible(logged_in)) == {wish}
+    assert (await logged_in.client.get("/v1/life/reflection")).json()["text"] == curiosity
+    await motive_gap({"decision": "pass", "basis": []})
+    assert json.loads(route.last_observation)["motives"][0]["text"] == wish
+
+
 async def test_missing_motive_projection_keeps_private_reflection_available(motive_gap, route, monkeypatch):
     from ling.kernel import life_motives
 
