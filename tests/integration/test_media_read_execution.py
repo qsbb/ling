@@ -1,7 +1,8 @@
 """视频后台取证作业：执行与恢复（裁决 §3.3 第 3 步）。
 
-本文件覆盖裁决 §5 的第 3、4、7、8 条：
+本文件覆盖裁决 §5 的第 1、3、4、7、8 条：
 
+- 第 1 条检查挂起时的进展，额外 P95 延迟见 benchmark_media_read.py。
 - **第 3 条**：`failed`/`timeout` 持久化非成功终态且不重排；`needs_confirmation`
   不执行；模型前瞬时异常重排；第 5 次失败 dead 且业务不悬空。
 - **第 4 条**：四个崩溃点（入队后 / 模型前 / 模型后 / 结果提交后）各自收敛；
@@ -28,6 +29,8 @@ bug（用户被收两次费）。
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -70,8 +73,9 @@ from ling.infra.models import (
     Turn,
 )
 from ling.infra.security import new_id
-from ling.ports.model import ModelErrorKind
-from tests.integration.conftest import TestEnv
+from ling.ports.model import ModelChunk, ModelErrorKind
+from tests.integration.conftest import TestEnv, read_sse
+from tests.regression.chat_fixture import ReplyProvider, install_provider
 
 pytestmark = pytest.mark.w0_web
 
@@ -1105,56 +1109,62 @@ async def test_cleanup_runs_a_hundred_times_without_side_effects(logged_in: Test
     assert row is not None and row.state == "succeeded", "终态被清理改掉了"
 
 
-async def test_slow_media_does_not_block_the_main_outbox(logged_in: TestEnv) -> None:  # noqa: F811
-    """慢媒体执行期间，普通 worker 仍能推进自己的事件（裁决 §5 第 8 条）。
+@asynccontextmanager
+async def _held_video(call_id: str, store: dict[str, object]) -> AsyncIterator[None]:
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
-    做法：用 Event 挂住媒体执行（模型卡在一个未 set 的 Event 上），同时让普通
-    worker 认领并跑完一条普通事件——两条线各走各的，证明它们在**认领层**就分开了。
-    """
+    class HeldVideo(_CountingDescriber):
+        async def preview_video(self, evidence: object, *, before_call) -> object:
+            await before_call()
+            entered.set()
+            await release.wait()
+            return await super().preview_video(evidence, before_call=before_call)
+
+    describer = HeldVideo()
+    task = asyncio.create_task(_run(call_id, describer=describer, store=store))
+    # 执行提前失败也要立即暴露，超时只防死锁。
+    task.add_done_callback(lambda _: entered.set())
+    try:
+        async with asyncio.timeout(30):
+            await entered.wait()
+            if task.done():
+                pytest.fail(f"未能挂起视频，作业提前结束：{task.result()}")
+            yield
+            row = await _job(call_id)
+            assert row is not None and row.state == "running"
+            assert not task.done()
+            release.set()
+            assert (await task).state is JobState.succeeded
+            assert describer.calls == 1
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_slow_media_does_not_block_the_main_outbox(logged_in: TestEnv) -> None:
+    """§5 第 8 条，视频仍在执行时普通 worker 能认领自己的事件。"""
+    from ling.worker import MEDIA_EXCLUDED_FROM_MAIN_WORKER, claim_next_outbox_event
+
     window_id, evidence_id, store = await _session_and_evidence(logged_in)
     call_id = await _make_job(window_id, evidence_id)
     await _enqueue_event(call_id)
 
-    gate = asyncio.Event()
-
-    class _Blocking(_CountingDescriber):
-        async def preview_video(self, evidence: object, *, before_call):  # noqa: ANN201
-            self.calls += 1
-            await gate.wait()  # 卡住，模拟"视频还在跑"
-            return await super().preview_video(evidence, before_call=before_call)
-
-    describer = _Blocking()
-    media_task = asyncio.create_task(_run(call_id, describer=describer, store=store))
-    # 让它真的卡在模型里
-    for _ in range(100):
-        await asyncio.sleep(0.01)
-        if describer.calls:
-            break
-    assert describer.calls == 1, "媒体执行没进到模型"
-
-    # 媒体卡住的这段时间：普通 worker 能认领自己的事件
-    from ling.worker import MEDIA_EXCLUDED_FROM_MAIN_WORKER, claim_next_outbox_event
-
-    async with session_scope() as session:
-        session.add(
-            OutboxEvent(
-                id=new_id("outbox"),
-                topic="window.summary",
-                payload={"window_id": window_id},
-                available_at=datetime.now(UTC),
+    async with _held_video(call_id, store):
+        event_id = new_id("outbox")
+        async with session_scope() as session:
+            session.add(
+                OutboxEvent(
+                    id=event_id,
+                    topic="window.summary",
+                    payload={"window_id": window_id},
+                    available_at=datetime.now(UTC),
+                )
             )
-        )
-        await session.commit()
-
-    ordinary = await claim_next_outbox_event(
-        exclude_topics=MEDIA_EXCLUDED_FROM_MAIN_WORKER
-    )
-    assert ordinary is not None, "慢媒体把普通 outbox 也堵住了"
-    assert ordinary.topic == "window.summary"
-
-    gate.set()
-    outcome = await asyncio.wait_for(media_task, timeout=30)
-    assert outcome.state is JobState.succeeded
+        ordinary = await claim_next_outbox_event(exclude_topics=MEDIA_EXCLUDED_FROM_MAIN_WORKER)
+        assert ordinary is not None and ordinary.event_id == event_id
+        assert ordinary.topic == "window.summary"
 
 
 async def test_four_crash_points_are_covered_together(logged_in: TestEnv) -> None:  # noqa: F811
@@ -1217,153 +1227,73 @@ def test_lease_is_longer_than_the_step_four_execution_cap() -> None:
 # ================================================================ 第 1 条：不阻塞对话
 
 
-async def test_registration_returns_fast_while_video_is_held(logged_in: TestEnv) -> None:  # noqa: F811
-    """视频被 Event 挂住时：登记接口仍然立刻 202，并行普通对话也能完成。
+async def _grant_inbound(env: TestEnv) -> None:
+    from ling.domains.consent.service import ConsentService
+    from ling.domains.media.service import INBOUND_SCOPE
 
-    裁决 §5 第 1 条。这条验的是**因果边界**：登记只是入队，不等视频。
+    async with session_scope() as session:
+        await ConsentService(session).grant(subject_id=env.subject_id, scope=INBOUND_SCOPE)
 
-    ## 断言的是"挂住期间"，不是"跑完之后"
 
-    如果只在最后断言"两个都成功"，那和"串行跑完"完全没法区分。所以先确认
-    媒体执行**真的卡在模型里**（`describer.calls == 1` 且 gate 未放行），
-    在这个状态下再发登记请求与普通对话——它们能返回才说明没被拖住。
-    """
+def _fixed_reply(env: TestEnv) -> None:
+    async def reply(_request):
+        yield ModelChunk(delta="在看书。")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    install_provider(env, ReplyProvider(reply))
+
+
+async def _register(env: TestEnv, window_id: str, evidence_id: str) -> tuple[str, float]:
+    response = await env.client.post(
+        f"/v1/sessions/{window_id}/media/{evidence_id}/read-jobs",
+        json={"feedback_mode": "evidence_only", "request_key": new_id("rk")},
+    )
+    assert response.status_code == 202, response.text
+    data = response.json()
+    assert data["state"] == "pending"
+    return data["call_id"], response.elapsed.total_seconds() * 1000
+
+
+async def _ordinary_turn(env: TestEnv, window_id: str) -> float:
+    response = await env.client.post(
+        f"/v1/sessions/{window_id}/turns",
+        json={"client_turn_id": new_id("ct"), "text": "你在干嘛"},
+    )
+    assert response.status_code == 200, response.text[:200]
+    events = await read_sse(response)
+    assert any(name == "delta" and data["text"] for name, data in events)
+    assert events[-1][0] == "turn.completed" and events[-1][1]["state"] == "completed"
+    return response.elapsed.total_seconds() * 1000
+
+
+async def test_registration_and_turn_complete_while_video_is_held(logged_in: TestEnv) -> None:
+    """§5 第 1 条，登记和普通对话都必须在释放视频前完成。"""
+    _fixed_reply(logged_in)
+    await _grant_inbound(logged_in)
     window_id, evidence_id, store = await _session_and_evidence(logged_in)
     call_id = await _make_job(window_id, evidence_id)
+    other = await _more_evidence(logged_in, window_id)
 
-    gate = asyncio.Event()
-
-    class _Blocking(_CountingDescriber):
-        async def preview_video(self, evidence: object, *, before_call):  # noqa: ANN201
-            self.calls += 1
-            await gate.wait()
-            return await super().preview_video(evidence, before_call=before_call)
-
-    describer = _Blocking()
-    media_task = asyncio.create_task(_run(call_id, describer=describer, store=store))
-    try:
-        for _ in range(200):
-            await asyncio.sleep(0.01)
-            if describer.calls:
-                break
-        assert describer.calls == 1, "媒体执行没进到模型，这条测试没验到东西"
-
-        # 媒体卡住的这段时间：登记接口立刻返回 202
-        # 先授权：登记走的是**真实**接口链，没有 media.inbound 会被 403 挡在门口
-        from ling.domains.consent.service import ConsentService
-        from ling.domains.media.service import INBOUND_SCOPE
-
-        async with session_scope() as session:
-            await ConsentService(session).grant(
-                subject_id=logged_in.subject_id, scope=INBOUND_SCOPE
-            )
-        other_evidence = await _more_evidence(logged_in, window_id)
-        started = asyncio.get_running_loop().time()
-        registered = await logged_in.client.post(
-            f"/v1/sessions/{window_id}/media/{other_evidence}/read-jobs",
-            json={"feedback_mode": "evidence_only", "request_key": new_id("rk")},
-        )
-        elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
-
-        assert registered.status_code == 202, registered.text
-        assert registered.json()["state"] == "pending"
-        # 裁决阈值 200ms；本机实测通常 <30ms，留足余量
-        assert elapsed_ms <= 200, f"登记接口被慢视频拖慢了 {elapsed_ms:.0f}ms"
-
-        # 并行普通对话也能完成
-        turn = await logged_in.client.post(
-            f"/v1/sessions/{window_id}/turns",
-            json={"client_turn_id": new_id("ct"), "text": "你在干嘛"},
-        )
-        assert turn.status_code == 200, turn.text[:200]
-        assert "event: turn.completed" in turn.text
-
-        # 媒体仍在跑（证明它没被对话"顺手跑完"）
-        assert not gate.is_set()
-        row = await _job(call_id)
-        assert row is not None and row.state == "running"
-
-        gate.set()
-        outcome = await asyncio.wait_for(media_task, timeout=30)
-        assert outcome.state is JobState.succeeded
-    finally:
-        if not media_task.done():
-            media_task.cancel()
-            await asyncio.gather(media_task, return_exceptions=True)
+    async with _held_video(call_id, store):
+        registered, _ = await _register(logged_in, window_id, other)
+        await _ordinary_turn(logged_in, window_id)
+        row = await _job(registered)
+        assert row is not None and row.state == "pending" and row.evidence_id == other
 
 
-async def test_conversation_is_not_slowed_by_a_queued_job(logged_in: TestEnv) -> None:  # noqa: F811
-    """**基线对比**：有排队作业 vs 没有，普通对话的延迟差 ≤200ms。
+async def test_turn_completes_with_a_queued_video(logged_in: TestEnv) -> None:
+    _fixed_reply(logged_in)
+    window_id, evidence_id, _ = await _session_and_evidence(logged_in)
+    call_id = await _make_job(window_id, evidence_id)
+    event_id = await _enqueue_event(call_id)
 
-    上一条验的是"挂住时能返回"，这条验的是"**额外**延迟足够小"——裁决原文
-    要的是"相对无任务基线的额外 p95 延迟 ≤200ms"。
+    await _ordinary_turn(logged_in, window_id)
 
-    ## 怎么把噪声从测量里去掉（而不是放宽阈值）
-
-    这条测的是**墙钟时间**，而 CI 是共享机器、还并行跑着其它用例，所以有两类
-    噪声必须消掉，阈值仍是裁决的 200ms：
-
-    1. **固定成本**（导入/连接池/配置缓存）与"有没有排队作业"无关，却会整个落在
-       某一侧 → 两边各先跑一轮**丢弃**（预热）。
-    2. **负载漂移**：先测基线、再测有作业，两个阶段之间机器可能变忙/变闲，
-       差值就被漂移污染（实测在 CI 上出现过基线 2665ms、有作业 3166ms 的
-       501ms 差值——那不是回归，是两个阶段之间负载不同）→ **交替测量**：
-       每轮都先量一侧、紧接着量另一侧，并让先后顺序逐轮翻转。漂移因此被
-       两边平摊，差值里剩下的才是"有没有作业"这一项。
-    3. **偶发尖峰**（一次 GC、一次调度延迟）→ 取**最小值**而不是中位数。
-       最小值是这条测试的正确统计量：没有阻塞时，总有一轮能跑到"地板"；
-       真有回归（媒体作业挤进对话线程）时，**每一轮**都会被拖慢，最小值
-       同样抬高。中位数反而会被"一半样本恰好赶上调度抖动"骗过去。
-
-    这三条合起来的效果：既不会因机器忙而假红，也不会因为取了最小值就变得
-    迟钝——真正的回归一定让所有样本一起变慢。
-    """
-
-    async def _one_turn(window: str) -> float:
-        start = asyncio.get_running_loop().time()
-        r = await logged_in.client.post(
-            f"/v1/sessions/{window}/turns",
-            json={"client_turn_id": new_id("ct"), "text": "嗯"},
-        )
-        elapsed = (asyncio.get_running_loop().time() - start) * 1000
-        assert r.status_code == 200, r.text[:200]
-        return elapsed
-
-    baseline_window = (await logged_in.client.post(
-        "/v1/sessions", json={"title": "基线"}
-    )).json()["session_id"]
-    busy_window, busy_evidence, _store = await _session_and_evidence(logged_in)
-    # 排一个作业进去（不执行，只是占着队列）
-    await _make_job(busy_window, busy_evidence)
-    await _enqueue_event(busy_evidence)
-
-    # 预热：两边各跑一轮丢弃（固定成本不计入）
-    await _one_turn(baseline_window)
-    await _one_turn(busy_window)
-
-    rounds = 5
-    baseline_samples: list[float] = []
-    busy_samples: list[float] = []
-    for index in range(rounds):
-        # 逐轮翻转先后顺序：否则"后测的那一侧"总在同一类负载条件下
-        if index % 2 == 0:
-            baseline_samples.append(await _one_turn(baseline_window))
-            busy_samples.append(await _one_turn(busy_window))
-        else:
-            busy_samples.append(await _one_turn(busy_window))
-            baseline_samples.append(await _one_turn(baseline_window))
-
-    baseline = min(baseline_samples)
-    with_job = min(busy_samples)
-
-    delta = with_job - baseline
-    assert delta <= 200, (
-        f"有排队作业时对话慢了 {delta:.0f}ms（基线最快一轮 {baseline:.0f}ms，"
-        f"有作业最快一轮 {with_job:.0f}ms；"
-        f"基线样本 {[round(v) for v in baseline_samples]}，"
-        f"有作业样本 {[round(v) for v in busy_samples]}）——"
-        "取最小值仍超阈值，说明是每一轮都被拖慢，不是偶发尖峰"
-    )
+    row = await _job(call_id)
+    assert row is not None and row.state == "pending"
+    event = await _event(event_id)
+    assert event is not None and event.state == "pending"
+    assert event.payload["call_id"] == call_id
 
 
 async def test_graceful_shutdown_mid_model_records_unknown_and_reraises(logged_in: TestEnv) -> None:  # noqa: F811

@@ -62,7 +62,7 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
     assert job["services"]["postgres"]["env"]["POSTGRES_DB"] == "ling_test"
     assert job["env"]["LING_DATABASE_URL"] == job["env"]["LING_TEST_DATABASE_URL"]
     guards = {f"matrix.shard == {n}" for n in ci_shards.SHARDS}
-    serial, excluded = [], []
+    serial, excluded, benchmarks = [], [], []
     parallel = []
     for step in job["steps"]:
         if (
@@ -95,11 +95,19 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
                     assert args[args.index("-n") + 1] == "0"
                     assert "tests/integration/test_memory_gist_retrieval.py" in args
                 targets = [arg for arg in args if arg.startswith("tests/")]
-                if any(target.startswith("tests/integration/test_media_read_execution.py::") for target in targets):
-                    assert step["if"] == "matrix.shard == 2"
-                    assert len(targets) == 1, "媒体排队和登记的计时用例各自独占一个 pytest 进程"
-                serial.extend(targets)
+                if targets == ["tests/integration/benchmark_media_read.py"]:
+                    assert args[args.index("-n") + 1] == "0"
+                    benchmarks.append(step)
+                else:
+                    serial.extend(targets)
 
+    assert len(benchmarks) == 1
+    benchmark = benchmarks[0]
+    assert benchmark["if"] == "matrix.shard == 2"
+    assert not benchmark.get("continue-on-error")
+    from scripts.release_candidate import SHARD_STEPS
+
+    assert benchmark["name"] in SHARD_STEPS["2"]
     assert len(parallel) == 1
     assert Counter(serial) == Counter(excluded)
     assert {x.split("::")[-1].rsplit("/", 1)[-1] for x in serial} == {
@@ -125,7 +133,6 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
         "test_manual_outline_job.py",
         "test_life_timeline.py",
         "test_voice_call_live.py",
-        "test_login_hardening.py",
         "test_shared_arrangements.py",
         "test_inbound_diagnostic_status.py",
         "test_turn_mention_feedback.py",
@@ -149,8 +156,6 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
         "test_work_job_terms.py",
         "test_cancel_after_first_continuation_frame_keeps_tool_snapshot",
         "test_connector_runtime_multi_acceptance.py",
-        "test_conversation_is_not_slowed_by_a_queued_job",
-        "test_registration_returns_fast_while_video_is_held",
         "test_dashboard_core_returns_while_diagnostics_are_still_waiting",
         "test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards",
         "test_bad_published_payload_falls_back_to_defaults",
