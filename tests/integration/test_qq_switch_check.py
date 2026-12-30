@@ -35,9 +35,15 @@ async def test_read_only_inventory_and_scope_delta(logged_in, origin):
             assert old["status"] == "standalone" and old["head"] == origin
             assert old["inventory"]["memories"]["rows"] == 2
             assert set(item["status"] for item in old["accounts"].values()) == {"candidate"}
+            await asyncio.to_thread(_run_alembic, "upgrade", url, "0196_group_transfer")
+            partial = await check(url)
+            assert partial["head"] == "0196_group_transfer" and partial["status"] == "standalone"
+            with pytest.raises(ValueError, match="incompatible baseline"):
+                await check(url, old)
             await asyncio.to_thread(_run_alembic, "upgrade", url, "head")
             current = await check(url, old)
             assert current["status"] == "matched", current.get("changed")
+            assert current["head"] == "0197_motive_proofs"
             assert current == await check(url, old)
             assert current["groups"][_ref(group)]["group"] == current["groups"][_ref(second)]["group"]
             assert current["groups"][_ref(group)]["state"] == "native"

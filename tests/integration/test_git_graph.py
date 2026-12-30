@@ -50,7 +50,8 @@ def test_reviewed_paths_match_actual_alembic_execution():
 
 
 @pytest.mark.parametrize(
-    ("prefix", "count"), [("0171", 25), ("0173", 23), ("0175", 21), ("0185", 12), ("0186", 10), ("0187", 9)]
+    ("prefix", "count"),
+    [("0171", 26), ("0173", 24), ("0175", 22), ("0185", 13), ("0186", 11), ("0187", 10), ("0196", 1)],
 )
 def test_both_branches_reach_clean_schema_without_replaying(prefix, count):
     start = next(rev for rev in PROFILE["paths"] if rev.startswith(prefix))
@@ -60,6 +61,10 @@ def test_both_branches_reach_clean_schema_without_replaying(prefix, count):
         shape = _run(url, before)
         assert shape in (PROFILE["shape"], PROFILE["shape_with_btree_gist"])
         assert _facts(url)["heads"] == [PROFILE["head"]]
+        assert asyncio.run(_fetch(url, """
+            SELECT data_type, is_nullable FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'life_motives' AND column_name = 'prior_sources'
+        """)) == [("json", "YES")]
         assert asyncio.run(
             _fetch(
                 url,

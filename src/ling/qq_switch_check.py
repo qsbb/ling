@@ -1,4 +1,4 @@
-"""Compare a stopped 0186/0187 database and its isolated 0196 upgrade.
+"""Compare a stopped 0186/0187 database and its isolated upgrade.
 
 Run once per copy with LING_QQ_CHECK_DATABASE_URL. No connector, outbox,
 configuration writes or model calls are required. All results go to stdout.
@@ -47,7 +47,8 @@ from ling.infra.models import (
 from ling.settings.service import published_memory_policy
 
 _ORIGINS = {"0186_merge_voice_video", "0187_topic_scope"}
-_HEAD = "0196_group_transfer"
+_GROUP_HEAD = "0196_group_transfer"
+_HEAD = "0197_motive_proofs"
 # Do not compare generated data to itself. Strip only fields created by the
 # migrations, and never return a hash of one specific message to the operator.
 _TABLES = (
@@ -352,11 +353,12 @@ async def inspect(session: AsyncSession, before: dict | None = None) -> dict:
     await session.execute(text("SET LOCAL TIME ZONE 'UTC'"))
     await session.execute(text("SET LOCAL jit = off"))
     heads = list(await session.scalars(text("SELECT version_num FROM alembic_version")))
-    if len(heads) != 1 or heads[0] not in _ORIGINS | {_HEAD}:
+    if len(heads) != 1 or heads[0] not in _ORIGINS | {_GROUP_HEAD, _HEAD}:
         raise ValueError("unsupported database revision")
     head = heads[0]
-    upgraded = head == _HEAD
-    if before is not None and (not upgraded or before.get("head") not in _ORIGINS or before.get("format") != 1):
+    # Keep the previous target readable, but do not report success for an incomplete upgrade.
+    upgraded = head in {_GROUP_HEAD, _HEAD}
+    if before is not None and (head != _HEAD or before.get("head") not in _ORIGINS or before.get("format") != 1):
         raise ValueError("incompatible baseline")
     inventory = await _inventory(session)
     drift = [] if before is None else [

@@ -134,8 +134,9 @@ def test_source_build_cannot_overwrite_a_newer_web_release(site, tmp_path, monke
 
 @pytest.mark.parametrize(
     "start,n",
-    [("0173_intention_window", 23), ("0175_voice_calls", 21), ("0185_video_review", 12),
-     ("0186_merge_voice_video", 10), ("0187_topic_scope", 9), ("0195_onebot_connections", 1)],
+    [("0173_intention_window", 24), ("0175_voice_calls", 22), ("0185_video_review", 13),
+     ("0186_merge_voice_video", 11), ("0187_topic_scope", 10), ("0195_onebot_connections", 2),
+     ("0196_group_transfer", 1)],
 )
 def test_image_migrations_use_installed_graph_and_branch_steps(tmp_path, start, n):
     data = json.loads(git_chain.PROFILE.read_bytes())
@@ -148,7 +149,7 @@ def test_image_migrations_use_installed_graph_and_branch_steps(tmp_path, start, 
         program.migration_plan(start, {**target, "steps": target["steps"][1:]}, tmp_path, versions)
 
 
-@pytest.mark.parametrize("head", ["0186_merge_voice_video", "0187_topic_scope"])
+@pytest.mark.parametrize("head", ["0186_merge_voice_video", "0187_topic_scope", "0196_group_transfer"])
 def test_previous_release_keeps_its_reviewed_source_and_image_upgrades(tmp_path, head):
     from shutil import copyfile
 
