@@ -26,7 +26,7 @@ from ling.domains.media.service import (
 )
 from ling.infra.db import session_scope
 from ling.kernel.context import ContextCompiler
-from tests.integration.conftest import TestEnv
+from tests.integration.conftest import TestEnv, dialogue_config
 
 pytestmark = pytest.mark.w0_web
 
@@ -264,8 +264,19 @@ async def test_uploaded_draft_needs_a_visible_message_even_after_description(log
     assert not _lane(await _compile(logged_in.subject_id, window), "media")
 
 
-async def test_full_description_survives_storage_even_when_the_prompt_needs_excerpts(logged_in: TestEnv):
+@pytest.mark.parametrize("tokens,manual", [(None, False), (32768, False), (None, True), (4096, False)])
+async def test_full_description_survives_storage_even_when_the_prompt_needs_excerpts(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, tokens: int | None, manual: bool,
+) -> None:
     from ling.kernel.context import DEFAULT_BUDGETS
+    from ling.models.request_limits import estimate_input_tokens, input_capacity
+
+    if manual:
+        monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
+    else:
+        monkeypatch.delenv("LING_CONTEXT_BUDGET_SCALE", raising=False)
+    config = dialogue_config(tokens)
+    available, _ = input_capacity(config.providers["p"], "m")
 
     window = await _window(logged_in)
     texts = ["描述开端" + "沿着湖岸" * 1700 + "实际是模型的猜想", "短片中有一把伞"]
@@ -275,11 +286,60 @@ async def test_full_description_survives_storage_even_when_the_prompt_needs_exce
     async with session_scope() as db:
         stored = await MediaEvidenceService(db, actor_id=ACTOR).get(ids[-1], window_id=window)
         assert stored and stored.description == texts[0]
-    media = _lane(await _compile(logged_in.subject_id, window), "media")
-    assert media and len(media.text) <= DEFAULT_BUDGETS["media"] * 2
+    async with session_scope() as db:
+        answer = await ContextCompiler(db, actor_id=ACTOR, model_config=config).compile(
+            subject_id=logged_in.subject_id, window_id=window, user_text="这图是什么", dialogue_profile="dialogue.fast",
+        )
+    media = _lane(answer, "media")
+    assert media and any(media.text in message.content for message in answer.messages)
+    if available is not None:
+        assert estimate_input_tokens(answer.messages) <= available
+    if manual:
+        assert len(media.text) <= DEFAULT_BUDGETS["media"] * 2
     assert "描述开端" in media.text and "实际是模型的猜想（你自己看图片推断的，不确定）" in media.text
-    assert "中间省略" in media.text and texts[1] in media.text
+    if manual or tokens == 4096:
+        assert "中间省略" in media.text
+    else:
+        assert texts[0] in media.text
+    assert texts[1] in media.text
     assert set(media.source_event_ids) == set(ids)
+
+
+@pytest.mark.parametrize("coalesce", [True, False])
+@pytest.mark.parametrize("tokens", [4096, 32768])
+async def test_handoff_and_attachments_share_the_budget_with_the_current_question(logged_in, coalesce, tokens):
+    from ling.kernel.handoff import HandoffService
+    from ling.models.request_limits import estimate_input_tokens, input_capacity
+
+    env = logged_in
+    await env.client.put("/v1/consents", json={"scope": "memory.cross_device", "granted": True})
+    source, window = await _window(env), await _window(env)
+    topic = "河堤集合。" + "沿途说明。" * 2000 + "更正，改走北门。"
+    async with session_scope() as db:
+        await HandoffService(db).create(subject_id=env.subject_id, source_window_id=source, recent_topic=topic)
+    inferred = "岸边的灯。" + "☔" * 3600 + "桥下有水。"
+    a = await _evidence(subject=env.subject_id, window_id=window, description=inferred)
+    b = await _evidence(
+        subject=env.subject_id, window_id=window, ref="obj/map.png", description="手绘地图", origin=ORIGIN_HUMAN,
+    )
+    config = dialogue_config(tokens)
+    question = "接着聊吧。" + "行李标签编号 ABC27。" * 48 + "我该在哪儿等？"
+    async with session_scope() as db:
+        answer = await ContextCompiler(db, actor_id=ACTOR, model_config=config, coalesce_system=coalesce).compile(
+            subject_id=env.subject_id, window_id=window, user_text=question, dialogue_profile="dialogue.fast",
+        )
+    available, _ = input_capacity(config.providers["p"], "m")
+    assert available and estimate_input_tokens(answer.messages) <= available
+    assert answer.messages[-1].content == question
+    prompt = "\n".join(m.content for m in answer.messages)
+    assert "河堤集合" in prompt and "更正，改走北门" in prompt and "只沿用核验过的这一段" in prompt
+    assert "岸边的灯" in prompt and "桥下有水。（你自己看图片推断的，不确定）" in prompt
+    assert "手绘地图（对方说的）" in prompt
+    assert {f"media:{a}", f"media:{b}"} <= answer.context_sources
+    if tokens == 4096:
+        assert prompt.count("中间省略") == 2
+    else:
+        assert topic in prompt and inferred in prompt and not answer.meta.get("budget_overruns")
 
 
 async def test_a_new_media_grant_does_not_reintroduce_descriptions_from_the_old_grant(logged_in: TestEnv):

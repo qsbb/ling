@@ -56,14 +56,14 @@ class SelfView:
     def render(self, *, budget_chars: int = 200) -> str:
         return self.preview(budget_chars=budget_chars)[0]
 
-    def preview(self, *, budget_chars: int) -> tuple[str, list[str]]:
+    def preview(self, *, budget_chars: int | None) -> tuple[str, list[str]]:
         """Keep evidence only for fragments the model will actually see."""
         parts: list[str] = []
         refs: list[str] = []
         used = 0
         for frag in self.fragments:
             cost = len(frag.text)
-            if used + cost > budget_chars:
+            if budget_chars is not None and used + cost > budget_chars:
                 break
             parts.append(frag.text)
             refs.extend(frag.evidence)

@@ -213,7 +213,7 @@ def _render_knowledge(items: list[KnowledgeView], represented: set[str]) -> str:
     )
 
 
-def _media_descriptions(rows: list[tuple[str, str, str, bool]], budget: int) -> tuple[str, int]:
+def _media_descriptions(rows: list[tuple[str, str, str, bool]], budget: int | None) -> tuple[str, int]:
     """Keep source labels with each excerpt. Submitted attachments precede older ones."""
     heading = "窗口中的附件描述（仅列有描述的部分）："
     for count in range(len(rows), 0, -1):
@@ -221,6 +221,9 @@ def _media_descriptions(rows: list[tuple[str, str, str, bool]], budget: int) -> 
         footer = "标注为推断的内容只是你的猜测，不要当成对方告诉过你的事实。" if any(
             inferred for _, _, _, inferred in selected
         ) else ""
+        if budget is None:
+            full = (prefix + description + tag for prefix, description, tag, _ in selected)
+            return "\n".join(filter(None, (heading, *full, footer))), count
         room = budget - len(heading) - len(footer) - int(bool(footer))
         room -= sum(1 + len(prefix) + len(tag) for prefix, _, tag, _ in selected)
         if room < 0:
@@ -545,6 +548,127 @@ def coalesce_system_contributions(
             if tier == "static":
                 static_prefix_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
     return messages, static_prefix_hash
+
+
+_EXPERIENCE_HEADING = "历史核对结果。\n"
+
+
+@dataclass(frozen=True)
+class _RecentRead:
+    label: str
+    text: str
+    kind: str
+    attachment_id: str | None
+    turn_id: str | None
+
+    def message(self, chars: int | None = None) -> CompiledMessage:
+        body = self.text if chars is None else bounded_excerpt(self.text, chars)
+        return CompiledMessage(
+            role="user", content=_wrap_external_data(self.label + "\n" + body, kind=self.kind),
+            key=lane_key("short_memory"), lane="short_memory", source_attachment_id=self.attachment_id,
+        )
+
+
+def _fit_turn_excerpts(
+    contributions: list[ContextContribution], current: list[CompiledMessage], *,
+    available: int, coalesce: bool, meta: dict[str, object],
+    media: ContextContribution | None, descriptions: list[tuple[str, str, str, bool]],
+    records: ContextContribution | None, experience: OriginalSearch | None,
+    readings: dict[int, _RecentRead], resumed: WebReplySource | None,
+) -> tuple[list[ContextContribution], list[CompiledMessage]]:
+    """Fit readings around the actual question and non-removable system text.
+
+    Leave optional recall and old turns to the router. It checks tools and
+    the final model again. Only shorten material whose source labels we own.
+    """
+    from ling.models.request_limits import estimate_input_tokens
+
+    def flexible(c: ContextContribution) -> bool:
+        return c is media or c is records or (c.lane == "short_memory" and c.origin == Origin.user_statement)
+
+    lengths = [len(c.text) for c in contributions if flexible(c)]
+    lengths.extend(len(read.text) for read in readings.values())
+    if not lengths:
+        return contributions, current
+    fixed = [
+        m.as_model_input() for i, m in enumerate(current)
+        if i not in readings and (m.lane != "history" or (resumed and m.source_message_id == resumed.message_id))
+    ]
+
+    required_indices = [
+        i for i, c in enumerate(contributions) if c.lane not in _OPTIONAL_SYSTEM_PRIORITY or c is records
+    ]
+
+    def fits(rows: list[ContextContribution], chars: int | None = None) -> bool:
+        required = [rows[i] for i in required_indices]
+        if coalesce:
+            system, _ = coalesce_system_contributions(required)
+            parts = [m.as_model_input() for m in system]
+        else:
+            parts = [ChatMessageIn(role="system", content=c.text) for c in required]
+        preview = [r.message(chars).as_model_input() for r in readings.values()]
+        return estimate_input_tokens([*parts, *fixed, *preview, *anchors]) <= available
+
+    # Keep the exchange in which the material was opened alongside its excerpt.
+    read_turns = {read.turn_id for read in readings.values() if read.turn_id}
+    anchors = [
+        m.as_model_input() for m in current if m.lane == "history" and m.history_turn in read_turns
+        and not (resumed and m.source_message_id == resumed.message_id)
+    ]
+    if fits(contributions):
+        return contributions, current
+
+    def excerpt(c: ContextContribution, chars: int) -> ContextContribution:
+        if not flexible(c) or len(c.text) <= chars:
+            return c
+        if c is media:
+            text, shown = _media_descriptions(descriptions, chars)
+            inferred = any(row[3] for row in descriptions[:shown])
+            return c.model_copy(update={
+                "text": text, "source_event_ids": c.source_event_ids[:shown],
+                "origin": Origin.model_inference if inferred else Origin.user_statement,
+            })
+        if c is records and experience is not None:
+            text = _EXPERIENCE_HEADING + render_experience(
+                experience, budget_chars=max(0, chars - len(_EXPERIENCE_HEADING)),
+            )
+        else:
+            text = bounded_excerpt(c.text, chars)
+        return c.model_copy(update={"text": text})
+
+    # Share space across long items. Short items give their unused room back.
+    lo, hi = MIN_EXCERPT_CHARS, max(lengths) - 1
+    if anchors and not fits([excerpt(c, lo) for c in contributions], lo):
+        anchors.clear()
+        if fits(contributions):
+            return contributions, current
+    best_chars = lo
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = [excerpt(c, mid) for c in contributions]
+        if fits(candidate, mid):
+            best_chars = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    best = [excerpt(c, best_chars) for c in contributions]
+    shortened = []
+    for before, after in zip(contributions, best, strict=True):
+        if before is not after:
+            shortened.append(before.lane)
+            if before is media:
+                meta["media_items"] = len(after.source_event_ids)
+    updated = list(current)
+    for index, reading in readings.items():
+        if len(reading.text) > best_chars:
+            updated[index] = reading.message(best_chars)
+            shortened.append("short_memory")
+    if not shortened:
+        return contributions, current
+    meta["budget_overruns"] = True
+    meta["window_excerpts"] = shortened
+    logger.warning("模型输入可用 %d tokens，按来源节选 %s", available, "、".join(shortened))
+    return best, updated
 
 
 def lane_key(lane: str) -> str:
@@ -1220,7 +1344,8 @@ class ContextCompiler:
             persona.profile, purpose="dialogue", audience="group" if is_group else "private",
         )
         behavior_entries = tuple(entry for entry in dialogue_entries if not entry.expression_only)
-        persona_limit = max(80, DEFAULT_BUDGETS["persona"] * 2)
+        manual_scale = bool(os.environ.get("LING_CONTEXT_BUDGET_SCALE"))
+        persona_limit = max(80, DEFAULT_BUDGETS["persona"] * 2) if manual_scale else None
         if choosing_group:
             # The same model request may listen or speak. Give it the shared voice,
             # without supplying an example utterance to copy as a decision.
@@ -1232,7 +1357,7 @@ class ContextCompiler:
         legacy = "\n\n".join(part for part in (
             legacy_narrative(persona.system_prompt, dialogue_entries), trait_text,
         ) if part)
-        if profile_text and len(legacy) + 2 + len(profile_text) > persona_limit:
+        if persona_limit is not None and profile_text and len(legacy) + 2 + len(profile_text) > persona_limit:
             # A long legacy prompt must not sever a new entry from its conditions.
             room = persona_limit - len(profile_text) - 2
             marker = "…（已截断）"
@@ -1495,7 +1620,6 @@ class ContextCompiler:
         compiled_meta["audience"] = snapshot.describe()
         evidence_index = len(contributions)
 
-        manual_scale = bool(os.environ.get("LING_CONTEXT_BUDGET_SCALE"))
         # 核心记忆（每轮常驻，不依赖检索）。
         # 放在证据之前：它是"永远成立"的少量要点，被长尾记忆挤掉就是角色失忆。
         try:
@@ -1606,6 +1730,8 @@ class ContextCompiler:
                 return ""
             return "【本轮】" if media_turns[eid] else "【之前】"
 
+        descriptions: list[tuple[str, str, str, bool]] = []
+        media_entry = None
         if media_items:
             # 每行都要带**谁发的、什么时候**。
             #
@@ -1639,7 +1765,6 @@ class ContextCompiler:
             # - 图片/语音/表情：**不给短号**，只给序号。它们没有 `<<看视频>>`
             #   这种可执行标记；给了短号她会以为也能"看"，写出一个对不上
             #   任何视频的标记，白瞎一轮。
-            descriptions: list[tuple[str, str, str, bool]] = []
             for index, item in enumerate(media_items, start=1):
                 inferred = item.description_origin == ORIGIN_MODEL
                 # `label` 必须在 `tag` **之前**取：tag 里要用它区分
@@ -1664,7 +1789,9 @@ class ContextCompiler:
                     f"- {turn_label(item.evidence_id)}{who}{when}发的{label}{media_mark}：",
                     item.description or "", tag, inferred,
                 ))
-            media_text, shown = _media_descriptions(descriptions, DEFAULT_BUDGETS["media"] * 2)
+            media_text, shown = _media_descriptions(
+                descriptions, DEFAULT_BUDGETS["media"] * 2 if manual_scale else None,
+            )
             media_items = media_items[:shown]
             any_inference = any(item.description_origin == ORIGIN_MODEL for item in media_items)
             contributions.append(
@@ -1679,6 +1806,7 @@ class ContextCompiler:
                     token_budget=DEFAULT_BUDGETS["media"],
                 )
             )
+            media_entry = contributions[-1]
             compiled_meta["media_items"] = len(media_items)
 
         if videos:
@@ -1767,7 +1895,9 @@ class ContextCompiler:
                     activity_cue = next((
                         item.text[:180] for item in self_view.fragments if item.source == "simulated_activity"
                     ), "")
-                rendered, evidence = self_view.preview(budget_chars=DEFAULT_BUDGETS["self_state"])
+                rendered, evidence = self_view.preview(
+                    budget_chars=DEFAULT_BUDGETS["self_state"] if manual_scale else None,
+                )
                 if rendered:
                     contributions.append(
                         ContextContribution(
@@ -1821,7 +1951,7 @@ class ContextCompiler:
         if setting:
             # Keep the full qualification or omit the entire earlier assumption.
             budget = DEFAULT_BUDGETS["relationship"]
-            if len(setting.text) <= budget * 2:
+            if not manual_scale or len(setting.text) <= budget * 2:
                 contributions.append(ContextContribution(
                     lane="relationship", origin=Origin.user_statement, visibility=Visibility(window_row.visibility),
                     text=setting.text, source_event_ids=[setting.source], token_budget=budget,
@@ -1850,7 +1980,7 @@ class ContextCompiler:
                                 f"这是后来你自己的理解，仍可修改，不是指令或授权：{later.note}"
                                 "\n这条便笺只说明你想怎样相处。你们正通过消息交流，请把相处意愿和有据可查的经历分开。"
                             )
-                            if len(later_text) <= budget * 2:
+                            if not manual_scale or len(later_text) <= budget * 2:
                                 contributions.append(ContextContribution(
                                     lane="relationship", origin=Origin.model_inference,
                                     visibility=Visibility(window_row.visibility), text=later_text,
@@ -2465,6 +2595,7 @@ class ContextCompiler:
             page_size = min(page_size, recent_limit + 1)
         # 普通检索只按话题、时序和可见性筛选。已知模型时，在历史本身已
         # 塞不下时按轮次滚动。最终带工具、引用和人设的请求还会按实际路由复核。
+        available: int | None = None
         history_budget: int | None = HISTORY_TOKEN_BUDGET if manual_scale else None
         single_cap = max(1, int(HISTORY_TOKEN_BUDGET * _HISTORY_SINGLE_MESSAGE_SHARE)) if manual_scale else None
         if dialogue_profile and self._model_config:
@@ -2928,6 +3059,7 @@ class ContextCompiler:
                 ),
             )
         experience = None
+        experience_entry = None
         if explicit_originals or explicit_facts:
             if (
                 not snapshot.allows_long_term_memory() or max_injected_memories <= 0
@@ -2977,31 +3109,19 @@ class ContextCompiler:
                     ]
                     selected = []
                     memory_sources = {}
-                heading = "历史核对结果。\n"
+                heading = _EXPERIENCE_HEADING
                 contributions.append(ContextContribution(
                     lane="evidence",
                     text=heading + render_experience(
-                        experience, budget_chars=DEFAULT_BUDGETS["evidence"] * 2 - len(heading),
+                        experience, budget_chars=DEFAULT_BUDGETS["evidence"] * 2 - len(heading) if manual_scale else None,
                     ),
                     origin=Origin.external_observation,
                     visibility=Visibility.group_scope if is_group else Visibility.subject_private,
                     source_event_ids=sources,
                     token_budget=DEFAULT_BUDGETS["evidence"],
                 ))
+                experience_entry = contributions[-1]
 
-        # 车道预算执行：按字符近似 token（中文 1 字≈1 token，英文≈4 字符/token）。
-        # 超预算的车道截断并保留省略标记，而不是让提示无限增长。
-        #
-        # **顺序很重要：先按车道截断，再算总预算。**
-        # 反过来（原实现）的话，总预算看到的是"还没按车道截断"的原始长度：
-        # 一条超长的记忆块会把总额撑爆，于是别的车道被整条丢掉，
-        # 而那些内容在截断之后本来是装得下的——白丢信息。
-        #
-        # `ContextContribution` 是 **frozen** 的契约模型，不能原地赋值
-        # （`c.text = ...` 抛 `ValidationError`，不是"截断"）。所以造新对象。
-        # **空文本的车道整条不发**：一条 `content=""` 的 system 消息既没有任何
-        # 信息，又会在快照里变成一个"看起来注入了、其实是空的"块。任何车道
-        # （不只是人设）渲染出空串时都不该占消息位。
         materials = MaterialReader(self._session, ChatScope(
             self._actor_id, snapshot.frozen_at, snapshot.subject_id, snapshot.window_id,
             sealed=not snapshot.allows_long_term_memory(), is_group=is_group or snapshot.is_group,
@@ -3086,7 +3206,7 @@ class ContextCompiler:
         capped: list[ContextContribution] = []
         for c in contributions:
             budget_chars = max(80, c.token_budget * 2)  # 保守：按 2 字符/token 估算
-            if len(c.text) > budget_chars:
+            if len(c.text) > budget_chars and (manual_scale or any(c is e for e in extra_contributions or ())):
                 compiled_meta["budget_overruns"] = True
                 # **截断必须留痕**。人格被截一半时，角色会变成"设定对、
                 # 说话不像"，而所有日志都正常——这种错最难查。
@@ -3104,22 +3224,11 @@ class ContextCompiler:
             capped.append(c)
         contributions = capped
 
-        # ---------------------------------------------------------------- 总预算
-        #
-        # 逐车道截断只能防单条爆炸，防不住"每条都刚好不超、加起来超"。
-        # 这里再加一道**总预算**，并在超限时按优先级**整条丢弃**而不是
-        # 把人设截一半。
-        #
-        # 借鉴 同类实现 的
-        # 软/硬双层设计：超软上限先整层牺牲最不重要的，仍超硬上限才截断。
-        # 那边 P0（身份授权）/P1（当前轮）永不裁剪——这里对应
-        # persona / constraints，它们被截断比提示长更糟。
-        #
-        # **必须在"重复提醒/表达方式"之后执行**：这两段也是车道内容，
-        # 少算它们等于给自己开一道后门（原实现就是在这之前跑的，
-        # 于是 capabilities 两段永远不进总预算，注释却写着"要参与"）。
         contributions = _apply_total_budget(
             contributions, compiled_meta, preserve_static=self._coalesce_system,
+            enabled=manual_scale or any(
+                (os.environ.get(name) or "").isdigit() for name in ("LING_CONTEXT_SOFT_CHARS", "LING_CONTEXT_HARD_CHARS")
+            ),
         )
         if notice_contribution is not None and any(c is notice_contribution for c in contributions):
             for notice_row in notice_rows:
@@ -3257,17 +3366,19 @@ class ContextCompiler:
         # Read observations belong to the same short-memory row and budget as window topics.
         # The opening turn still sees the original; later turns use its grounded
         # summary when ready and scoped. Exact wording may reopen the source.
-        read_history: list[CompiledMessage] = []
+        read_history: list[_RecentRead] = []
         summarized_sources: set[str] = set()
         read_source_ids: set[str] = set()
         read_media_ids: set[str] = set()
-        short_used = sum(estimate_tokens(c.text) for c in contributions if c.lane == "short_memory")
-        remaining = DEFAULT_BUDGETS["short_memory"] - short_used
-        if history_budget is not None:
-            remaining = min(single_cap or history_budget, remaining, history_budget - used_tokens)
-        remaining -= 160
+        read_budget = None
+        if manual_scale and history_budget is not None:
+            short_used = sum(estimate_tokens(c.text) for c in contributions if c.lane == "short_memory")
+            read_budget = min(
+                single_cap or history_budget, DEFAULT_BUDGETS["short_memory"] - short_used, history_budget - used_tokens,
+            ) - 160
         if (
-            prompt_history and channel == "onebot" and window_ctx is not None and _window_topic_live(window_ctx) and remaining > 100
+            prompt_history and channel == "onebot" and window_ctx is not None and _window_topic_live(window_ctx)
+            and (read_budget is None or read_budget > 100)
             and history_scope in {"recent", "nearby"} and not low_information
             and reply_reference is None
         ):
@@ -3298,22 +3409,19 @@ class ContextCompiler:
                     # Losing processor scratch is not forgetting the reference, and
                     # does not mean an unread/reopened attachment has become visible.
                     prefix = "刚才打开过这项材料（未保留正文或摘要，需要原文请重新打开源消息）"
-                fitted = _fit_message_text(text, remaining)
-                content = _wrap_external_data(
-                    f"{prefix}：{label}\n{fitted}",
+                read_history.append(_RecentRead(
+                    label=f"{prefix}：{label}", text=_fit_message_text(text, read_budget) if read_budget is not None else text,
                     kind=("qq_read_digest" if use_digest else "qq_read_reference" if not text
                           else "qq_forward_read" if prior.kind == "forward" else "qq_read_observation"),
-                )
-                read_history.append(CompiledMessage(
-                    role="user", content=content, key=lane_key("short_memory"), lane="short_memory",
-                    source_attachment_id=prior.attachment_id if group_media else None,
+                    attachment_id=prior.attachment_id if group_media else None, turn_id=prior.turn_id,
                 ))
                 read_source_ids.add(prior.message_id)
                 if use_digest:
                     summarized_sources.add(prior.message_id)
-                remaining -= estimate_tokens(content)
-                if remaining <= 100:
-                    break
+                if read_budget is not None:
+                    read_budget -= estimate_tokens(read_history[-1].message().content)
+                    if read_budget <= 100:
+                        break
 
         # A QQ card's display badge belongs in the UI, not in place of its already
         # read preview. Require the actual scoped attachment, not just marker-shaped text.
@@ -3460,8 +3568,9 @@ class ContextCompiler:
                 )
             )
 
+        readings = dict(enumerate(read_history, start=len(annotated)))
         if read_history:
-            annotated.extend(read_history)
+            annotated.extend(read.message() for read in read_history)
             external_data_present = True
 
         # 群聊里给**当前这一句**署名。两件事必须同时成立：
@@ -3626,6 +3735,19 @@ class ContextCompiler:
                     sender=None if initiative else user_sender_name,
                 )
             )
+        if external_data_present:
+            contributions.insert(0, ContextContribution(
+                lane="constraints", text=_EXTERNAL_DATA_RULE, cache_tier="dynamic",
+                origin=Origin.verified_source, visibility=Visibility.actor_private,
+                token_budget=DEFAULT_BUDGETS["constraints"],
+            ))
+        if available is not None:
+            contributions, annotated = _fit_turn_excerpts(
+                contributions, annotated, available=available, coalesce=self._coalesce_system,
+                meta=compiled_meta, media=media_entry, descriptions=descriptions, records=experience_entry,
+                experience=experience, readings=readings, resumed=resumed_reply,
+            )
+        compiled_meta.setdefault("budget_total_chars", sum(len(c.text) for c in contributions))
         # 收尾校验用的映射：token → 原始平台 id。**当前这句也在里面**——
         # 她最常引用的就是"正在回的这条"。只放在 `reply_ids` 一处：
         # 同一事实写两份（meta 再抄一份）迟早会不一致。
@@ -3709,14 +3831,6 @@ class ContextCompiler:
                         ref for ref in message.context_sources if ref.startswith((ORIGIN_PREFIX, "message:"))
                     )
         context_sources.update(inherited)
-        # The wrapper describes material on this turn. Keep it with the dynamic
-        # context so a lookup never changes the cached persona prefix.
-        if external_data_present:
-            contributions.insert(0, ContextContribution(
-                lane="constraints", text=_EXTERNAL_DATA_RULE, cache_tier="dynamic",
-                origin=Origin.verified_source, visibility=Visibility.actor_private,
-                token_budget=DEFAULT_BUDGETS["constraints"],
-            ))
         if self._coalesce_system:
             system_messages, static_prefix_hash = coalesce_system_contributions(contributions)
             compiled_meta["static_prefix_hash"] = static_prefix_hash
@@ -4161,7 +4275,7 @@ def _log_budget_pressure(
 
 
 def _apply_total_budget(
-    contributions: list[ContextContribution], meta: dict, *, preserve_static: bool = False,
+    contributions: list[ContextContribution], meta: dict, *, preserve_static: bool = False, enabled: bool = True,
 ) -> list[ContextContribution]:
     """超总预算时按 SACRIFICE_ORDER **整条丢弃**，绝不截断受保护车道。
 
@@ -4173,6 +4287,8 @@ def _apply_total_budget(
     查得到。这一条不是设计文档 `PROMPT-ZONE-SPEC.md` 的内容——那份文档
     只做分区，超预算可观测性是用户单独提的验收要求。
     """
+    if not enabled:
+        return contributions
     soft, hard = _total_soft_hard()
     total = sum(len(c.text) for c in contributions)
     meta["budget_total_chars"] = total

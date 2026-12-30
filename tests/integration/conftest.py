@@ -43,6 +43,18 @@ class TestEnv:
     subject_id: str = ""
 
 
+def dialogue_config(tokens: int | None):
+    from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig, ProviderModel
+
+    profile = "dialogue.fast"
+    model = ProviderModel("m", context_window_tokens=tokens)
+    return EffectiveConfig(
+        revision=1, test_mode=True,
+        providers={"p": ProviderConfig("p", "fake", models=(model,))},
+        profiles={profile: ProfileBinding(profile, "p", "m")},
+    )
+
+
 def _local_test_database_url() -> str:
     try:
         database_url = require_database_url(TEST_DB_URL)

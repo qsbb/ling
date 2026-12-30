@@ -3,7 +3,7 @@
 1. 本轮用户消息不得重复进入提示（请求路径先落库，编译时又从历史读到）
 2. 群聊不得注入私聊交接胶囊（跨受众泄漏）
 3. 群聊不得注入私聊关系边界与关系数值
-4. 车道 token 预算必须真正执行（否则提示无限增长）
+4. 显式车道预算和模型窗口生效，宽裕时保留完整材料
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from ling.infra.db import session_scope
 from ling.infra.models import IdempotencyKey
 from ling.kernel.context import PLATFORM_MESSAGE_ID_SCOPE, ContextCompiler
 from ling.kernel.handoff import HandoffService
-from tests.integration.conftest import TestEnv
+from tests.integration.conftest import TestEnv, dialogue_config
 
 pytestmark = pytest.mark.w0_web
 
@@ -139,24 +139,44 @@ async def test_group_window_hides_relationship_boundaries(logged_in: TestEnv) ->
     assert "不要提及私下关系细节" in joined and "普通礼貌" not in joined
 
 
-async def test_a_long_manual_handoff_keeps_the_last_change_in_its_budget(logged_in: TestEnv) -> None:
+@pytest.mark.parametrize("tokens,manual", [(None, False), (32768, False), (None, True), (4096, False)])
+async def test_a_long_manual_handoff_keeps_the_last_change_in_its_budget(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, tokens: int | None, manual: bool,
+) -> None:
     from ling.kernel.context import DEFAULT_BUDGETS
+    from ling.models.request_limits import estimate_input_tokens, input_capacity
+
+    if manual:
+        monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
+    else:
+        monkeypatch.delenv("LING_CONTEXT_BUDGET_SCALE", raising=False)
+    config = dialogue_config(tokens)
+    available, _ = input_capacity(config.providers["p"], "m")
 
     await logged_in.client.put("/v1/consents", json={"scope": "memory.cross_device", "granted": True})
     source, subject = await _window(logged_in)
     target, _ = await _window(logged_in)
     limit = DEFAULT_BUDGETS["short_memory"] * 2
-    topic = "原定周六去看展。" + "路上的细节。" * limit + "最后约的是周日。"
+    side = "路上的细节。" * (limit // 6)
+    topic = f"原定周六去看展。{side}周五场次取消，带上蓝封面目录。{side}最后约的是周日。"
     async with session_scope() as db:
         await HandoffService(db).create(subject_id=subject, source_window_id=source, recent_topic=topic)
     async with session_scope() as db:
-        answer = await ContextCompiler(db).compile(subject_id=subject, window_id=target, user_text="接着聊吧")
+        answer = await ContextCompiler(db, model_config=config).compile(
+            subject_id=subject, window_id=target, user_text="接着聊吧", dialogue_profile="dialogue.fast",
+        )
     note, = [row.text for row in answer.contributions if row.lane == "short_memory" and "原定周六" in row.text]
-    assert len(note) <= limit and "中间省略" in note and "最后约的是周日" in note
+    if manual or tokens == 4096:
+        assert len(note) <= limit and "中间省略" in note and "最后约的是周日" in note
+    else:
+        assert topic in note
+    if available is not None:
+        assert estimate_input_tokens(answer.messages) <= available
     assert any(note in message.content for message in answer.messages)
 
 
-async def test_lane_budget_is_enforced(logged_in: TestEnv) -> None:
+async def test_lane_budget_is_enforced(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
     async with session_scope() as session:
         persona = PersonaService(session)
         # 写入超长系统提示，**按当前预算算**要写多少才够超。

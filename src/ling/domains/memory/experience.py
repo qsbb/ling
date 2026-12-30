@@ -743,7 +743,7 @@ def _passage(text: str, cues: tuple[str, ...], available: int) -> str:
     return f"（节选第{start + 1}至{start + width}字，共{total}字）{text[start:start + width]}"
 
 
-def render_experience(result: OriginalSearch, *, budget_chars: int) -> str:
+def render_experience(result: OriginalSearch, *, budget_chars: int | None) -> str:
     if not result.items:
         return "本次回查没有可核对的记录。这不代表事情没有发生。"
     labels = {
@@ -757,6 +757,8 @@ def render_experience(result: OriginalSearch, *, budget_chars: int) -> str:
         state = f"（状态 {item['state']}）" if "state" in item else ""
         when = f"{item['created_at']} " if "created_at" in item else ""
         lines.append(f"- {when}{label}{state}：")
+    if budget_chars is None:
+        return "\n".join(line + item["text"] for line, item in zip(lines, result.items, strict=True))
     # Share the caller's actual budget. Short records leave room for long ones.
     remaining = budget_chars - len("\n".join(lines))
     for count, i in enumerate(sorted(range(len(lines)), key=lambda i: len(result.items[i]["text"]))):

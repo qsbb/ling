@@ -33,9 +33,11 @@ async def test_projected_value_has_only_internal_dependencies(logged_in, monkeyp
 
     monkeypatch.setattr(context, "_apply_total_budget", apply_budget)
     async with independent_session_scope() as db:
-        view = await context.ContextCompiler(db, data_dir=env.settings.data_dir).compile(
+        # As in TurnCoordinator, free the caller's connection before independent retrieval.
+        view = await context.ContextCompiler(db, data_dir=env.settings.data_dir, before_recall=db.commit).compile(
             subject_id=env.subject_id, window_id=dest, user_text=facts.QUESTION,
         )
+    assert not view.meta.get("recall_error") and not view.meta.get("recall_budget_tripped")
     assert any(value in text for text in observed)
     prompt = "\n".join(m.content for m in view.messages)
     assert (value in prompt) is keep

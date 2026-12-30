@@ -603,8 +603,11 @@ async def test_200k_char_persona_is_injected_whole(logged_in: TestEnv) -> None:
     assert "…（" not in first
 
 
-async def test_persona_over_budget_is_truncated_with_a_mark(logged_in: TestEnv) -> None:
-    """超 10 万 token：**显式截断并留痕**，不是静默砍掉。
+@pytest.mark.parametrize("manual", [False, True])
+async def test_persona_over_budget_is_truncated_with_a_mark(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, manual: bool,
+) -> None:
+    """只对显式启用旧车道预算的实例执行 10 万 token 裁剪。
 
     接口上限是 200000 字符（= 车道字符上限），所以超预算只能直接写库——
     这正好模拟"老数据/手工改库"的情形，也是车道截断真正的入口。
@@ -615,6 +618,10 @@ async def test_persona_over_budget_is_truncated_with_a_mark(logged_in: TestEnv) 
     from ling.infra.models import Persona
 
     await _write_persona(logged_in)
+    if manual:
+        monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "1")
+    else:
+        monkeypatch.delenv("LING_CONTEXT_BUDGET_SCALE", raising=False)
     head = "【开头】心夏。\n"
     tail = "\n【结尾】始终是心夏。"
     prompt = head + ("设定内容。" * 50000) + tail  # 250019 字符 > 200000
@@ -628,6 +635,9 @@ async def test_persona_over_budget_is_truncated_with_a_mark(logged_in: TestEnv) 
     provider = await _run_turn(logged_in)
     first = _first_system(provider)
     assert head.strip() in first, "截断不该把开头也砍掉"
+    if not manual:
+        assert prompt.strip() in first
+        return
     assert tail.strip() not in first, "超预算却没截断"
     assert "已截断" in first, "截断了但没留痕——这正是最难查的那种「没生效」"
     # 截到车道字符上限附近（不是砍成空）
