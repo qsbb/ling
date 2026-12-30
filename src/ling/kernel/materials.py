@@ -14,7 +14,8 @@ from ling.contracts.v1 import Visibility
 from ling.domains.activity_phrasing import simulation_text
 from ling.domains.activity_sources import source_current
 from ling.domains.agenda.observation import ObserveRequest
-from ling.domains.evidence_kinds import schedule_choice
+from ling.domains.desktop.local_workshop import matches_original_save
+from ling.domains.evidence_kinds import EvidenceKind, parse_completion_evidence, schedule_choice
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.persona.living_state import (
     LIVING_STATE_FILENAME,
@@ -99,6 +100,23 @@ class StateReading:
     retained_revision: str | None = field(default=None, repr=False)
 
 
+def _workshop_goal(activity: ActivityRow, intent: IntentRow) -> str:
+    """Keep the actor's purpose separate from the receipt and the saved content."""
+    cp = activity.checkpoint or {}
+    if (
+        activity.kind != "independent" or activity.visibility != "actor_private"
+        or activity.origin != "tool_receipt" or cp.get("inspiration")
+        or intent.source_kind != "self" or intent.kind != "act" or intent.state != "handed_off"
+        or intent.visibility != "actor_private" or intent.window_id or intent.subject_id
+        or intent.handoff_ref != f"activity:{activity.id}" or intent.goal != cp.get("goal")
+    ):
+        return ""
+    kind, summary = parse_completion_evidence(activity.completion_evidence)
+    if kind != EvidenceKind.observed or not summary or not matches_original_save(activity.id, cp, summary):
+        return ""
+    return intent.goal.strip()
+
+
 @dataclass(frozen=True, slots=True)
 class ExperienceReading:
     key: str
@@ -108,6 +126,7 @@ class ExperienceReading:
     origin: str
     visibility: Visibility
     message_ids: tuple[str, ...] = field(default=(), repr=False)
+    workshop_goal: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,23 +217,31 @@ class MaterialReader:
             now=q.now,
         )
 
-    async def is_owner_chat(self) -> bool:
+    async def _chat_roles(self) -> set[str]:
         q = self.request
-        return (isinstance(q, ChatScope) and not (q.sealed or q.is_group or q.purge_open)
-                and await self.db.scalar(select(User.id).where(
-                    User.subject_id == q.subject_id, User.role == "owner", User.disabled.is_(False),
-                ).limit(1)) is not None)
+        if not isinstance(q, ChatScope) or q.sealed or q.is_group or q.purge_open:
+            return set()
+        return set(await self.db.scalars(select(User.role).where(
+            User.subject_id == q.subject_id, User.disabled.is_(False),
+        ).distinct()))
+
+    async def is_owner_chat(self) -> bool:
+        return "owner" in await self._chat_roles()
 
     async def timeline(self, keys: frozenset[str] | None = None) -> TimelineReading:
         q = self.request
         if isinstance(q, WorkScope):
             return TimelineReading()
         since: datetime | None
+        include_workshop_goal = False
         if isinstance(q, ChatScope):
             if q.sealed or q.is_group or q.purge_open or keys == frozenset():
                 return TimelineReading()
             since = q.now - timedelta(days=1)
-            private = await self.is_owner_chat()
+            roles = await self._chat_roles()
+            private = "owner" in roles
+            # A subject may have several logins. A member can read shared window history.
+            include_workshop_goal = roles == {"owner"} and q.window_visibility == "subject_private"
             limit = None
         else:
             if q.mode == "work":
@@ -257,10 +284,13 @@ class MaterialReader:
             elif calendar and activity.visibility in {"subject_private", "window_private"}:
                 visibility = Visibility.subject_private
             references = list(activity.source_event_ids or [])
-            if calendar and activity.intent_id:
-                intent = await self.db.get(IntentRow, activity.intent_id)
+            workshop_goal = ""
+            if isinstance(q, ChatScope) and activity.intent_id:
+                intent = await self.db.get(IntentRow, activity.intent_id, populate_existing=True)
                 if intent and intent.source_kind == "message":
                     references.append(intent.source_ref)
+                if include_workshop_goal and intent and experience.visibility == "actor_private":
+                    workshop_goal = _workshop_goal(activity, intent)
             visible.append(
                 ExperienceReading(
                     experience.id,
@@ -273,6 +303,7 @@ class MaterialReader:
                         ref.partition(":")[2] for ref in references
                         if isinstance(ref, str) and ref.startswith(("message:", "msg:")) and ref.partition(":")[2]
                     })),
+                    workshop_goal=workshop_goal,
                 )
             )
             if calendar and keys is None and len(visible) == 3:

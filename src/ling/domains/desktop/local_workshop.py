@@ -188,6 +188,24 @@ def derived_digest(root: Path, actor: str, file: str) -> str:
         return hashlib.sha256(_read(folder, file, derived=True)).hexdigest()
 
 
+def _version_key(activity: str, revision: int) -> str:
+    return hashlib.sha256(f"{activity}:{revision}".encode()).hexdigest()[:24]
+
+
+def matches_original_save(activity: str, checkpoint: dict, summary: str) -> bool:
+    """Check the historical save receipt, without opening a file or assuming it still exists."""
+    step = checkpoint.get("step")
+    obs = checkpoint.get("observation")
+    if type(step) is not int or step < 1 or not isinstance(obs, dict):
+        return False
+    # The checkpoint is advanced once after perform() reads the newly saved version back.
+    key = _version_key(activity, step - 1)
+    return bool(
+        obs.get("tool") == "workshop" and obs.get("action") == "save_work" and not obs.get("derived")
+        and obs.get("file") in (f"work-{key}.md", f"work-{key}.py") and summary == obs.get("summary")
+    )
+
+
 def perform(root: Path, actor: str, activity: str, revision: int, choice: dict, *, derived: bool = False) -> dict:
     action = choice.get("action")
     if action not in _ACTIONS or (derived and action != "save_work"):
@@ -200,7 +218,7 @@ def perform(root: Path, actor: str, activity: str, revision: int, choice: dict, 
             data = text.encode("utf-8")
             if len(data) > MAX_BYTES:
                 raise ValueError("作品过长")
-            key = hashlib.sha256(f"{activity}:{revision}".encode()).hexdigest()[:24]
+            key = _version_key(activity, revision)
             file = f"derived-{key}.md" if derived else f"work-{key}.{form}"
             try:
                 fd = os.open(

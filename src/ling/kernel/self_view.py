@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, tzinfo
 from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +24,7 @@ from ling.contracts.v1 import Origin, Visibility
 from ling.infra.models import utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.materials import ChatScope, MaterialReader
+from ling.kernel.prompt_data import history_stamp, wrap_external_data
 
 if TYPE_CHECKING:
     from ling.kernel.disclosure import Projection
@@ -92,6 +93,8 @@ class SelfViewBuilder:
         window_id: str,
         sealed: bool = False,
         is_group: bool = False,
+        window_visibility: str | None = None,
+        time_zone: tzinfo | None = None,
         purge_open: bool = False,
         life_policy: LifePolicy | None = None,
         initialize_presence: bool = False,
@@ -99,11 +102,15 @@ class SelfViewBuilder:
         self._session = session
         self._calendar = CalendarLineage(session, actor_id)
         self._actor_id = actor_id
+        self._time_zone = time_zone
         # sealed 时不注入任何跨窗口自我状态（见 ADR-0004）
         self._sealed = sealed
         self._is_group = is_group
         self._initialize_presence = initialize_presence
-        self._scope = ChatScope(actor_id, utcnow(), subject_id, window_id, sealed, is_group, life_policy, purge_open)
+        self._scope = ChatScope(
+            actor_id, utcnow(), subject_id, window_id, sealed, is_group, life_policy, purge_open,
+            window_visibility=window_visibility,
+        )
         self._materials = MaterialReader(session, self._scope)
 
     async def build(self) -> SelfView:
@@ -216,8 +223,15 @@ class SelfViewBuilder:
                 Origin.simulated: "模拟生活经历",
                 Origin.user_statement: "经用户确认的经历",
             }.get(origin, "有证据的角色活动")
+            text = f"{label}：{experience.summary}"
+            if experience.workshop_goal:
+                goal = wrap_external_data(experience.workshop_goal, kind="workshop_goal")
+                if self._time_zone and experience.occurred_at.tzinfo:
+                    ended = history_stamp(experience.occurred_at.astimezone(self._time_zone))
+                    text += f"（活动结束于 {ended}）"
+                text += f"\n这次保存时的打算（只说明目标，完成范围以实际操作为准）\n{goal}"
             view.fragments.append(SelfFragment(
-                text=f"{label}：{experience.summary}",
+                text=text,
                 source="self_timeline",
                 origin=origin,
                 visibility=experience.visibility,

@@ -34,3 +34,15 @@ def test_private_zone_is_explicit_and_non_executable(tmp_path):
     os.link(external, path)
     with pytest.raises(ValueError):
         work.read_work(root, "a", ref)
+
+
+@pytest.mark.parametrize("ext", ["md", "py"])
+def test_original_save_receipt_identifies_the_activity_and_step(tmp_path, ext):
+    (tmp_path / "actor-workspaces" / "a").mkdir(parents=True)
+    choice = {"action": "save_work", "format": ext, "text": "# 开头"}
+    saved = work.perform(tmp_path, "a", "act", 2, choice)
+    assert work.matches_original_save("act", {"step": 3, "observation": saved}, saved["summary"])
+    assert not work.matches_original_save("other", {"step": 3, "observation": saved}, saved["summary"])
+    assert not work.matches_original_save("act", {"step": 3, "observation": saved}, "只打开了")
+    for step in (None, 0, 2, 4, "3", True):
+        assert not work.matches_original_save("act", {"step": step, "observation": saved}, saved["summary"])

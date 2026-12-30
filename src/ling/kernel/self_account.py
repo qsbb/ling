@@ -47,8 +47,13 @@ ACTION_PREFIX = "past_action:"
 
 def action_sources(scope: ChatScope, item: ExperienceReading) -> tuple[str, ...]:
     """Only the witness is carried forward. The preview stamp is for this reply."""
-    fields = (scope.actor_id, scope.window_id, scope.subject_id, item.key, item.revision,
-              item.origin, item.visibility.value, item.occurred_at.isoformat(), item.summary, item.message_ids)
+    fields: tuple[object, ...] = (
+        scope.actor_id, scope.window_id, scope.subject_id, item.key, item.revision,
+        item.origin, item.visibility.value, item.occurred_at.isoformat(), item.summary, item.message_ids,
+    )
+    # Only extend stamps of receipts that actually include the original goal.
+    if item.workshop_goal:
+        fields = (*fields, item.workshop_goal)
     stamp = blake2s(repr(fields).encode(), digest_size=16).hexdigest()
     return (
         f"{ACTION_PREFIX}{item.key}:{stamp}", f"experience:{item.key}",
