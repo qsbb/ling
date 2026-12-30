@@ -417,39 +417,55 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/v1/settings/config` | `{revision, state, test_mode, log_access_denials, providers[], profiles[], model_routing, speech_endpoints[], slots[], profile_resolutions[], revisions[]}` |
-| PUT | `/v1/settings/models` | `{expected_revision, providers?, profiles?, model_routing?, test_mode?, log_access_denials?}` → `{published_revision}`。所有者保存并发布模型分配，修订冲突返回 409 |
-| PUT | `/v1/settings/draft` | `{providers?, profiles?, slots?, test_mode?, log_access_denials?}` → 新草稿修订 `{revision, validation_errors}` |
+| GET | `/v1/settings/config` | `{revision, test_mode, log_access_denials, request_policy, providers[], profiles[], model_routing, speech_endpoints[], slots[], profile_resolutions[], revisions[]}` |
+| PUT | `/v1/settings/models` | `{expected_revision, request_policy?, providers?, profiles?, model_routing?, test_mode?, log_access_denials?}` → `{published_revision}`。所有者保存并发布模型分配，修订冲突返回 409 |
+| PUT | `/v1/settings/draft` | `{request_policy?, providers?, profiles?, slots?, test_mode?, log_access_denials?}` → 新草稿修订 `{revision, validation_errors}` |
 | POST | `/v1/settings/publish` | `{revision}` → `{published_revision}`（校验失败 422 + 错误列表） |
 | POST | `/v1/settings/rollback` | `{to_revision}` → `{published_revision}` |
 | GET | `/v1/settings/health` | `{revision, test_mode, profiles, health}`；`health` 键为 `provider_id/model_id`，**不含**上游错误原文（必鉴权） |
 | PUT | `/v1/settings/providers/{provider_id}/secret` | `{secret}` → `{last4, fingerprint}`（永不回显原文） |
 | DELETE | `/v1/settings/providers/{provider_id}/secret` | 删除凭据 |
 | POST | `/v1/settings/providers/{provider_id}/probe` | `{ok, detail, latency_ms, models[], checked_at}`（只读，不写修订） |
-| GET | `/v1/settings/usage` | `{day, usage: {provider_id: {used_tokens, estimated}}, limits: {provider_id: n \| null}, profile_usage: array \| null}`；`estimated=true` 表示当日账里含本地估算（部分调用没拿到供应商 usage 回执） |
+| GET | `/v1/settings/usage` | `{day, shared_daily_limit, total_tokens, total_estimated, usage, limits, profile_usage}`。按实例时区的日历日统计，详见下文 |
 | GET | `/v1/settings/connectors` | `{schema_version: "v2", as_of, can_edit, connectors: [{id, label, configured, enabled, status, status_reason, status_message, guidance, editable, storage, generation, activation, fields[], runtime}], access: {id, generation, activation, editable, fields[]}}`；接入器诊断 **+ 可配置字段**；`fields[].kind=secret` 只回 `configured`/`preview`，`value` 恒 null（必鉴权） |
 | PUT | `/v1/settings/connectors/{scope}` | `{set: {KEY: value}, clear: [KEY]}` → `{operation_id, generation, state, changed, timings, error_code}`；scope 为 `onebot`/`qqbot`/`access`。`If-Match: <generation>` 必带（并发保存只有一个赢家）。202 = 已受理并尝试过，**终态看 `state`**（`active`/`unchanged`/`rolled_back`/`degraded`）。要求 `owner`，Cookie 登录时必须同源 |
 | GET | `/v1/settings/connectors/operations/{operation_id}` | `{operation_id, scope, state, generation, active_generation, started_at, activated_at, error_code, error_safe}`；202 之后用它确认**真的**生效了（必鉴权，owner） |
 | POST | `/v1/settings/connectors/reset` | 清空三个 scope 的覆盖（回退 env/默认）→ `{ok, results: [{scope, state, cleared[], operation_id?, error_code?}]}`；任一 scope 失败则 `ok=false` 并保留原 active（**不出现"部分恢复默认却报成功"**）（必鉴权，owner） |
-| POST | `/v1/settings/resolve` | `{providers?, profiles?, model_routing?, slots?, test_mode?}` → `{revision, model_routing, speech_endpoints[], slots[], profile_resolutions[], memory_sources}`。只预览，不写入 |
+| POST | `/v1/settings/resolve` | `{request_policy?, providers?, profiles?, model_routing?, slots?, test_mode?}` → `{revision, request_policy, providers[], model_routing, speech_endpoints[], slots[], profile_resolutions[], memory_sources}`。只预览，不写入 |
 | POST | `/v1/settings/quick-config/preview` | 同上的 body → `{rows[], profiles[], inherited_changes[], summary}`。确认后按职责合并返回的 `profiles` |
 | GET | `/v1/settings/preferences` | `{schema_version, timezone, source, stored, env, default, common[], video_mode, video_modes[], video_mode_default}`；`source` 为 `preference` / `env` / `default`（必鉴权） |
 | PUT | `/v1/settings/preferences` | `{timezone?, video_mode?}` → 同上；**缺字段 / `null` = 这次不改，显式空串 `""` = 清掉**；非法值 `400 invalid_request`。**不进配置修订**：保存即生效，不跟发布/回滚走（详见 §4.3） |
 
 `providers[]` 每项：`{provider_id, kind, base_url, enabled, models[], secret_last4,
-timeout_seconds, max_output_tokens, daily_token_limit, ...}`。
+request_mode, first_response_seconds, timeout_seconds, max_output_tokens, effective_max_output_tokens, daily_token_limit, ...}`。
 `GET /v1/settings/config` 的 `known_kinds` 列出协议，`kind_capabilities` 将协议映射到能力列表。
 新建供应商或修改协议时，客户端按这张表和 `profile_capabilities` 筛选候选。旧服务端未返回映射时，等发布后使用 `providers[].capabilities`。最终校验以服务端为准。
-`models[]` 每项包含 `{model_id, note, enabled}`。明确停用的模型不能用于新选择、备用调用或检索装配，旧绑定中未登记的模型 ID 仍可用。
+`models[]` 每项包含 `{model_id, note, enabled, context_window_tokens?, max_output_tokens?}`。明确停用的模型不能用于新选择、备用调用或检索装配，旧绑定中未登记的模型 ID 仍可用。
 
-**传输与额度属于供应商，不属于职责**：`timeout_seconds`（秒，1~600）、
-`max_output_tokens`、`daily_token_limit` 三项对这家供应商下的所有模型生效。
-后两项填 `-1` 表示不限制；日额度按**本地日历日**累计，见
-`GET /v1/settings/usage`。
+**全局请求设置**由 `request_policy` 保存。预览和保存都可只提交改动的字段。
+
+| 字段 | 默认值 | 生效方式 |
+| --- | --- | --- |
+| `first_response_seconds` | 60 | 等待正文、有效推理进度或工具调用。空包和心跳不会结束等待 |
+| `timeout_seconds` | 120 | 包含首次等待。主备与协议重试共用本次期限。工具执行后发起的新请求重新计时 |
+| `max_output_tokens` | `null` | 单次输出上限。最终还受供应商、型号与可用窗口约束 |
+| `daily_token_limit` | `null` | 所有供应商共享的当日额度 |
+
+两个时限取值为 1 到 600 秒，首次等待不能长于整体时限。两个额度字段填正整数，`null` 或 `-1` 取消该层限制。
+供应商的 `request_mode` 可选 `inherit`（跟随全局）或 `custom`（单独设置）。单独设置可改用自己的时限，
+共享日额度和全局输出上限仍然生效。`effective_max_output_tokens` 取全局和供应商两层上限中的较小值，
+不含型号和当前输入的影响。跟随全局的供应商返回 `daily_token_limit: null`，表示没有额外的单家日额度。
+
+**今日用量**以 `GET /v1/settings/usage` 的 `total_tokens` 为准，包含当天已移除供应商的用量。
+`usage[provider_id]` 返回当前供应商的 `used_tokens` 和 `estimated` 等信息。
+`total_estimated` 或 `estimated` 为真表示相应合计中含本地估算。总数缺失或为 `null` 时应显示用量未知。
+`shared_daily_limit` 是共享日额度，`limits[provider_id]` 是额外的单家日额度。
+每次调用前检查已记用量，进行中的请求结算后可能超过额度。单家用尽时仍可尝试符合条件的备用供应商，
+共享日额度用尽时暂停所有受该额度管理的新请求。
 
 `profiles[]` 每项：`{profile, provider_id, model_id, fallback_provider_id?, fallback_model_id?,
 enabled, mode}`。原来这里的 `temperature / max_tokens / timeout_seconds / daily_cost_limit`
-已经移除：前三项跟着供应商走，温度改为**不发送**（用上游模型自己的默认值）。
+已经移除。时限和额度按上述设置计算，温度使用上游模型自己的默认值。
 旧客户端仍可带这些键，服务端会忽略。
 
 **默认模型和备用模型**　`model_routing.default_model` 包含 `provider_id` 和 `model_id`。
