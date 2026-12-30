@@ -110,30 +110,26 @@ async def test_wait_rejects_incomplete_sample_even_if_provider_recovers(logged_i
 
 
 async def test_embedding_backfill_releases_connection(logged_in, monkeypatch):
-    await vectors._clean()
-    try:
-        ids = await vectors._seed_memories(2)
-        stub = vectors._install_stub(monkeypatch)
-        embed = stub.embed
+    ids = await vectors._seed_memories(2)
+    stub = vectors._install_stub(monkeypatch)
+    embed = stub.embed
 
-        async def slow(texts):
-            await capture("embedding-enter")
-            result = await embed(texts)
-            await capture("embedding-return")
-            return result
+    async def slow(texts):
+        await capture("embedding-enter")
+        result = await embed(texts)
+        await capture("embedding-return")
+        return result
 
-        monkeypatch.setattr(stub, "embed", slow)
-        async with observe_wait(logged_in) as capture:
-            await worker.handle_embedding_backfill({})
+    monkeypatch.setattr(stub, "embed", slow)
+    async with observe_wait(logged_in) as capture:
         await worker.handle_embedding_backfill({})
-        assert len(stub.batches) == 1
-        async with session_scope() as db:
-            rows = await db.scalars(select(MemoryEmbeddingRow.memory_id).where(
-                MemoryEmbeddingRow.model_id == stub.model_id,
-            ))
-            assert sorted(rows) == ids
-    finally:
-        await vectors._clean()
+    await worker.handle_embedding_backfill({})
+    assert len(stub.batches) == 1
+    async with session_scope() as db:
+        rows = await db.scalars(select(MemoryEmbeddingRow.memory_id).where(
+            MemoryEmbeddingRow.model_id == stub.model_id,
+        ))
+        assert sorted(rows) == ids
 
 
 async def test_voice_reply_releases_connection_and_keeps_reservation(logged_in, monkeypatch):
