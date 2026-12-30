@@ -7,13 +7,14 @@ import json
 import logging
 from collections.abc import Mapping
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 if TYPE_CHECKING:
     from ling.kernel.onebot_fresh_reply import BoundPeer
 
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.capabilities.channels import connector_for_instance
 from ling.config import Settings
@@ -470,20 +471,50 @@ async def _record(db: AsyncSession, app: Any, route: OneBotRecoveryRoute,
     return _result(row.status, accepted=True, event_id=row.id, stable_id=platform_id is not None)
 
 
+_PROJECTION_ERRORS = {"payload_unavailable", "window_mismatch"}
+
+
+class _BlockedHead(NamedTuple):
+    ordinal: int
+
+
+def _pause(row: OneBotRecoveryInput, reason: str) -> _BlockedHead:
+    # The same receipt can carry a fresh decision or delivery outcome. Never
+    # overwrite it with a temporary archive error.
+    if row.reason is None or row.reason in _PROJECTION_ERRORS or row.reason == "missing_platform_id":
+        row.reason = reason
+    return _BlockedHead(row.ordinal)
+
+
 async def _project_one(db: AsyncSession, app: Any, instance_id: str, *,
-                       proved_epoch: int, account_digest: str | None) -> bool:
+                       proved_epoch: int, account_digest: str | None,
+                       after: int, wrap: bool) -> bool | _BlockedHead:
     settings = app.state.settings
     await _lock_receiver(db, settings.actor_id, instance_id)
     bound = await db.get(OneBotRecoveryReceiver, (settings.actor_id, instance_id))
     if bound is None or bound.epoch != proved_epoch or not admits(app, bound):
         return False
-    chosen = (await db.execute(
+    pending = (
         select(OneBotRecoveryInput, OneBotRecoveryRoute)
         .join(OneBotRecoveryRoute, OneBotRecoveryInput.route_id == OneBotRecoveryRoute.id)
         .where(OneBotRecoveryRoute.actor_id == settings.actor_id,
                OneBotRecoveryRoute.instance_id == instance_id, OneBotRecoveryInput.status == "saved")
         .order_by(OneBotRecoveryInput.ordinal).limit(1)
-    )).first()
+        .with_for_update(of=OneBotRecoveryInput)
+    )
+    eligible = pending
+    if after:
+        # Skip whole routes with an earlier pending head, never a single body.
+        # Re-evaluate under the receiver lock: another drainer or a recall may
+        # already have removed that head. No queue claim survives this transaction.
+        earlier = aliased(OneBotRecoveryInput)
+        eligible = pending.where(~select(earlier.ordinal).where(
+            earlier.route_id == OneBotRecoveryRoute.id,
+            earlier.status == "saved", earlier.ordinal <= after,
+        ).exists())
+    chosen = (await db.execute(eligible)).first()
+    if chosen is None and wrap:
+        chosen = (await db.execute(pending)).first()
     if chosen is None:
         return False
     row, route = chosen
@@ -504,12 +535,10 @@ async def _project_one(db: AsyncSession, app: Any, instance_id: str, *,
     except Exception:
         # A rolling key change can be temporary. Do not silently destroy accepted
         # content before TTL; let the operator restore the old key or wait for expiry.
-        row.reason = "payload_unavailable"
-        return False
+        return _pause(row, "payload_unavailable")
     if not await _observable(db, app.state.settings, sender, route.group_id):
         return _discard(row, "access_revoked")
-    await _attach_projection(db, settings, bound, route, row, display)
-    return True
+    return await _attach_projection(db, settings, bound, route, row, display)
 
 
 def _discard(row: OneBotRecoveryInput, reason: str) -> bool:
@@ -520,14 +549,14 @@ def _discard(row: OneBotRecoveryInput, reason: str) -> bool:
 
 
 async def _attach_projection(db: AsyncSession, settings: Settings, bound: OneBotRecoveryReceiver,
-                             route: OneBotRecoveryRoute, row: OneBotRecoveryInput, display: str) -> None:
+                             route: OneBotRecoveryRoute, row: OneBotRecoveryInput, display: str) -> bool | _BlockedHead:
     window = await db.get(Window, route.window_id, with_for_update=True) if route.window_id else None
     if window is not None and (
         window.actor_id != route.actor_id
         or window.recovery_owner_subject_id != bound.owner_subject_id
         or not (window.connector_window_ref or "").startswith(f"recovery/{route.id}/")
     ):
-        raise ValueError("recovery window owner or source mismatch")
+        return _pause(row, "window_mismatch")
     if window is None or window.archived:
         window_id = new_id("win")
         window = Window(
@@ -557,11 +586,12 @@ async def _attach_projection(db: AsyncSession, settings: Settings, bound: OneBot
     row.message_id = message.id
     row.status = "projected"
     row.ciphertext = None
-    if row.platform_id is None:
-        row.reason = "missing_platform_id"
+    if row.reason in _PROJECTION_ERRORS:
+        row.reason = "missing_platform_id" if row.platform_id is None else None
     window.message_count = int(window.message_count or 0) + 1
     window.last_message_at = row.received_at
     window.updated_at = utcnow()
+    return True
 
 
 async def drain(app: Any, *, max_per_instance: int = 16,
@@ -569,6 +599,11 @@ async def drain(app: Any, *, max_per_instance: int = 16,
     """Atomic bounded projection: no abandoned claim, and no network operation."""
     count = 0
     settings = app.state.settings
+    # One scheduling hint per receiver, never an authorization or acknowledgement.
+    # Without it a full batch of blocked groups would starve the next group forever.
+    if not hasattr(app.state, "onebot_projection_resume"):
+        app.state.onebot_projection_resume = {}
+    resume: dict[str, tuple[int, int]] = app.state.onebot_projection_resume
     for instance_id in sorted(enabled_instances(app)):
         if instance_only is not None and instance_id != instance_only:
             continue
@@ -588,16 +623,26 @@ async def drain(app: Any, *, max_per_instance: int = 16,
         account = _stable_id(await verify()) if callable(verify) else None
         if connector is None or getattr(connector, "_ling_runtime_active", True) is False:
             account = None
-        for _ in range(max_per_instance):
+        epoch, after = resume.pop(instance_id, (0, 0))
+        if epoch != pending_epoch:
+            after = 0
+        for index in range(max_per_instance):
             if connector is not None and getattr(connector, "_ling_runtime_active", True) is False:
                 break
             async with session_scope() as db:
-                if not await _project_one(
+                outcome = await _project_one(
                     db, app, instance_id, proved_epoch=pending_epoch,
                     account_digest=_account_digest(account) if account else None,
-                ):
-                    break
-            count += 1
+                    after=after, wrap=bool(after and index == 0),
+                )
+            if isinstance(outcome, _BlockedHead):
+                after = outcome.ordinal
+                if index + 1 == max_per_instance:
+                    resume[instance_id] = (pending_epoch, after)
+            elif outcome:
+                count += 1
+            else:
+                break
     return count
 
 

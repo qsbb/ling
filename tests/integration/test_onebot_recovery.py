@@ -6,6 +6,7 @@ import json
 import socket
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -222,6 +223,135 @@ async def test_tombstone_before_admission_and_atomic_projection_retry(
             assert msg.text == "" and msg.retracted_at is not None and not msg.retracted_after_seen
             assert not (await db.scalar(select(func.count(OneBotRecoveryInput.id))
                                         .where(OneBotRecoveryInput.ciphertext.is_not(None))))
+
+
+@pytest.mark.usefixtures("manual_onebot_projection")
+async def test_one_unreadable_head_only_pauses_its_group(logged_in: TestEnv) -> None:
+    env = logged_in
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        epoch = await _bind(env, 0)
+        for mid, group in [(801, GROUP), (802, GROUP), (803, GROUP + 1), (804, GROUP + 1)]:
+            assert (await _send(env.client, _message(mid, f"body {mid}", group=group))).json()["status"] == "saved"
+        async with session_scope() as db:
+            first = await db.scalar(select(OneBotRecoveryInput).where(OneBotRecoveryInput.platform_id == "801"))
+            original = first.ciphertext
+            first.ciphertext = "temporarily unreadable"
+
+        response = await env.client.post(STATUS + "/replay", json={"expected_epoch": epoch})
+        assert response.is_success and response.json()["handled"] == 2
+        async with session_scope() as db:
+            rows = list(await db.scalars(select(OneBotRecoveryInput).order_by(OneBotRecoveryInput.ordinal)))
+            assert [r.status for r in rows] == ["saved", "saved", "projected", "projected"]
+            assert [r.reason for r in rows] == ["payload_unavailable", None, None, None]
+            assert rows[0].ciphertext and rows[1].ciphertext
+            assert list(await db.scalars(select(Message.text).order_by(Message.sequence))) == ["body 803", "body 804"]
+            rows[0].ciphertext = original
+
+        assert sum(await asyncio.gather(onebot_recovery.drain(env.app), onebot_recovery.drain(env.app))) == 2
+        async with session_scope() as db:
+            pairs = list((await db.execute(select(OneBotRecoveryInput, Message)
+                .join(Message, Message.id == OneBotRecoveryInput.message_id)
+                .order_by(OneBotRecoveryInput.ordinal))).all())
+            assert [m.sequence for _, m in pairs] == [1, 2, 1, 2]
+            assert [m.text for _, m in pairs] == [f"body {mid}" for mid in range(801, 805)]
+            assert len({m.window_id for _, m in pairs}) == 2
+            assert all(r.status == "projected" and r.reason is None and not r.ciphertext for r, _ in pairs)
+            assert all(m.recovery_record_only for _, m in pairs)
+            assert await db.scalar(select(func.count(Turn.id))) == 0
+        assert await onebot_recovery.drain(env.app) == 0
+
+
+@pytest.mark.usefixtures("manual_onebot_projection")
+async def test_repeated_small_replay_batches_pass_multiple_blocked_groups(logged_in: TestEnv) -> None:
+    env = logged_in
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        await _bind(env, 0)
+        for mid, group in [(810, GROUP), (811, GROUP), (812, GROUP + 1), (813, GROUP + 2)]:
+            assert (await _send(env.client, _message(mid, str(mid), group=group))).json()["status"] == "saved"
+        async with session_scope() as db:
+            for row in await db.scalars(select(OneBotRecoveryInput).where(
+                OneBotRecoveryInput.platform_id.in_(["810", "812"]),
+            )):
+                row.ciphertext = "temporarily unreadable"
+
+        assert [await onebot_recovery.drain(env.app, max_per_instance=1) for _ in range(3)] == [0, 0, 1]
+        async with session_scope() as db:
+            assert list(await db.scalars(select(Message.text))) == ["813"]
+            expired = await db.scalar(select(OneBotRecoveryInput).where(OneBotRecoveryInput.platform_id == "812"))
+            expired.received_at -= timedelta(hours=25)
+        assert (await _send(env.client, _recall(810))).json()["status"] == "withdrawn"
+        assert await onebot_recovery.drain(env.app) == 2
+        async with session_scope() as db:
+            rows = list(await db.scalars(select(OneBotRecoveryInput).order_by(OneBotRecoveryInput.ordinal)))
+            assert [(r.status, r.reason) for r in rows] == [
+                ("withdrawn", "platform_recall"), ("projected", None),
+                ("discarded", "retention_elapsed"), ("projected", None),
+            ]
+            assert not any(r.ciphertext for r in rows)
+            assert sorted(await db.scalars(select(Message.text))) == ["811", "813"]
+
+
+@pytest.mark.usefixtures("manual_onebot_projection")
+async def test_projection_does_not_attach_to_unrelated_window_or_block_neighbor(logged_in: TestEnv) -> None:
+    env = logged_in
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        epoch = await _bind(env, 0)
+        for mid, group in [(820, GROUP), (821, GROUP + 1)]:
+            assert (await _send(env.client, _message(mid, str(mid), group=group))).json()["status"] == "saved"
+        async with session_scope() as db:
+            window = Window(id="win_unrelated", actor_id=env.settings.actor_id, subject_id=env.subject_id,
+                            persona_id=env.settings.persona_id, channel="onebot", origin_status="unknown",
+                            visibility="group_scope", title="ordinary group")
+            db.add(window)
+            await db.flush()
+            route = await db.scalar(select(OneBotRecoveryRoute).where(OneBotRecoveryRoute.group_id == str(GROUP)))
+            route.window_id = window.id
+
+        assert await onebot_recovery.drain(env.app) == 1
+        async with session_scope() as db:
+            first = await db.scalar(select(OneBotRecoveryInput).where(OneBotRecoveryInput.platform_id == "820"))
+            assert (first.status, first.reason, first.message_id) == ("saved", "window_mismatch", None)
+            assert first.ciphertext
+            assert list(await db.scalars(select(Message.text))) == ["821"]
+        assert await onebot_recovery.drain(env.app, max_per_instance=1) == 0
+        async with session_scope() as db:
+            route = await db.scalar(select(OneBotRecoveryRoute).where(OneBotRecoveryRoute.group_id == str(GROUP)))
+            route.window_id = None
+        assert await onebot_recovery.drain(env.app, only_epoch=epoch + 1) == 0
+        assert await onebot_recovery.drain(env.app, only_epoch=epoch) == 1
+        async with session_scope() as db:
+            assert not await db.scalar(select(Message).where(Message.window_id == "win_unrelated"))
+            assert sorted(await db.scalars(select(Message.text))) == ["820", "821"]
+            assert not await db.scalar(select(OneBotRecoveryInput).where(OneBotRecoveryInput.reason.is_not(None)))
+
+
+@pytest.mark.usefixtures("manual_onebot_projection")
+@pytest.mark.parametrize(("mid", "note"), [(830, "fresh_accepted"), (831, "model_silence"), (None, "missing_platform_id")])
+async def test_projection_keeps_the_delivery_or_identity_note_on_retry(logged_in: TestEnv, mid, note) -> None:
+    env = logged_in
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        await _bind(env, 0)
+        assert (await _send(env.client, _message(mid, "one record"))).json()["status"] == "saved"
+        async with session_scope() as db:
+            first = await db.scalar(select(OneBotRecoveryInput))
+            if mid is not None:
+                first.reason = note
+            original = first.ciphertext
+            first.ciphertext = "temporarily unreadable"
+        assert await onebot_recovery.drain(env.app) == 0
+        async with session_scope() as db:
+            first = await db.scalar(select(OneBotRecoveryInput))
+            if mid is not None:
+                assert first.reason == note
+            first.ciphertext = original
+        assert await onebot_recovery.drain(env.app) == 1
+        async with session_scope() as db:
+            first = await db.scalar(select(OneBotRecoveryInput))
+            assert (first.status, first.reason, first.ciphertext) == ("projected", note, None)
 
 
 @pytest.mark.usefixtures("manual_onebot_projection")
