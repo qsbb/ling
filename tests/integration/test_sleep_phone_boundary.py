@@ -5,11 +5,12 @@ import pytest
 from sqlalchemy import select
 
 from ling import worker
+from ling.domains.attention import tickets as ticket_claims
 from ling.domains.attention.availability import SLEEP_RECHECK
 from ling.domains.presence.service import PresenceService
 from ling.infra import models
 from ling.infra.db import session_scope
-from ling.kernel import ticket_availability
+from ling.kernel import attention_tickets_runtime, ticket_availability
 from ling.kernel.attention_tickets_runtime import process_due_tickets
 from ling.settings.user_preferences import save_user_timezone
 from tests.integration import test_activity_boundaries as agenda
@@ -34,7 +35,8 @@ async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
     now = boundary - timedelta(minutes=35)
     async with session_scope() as session:
         await save_user_timezone(session, subject_id=logged_in.subject_id, raw=agenda.TZ)
-    for module in (worker, models, ticket_availability):
+    # The worker, lease checks before delivery and final settlement must share the simulated day.
+    for module in (worker, models, ticket_availability, ticket_claims, attention_tickets_runtime):
         monkeypatch.setattr(module, "utcnow", lambda: now)
 
     plan = await _insert_day_plan(agenda.DAY, state="ready", revision=1)
