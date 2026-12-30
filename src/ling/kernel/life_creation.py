@@ -16,7 +16,7 @@ from ling.domains.desktop import local_workshop
 from ling.domains.understanding import motives
 from ling.infra.models import ActivityRow
 from ling.infra.solitude import SolitudeReflection
-from ling.kernel import life_association, life_motives, solitude, solitude_sources
+from ling.kernel import life_association, life_motives, life_persona, solitude, solitude_sources
 from ling.models.behavior import BehaviorResponse
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import ChatMessageIn, ModelError
@@ -398,6 +398,7 @@ async def compose(router, cfg: EffectiveConfig, observation: dict, recheck) -> d
         prompt += f"你这次选择的是分稿 {step}。按这一步的要求写作，之后的分稿可留到下次。"
     if packet.get("上次未收齐正文"):
         prompt += "上次没有收到完整稿件。可以适当精简，先写完想留住的部分，之后再续。"
+    packet = life_persona.fit(cfg, "life.action", prompt, packet)
     response = BehaviorResponse(allow_fallback=False, require_stop=True, limit=16000 - len(prefix))
     try:
         async for chunk, outcome in router.stream(

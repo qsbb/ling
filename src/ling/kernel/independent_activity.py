@@ -21,18 +21,12 @@ from ling.domains.agenda.observation import FACT_INSTRUCTION, ObserveRequest
 from ling.domains.agenda.observation_sources import (
     autonomous_life_epoch,
 )
-from ling.domains.agenda.timeline import motivation_excerpts, resolve_plan_timezone, resolve_zone
+from ling.domains.agenda.timeline import resolve_plan_timezone, resolve_zone
 from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
 from ling.domains.intent.service import IntentService
 from ling.domains.knowledge.service import KnowledgeService
-from ling.domains.persona.profile import (
-    fit_lines,
-    legacy_narrative,
-    render_entries,
-    visible_entries,
-)
-from ling.domains.persona.service import PersonaIdSnapshot, PersonaService, PersonaView
+from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.presence.outcomes import OPTIONS as BODY_OPTIONS
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -57,6 +51,7 @@ from ling.kernel import (
     life_association,
     life_creation,
     life_motives,
+    life_persona,
     schedule_activity,
     solitude,
     tool_discovery,
@@ -71,6 +66,7 @@ from ling.kernel.behavior import (
     request_behavior,
     transient_model_error,
 )
+from ling.kernel.life_persona import project as _life_persona
 from ling.kernel.private_practice import emergency_stopped
 from ling.models.router import ModelRouter
 from ling.models.tool_wire import collect_wire
@@ -108,26 +104,6 @@ LIFE_ASSOCIATION_STOP = life_association.PROMPT + (
 # These are descriptions for existing simulated body kinds, not new forced
 # reactions or text supplied by the mixed thought context.
 _LOCAL_BODY = {"drink": "喝水", "eat": "吃点东西", "rest": "小休", "sleep": "试着入睡"}
-
-
-def _life_persona(persona: PersonaView | None) -> dict:
-    """Use the same background audience as the day planner, without repeating the narrative."""
-    if persona is None:
-        return {}
-    entries = visible_entries(persona.profile, purpose="agenda", audience="background")
-    profile = render_entries((e for e in entries if not e.expression_only), limit=1600)
-    narrative = legacy_narrative(persona.system_prompt, entries)
-    core = fit_lines(narrative, 1600)
-    extra = [s for s in motivation_excerpts(narrative) if s not in core]
-    traits = persona.traits_for(entries)
-    material = {
-        "角色": core,
-        "适用设定": profile,
-        "兴趣性格": traits,
-        "动机和习惯": extra,
-        "个人边界": persona.boundaries,
-    }
-    return {key: value for key, value in material.items() if value}
 
 
 def _step_observation(observation: dict | None) -> dict | None:
@@ -253,9 +229,12 @@ async def _decision(
                 and observed.get("status") in (None, "observed", "succeeded")):
             endings.append("finish")
         local_choices += action_choice.definitions(endings)
+        preview = life_persona.fit(
+            cfg, profile, prompt, context, target=pinned_target, tools=local_choices, compact=True,
+        ) if persona_purpose == "agenda" else context
         preliminary = [
             ChatMessageIn("system", prompt),
-            ChatMessageIn("user", json.dumps(context, ensure_ascii=False, separators=(",", ":"))),
+            ChatMessageIn("user", json.dumps(preview, ensure_ascii=False, separators=(",", ":"))),
         ]
         directory = tool_discovery.directory(
             external, scope=discovery_scope,
@@ -340,6 +319,8 @@ async def _decision(
         elif "工具" in data:
             end_actions = ["postpone", "finish", "stop"] if "上一步真实结果" in data else []
             prompt += action_formats([*context["工具"], *end_actions], private_draft=private_draft)
+        if persona_purpose == "agenda":
+            context = life_persona.fit(cfg, profile, prompt, context, target=pinned_target)
         try:
             return await request_behavior(
                 router, cfg, profile=profile, prompt=prompt, observation=context,
@@ -354,6 +335,11 @@ async def _decision(
         prompt += " 延期可返回 JSON。"
     elif "上一步真实结果" in data:
         prompt += " 结束或延期只返回 JSON。"
+    if persona_purpose == "agenda":
+        context = life_persona.fit(
+            cfg, profile, prompt, context, target=pinned_target,
+            tools=definitions, compact=True,
+        )
     messages = [
         ChatMessageIn(role="system", content=prompt),
         ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":"))),

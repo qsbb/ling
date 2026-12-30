@@ -48,14 +48,14 @@ def check_input_size(request: ModelRequest, status: int | None, error: object) -
         )
 
 
-def _text_tokens(text: str) -> int:
+def estimate_text_tokens(text: str) -> int:
     # Roughly one token per CJK character or three ASCII bytes. Round up so
     # small IDs, short tool results and punctuation never disappear entirely.
     return (len(text.encode("utf-8")) + 2) // 3
 
 
 def _json_tokens(value: object) -> int:
-    return _text_tokens(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    return estimate_text_tokens(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
 def _message_tokens(message: ChatMessageIn) -> int:
@@ -72,12 +72,12 @@ def _message_tokens(message: ChatMessageIn) -> int:
         return _MESSAGE_OVERHEAD + _json_tokens(anthropic_batch(message, replay))
     cost = (
         _MESSAGE_OVERHEAD
-        + _text_tokens(message.content)
+        + estimate_text_tokens(message.content)
         + len(message.images) * _IMAGE_TOKENS
         + len(message.videos) * _VIDEO_TOKENS
     )
     if message.provider_call_id:
-        cost += _text_tokens(message.provider_call_id)
+        cost += estimate_text_tokens(message.provider_call_id)
     for call in message.tool_calls:
         cost += _json_tokens({
             "id": call.provider_call_id, "name": call.name, "arguments": call.arguments,

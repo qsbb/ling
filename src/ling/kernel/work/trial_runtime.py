@@ -7,6 +7,7 @@ from ling.infra.db import session_scope
 from ling.infra.models import Message, User, WorkRow, utcnow
 from ling.infra.security import SecretBox
 from ling.infra.work_trial import WorkTrial
+from ling.kernel import life_persona
 from ling.kernel.behavior import request_behavior
 from ling.kernel.life_association import Withdrawn
 from ling.kernel.solitude import config
@@ -119,7 +120,8 @@ async def advance(settings, router, *, clock=utcnow):
         # cross the deadline while the claim transaction is committing.
         await recheck()
         response = await request_behavior(
-            router, cfg, prompt=trial_text.PROMPT, observation=observation, profile="life.action",
+            router, cfg, prompt=trial_text.PROMPT, profile="life.action",
+            observation=life_persona.fit(cfg, "life.action", trial_text.PROMPT, observation, nested="你的角色"),
             require_stop=True, recheck_authorization=recheck,
         )
     except Withdrawn:

@@ -5,7 +5,7 @@ from dataclasses import replace
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.presence.availability import attention as attention
 from ling.domains.work.service import digest
-from ling.kernel.independent_activity import _life_persona
+from ling.kernel import life_persona
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 
 
@@ -26,8 +26,8 @@ def permit(settings, w=None):
 
 async def persona_view(db, cfg):
     persona = await PersonaService(db).get_or_none(PersonaIdSnapshot(cfg.persona_id))
-    material = _life_persona(persona)
-    return material, digest([cfg.persona_id, persona.revision if persona else None, material])
+    material = life_persona.project(persona)
+    return material, digest([cfg.persona_id, persona.revision if persona else None, life_persona.render(material)])
 
 
 def priority_context(*, policy, config, persona, focus, permit):

@@ -21,7 +21,7 @@ from ling.domains.understanding import solitude as notes
 from ling.infra.db import session_scope
 from ling.infra.models import DialogueConfigGuard, IdempotencyKey, OutboxEvent, utcnow
 from ling.infra.security import SecretBox, new_id
-from ling.kernel import life_motives
+from ling.kernel import life_motives, life_persona
 from ling.kernel import solitude_sources as originals
 from ling.kernel.reflection import ReflectionFailure, active_lease, request_reflection
 from ling.models.call_evidence import track_calls
@@ -157,6 +157,9 @@ async def request(
     router: ModelRouter, cfg: EffectiveConfig, ticket: str, *, prompt: str, observation: dict,
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
 ) -> dict:
+    observation = life_persona.fit(
+        cfg, "reflection", prompt, observation, nested="persona" if "persona" in observation else None,
+    )
     async with track_calls("reflection", reference=ticket):
         if recheck_authorization:
             return await request_reflection(
@@ -191,7 +194,6 @@ async def _eligible(
 async def reflect(
     settings: Settings, router: ModelRouter, *, selected: Menu, now: datetime, question: object,
 ) -> None:
-    from ling.kernel.independent_activity import _life_persona
 
     if not selected.slot:
         report("source_unavailable", "denied")
@@ -210,7 +212,7 @@ async def reflect(
             references[key] = original.material
             return {"编号": key, **original.material}
 
-        data = {**_life_persona(persona), "本次时段": cite(selected.slot)}
+        data = {**life_persona.project(persona), "本次时段": cite(selected.slot)}
         if selected.prior:
             data["旧话 n1"] = selected.prior.render()
         if isinstance(question, str) and question.isprintable() and len(question) <= 320:
@@ -408,7 +410,6 @@ async def reflect_gap(
     from ling.domains.desktop import local_workshop
     from ling.kernel import life_association, life_boundary, video_worker
     from ling.kernel.agenda_observation import readable_goal_notes
-    from ling.kernel.independent_activity import _life_persona
 
     started = monotonic()
 
@@ -522,7 +523,7 @@ async def reflect_gap(
             return None
 
     base_facts = observation.model_facts()
-    persona_data = _life_persona(persona)
+    persona_data = life_persona.project(persona)
     materials = list(material)
 
     def packet(round_two: bool = False):

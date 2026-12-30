@@ -81,6 +81,24 @@ async def _discard(env, path, ident, *, code=200):
     assert res.status_code == code, res.text
 
 
+async def test_trial_composes_the_private_persona_as_a_single_text_field(logged_in, route, offered, monkeypatch):
+    from ling.kernel.work import boundaries
+
+    original = boundaries.persona_view
+
+    async def with_profile(db, cfg):
+        persona, version = await original(db, cfg)
+        return {**persona, "适用设定": ["偏爱长句（仅限独白）", "会画纸笺"]}, version
+
+    monkeypatch.setattr(boundaries, "persona_view", with_profile)
+    await _confirm(logged_in, offered)
+    writer = Model(EDIT)
+    assert await _step(route, writer)
+    [view] = writer.inputs
+    assert view["你的角色"]["适用设定"] == "偏爱长句（仅限独白）\n会画纸笺"
+    assert view["原定稿"] == LAST and view["读者写的话"] == ADVICE
+
+
 async def test_one_observed_edition_and_one_reply_do_not_reopen_the_original(
     logged_in, route, edition, offered, mailed,
 ):

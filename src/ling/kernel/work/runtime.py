@@ -34,7 +34,7 @@ from ling.domains.work.service import (
 from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkEvent, WorkRow, utcnow
 from ling.infra.security import new_id
-from ling.kernel import life_creation
+from ling.kernel import life_creation, life_persona
 from ling.kernel.behavior import _StreamChecks, request_behavior
 from ling.kernel.life_association import Withdrawn
 from ling.kernel.materials import Commission, MaterialReader, WorkScope
@@ -770,8 +770,10 @@ async def advance(settings, router, *, clock=utcnow):
         if scope.inspiration and view.get("动笔决定"):
             choice = await life_creation.compose(router, cfg, observation, recheck)
         else:
+            prompt = work_prompt(view)
             choice = await request_behavior(
-                router, cfg, prompt=work_prompt(view), observation=observation, profile="life.action",
+                router, cfg, prompt=prompt, profile="life.action",
+                observation=life_persona.fit(cfg, "life.action", prompt, observation),
                 require_stop=True, **checks,
             )
     except Withdrawn:
