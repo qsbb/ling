@@ -1423,6 +1423,17 @@ class ContextCompiler:
                         token_budget=DEFAULT_BUDGETS["persona"],
                     )
                 )
+                # A habit in the persona is not evidence of a particular action.
+                # Activity records and tool results retain their own audience checks.
+                contributions.append(ContextContribution(
+                    lane="constraints",
+                    text=(
+                        "人设里的爱好、习惯和打算只说明倾向。谈到实际进展，动手、完成、保存和送达各有各的依据。"
+                        "只说到可见经历和回执能确认的那一步。"
+                    ),
+                    origin=Origin.verified_source, visibility=Visibility.public,
+                    token_budget=DEFAULT_BUDGETS["constraints"],
+                ))
             constraints = []
             if persona.display_name:
                 constraints.append(f"角色名：{persona.display_name}")

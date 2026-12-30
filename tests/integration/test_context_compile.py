@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from ling.contracts.v1 import Origin
 from ling.domains.conversation.service import ConversationService
 from ling.domains.persona.service import PersonaService
 from ling.infra.db import session_scope
@@ -559,6 +560,22 @@ async def test_affect_write_invalidates_cache(web_env) -> None:
 
 def _lane_text(compiled, lane: str) -> str:
     return "\n".join(c.text for c in compiled.contributions if c.lane == lane)
+
+
+async def test_persona_habit_is_separate_from_evidence_of_progress(logged_in: TestEnv) -> None:
+    habit = "喜欢把旧车站的短篇写成草稿再保存。"
+    res = await logged_in.client.put("/v1/persona", json={"system_prompt": habit})
+    assert res.is_success
+    wid, sid = await _window(logged_in)
+    async with session_scope() as session:
+        compiled = await ContextCompiler(session).compile(
+            subject_id=sid, window_id=wid, user_text="上次写到哪里了？", is_group=False,
+        )
+    assert habit in _lane_text(compiled, "persona")
+    [rule] = [c for c in compiled.contributions if "人设里的爱好、习惯和打算只说明倾向" in c.text]
+    assert rule.lane == "constraints" and rule.origin == Origin.verified_source
+    assert habit not in rule.text
+    assert not any(habit in c.text for c in compiled.contributions if c.origin != Origin.user_statement)
 
 
 async def test_private_turn_injects_private_scenario_only(logged_in: TestEnv) -> None:

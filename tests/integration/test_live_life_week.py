@@ -11,7 +11,7 @@ import pytest
 
 from ling.kernel.autonomy import CHOICE_PROMPT
 from ling.kernel.private_interaction import PRIVATE_CHOICE_PROMPT
-from tests.simulation.week import replay
+from tests.simulation.week import PERSONA, replay
 
 pytestmark = pytest.mark.w0_web
 
@@ -54,6 +54,9 @@ async def test_replay_actual_boundaries_and_workshop(logged_in, monkeypatch, sep
             assert trace["stage"] == "chat"
             prompt = "\n".join(message["content"] for message in body["messages"])
             choose = CHOICE_PROMPT in prompt
+            if not choose:
+                assert PERSONA in prompt
+                assert prompt.count("动手、完成、保存和送达各有各的依据") == 1
             chats.append((body["model"], choose, PRIVATE_CHOICE_PROMPT in prompt))
             text = '{"respond":true,"reason":"想接着聊","length":"normal"}' if choose else "我在听。"
         delta = ({"tool_calls": [{"index": 0, "type": "function", "id": "save1",

@@ -209,8 +209,9 @@ async def test_written_persona_reaches_the_model(logged_in: TestEnv) -> None:
     # 至少一个 trait（traits 是"写了就生效"的自由字段，必须真的进去）
     assert "tone：" in first
     assert "自然、略带温度" in first
-    # 叙事边界属于 constraints 段，是**另一条** system 消息，所以扫全部而不是只看第一条
+    # 同属静态前缀的几段可能合成一条 system 消息。
     assert "叙事边界：不编造现实履历" in _system_text(provider)
+    assert _system_text(provider).count("只说到可见经历和回执能确认的那一步") == 1
 
 
 # ---------------------------------------------------------------- 2. 改 traits 后下一轮生效
@@ -356,6 +357,7 @@ async def test_empty_persona_injects_absolutely_nothing(logged_in: TestEnv) -> N
     joined = _system_text(provider)
     # 1. 没有人设正文，也没有默认 traits
     assert "性格倾向" not in joined
+    assert "人设里的爱好、习惯和打算只说明倾向" not in joined
     # 2. 没有角色名 / 叙事边界这一段
     assert "角色名：" not in joined
     assert "叙事边界：" not in joined
