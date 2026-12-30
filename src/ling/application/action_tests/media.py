@@ -15,7 +15,7 @@ from ling.domains.media.describe import (
     VisualReader,
 )
 from ling.domains.media.routing import use_dialogue_original
-from ling.domains.media.video import VideoReadError
+from ling.domains.media.video import FFMPEG_TIMEOUT, VideoReadError
 from ling.domains.media.watch import video_quota_denial
 from ling.domains.speech.asr_providers import build_asr_provider
 from ling.domains.speech.audio_input import prepare_audio
@@ -104,23 +104,40 @@ async def _transcribe(settings, config, effective, run, data):
     return run.result("ok", "通过")
 
 
+class _VideoSlotLost(Exception):
+    pass
+
+
 async def _video(reader, settings, snapshot, router, run, data):
     denial = await video_quota_denial(config_reader=snapshot, quota=router.quota, profile=VIDEO_PROFILE)
     if denial:
         return run.block(denial)
+    # Duration probe and frame extraction each have their own decoder deadline.
+    lease = slot.model_lease_seconds(snapshot.config.model_lease(VIDEO_PROFILE), preparation=2 * FFMPEG_TIMEOUT)
     async with session_scope() as db:
         mode = await load_video_mode(db, subject_id=run.subject_id)
         result = await slot.acquire(
-            db, kind=slot.KIND_VIDEO_WATCH, actor_id=settings.actor_id, window_id=run.id,
+            db, kind=slot.KIND_VIDEO_WATCH, actor_id=settings.actor_id, window_id=run.id, lease_seconds=lease,
         )
         handle = result.handle
         if not handle:
             return run.block("视频处理正忙，请稍后重试" if result.busy else "当前无法取得视频处理权限")
+
+    async def renew():
+        async with session_scope() as db:
+            if not await slot.renew(db, handle, lease_seconds=lease):
+                raise _VideoSlotLost
+
     try:
         async with session_scope() as db:
             if not await slot.mark_active(db, handle):
                 return run.block("视频处理权限已过期，请重试")
-        await reader.read_video(data, "video/mp4", mode=mode)
+        await reader.read_video(data, "video/mp4", mode=mode, recheck=renew)
+        async with session_scope() as db:
+            if not await slot.fence_ok(db, handle):
+                raise _VideoSlotLost
+    except _VideoSlotLost:
+        return run.result("unknown", "视频处理占用已失效，未确认本次结果")
     finally:
         async with session_scope() as db:
             await slot.release(db, handle)
@@ -167,8 +184,7 @@ async def describe(app, settings, config, run):
     try:
         if run.feature == "asr":
             return await _transcribe(settings, config, effective, run, data)
-        async with asyncio.timeout(180):
-            return await _visual(app.state.router, settings, effective, run, data)
+        return await _visual(app.state.router, settings, effective, run, data)
     except TimeoutError:
         return run.result("unknown", f"{label}超时，未确认完成")
     except VideoReadError:

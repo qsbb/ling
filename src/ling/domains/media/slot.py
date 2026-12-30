@@ -49,8 +49,9 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,13 +61,13 @@ logger = logging.getLogger("ling.domains.media.slot")
 #: 全系统唯一的资源键。将来加刷流/直播也只是换 `kind`，不新增槽位。
 RESOURCE_KEY = "media.attention"
 
-#: 租约时长（秒）。设计初值 240：足够覆盖一次观看（硬截止 180 秒）加上
-#: 收尾与网络抖动。租约必须**大于**执行硬截止，否则正常的慢观看会被
-#: 别人抢走，出现两个执行者。
+#: 下载等普通媒体操作的恢复时间。调用模型时还需覆盖准备和请求全过程。
 DEFAULT_LEASE_SECONDS = 240
 
-#: 一次观看的执行硬截止（秒）。到点必须停止取件/取消模型请求再收尾。
-EXECUTION_HARD_CUTOFF_SECONDS = 180
+
+def model_lease_seconds(request_lease: timedelta, *, preparation: float = 0) -> int:
+    return max(DEFAULT_LEASE_SECONDS, math.ceil(preparation + request_lease.total_seconds()))
+
 
 #: 槽位种类。三者互斥，共争同一行。
 KIND_VIDEO_WATCH = "video_watch"
@@ -521,7 +522,7 @@ async def release_expired(session: AsyncSession) -> int:
 
 __all__ = [
     "DEFAULT_LEASE_SECONDS",
-    "EXECUTION_HARD_CUTOFF_SECONDS",
+    "model_lease_seconds",
     "KIND_BILIBILI_FEED",
     "KIND_LIVESTREAM",
     "KIND_VIDEO_WATCH",

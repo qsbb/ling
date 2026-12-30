@@ -406,16 +406,23 @@ async def test_writing_conditions_and_browse_distinguish_unconfigured_empty_and_
     assert "无法读取" in (await blockers())["save_work"]
 
 
-async def test_media_use_only_bundled_inputs_no_history_or_fallback(logged_in, endpoint):
+async def test_media_use_only_bundled_inputs_no_history_or_fallback(logged_in, endpoint, monkeypatch):
     from importlib.resources import files
 
+    from ling.application.action_tests import media
     from ling.infra.models import MediaEvidenceRow
     from ling.settings.user_preferences import save_video_mode
     from tests.integration.test_tools_turn_wiring import _draft, _publish
 
     env = logged_in
     models = ["primary", "spare"]
+
+    def advance(seconds):
+        return asyncio.timeout(0 if seconds < 320 else seconds)
+
+    monkeypatch.setattr(media, "asyncio", SimpleNamespace(**(vars(asyncio) | {"timeout": advance})))
     revision = await _draft(env, {
+        "request_policy": {"timeout_seconds": 320},
         "providers": [{"provider_id": "fixture", "kind": "openai_compatible", "enabled": True,
                        "base_url": "https://model.example.test/v1", "models": [{"model_id": m} for m in models]}],
         "profiles": [{"profile": name, "provider_id": "fixture", "model_id": "primary",
@@ -455,6 +462,48 @@ async def test_media_use_only_bundled_inputs_no_history_or_fallback(logged_in, e
     async with session_scope() as db:
         assert not await db.scalar(select(Message.id))
         assert not await db.scalar(select(MediaEvidenceRow.id))
+
+
+@pytest.mark.parametrize("stage", ["before", "after"])
+async def test_video_check_requires_current_slot(logged_in, endpoint, monkeypatch, stage):
+    from ling.domains.media import slot
+    from ling.domains.media.describe import VisualReader
+    from tests.integration.test_tools_turn_wiring import _draft, _publish
+
+    revision = await _draft(logged_in, {
+        "providers": [{"provider_id": "fixture", "kind": "openai_compatible", "enabled": True,
+                       "timeout_seconds": 510, "base_url": "https://model.example.test/v1",
+                       "models": [{"model_id": "video"}]}],
+        "profiles": [{"profile": "perception.video", "provider_id": "fixture", "model_id": "video"}],
+    })
+    await _publish(logged_in, revision)
+    acquire = slot.acquire
+    read = VisualReader.read_video
+    handles = []
+
+    async def observe(*args, **kwargs):
+        outcome = await acquire(*args, **kwargs)
+        assert kwargs.get("lease_seconds", 0) > 510
+        handles.append(outcome.handle)
+        return outcome
+
+    async def interfere(*args, **kwargs):
+        async def release():
+            async with session_scope() as db:
+                assert await slot.release(db, handles[0])
+
+        if stage == "before":
+            await release()
+        result = await read(*args, **kwargs)
+        if stage == "after":
+            await release()
+        return result
+
+    monkeypatch.setattr(slot, "acquire", observe)
+    monkeypatch.setattr(VisualReader, "read_video", interfere)
+    result = await run(logged_in, "video")
+    assert result["status"] == "unknown" and "占用" in result["summary"]
+    assert len(endpoint.requests) == (0 if stage == "before" else 1)
 
 
 async def test_unbound_vision_uses_web_speech_endpoint_only_when_empty(logged_in, endpoint, monkeypatch):

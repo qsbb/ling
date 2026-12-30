@@ -1,8 +1,9 @@
 """Exercise model selection through the worker, activity and settings endpoints."""
 
+import asyncio
 import json
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,9 +11,10 @@ import pytest
 from sqlalchemy import select
 
 from ling import worker
+from ling.domains.media.jobs import STICKER_TAG_TOPIC
 from ling.domains.media.stickers import StickerCandidate, StickerCandidates
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow
+from ling.infra.models import ActivityRow, utcnow
 from ling.kernel import independent_activity
 from ling.models.registry import ProviderRegistry
 from ling.models.router import ModelRouter
@@ -24,10 +26,10 @@ from tests.integration.test_life_model_routing import publish, resolution, targe
 from tests.unit.test_qq_phase2_sticker_learning import TAGS, _observe
 
 
-def _routes(monkeypatch, role, *, tools=False):
+def _routes(monkeypatch, role, *, tools=False, seconds=120):
     config = EffectiveConfig(
         revision=1,
-        providers={"p": ProviderConfig("p", "openai_compatible")},
+        providers={"p": ProviderConfig("p", "openai_compatible", timeout_seconds=seconds)},
         profiles={role: ProfileBinding(role, "p", "first", "p", "second")},
     )
     config = replace(config, dialogue=replace(config.dialogue, tools_enabled=tools))
@@ -52,6 +54,33 @@ def _router(requests, answer, *, on_failure=None):
             return Adapter()
 
     return ModelRouter(Registry(lambda _: None))
+
+
+async def test_sticker_claim_covers_long_vision_request(logged_in):
+    await _observe(logged_in.settings, "red")
+    claim = await worker.claim_next_outbox_event(only_topic=STICKER_TAG_TOPIC)
+    assert claim and claim.lease_until > utcnow() + timedelta(seconds=600)
+
+
+async def test_sticker_slow_vision_is_not_cut_off_by_worker(logged_in, monkeypatch):
+    settings = logged_in.settings
+    await _observe(settings, "red")
+    requests = []
+    _routes(monkeypatch, "perception.vision", seconds=320)
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    # Simulate elapsed time in the worker only. The real router owns the model timer.
+    def advance(seconds):
+        return asyncio.timeout(0 if seconds < 320 else seconds)
+
+    monkeypatch.setattr(worker, "asyncio", SimpleNamespace(**(vars(asyncio) | {"timeout": advance})))
+    router = _router(requests, TAGS, on_failure=lambda: asyncio.sleep(0))
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    claim = await worker.claim_next_outbox_event(only_topic=STICKER_TAG_TOPIC)
+    assert claim
+    await worker.handle_sticker_tag(claim.payload)
+    assert [request.timeout_seconds for request in requests] == [320, 320]
+    async with session_scope() as db:
+        assert await db.scalar(select(StickerCandidate.status)) == "pending_review"
 
 
 @pytest.mark.parametrize("action", ["keep", "reject", "block"])

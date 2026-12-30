@@ -75,20 +75,20 @@ async def select_feed(
         async with short_session_scope() as short:
             reservation = await reserve_video_call(
                 short, actor_id=settings.actor_id, idempotency_key=new_id("feed"),
+                lease_seconds=effective.model_lease("life.action").total_seconds(),
             )
         if not reservation.call_id:
             return {**response, "state": "busy"}
         selection_state = "failed"
         try:
-            async with timeout(30):
-                narrative, _ = media_material(
-                    profile, persona.traits.get("interests") if persona else None, audience="background",
-                )
-                chosen = await feed.choose_video(
-                    ranked=ranked, persona=narrative, router=models, config=effective,
-                )
-                if chosen is not None:
-                    selection_state = "committed"
+            narrative, _ = media_material(
+                profile, persona.traits.get("interests") if persona else None, audience="background",
+            )
+            chosen = await feed.choose_video(
+                ranked=ranked, persona=narrative, router=models, config=effective,
+            )
+            if chosen is not None:
+                selection_state = "committed"
         except (TimeoutError, ModelError):
             return {**response, "state": "selection_unavailable"}
         finally:

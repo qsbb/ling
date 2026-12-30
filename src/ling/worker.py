@@ -47,6 +47,7 @@ from ling.domains.memory.group_jargon import GROUP_JARGON_TOPIC
 from ling.infra.coordination import DANGLING_TURN_MINUTES
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
+from ling.infra.request_limits import MAX_MODEL_LEASE_SECONDS
 from ling.kernel import exchange_reflection, reflection
 from ling.kernel import relationship_review as review
 from ling.kernel.living_effects import (
@@ -1560,6 +1561,7 @@ async def handle_sticker_tag(payload: dict) -> None:
     from ling.domains.media.stickers import StickerTags
     from ling.infra.security import SecretBox
     from ling.settings.service import ConfigService
+    from ling.settings.window_policy import FixedConfigReader
 
     router = _MEMORY_ROUTER
     if router is None:
@@ -1571,18 +1573,19 @@ async def handle_sticker_tag(payload: dict) -> None:
 
     async def classify(data: bytes, mime: str, before_fallback: AuthorizationCheck) -> StickerTags:
         async with session_scope() as session:
+            config = await ConfigService(
+                session, SecretBox(settings), test_mode_default=settings.test_mode,
+                persona_id=settings.persona_id,
+            ).effective()
+            await session.commit()
             describer = MediaDescriber(
                 service=MediaEvidenceService(session, actor_id=settings.actor_id),
                 fetch_media=unused_fetch,
                 router=router,
-                config_reader=ConfigService(
-                    session, SecretBox(settings), test_mode_default=settings.test_mode,
-                    persona_id=settings.persona_id,
-                ),
+                config_reader=FixedConfigReader(config),
+                before_io=before_fallback,
             )
-            # 短于 outbox 租约，避免模型调用仍在进行时被另一 worker 认领。
-            async with asyncio.timeout(90):
-                return await describer.classify_sticker_tags(data, mime, before_fallback=before_fallback)
+            return await describer.classify_sticker_tags(data, mime, before_fallback=before_fallback)
 
     await run_sticker_tag_job(
         settings.data_dir, payload["candidate_id"], mode=payload["mode"], classify=classify,
@@ -7471,10 +7474,7 @@ async def handle_sleep_settle(payload: dict) -> None:
 #   - state=pending   → "什么时候可以再试"（退避）
 #   - state=in_flight → "租约什么时候到期"（认领者必须在到期前确认）
 
-# 认领租约（秒）。必须**显著长于**单个 handler 的最坏执行时间：
-# 大纲最多 2 次 60 秒模型调用（timeline.OUTLINE_ATTEMPTS_PER_JOB × 超时），梦是 1 次
-# 60 秒。租约不表达"慢"，只表达"进程可能已经死了"——超时由各服务自己的
-# wait_for 负责，这里等太久只会让重启后的补投晚一点。
+# 普通事件的中断恢复时间。模型请求时限由选中的供应商决定。
 OUTBOX_LEASE_SECONDS = 600.0
 
 
@@ -7595,7 +7595,9 @@ async def claim_next_outbox_event(
             return None
         row.state = "in_flight"
         row.processed_by = WORKER_ID
-        row.available_at = now + timedelta(seconds=OUTBOX_LEASE_SECONDS)
+        # Claim before loading settings, without holding the row lock through model routing.
+        lease = MAX_MODEL_LEASE_SECONDS if row.topic == STICKER_TAG_TOPIC else OUTBOX_LEASE_SECONDS
+        row.available_at = now + timedelta(seconds=lease)
         claim = OutboxClaim(
             event_id=str(row.id),
             topic=str(row.topic),

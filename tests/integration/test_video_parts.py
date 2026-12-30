@@ -1,9 +1,11 @@
 """A selection and its evidence must refer to the exact part the owner supplied."""
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
+from ling.api.routes import media_feed
 from ling.domains.world import bili_watch
 from ling.domains.world.bili_video import (
     SubtitleCue,
@@ -23,6 +25,18 @@ URL = f"https://www.bilibili.com/video/{BV}"
 async def test_select_distinguishes_parts_and_subtitle_start(logged_in, monkeypatch):
     reads = []
     seen = []
+    limits = []
+
+    @asynccontextmanager
+    async def timer(seconds):
+        limits.append(seconds)
+        try:
+            async with asyncio.timeout(seconds):
+                yield
+        finally:
+            limits.pop()
+
+    monkeypatch.setattr(media_feed, "timeout", timer)
 
     class Provider:
         async def view(self, video_id=None, *, aid=None):
@@ -38,6 +52,7 @@ async def test_select_distinguishes_parts_and_subtitle_start(logged_in, monkeypa
             return VideoRef(aid=123, page=2)
 
         async def subtitles(self, video_id, cid):
+            assert limits == [bili_watch.WATCH_TIMEOUT_SECONDS]
             reads.append((video_id, cid))
             return SubtitleTrack("zh", (SubtitleCue(0, "开场"), SubtitleCue(12, "开始调色")))
 
@@ -46,6 +61,7 @@ async def test_select_distinguishes_parts_and_subtitle_start(logged_in, monkeypa
         yield Provider()
 
     async def decide(config, *, profile, messages, **kwargs):
+        assert not limits or min(limits) >= config.model_timeout(profile)
         seen[:] = json.loads(messages[-1].content)
         choice = seen[-1]["video_id"]
         yield ModelChunk(delta=choice), StreamOutcome()

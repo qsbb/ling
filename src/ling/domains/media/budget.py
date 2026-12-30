@@ -26,7 +26,7 @@ VIDEO_WATCH_KIND = "video_watch"
 VIDEO_RESERVED_INPUT_TOKENS = 4000
 VIDEO_RESERVED_OUTPUT_TOKENS = 800
 
-#: 预留租约。后台视频作业的执行硬截止是 180 秒，留足收尾余量。
+#: 预留的默认恢复时间。调用方根据本次取件和模型时限延长占用。
 VIDEO_LEASE_SECONDS = 240.0
 
 
@@ -49,6 +49,7 @@ async def reserve_video_call(
     idempotency_key: str,
     now: datetime | None = None,
     lease_owner: str = "media-worker",
+    lease_seconds: float = VIDEO_LEASE_SECONDS,
     plan_day: date | None = None,
 ) -> ReservationResult:
     """为一次后台视频模型调用登记预留。拿不到返回 `reason`（人话）。
@@ -68,7 +69,7 @@ async def reserve_video_call(
         daily_token_budget=None,
         reserved_input_tokens=VIDEO_RESERVED_INPUT_TOKENS,
         reserved_output_tokens=VIDEO_RESERVED_OUTPUT_TOKENS,
-        lease_seconds=VIDEO_LEASE_SECONDS,
+        lease_seconds=max(VIDEO_LEASE_SECONDS, lease_seconds),
     )
     if reservation is None:
         logger.info("后台视频预留冲突 actor=%s key=%s", actor_id, idempotency_key)
