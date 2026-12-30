@@ -105,6 +105,19 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
     assert {x.split("::")[-1].rsplit("/", 1)[-1] for x in serial} == {
         *BROWSER_FILES,
         "test_migrations.py",
+        "test_git_boot.py",
+        "test_git_checks.py",
+        "test_git_environment.py",
+        "test_git_executor.py",
+        "test_git_supervisor.py",
+        "test_git_transition.py",
+        "test_git_update.py",
+        "test_control_plane_auth.py",
+        "test_identity_binding.py",
+        "test_git_schema.py",
+        "test_git_graph.py",
+        "test_git_backup.py",
+        "test_outbound_delivery_hardening.py",
         "test_backup_drill.py",
         "test_work_restart.py",
         "test_same_assistant_after_worker_restarts_keeps_only_the_authorized_history",
@@ -208,9 +221,29 @@ def test_browser_acceptance_installs_locked_console_and_chromium_on_its_runner(j
 
 def test_web_build_still_runs_the_type_checker_once(jobs):
     commands = [step.get("run") for step in jobs["web"]["steps"]]
+    assert commands.index("pnpm build") < commands.index("pnpm test")
     assert commands.count("pnpm build") == 1
     build = jobs["web"]["steps"][commands.index("pnpm build")]
     assert build["working-directory"] == "${{ runner.temp }}/ling-web"
     assert "pnpm typecheck" not in commands
     scripts = json.loads((ROOT / "clients/web-console/package.json").read_text())["scripts"]
     assert scripts["build"].split(" && ") == ["tsc --noEmit -p tsconfig.json", "vite build"]
+
+
+def test_upgrade_checks_run_before_business_tests_and_remain_release_gates(jobs):
+    from deploy.update.git_checks import SHARDS
+    from scripts.release_candidate import SHARD_STEPS
+
+    for shard, required in SHARDS.items():
+        steps = [
+            step for step in jobs["test"]["steps"]
+            if "if" not in step or step["if"] == f"matrix.shard == {shard}"
+        ]
+        names = [step.get("name") for step in steps]
+        assert required <= set(SHARD_STEPS[shard])
+        last = max(names.index(name) for name in required)
+        for step in steps[:last + 1]:
+            if "pytest " in step.get("run", ""):
+                assert step["name"] in required
+                assert not step.get("continue-on-error")
+        assert last < names.index("测试")

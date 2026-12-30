@@ -45,8 +45,19 @@ function impact(view: GitUpdateView) {
   ].filter(Boolean).join(' · ');
 }
 
-const checkLabel = { passed: '主线检查通过', failed: '主线检查未通过', pending: '主线检查中',
-  unknown: '未获取到主线结果', local: '宿主已核准专项检查' };
+const checkLabel = {
+  passed: '升级检查通过', failed: '升级检查未通过', pending: '升级检查中',
+  unknown: '未获取到升级检查结果', local: '宿主已核准专项检查',
+  regression_failed: '升级检查通过。部分常规测试未通过，相关功能可能异常。',
+  regression_pending: '升级检查通过。常规测试仍在运行。',
+};
+
+function RegressionNotice({ checks }: Pick<GitUpdateView, 'checks'>) {
+  if (checks !== 'regression_failed' && checks !== 'regression_pending') return null;
+  return <p className="up-impact" role="status">
+    {checks === 'regression_failed' ? <strong className="up-risk">{checkLabel[checks]}</strong> : checkLabel[checks]}
+  </p>;
+}
 
 
 async function progress(task: string, signal: AbortSignal): Promise<GitUpdateState | null> {
@@ -318,6 +329,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
             {notes && view.release_summary && <p className="up-impact">{view.release_summary}</p>}
             {notes && !view.can_tools && impact(view) && <p className="up-impact">{impact(view)}</p>}
             {upgrade && <p className="up-impact"><MigrationImpact view={view} /></p>}
+            {(notes || confirmed) && <RegressionNotice checks={view.checks} />}
             {notes && view.state === 'blocked' && view.target && <p className="up-impact">
               {view.release_tag || view.branch} · <code title={view.target}>{shortSha(view.target)}</code> 暂未安装，当前版本继续运行。
             </p>}
@@ -382,7 +394,8 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
                 {view.prepared ? '文件已核验' : view.web_changed ? '重新构建网页' : '沿用当前网页'}
               </span>}
             </summary>
-            {view.checks && <p className="up-note-meta">{checkLabel[view.checks]}</p>}
+            {view.checks && !view.checks.startsWith('regression_') &&
+              <p className="up-note-meta">{checkLabel[view.checks]}</p>}
             {!!view.migration_steps?.length && <p className="up-path">
               {view.migration_steps.join(' → ')}
             </p>}
@@ -403,6 +416,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
             {!rollback && impact(reviewed) && <p>{impact(reviewed)}</p>}
             {!rollback && reviewed.release_tag && <p>已选择发布 {reviewed.release_tag}</p>}
             {!rollback && reviewed.release_summary && <p>{reviewed.release_summary}</p>}
+            {!rollback && <RegressionNotice checks={reviewed.checks} />}
             {!rollback && reviewed.effects?.map(effect => <p key={effect}>{effect}</p>)}
             {local?.subject && <p>{local.subject}</p>}
             {plan.action === 'upgrade' ? <p><MigrationImpact view={reviewed} /></p> : <>

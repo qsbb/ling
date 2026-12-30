@@ -3176,7 +3176,8 @@ export interface GitUpdateView {
   target_version?: string | null;
   migration_count?: number;
   can_tools?: boolean;
-  checks?: 'passed' | 'pending' | 'failed' | 'unknown' | 'local' | null;
+  checks?: 'passed' | 'pending' | 'failed' | 'unknown' | 'local'
+    | 'regression_failed' | 'regression_pending' | null;
   can_upgrade?: boolean;
   bridge?: boolean;
   schema?: string | null;

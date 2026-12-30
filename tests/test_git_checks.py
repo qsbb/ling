@@ -86,7 +86,7 @@ def test_no_success_with_incomplete_or_mixed_runs(ci, bad):
     if bad == "attempt":
         jobs[3]["run_attempt"] = 1
     if bad == "step":
-        jobs[1]["steps"][0]["conclusion"] = "skipped"
+        next(s for s in jobs[1]["steps"] if s["name"] != "测试")["conclusion"] = "skipped"
     if bad == "runner":
         jobs[0]["labels"] = ["self-hosted"]
     if bad == "sha":
@@ -244,3 +244,62 @@ def test_backend_pass_does_not_erase_outstanding_web_failure(tmp_path, monkeypat
     assert check(True) == ("failed", "checks_failed")
     assert check(True) == ("passed", "")
     assert check(False) == ("unknown", "")
+
+
+@pytest.mark.parametrize("index", [0, 3, -1])
+def test_finished_upgrade_steps_do_not_wait_for_unrelated_regressions(ci, index):
+    run, jobs = ci
+    job = jobs[index]
+    ordinary = "Run pnpm test" if index == -1 else "测试"
+    step = next(s for s in job["steps"] if s["name"] == ordinary)
+    run.update(status="in_progress", conclusion=None)
+    job.update(status="in_progress", conclusion=None)
+    step.update(status="in_progress", conclusion=None)
+    assert checks.github(SHA, True) == "regression_pending"
+    job.update(status="completed", conclusion="failure")
+    step.update(status="completed", conclusion="failure")
+    assert checks.github(SHA, True) == "regression_failed"
+    run.update(status="completed", conclusion="failure")
+    assert checks.github(SHA, True) == "regression_failed"
+    if index == -1:
+        assert checks.github(SHA, False) == "passed"
+    # The same job failing its actual upgrade check must still stop the switch.
+    next(s for s in job["steps"] if s["name"] != ordinary)["conclusion"] = "failure"
+    assert checks.github(SHA, True) == "failed"
+
+
+def test_upgrade_steps_must_all_finish_before_ordinary_failure_can_be_advisory(ci):
+    run, jobs = ci
+    run.update(status="in_progress", conclusion=None)
+    jobs[0]["conclusion"] = "failure"
+    next(s for s in jobs[0]["steps"] if s["name"] == "测试")["conclusion"] = "failure"
+    jobs[1].update(status="in_progress", conclusion=None)
+    step = next(s for s in jobs[1]["steps"] if s["name"] == "迁移链 + alembic check")
+    step.update(status="in_progress", conclusion=None)
+    assert checks.github(SHA, True) == "pending"
+    step.update(status="completed", conclusion="failure")
+    assert checks.github(SHA, True) == "failed"
+
+
+def test_backend_does_not_wait_for_unrelated_web_build(ci):
+    run, jobs = ci
+    run.update(status="in_progress", conclusion=None)
+    jobs[-1].update(status="in_progress", conclusion=None)
+    for step in jobs[-1]["steps"]:
+        step.update(status="queued", conclusion=None)
+    assert checks.github(SHA, False) == "passed"
+    assert checks.github(SHA, True) == "pending"
+
+
+def test_legacy_mixed_suite_cannot_be_relabelled_as_ordinary(ci):
+    run, jobs = ci
+    for job in jobs[:-1]:
+        group = job["name"][-2]
+        names = checks.LEGACY_SHARDS[group] | {"测试"}
+        if group == "3":
+            names.add("备份恢复与事项重启验收")
+        job["steps"] = [dict(name=name, status="completed", conclusion="success") for name in names]
+    assert checks.github(SHA, True) == "passed"
+    run["conclusion"] = jobs[0]["conclusion"] = "failure"
+    next(s for s in jobs[0]["steps"] if s["name"] == "测试")["conclusion"] = "failure"
+    assert checks.github(SHA, True) == "failed"

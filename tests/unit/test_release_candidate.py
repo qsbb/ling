@@ -374,7 +374,7 @@ def test_main_gate_requires_exact_evidence(main_workflow, case):
         "browser": ("1", "桌面与通话浏览器验收"),
         "voice": ("2", "实时通话时序验收"),
         "agenda": ("3", "日程生成与时间轴验收"),
-        "recovery": ("3", "备份恢复与事项重启验收"),
+        "recovery": ("3", "备份恢复与投递保护"),
     }
     if case in required_steps:
         shard, step = required_steps[case]

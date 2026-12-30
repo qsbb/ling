@@ -617,7 +617,7 @@ describe('Git 源码更新', () => {
         migration_count: 2, message: null, subjects: ['技术详情'], count: 20, web_changed: true, online: true,
         busy: false, queued: false, matches: true, can_check: true, can_apply: false, can_rollback: false,
         can_upgrade: true, release_tag: 'v0.6.0', plan_id: 'pinned', instance: 'executor',
-        release_summary: '新增通话和视频', effects: ['检查通话设置。'],
+        release_summary: '新增通话和视频', effects: ['检查通话设置。'], checks: 'regression_failed',
       };
       try {
         await page.addInitScript(mode => localStorage.setItem('ling.theme', mode), width === 320 ? 'dark' : 'light');
@@ -632,6 +632,7 @@ describe('Git 源码更新', () => {
         const button = (name: string) => page.getByRole('button', { name, exact: true });
         await page.getByText('可升级至 v0.6.0').waitFor();
         await page.getByText('新增通话和视频').waitFor();
+        await page.getByText(/常规测试未通过，相关功能可能异常/).waitFor();
         expect(await page.getByText('技术详情').isVisible()).toBe(false);
         await page.getByText(/更新详情 · 20 次提交/).click();
         await page.getByText(/0175_voice_calls → 0186_merge_voice_video/).waitFor();
@@ -640,19 +641,21 @@ describe('Git 源码更新', () => {
         const dialog = page.getByRole('dialog');
         expect(await dialog.innerText()).toContain('0185 → 0186，共 2 步');
         expect(await dialog.innerText()).toContain('检查通话设置。');
+        expect(await dialog.innerText()).toContain('常规测试未通过');
         expect(await dialog.innerText()).not.toContain('此次操作不备份');
         expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
         view = { ...view, busy: true, state: 'checking', action: 'check', can_upgrade: false,
           plan_id: null, target: null, generation: 'checking' };
         await dialog.getByText('正在复核计划…').waitFor({ timeout: 9000 });
         expect(await button('确认备份并更新').isDisabled()).toBe(true);
-        view = { ...view, busy: false, state: 'upgrade_ready', can_upgrade: true, target,
+        view = { ...view, busy: false, state: 'upgrade_ready', can_upgrade: true, target, checks: 'passed',
           plan_id: width === 320 ? 'renewed' : 'pinned', generation: 'fresh' };
         if (width === 320) {
           await dialog.waitFor({ state: 'hidden' });
           expect(requests).toHaveLength(0);
           await button('备份并更新').click();
         }
+        await dialog.getByText(/常规测试未通过/).waitFor({ state: 'hidden' });
         await button('确认备份并更新').click();
         await expect.poll(() => requests).toEqual([{ action: 'upgrade', current, target, generation: 'fresh' }]);
       } finally { await page.close(); }
@@ -858,7 +861,7 @@ describe('Git 源码更新', () => {
             requests.push(body);
             expect(route.request().headers()['x-ling-update']).toBe('1');
             if (body.action === 'check') {
-              state = { ...state, state: 'available', target, count: 1, subjects: ['更新页面'],
+              state = { ...state, state: 'available', target, count: 1, subjects: ['更新页面'], checks: 'regression_pending',
                 can_apply: true, generation: 'second', web_changed: true };
             } else if (body.action === 'apply') {
               disconnect = true;
@@ -880,8 +883,10 @@ describe('Git 源码更新', () => {
         const button = (name: string) => page.getByRole('button', { name, exact: true });
         await button('检查更新').click();
         await page.getByText('更新页面', { exact: true }).waitFor();
+        await page.getByText(/常规测试仍在运行/).waitFor();
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
         await button('更新至 bbbbbbb').click();
+        await page.getByRole('dialog').getByText(/常规测试仍在运行/).waitFor();
         await page.getByRole('dialog').getByText('取消').click();
         expect(requests).toHaveLength(1);
         await button('更新至 bbbbbbb').click();

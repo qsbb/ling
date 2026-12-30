@@ -328,6 +328,7 @@
   .up-checked{display:none}
 }
 .up-page .up-impact{font-size:14px;line-height:1.7;max-width:32em;color:var(--ink-soft);margin:-8px 0 15px;text-wrap:pretty}
+.up-page .up-risk,.release-plan__impact strong.up-risk{color:var(--warn);font-weight:600}
 .up-hero:has(.up-impact) .up-landscape{opacity:.4}
 .up-daily h3{margin-bottom:9px}
 .up-daily details{margin-top:14px;font-size:13px;line-height:1.7;color:var(--ink-soft)}

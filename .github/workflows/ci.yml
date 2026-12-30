@@ -84,25 +84,6 @@ jobs:
             test "$(command -v "$tool")" = "/usr/lib/postgresql/16/bin/$tool"
             "$tool" --version
           done
-      - name: 静态检查
-        if: matrix.shard == 1
-        run: |
-          # 用 `ruff check .` 而不是列目录：原来列的是 `src tests connectors deploy/update`，
-          # 已经漏掉 migrations/（46 个迁移脚本 + env.py，只在部署时跑）和 scripts/
-          # （check_release.py 决定能不能发版）。都是"平时不碰、一碰就是生产"的代码，
-          # 手工白名单只会继续漏；仓库当前整体就只剩 1 个既有违例（见下），
-          # 全量规则不会比白名单多出额外噪声。CONTRIBUTING.md 写的也是 `ruff check .`。
-          # 唯一的既有违例：src/ling/capabilities/chunking.py:230 SIM108（不在本条改动范围内）。
-          # 不加 `ruff format --check`：仓库级 format 基线本来就有大量未通过项，
-          # 把它开成门禁会逼着一次全仓重排，与本条检查无关。
-          ruff check .
-          mypy src connectors
-          # 兜底语法检查：执行器即使将来被排除出 ruff，也不能连编译都过不去。
-          python -m py_compile deploy/update/*.py
-          # 部署脚本也要能被 bash 解析（bash 3.2 兼容；不执行任何命令）。
-          for script in deploy/install.sh deploy/entrypoint.sh deploy/backup/*.sh; do
-            bash -n "$script"
-          done
       - name: 补建 `ling` 数据库（安装器/更新器的就绪探针固定连它）
         # CI 的 postgres 服务只建了 `ling_test`（测试库）。但安装器与更新器在**生产**
         # 里连的是 `ling`：`deploy/cli/ling.py` 的就绪探针是
@@ -156,6 +137,58 @@ jobs:
           print("postgres 55432 可连")
           PY
           pytest tests/integration/test_migrations.py --durations=10
+      # 网页更新以这些具名步骤和迁移链的实际结果为准。后续普通回归仍参与 CI 和正式发布。
+      - name: 更新器与控制权限
+        if: matrix.shard == 1
+        run: >-
+          pytest --durations=10 -n 0
+          tests/test_git_boot.py
+          tests/test_git_checks.py
+          tests/test_git_environment.py
+          tests/test_git_executor.py
+          tests/test_git_supervisor.py
+          tests/test_git_transition.py
+          tests/integration/test_git_update.py
+          tests/integration/test_control_plane_auth.py
+          tests/integration/test_identity_binding.py
+        env:
+          LING_TEST_MODE: "1"
+      - name: 数据库升级路径
+        if: matrix.shard == 2
+        run: >-
+          pytest --durations=10 -n 0
+          tests/integration/test_git_schema.py
+          tests/integration/test_git_graph.py
+        env:
+          LING_TEST_MODE: "1"
+      - name: 备份恢复与投递保护
+        if: matrix.shard == 3
+        run: >-
+          pytest --durations=10 -n 0
+          tests/test_git_backup.py
+          tests/integration/test_backup_drill.py
+          tests/integration/test_outbound_delivery_hardening.py
+        env:
+          LING_TEST_MODE: "1"
+      - name: 静态检查
+        if: matrix.shard == 1
+        run: |
+          # 用 `ruff check .` 而不是列目录：原来列的是 `src tests connectors deploy/update`，
+          # 已经漏掉 migrations/（46 个迁移脚本 + env.py，只在部署时跑）和 scripts/
+          # （check_release.py 决定能不能发版）。都是"平时不碰、一碰就是生产"的代码，
+          # 手工白名单只会继续漏；仓库当前整体就只剩 1 个既有违例（见下），
+          # 全量规则不会比白名单多出额外噪声。CONTRIBUTING.md 写的也是 `ruff check .`。
+          # 唯一的既有违例：src/ling/capabilities/chunking.py:230 SIM108（不在本条改动范围内）。
+          # 不加 `ruff format --check`：仓库级 format 基线本来就有大量未通过项，
+          # 把它开成门禁会逼着一次全仓重排，与本条检查无关。
+          ruff check .
+          mypy src connectors
+          # 兜底语法检查：执行器即使将来被排除出 ruff，也不能连编译都过不去。
+          python -m py_compile deploy/update/*.py
+          # 部署脚本也要能被 bash 解析（bash 3.2 兼容；不执行任何命令）。
+          for script in deploy/install.sh deploy/entrypoint.sh deploy/backup/*.sh; do
+            bash -n "$script"
+          done
       - name: 登录与事件循环测试
         if: matrix.shard == 2
         # 计时断言单独运行，避免并行进程争用 CPU 干扰事件循环测量。
@@ -223,12 +256,11 @@ jobs:
           tests/integration/test_life_timeline.py
         env:
           LING_TEST_MODE: "1"
-      - name: 备份恢复与事项重启验收
+      - name: 事项重启验收
         if: matrix.shard == 3
-        # 恢复演练与重启夹具限用 55432。跟进和创作也会在子进程中调用这套夹具。
+        # 重启夹具限用 55432。跟进和创作也会在子进程中调用这套夹具。
         run: >-
           pytest --durations=10 -n 0
-          tests/integration/test_backup_drill.py
           tests/integration/test_work_restart.py
           tests/integration/test_work_followup.py::test_same_assistant_after_worker_restarts_keeps_only_the_authorized_history
           tests/integration/test_life_creation.py::test_another_process_recovers_only_the_saved_version
@@ -301,7 +333,20 @@ jobs:
           python -m pytest tests -n auto --maxprocesses=4 --durations=30
           -p scripts.ci_shards --ci-shard=${{ matrix.shard }}
           --ignore=tests/integration/test_migrations.py
+          --ignore=tests/test_git_boot.py
+          --ignore=tests/test_git_checks.py
+          --ignore=tests/test_git_environment.py
+          --ignore=tests/test_git_executor.py
+          --ignore=tests/test_git_supervisor.py
+          --ignore=tests/test_git_transition.py
+          --ignore=tests/integration/test_git_update.py
+          --ignore=tests/integration/test_control_plane_auth.py
+          --ignore=tests/integration/test_identity_binding.py
+          --ignore=tests/integration/test_git_schema.py
+          --ignore=tests/integration/test_git_graph.py
+          --ignore=tests/test_git_backup.py
           --ignore=tests/integration/test_backup_drill.py
+          --ignore=tests/integration/test_outbound_delivery_hardening.py
           --ignore=tests/integration/test_work_restart.py
           --deselect=tests/integration/test_work_followup.py::test_same_assistant_after_worker_restarts_keeps_only_the_authorized_history
           --deselect=tests/integration/test_life_creation.py::test_another_process_recovers_only_the_saved_version
@@ -364,8 +409,6 @@ jobs:
           cache: pnpm
           cache-dependency-path: clients/web-console/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm test
       # 测试可以读取共享协议样本，API 镜像和 Git 快照只用控制台目录构建。
       - name: 准备独立的控制台构建目录
         shell: bash
@@ -375,3 +418,5 @@ jobs:
           ln -s "$PWD/node_modules" "$RUNNER_TEMP/ling-web/node_modules"
       - run: pnpm build
         working-directory: ${{ runner.temp }}/ling-web
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test

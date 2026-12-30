@@ -51,9 +51,9 @@ STATES = ACTIVE | {
 REASONS = {
     "plan_required": "当前网页无法展示完整影响，请管理员在维护工具核对并确认本次升级计划",
     "schema_incomplete": "历史日程表缺少 anchor_source_key，请先核对 0179 的字段和唯一约束",
-    "checks_failed": "这个提交的相关检查未通过，当前版本继续运行",
-    "checks_pending": "涉及数据、权限或投递的检查仍在运行，完成后请重新检查",
-    "checks_required": "缺少这个提交的数据、权限或投递验证，请重新检查或由管理员核准",
+    "checks_failed": "未能确认这个提交通过升级检查，请查看失败项，当前版本继续运行",
+    "checks_pending": "升级检查仍在运行，完成后请重新检查",
+    "checks_required": "缺少这个提交的升级验证，请重新检查或由管理员核准",
     "git_version": "请在宿主升级 Git 以支持固定仓库解析地址",
     "fetch": "无法读取仓库，请检查网络和只读权限",
     "diverged": "分支历史已分叉，需要人工核对",
@@ -368,7 +368,9 @@ def status_view(
         "subjects": summary,
         "count": state.get("count") if type(state.get("count")) is int else 0,
         "checks": state.get("checks")
-        if state.get("checks") in ("passed", "failed", "pending", "unknown", "local")
+        if state.get("checks") in (
+            "passed", "failed", "pending", "unknown", "local", "regression_failed", "regression_pending"
+        )
         else None,
         "web_changed": state.get("web_changed") is True,
         "unchanged": active == "current" and state.get("unchanged") is True,

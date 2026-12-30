@@ -9,13 +9,13 @@ import urllib.request
 from types import SimpleNamespace
 
 import pytest
-from deploy.update import git_backup, git_plan, git_schema, git_transition
+from deploy.update import git_backup, git_checks, git_plan, git_schema, git_transition
 from deploy.update.git_executor import Executor
 from deploy.update.git_progress import progress
 from deploy.update.git_source import Refused
 
 from ling.updates import git_channel as channel
-from ling.updates import protocol
+from ling.updates import git_repository, protocol
 from tests.test_git_executor import Installation
 
 
@@ -400,6 +400,36 @@ def upgrade():
     monkeypatch.setattr(git_backup, "RecoveryPoint", Rehearsal)
     site.runtime.wait_checked = check
     return rev
+
+
+@pytest.mark.parametrize("last", ["regression_failed", "failed"])
+def test_regression_warning_keeps_backup_and_final_upgrade_check(site, monkeypatch, last):
+    target = chain_site(site, monkeypatch)
+    site.config.pop("validated_updates")
+    monkeypatch.setattr(git_repository, "DEFAULT", site.source.remote)
+    results = iter(["regression_pending", "regression_failed", "regression_failed", last])
+
+    def check(sha, web):
+        assert sha == target
+        return next(results)
+
+    monkeypatch.setattr(git_checks, "github", check)
+    first = site.step("check", "upgrade_ready")
+    assert first["checks"] == "regression_pending" and first["can_upgrade"]
+    second = site.step("check", "upgrade_ready")
+    assert second["checks"] == "regression_failed" and second["can_upgrade"]
+    assert second["plan_id"] == first["plan_id"] and not second["blockers"]
+    assert not site.db.events
+    channel.submit(site.requests, {**site.body("apply"), "action": "upgrade"})
+    assert site.worker.once()
+    view = site.view()
+    assert view["checks"] == last
+    if last == "failed":
+        assert view["state"] == "failed" and view["current"] != target
+        assert not site.db.events
+    else:
+        assert view["state"] == "succeeded" and view["current"] == target
+        assert site.db.events == ["stop", "save", "drill", "once"]
 
 
 def test_operator_can_repair_bad_program_without_repeating_upgrade(site, monkeypatch):

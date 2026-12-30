@@ -26,6 +26,13 @@ SPECIAL = (
 )
 # Check the backend matrix with PostgreSQL, plus web when the browser changes.
 SHARDS = {
+    "1": {"更新器与控制权限"},
+    "2": {"迁移链 + alembic check", "数据库升级路径"},
+    "3": {"备份恢复与投递保护"},
+}
+FAILURES = ("failure", "timed_out", "action_required")
+UPGRADE_PASSED = ("passed", "regression_failed", "regression_pending")
+LEGACY_SHARDS = {
     "1": {"静态检查", "对话记忆与主动投递时序验收"},
     "2": {"迁移链 + alembic check", "登录与事件循环测试"},
     "3": {"多实例真实投递与来源验收"},
@@ -47,19 +54,27 @@ def _get(path: str) -> dict:
 
 
 def _jobs(sha: str, run: int, attempt: int, web: bool) -> str:
-    page = _get(f"runs/{run}/attempts/{attempt}/jobs?per_page=100")
-    jobs = page["jobs"]
-    if page["total_count"] != len(jobs):
-        return "unknown"
     required = {
-        f"test (py{version}, {n})": steps | {"测试"}
+        f"test (py{version}, {n})": steps
         for version in ("3.12", "3.13")
         for n, steps in SHARDS.items()
     }
     if web:
-        required["web"] = {"Run pnpm test", "Run pnpm build"}
-    state = "passed"
+        required["web"] = {"Run pnpm build"}
+    page = _get(f"runs/{run}/attempts/{attempt}/jobs?per_page=100")
+    jobs = page["jobs"]
+    if page["total_count"] != len(jobs):
+        return "unknown"
+
+    # Older workflows bundled upgrade tests with the ordinary suite. Only
+    # their original complete result can establish that those tests passed.
+    legacy = any(
+        step["name"] == "备份恢复与事项重启验收"
+        for job in jobs if job["name"] in required
+        for step in job["steps"]
+    )
     seen = set()
+    upgrade_pending = regression_failed = regression_pending = False
     for job in jobs:
         name = job["name"]
         if name not in required:
@@ -73,17 +88,39 @@ def _jobs(sha: str, run: int, attempt: int, web: bool) -> str:
         ):
             return "unknown"
         seen.add(name)
-        if job["conclusion"] in ("failure", "timed_out", "action_required"):
-            return "failed"
-        if job["status"] != "completed":
-            state = "pending"
-        elif job["conclusion"] != "success" or not required[name] <= {
-            s["name"]
-            for s in job["steps"]
+        steps = job["steps"]
+        must = required[name]
+        if legacy:
+            must = (
+                {"Run pnpm test", "Run pnpm build"}
+                if name == "web"
+                else LEGACY_SHARDS[name[-2]] | {"测试"}
+            )
+        passed = {
+            s["name"] for s in steps
             if s["status"] == "completed" and s["conclusion"] == "success"
-        }:
+        }
+        failed = {s["name"] for s in steps if s["conclusion"] in FAILURES}
+        if must & failed:
+            return "failed"
+        if job["conclusion"] in FAILURES:
+            if legacy or not must <= passed or not failed:
+                return "failed"
+            regression_failed = True
+        elif job["status"] != "completed":
+            if legacy or not must <= passed:
+                upgrade_pending = True
+            else:
+                regression_pending = True
+        elif job["conclusion"] != "success" or not must <= passed:
             return "unknown"
-    return state if seen == set(required) else "unknown"
+    if seen != set(required):
+        return "unknown"
+    if upgrade_pending:
+        return "pending"
+    if regression_failed:
+        return "regression_failed"
+    return "regression_pending" if regression_pending else "passed"
 
 
 def github(sha: str, web: bool) -> str:
@@ -109,26 +146,25 @@ def github(sha: str, web: bool) -> str:
             or attempt <= 0
         ):
             return "unknown"
-        if row["status"] == "completed" and row["conclusion"] in (
-            "failure",
-            "timed_out",
-            "action_required",
-        ):
-            # Only a complete successful backend matrix can isolate a failure
-            # to an irrelevant web job. A second request may itself time out.
-            if web or row["conclusion"] != "failure":
-                return "failed"
+        if row["status"] == "completed" and row["conclusion"] in FAILURES:
+            # Do not turn an unclassified failure into a pass on a network error.
             fallback = "failed"
         result = _jobs(sha, run, attempt, web)
         if result == "failed":
             return result
         if row["status"] != "completed":
+            if result in ("regression_failed", "regression_pending") or (
+                result == "passed" and not web
+            ):
+                return result
             return "pending"
         if row["conclusion"] not in ("success", "failure"):
-            return "unknown"
-        if row["conclusion"] == "failure" and result != "passed":
-            return "failed"
-        return result
+            return fallback
+        if result == "regression_failed":
+            return result
+        if result == "passed" and (row["conclusion"] == "success" or not web):
+            return result
+        return fallback
     except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError, RecursionError):
         return fallback
 
@@ -143,7 +179,7 @@ def assess(source: GitSource, old: str, target: str, web: bool, validated: dict)
         combined = source.root / f"{target}.web.rejected.json"
         if result == "failed":
             protocol.atomic_write_json(combined if web else backend, {"target": target}, mode=0o600)
-        elif result == "passed":
+        elif result in UPGRADE_PASSED:
             protocol.remove_file(backend)
             if web:
                 protocol.remove_file(combined)
@@ -153,7 +189,7 @@ def assess(source: GitSource, old: str, target: str, web: bool, validated: dict)
             result = "failed"
     if result == "failed":
         return result, "checks_failed"
-    if result == "passed":
+    if result in UPGRADE_PASSED:
         return result, ""
     if validated.get(target) == source.remote:
         return "local", ""
