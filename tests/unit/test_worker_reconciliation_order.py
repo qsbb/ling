@@ -6,6 +6,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from ling import worker
 
 
@@ -17,6 +19,32 @@ async def test_media_shutdown_during_preparation_never_claims(monkeypatch):
     monkeypatch.setattr(worker, "claim_next_outbox_event", claim)
     await asyncio.wait_for(worker._media_worker_loop(stop, poll_seconds=0.01), timeout=2)
     claim.assert_not_awaited()
+
+
+@pytest.mark.parametrize("work", [False, True])
+async def test_media_cycle_reclaims_once_and_visits_every_topic(monkeypatch, work):
+    stop = asyncio.Event()
+    topics = []
+    reclaim = AsyncMock(return_value=0)
+    refresh = AsyncMock()
+
+    async def check(*, only_topic, **_):
+        topics.append(only_topic)
+        if work and len(topics) == 1:
+            return worker.OutboxClaim("one", only_topic, {}, 0)
+        if len(topics) == len(worker.MEDIA_CONSUMER_TOPICS):
+            stop.set()
+
+    monkeypatch.setattr(worker, "refresh_memory_router_if_stale", refresh)
+    monkeypatch.setattr(worker, "reclaim_expired_outbox_leases", reclaim)
+    run = AsyncMock(return_value=False)
+    monkeypatch.setattr(worker, "_run_claim", run)
+    monkeypatch.setattr(worker, "claim_next_outbox_event", check)
+    await asyncio.wait_for(worker._media_worker_loop(stop, poll_seconds=0.01), timeout=2)
+    assert tuple(topics) == worker.MEDIA_CONSUMER_TOPICS
+    reclaim.assert_awaited_once()
+    assert refresh.await_count == 1 + int(work)
+    assert run.await_count == int(work)
 
 
 async def test_due_receipts_have_priority_at_serial_boundaries(monkeypatch):

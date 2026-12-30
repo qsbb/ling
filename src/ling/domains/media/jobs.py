@@ -60,7 +60,14 @@ from ling.domains.media.stickers import (
     StickerSighting,
     StickerTags,
 )
-from ling.infra.models import MediaEvidenceRow, MediaReadJob, OutboxEvent
+from ling.infra.models import (
+    BehaviorModelCallRow,
+    MediaEvidenceRow,
+    MediaReadJob,
+    OutboxEvent,
+    utcnow,
+)
+from ling.infra.request_limits import MAX_MODEL_LEASE_SECONDS
 from ling.ops import diagnostics as diag
 from ling.ports.channel import ChannelError, StickerCollection
 
@@ -100,9 +107,7 @@ WorkCheck = Callable[[AsyncSession, MediaReadJob], Awaitable[bool]]
 
 #: 排队截止：登记后 15 分钟还没开始就由清理任务终结（裁决 §3 第 3 步）。
 #:
-#: 为什么是"排队"而不是"总时长"：用户等的是"它什么时候开始读"，而一次读取
-#: 本身有独立的 180 秒执行超时。两者混成一个字段会让"排了很久但刚好开始"的
-#: 作业被误杀。
+#: 开始执行后由模型请求时限和作业租约管理，等待排队的时间不会挤占模型时间。
 MEDIA_READ_QUEUE_DEADLINE = timedelta(minutes=15)
 STICKER_TAG_TOPIC = "media.sticker.tag"
 
@@ -441,13 +446,8 @@ class ReadOutcome:
         return self.state is JobState.succeeded
 
 
-#: 租约时长（秒）。600 秒 = 10 分钟：一次视频读取的硬上限是 180 秒（第 4 步
-#: 才落地执行超时），租约留 3 倍余量，避免"读得慢一点就被别人抢走"。
-#:
-#: 为什么必须比执行时长大而不是相等：抢走之后原执行者的结果会被栅栏丢弃，
-#: 新的执行者从头再读一次——如果租约刚好等于执行时长，慢一点的视频会**永远**
-#: 被抢、永远读不完。
-MEDIA_READ_LEASE_SECONDS = 600
+#: 领取时尚未选择视频供应商。占用覆盖最长可配置请求，发起调用前重新起算。
+MEDIA_READ_LEASE_SECONDS = MAX_MODEL_LEASE_SECONDS
 
 #: 排队截止的兜底：`deadline` 可空（第 2 步的迁移为了可回滚没写非空），
 #: 清理任务对 NULL 用 `requested_at + MEDIA_READ_QUEUE_DEADLINE` 兜。
@@ -526,11 +526,11 @@ async def mark_model_started(
                 MediaReadJob.call_id == call_id,
                 MediaReadJob.state == JobState.running.value,
                 MediaReadJob.lease_generation == lease_generation,
+                MediaReadJob.lease_owner == lease_owner,
+                MediaReadJob.lease_until > moment,
             )
             .values(
                 model_started_at=moment,
-                # 续租：模型这一次调用最多 180 秒，加上取件也远小于 600 秒，
-                # 但从"现在"重新算一次更稳（取件可能已经花掉不少时间）。
                 lease_until=moment + timedelta(seconds=MEDIA_READ_LEASE_SECONDS),
             )
             .execution_options(synchronize_session=False)
@@ -731,7 +731,10 @@ async def run_read_job(
         return MediaEvidenceService(session, actor_id=get_settings().actor_id)
 
     # 冻结本次读取的来源，下载和推理时不占行锁。
-    request = _VideoRequest(call_id, generation, service_factory or default_service, work_check)
+    assert budget_call_id
+    request = _VideoRequest(
+        call_id, generation, service_factory or default_service, work_check, lease_owner, budget_call_id,
+    )
     try:
         async with session_scope() as session:
             source = await request.target(session)
@@ -757,7 +760,7 @@ async def run_read_job(
 
     async def check() -> None:
         async with session_scope() as session:
-            await request.target(session, source)
+            await request.target(session, source, renew=True)
 
     # 只生成候选描述。把写入留到能同时锁定租约、核对原件并提交结果的事务。
     produced = False
@@ -801,7 +804,7 @@ async def _reserve_budget(
 
     return await reserve_video_call(
         session, actor_id=str(get_settings().actor_id),
-        idempotency_key=f"video:{call_id}", lease_owner=lease_owner,
+        idempotency_key=f"video:{call_id}", lease_owner=lease_owner, lease_seconds=MEDIA_READ_LEASE_SECONDS,
     )
 
 
@@ -910,15 +913,19 @@ class _VideoRequest:
     generation: int
     factory: Callable[[AsyncSession], MediaEvidenceService]
     work_check: WorkCheck | None
+    owner: str
+    budget_id: str
 
     async def target(
         self, session: AsyncSession, source: EvidenceView | None = None, *, lock: bool = False,
+        renew: bool = False,
     ) -> EvidenceView:
-        """取件、发送、降级和落库重查同一授权。只在落库事务加锁。"""
+        """用短事务复核来源与执行权，下载和模型调用均在事务外。"""
         from ling.domains.media.service import MediaEvidenceError
 
-        row = await session.get(MediaReadJob, self.call_id, with_for_update=lock)
-        if not row or row.lease_generation != self.generation or row.state != JobState.running:
+        row = await session.get(MediaReadJob, self.call_id, with_for_update=lock or renew)
+        if (not row or row.lease_generation != self.generation or row.state != JobState.running
+                or row.lease_owner != self.owner or not row.lease_until or row.lease_until <= utcnow()):
             raise _ReadStopped(JobState.unknown, "lease_lost")
         if row.cancel_requested_at:
             raise _ReadStopped(JobState.cancelled, "cancel_requested")
@@ -941,6 +948,15 @@ class _VideoRequest:
                 raise _ReadStopped(JobState.failed, "authorization_revoked") from exc
             if row.authorization_ref != f"{who}:{rev}":
                 raise _ReadStopped(JobState.failed, "authorization_revoked")
+        if renew or lock:
+            budget = await session.get(BehaviorModelCallRow, self.budget_id, with_for_update=True)
+            now = utcnow()
+            if (not budget or budget.state != "reserved" or budget.lease_owner != self.owner
+                    or not budget.lease_until or min(budget.lease_until, row.lease_until) <= now):
+                raise _ReadStopped(JobState.unknown, "lease_lost")
+            if renew:
+                # Refresh together after downloads and decoding, including a provider fallback.
+                row.lease_until = budget.lease_until = now + timedelta(seconds=MEDIA_READ_LEASE_SECONDS)
         return view
 
     async def commit(self, source: EvidenceView, read: VideoRead) -> ReadOutcome:

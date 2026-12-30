@@ -681,6 +681,80 @@ async def test_model_started_is_committed_before_the_model_runs(logged_in: TestE
     assert row.lease_until > datetime.now(UTC), "写 model_started_at 时应续租"
 
 
+@pytest.mark.parametrize("case", ["long", "expired", "later", "outbox", "expired_budget", "settled_budget"])
+async def test_video_model_must_still_own_job_and_budget(logged_in, monkeypatch, case):
+    from ling import worker
+
+    monkeypatch.setattr(worker, "WORKER_ID", "media-worker-1")
+    window_id, evidence_id, store = await _session_and_evidence(logged_in)
+    call_id = await _make_job(window_id, evidence_id)
+    await _enqueue_event(call_id)
+    claim = await worker.claim_next_outbox_event(only_topic=MEDIA_READ_TOPIC)
+    assert claim and claim.payload["call_id"] == call_id
+    owned = []
+
+    class Verify(_CountingDescriber):
+        async def preview_video(self, evidence, *, before_call):
+            async with session_scope() as db:
+                job = await db.get_one(MediaReadJob, call_id)
+                budget = await db.scalar(select(BehaviorModelCallRow).where(
+                    BehaviorModelCallRow.idempotency_key == f"video:{call_id}",
+                ))
+                assert budget and job.lease_until
+                if case == "long":
+                    # Download and decoding have already used most of the original lease.
+                    job.lease_until = budget.lease_until = datetime.now(UTC) + timedelta(seconds=20)
+                if case == "expired":
+                    job.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+                if case == "expired_budget":
+                    budget.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+                if case == "outbox":
+                    event = await db.get_one(OutboxEvent, claim.event_id)
+                    event.available_at = datetime.now(UTC) - timedelta(seconds=1)
+            await before_call()
+            async with session_scope() as db:
+                model = await db.get_one(BehaviorModelCallRow, budget.id)
+                current = await db.get_one(MediaReadJob, call_id)
+                if case == "long":
+                    until = datetime.now(UTC) + timedelta(seconds=600)
+                    owned.append(current.lease_until > until and model.lease_until > until)
+                if case == "outbox":
+                    owned.append(await worker._reclaim_expired_outbox_leases(db, now=datetime.now(UTC)) == 0)
+                if case == "later":
+                    current.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+                if case == "settled_budget":
+                    model.state = "failed"
+            return await super().preview_video(evidence, before_call=before_call)
+
+    reader = Verify()
+    result = await _run(call_id, describer=reader, store=store)
+    if case in {"expired", "later", "expired_budget", "settled_budget"}:
+        assert result.state == JobState.unknown and not store[evidence_id].description
+        assert reader.calls == int(case in {"later", "settled_budget"})
+    else:
+        assert result.succeeded and owned == [True] and reader.calls == 1
+
+
+@pytest.mark.parametrize("reason", ["different_worker", "expired"])
+async def test_media_outbox_reclaims_only_unprotected_work(logged_in, reason):
+    from ling import worker
+
+    window_id, evidence_id, _ = await _session_and_evidence(logged_in)
+    call_id = await _make_job(window_id, evidence_id)
+    await _enqueue_event(call_id)
+    claim = await worker.claim_next_outbox_event(only_topic=MEDIA_READ_TOPIC)
+    async with session_scope() as db:
+        owner = worker.WORKER_ID if reason == "expired" else "another"
+        assert await claim_read_job(db, call_id=call_id, lease_owner=owner)
+        event = await db.get_one(OutboxEvent, claim.event_id)
+        event.available_at = datetime.now(UTC) - timedelta(seconds=1)
+        if reason == "expired":
+            (await db.get_one(MediaReadJob, call_id)).lease_until = event.available_at
+    assert await worker.reclaim_expired_outbox_leases() == 1
+    await worker.settle_outbox_event(claim, ok=True)
+    assert (await _event(claim.event_id)).state == "pending"
+
+
 async def test_model_started_rejects_stale_generation(logged_in: TestEnv) -> None:  # noqa: F811
     """旧代次写 `model_started_at` 也会被拒（不然被抢走的执行者会污染状态）。"""
     window_id, evidence_id, _store = await _session_and_evidence(logged_in)
@@ -1135,13 +1209,9 @@ async def test_four_crash_points_are_covered_together(logged_in: TestEnv) -> Non
 
 
 def test_lease_is_longer_than_the_step_four_execution_cap() -> None:
-    """租约（600 秒）必须**明显大于**执行上限（180 秒）。
+    from ling.infra.request_limits import MAX_MODEL_TIMEOUT_SECONDS
 
-    相等或更短时，慢一点的视频会永远被抢走、永远读不完（抢走 → 原结果被栅栏
-    丢弃 → 重来 → 又被抢）。
-    """
-    assert MEDIA_READ_LEASE_SECONDS == 600
-    assert MEDIA_READ_LEASE_SECONDS > 180 * 2
+    assert MEDIA_READ_LEASE_SECONDS > MAX_MODEL_TIMEOUT_SECONDS
 
 
 # ================================================================ 第 1 条：不阻塞对话

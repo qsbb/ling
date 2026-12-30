@@ -2329,10 +2329,20 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
             # 而这条事件只由媒体 worker 消费。
             await reclaim_expired_outbox_leases()
             count = 0
+            refresh = True
             for topic in MEDIA_CONSUMER_TOPICS:
                 if stop.is_set():
                     break
-                count += await drain_outbox(limit=1, only_topic=topic, stop=stop)
+                # Empty topics share the same configuration check. A slow handler
+                # may span a settings change, so refresh again before the next claim.
+                if refresh:
+                    await refresh_memory_router_if_stale()
+                    if stop.is_set():
+                        break
+                claim = await claim_next_outbox_event(only_topic=topic)
+                refresh = claim is not None
+                if claim:
+                    count += int(await _dispatch_claim(claim))
             if not stop.is_set():
                 last_progress = _poll_progress("media_poll", last_progress)
             if count:
@@ -7506,11 +7516,22 @@ class OutboxClaim:
 
 async def _reclaim_expired_outbox_leases(session, *, now: datetime) -> int:  # noqa: ANN001
     """把租约过期的 in-flight 事件放回 pending（崩溃/重启后补投的唯一入口）。"""
+    from ling.infra.models import MediaReadJob
+
+    # A video can renew its own lease after a long download. Only its current
+    # execution owner may hold the matching outbox event beyond the original claim.
+    reading = select(MediaReadJob.call_id).where(
+        MediaReadJob.call_id == OutboxEvent.payload["call_id"].as_string(),
+        MediaReadJob.lease_owner == OutboxEvent.processed_by,
+        MediaReadJob.state == "running",
+        MediaReadJob.lease_until > now,
+    ).correlate(OutboxEvent).exists()
     result = await session.execute(
         update(OutboxEvent)
         .where(
             OutboxEvent.state == "in_flight",
             OutboxEvent.available_at <= now,
+            ~(OutboxEvent.topic.in_((MEDIA_READ_TOPIC, WORK_VIDEO_TOPIC)) & reading),
         )
         .values(
             state="pending",
@@ -7803,23 +7824,27 @@ async def drain_outbox(
         )
         if claim is None:
             break
-        # The original key can contain an actor, date or message reference.
-        # Lease reclamation does not increment attempts, so give each claim a
-        # unique attempt_id even when the retry ordinal remains unchanged.
-        run_id = diag.digest_ref(claim.event_id)
-        with diag.scope(
-            fresh=True, trace_id=claim.diag_trace, operation_id=claim.diag_operation or run_id,
-            run_id=run_id, attempt_id=diag.new_ref(),
-            task=claim.topic if claim.topic in HANDLERS else "unregistered",
-            owner_only=True,
-        ):
-            diag.record("task", "outbox", "started", stage="claim", attempt=claim.attempts + 1,
-                        code="lease_reclaimed" if claim.reclaimed else "")
-            processed += int(await _run_claim(claim))
+        processed += int(await _dispatch_claim(claim))
         # No lease, transaction or task context crosses the checkpoint.
         if between_claims:
             await between_claims()
     return processed
+
+
+async def _dispatch_claim(claim: OutboxClaim) -> bool:
+    # The original key can contain an actor, date or message reference.
+    # Lease reclamation does not increment attempts, so give each claim a
+    # unique attempt_id even when the retry ordinal remains unchanged.
+    run_id = diag.digest_ref(claim.event_id)
+    with diag.scope(
+        fresh=True, trace_id=claim.diag_trace, operation_id=claim.diag_operation or run_id,
+        run_id=run_id, attempt_id=diag.new_ref(),
+        task=claim.topic if claim.topic in HANDLERS else "unregistered",
+        owner_only=True,
+    ):
+        diag.record("task", "outbox", "started", stage="claim", attempt=claim.attempts + 1,
+                    code="lease_reclaimed" if claim.reclaimed else "")
+        return await _run_claim(claim)
 
 
 async def _run_claim(claim: OutboxClaim) -> bool:
