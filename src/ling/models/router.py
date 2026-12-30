@@ -454,9 +454,12 @@ class ModelRouter:
                 # 有回退就换下一家，没有就把原因交给上层——静默失败会让
                 # 用户以为"她今天不想说话"。
                 evidence["result"] = step["result"] = quota_block.kind.value
-                record("model", "candidate", "denied", stage="quota", code=quota_block.kind.value,
-                       called=False, **fields)
-                if quota_block.diagnostic_code in {"global_quota_exhausted", "quota_unavailable"}:
+                code = quota_block.diagnostic_code or quota_block.kind.value
+                record("model", "candidate", "denied", stage="quota", code=code, called=False, **fields)
+                # 全局日额无法核实时所有候选都要停。单家限额不影响独立的备用模型。
+                if code == "global_quota_exhausted" or (
+                    code == "quota_unavailable" and config.request_policy.daily_limit_effective() is not None
+                ):
                     raise quota_block
                 last_error = quota_block
                 continue

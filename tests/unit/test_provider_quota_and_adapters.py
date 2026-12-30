@@ -405,6 +405,119 @@ def _config(*, daily_limit: int | None, provider_id: str = "fake") -> EffectiveC
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [0, 500])
+async def test_provider_only_limit_requires_complete_usage(postgres_session_factory, pending) -> None:
+    """仅设单家上限时，读取故障也不能把暂存增量当成已核实的今日总量。"""
+    from contextlib import asynccontextmanager
+
+    from ling.ports.model import ChatMessageIn
+
+    offline = False
+
+    @asynccontextmanager
+    async def sessions():
+        if offline:
+            raise RuntimeError("unavailable")
+        async with postgres_session_factory() as session:
+            yield session
+
+    store = TokenQuotaStore(sessions)
+    cfg = _config(daily_limit=1000)
+    router = ModelRouter(ProviderRegistry(lambda _pid: None), store)
+    try:
+        await store.record("fake", 700)
+        offline = True
+        if pending:
+            assert await store.record("fake", pending) == pending
+        assert await router._quota_block(_config(daily_limit=-1).providers["fake"]) is None
+        with pytest.raises(ModelError) as exc:
+            async for _ in router.stream(cfg, profile="dialogue.fast", messages=[
+                ChatMessageIn(role="user", content="这一轮不能开始"),
+            ]):
+                pytest.fail("usage not confirmed yet")
+        assert exc.value.diagnostic_code == "quota_unavailable"
+        offline = False
+        result = await router._quota_block(cfg.providers["fake"])
+        if pending:
+            assert result and result.kind == ModelErrorKind.quota_exhausted
+        else:
+            assert result is None
+        assert await store.used("fake") == 700 + pending
+    finally:
+        offline = False
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_provider_limit_includes_unflushed_usage_when_read_is_available(
+    postgres_session_factory, monkeypatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    store = TokenQuotaStore(postgres_session_factory)
+    router = ModelRouter(ProviderRegistry(lambda _pid: None), store)
+    cfg = _config(daily_limit=1000).providers["fake"]
+    try:
+        await store.record("fake", 700)
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_flush_locked", AsyncMock(return_value=None))
+            await store.record("fake", 299)
+            assert await router._quota_block(cfg) is None
+            await store.record("fake", 1)
+            denial = await router._quota_block(cfg)
+            assert denial and denial.diagnostic_code == "quota_exhausted"
+        assert await store.verified_used("fake") == 1000
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+async def test_meter_outage_blocks_only_candidates_that_need_it(shared, caplog) -> None:
+    from contextlib import asynccontextmanager
+    from dataclasses import replace
+
+    from ling.ports.config import RequestPolicy
+    from ling.ports.model import ChatMessageIn
+
+    @asynccontextmanager
+    async def sessions():
+        raise RuntimeError("unavailable")
+        yield
+
+    store = TokenQuotaStore(sessions)
+    primary = _config(daily_limit=1000)
+    backup = _config(daily_limit=None, provider_id="backup")
+    cfg = replace(
+        primary, request_policy=RequestPolicy(daily_token_limit=5000 if shared else None),
+        providers={**primary.providers, **backup.providers},
+        profiles={"dialogue.fast": ProfileBinding("dialogue.fast", "fake", "one", "backup", "two")},
+    )
+    router = ModelRouter(ProviderRegistry(lambda _pid: None), store)
+
+    async def invoke():
+        return [item async for _, item in router.stream(
+            cfg, profile="dialogue.fast", messages=[ChatMessageIn(role="user", content="试一试")],
+        )]
+
+    try:
+        if shared:
+            with pytest.raises(ModelError) as exc:
+                await invoke()
+            assert exc.value.diagnostic_code == "quota_unavailable"
+        else:
+            receipt = (await invoke())[-1]
+            assert receipt.fallback_used and receipt.target.provider_id == "backup"
+        denied = [
+            r.diagnostic for r in caplog.records if getattr(r, "event_name", "") == "diagnostic"
+            and r.diagnostic.get("stage") == "quota"
+        ]
+        assert [(d["code"], d["called"]) for d in denied] == [("quota_unavailable", False)]
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
 async def test_exhausted_quota_blocks_the_call() -> None:
     """额度用完时**不调用 provider**，并给出可执行提示。"""
     quota = _MemoryQuota({"fake": 200000})

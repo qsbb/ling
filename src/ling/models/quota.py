@@ -204,17 +204,27 @@ class TokenQuotaStore:
         return self.today()
 
     async def used(self, provider_id: str) -> int:
+        """供展示和记账使用。读库失败时仍返回本进程能确认的增量。"""
+        total, _ = await self._usage(provider_id)
+        return total
+
+    async def verified_used(self, provider_id: str) -> int | None:
+        """准入必须包含已落库的用量。写入暂时失败但查询成功时仍可核实。"""
+        total, complete = await self._usage(provider_id)
+        return total if complete else None
+
+    async def _usage(self, provider_id: str) -> tuple[int, bool]:
         day = await self.current_day()
         async with self._locks.setdefault(provider_id, asyncio.Lock()):
             return await self._total_locked(provider_id, day)
 
-    async def _total_locked(self, provider_id: str, day: date) -> int:
-        """Use RETURNING on success, fall back to stored + pending after a failed write."""
+    async def _total_locked(self, provider_id: str, day: date) -> tuple[int, bool]:
+        """Use RETURNING on success, otherwise read the stored total and add pending usage."""
         key = (provider_id, day)
         if key in self._pending:
             total = await self._flush_locked(provider_id, day)
             if total is not None:
-                return total
+                return total, True
             self._ensure_flusher()
         pending = self._pending[key].tokens if key in self._pending else 0
         try:
@@ -225,10 +235,10 @@ class TokenQuotaStore:
                         ProviderTokenUsage.day == day,
                     )
                 )
-                return int(tokens or 0) + pending
+                return int(tokens or 0) + pending, True
         except Exception as exc:  # noqa: BLE001
-            logger.warning("读取 token 用量失败（%s）：%s；本次按进程内记账判断", provider_id, exc)
-            return pending
+            logger.warning("无法核实供应商今日用量 provider=%s type=%s", provider_id, type(exc).__name__)
+            return pending, False
 
     async def record(
         self,
@@ -264,7 +274,8 @@ class TokenQuotaStore:
                     cache_input_tokens=prompt_tokens,
                     cached_tokens=cached_tokens,
                 )
-            return await self._total_locked(provider_id, day)
+            total, _ = await self._total_locked(provider_id, day)
+            return total
 
     def _ensure_flusher(self) -> None:
         """确保有一个后台任务在补写。
@@ -473,7 +484,12 @@ async def quota_denial(quota: TokenQuotaStore | None, provider: ProviderConfig) 
             return QuotaDenial(True, used, shared)
         used = total_tokens({provider.provider_id: snapshot.get(provider.provider_id, {})})
     elif local is not None:
-        used = await quota.used(provider.provider_id)
+        # In-memory meters supply their complete total through used() alone.
+        read = getattr(quota, "verified_used", quota.used)
+        verified = await read(provider.provider_id)
+        if verified is None:
+            return QuotaDenial(False, None, local)
+        used = verified
     else:
         return None
     if local is not None and used >= local:
