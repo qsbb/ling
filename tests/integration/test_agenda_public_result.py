@@ -309,21 +309,35 @@ async def test_public_contact_can_distinguish_recipients_with_the_same_name_pref
 
 
 async def test_live_chooser_keeps_its_own_model_deadline_when_sweeps_overlap(logged_in, monkeypatch):
+    from dataclasses import replace
+
     from ling.kernel.scheduled_contact import (
         PUBLIC_CHOICE_SCOPE,
         collect_independent_contact_opportunities,
     )
-    from ling.ports.config import EffectiveConfig
+    from ling.ports.config import ProfileBinding
+    from tests.integration.test_life_schedule_worker import _StubConfig, _usable_config
 
     moment = await _public_broadcast(logged_in, monkeypatch, multiple=True)
     await _public_persona(logged_in)
     _clock(monkeypatch, moment)
-    monkeypatch.setattr(EffectiveConfig, "model_timeout", lambda _self, profile: 300 if profile == "dialogue.fast" else 60)
+
+    def configured(timeout, revision):
+        base = _usable_config()
+        provider = replace(base.providers["fake-main"], provider_id="chooser",
+                           timeout_seconds=timeout, request_mode="custom")
+        profile = ProfileBinding(profile="dialogue.fast", provider_id="chooser", model_id="plan-lite")
+        return replace(base, revision=revision, providers={**base.providers, "chooser": provider},
+                       profiles={**base.profiles, "dialogue.fast": profile})
+
+    active = configured(300, 1)
+    monkeypatch.setattr(worker, "_config_reader", lambda _session: _StubConfig(active))
     entered, release = asyncio.Event(), asyncio.Event()
 
     class Delayed(_ResultRouter):
         async def stream(self, config, *, messages, **kwargs):
             if not self.choices:
+                assert config.model_timeout("dialogue.fast") == 300
                 entered.set()
                 await release.wait()
             async for item in super().stream(config, messages=messages, **kwargs):
@@ -335,7 +349,8 @@ async def test_live_chooser_keeps_its_own_model_deadline_when_sweeps_overlap(log
     try:
         await asyncio.wait_for(entered.wait(), timeout=12)
         # A shorter policy published during the request cannot shorten a lease already taken.
-        monkeypatch.setattr(EffectiveConfig, "model_timeout", lambda _self, profile: 60)
+        active = configured(60, 2)
+        assert active.model_timeout("dialogue.fast") == 60
         async with session_scope() as db:
             assert not await collect_independent_contact_opportunities(
                 db, settings=worker.get_settings(), now=moment + timedelta(seconds=180),
