@@ -591,7 +591,10 @@ async def test_private_writer_sees_when_it_asked_to_return_to_this_draft(logged_
     else:
         route.now = due
         assert await claim(settings, route.now)
-        route.now += timedelta(minutes=2)
+        lease_end = (await _one_work()).wake_at
+        assert lease_end > due
+        assert not await advance(settings, Model(), clock=lambda: lease_end - timedelta(microseconds=1))
+        route.now = lease_end
     next_due = route.now + timedelta(hours=3)
     reread = Model(dict(action="wait", until=next_due.isoformat()))
     assert await advance(settings, reread, clock=lambda: route.now)
