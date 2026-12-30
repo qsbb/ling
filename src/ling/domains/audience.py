@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from sqlalchemy import SQLColumnExpression, false, or_
+from sqlalchemy import SQLColumnExpression, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -31,7 +31,8 @@ from ling.domains.consent.service import ConsentService
 from ling.domains.group_origins import approved_origins
 from ling.domains.private_continuity import Bounds, limits
 from ling.domains.visibility import readable_visibilities
-from ling.infra.models import MemoryEpisode, MemoryRow
+from ling.infra.memory_privacy import open_purge_exists
+from ling.infra.models import MemoryEpisode, MemoryRow, SessionPolicyRow, Window
 
 # 群聊里允许出现的来源可见范围。**只有本群**的 group_scope 与 public。
 _GROUP_ALLOWED_SOURCES = {"group_scope", "public"}
@@ -39,6 +40,32 @@ _GROUP_ALLOWED_SOURCES = {"group_scope", "public"}
 _PRIVATE_ALLOWED_SOURCES = {"subject_private", "window_private", "public"}
 # 记录可以比原件更窄。任一侧限窗或限群时，都要能核实是同一个窗口。
 _WINDOW_SCOPES = frozenset({"window_private", "group_scope"})
+
+
+def allows_current_state(mode: str, *, purge_open: bool) -> bool:
+    """选择与表达都不能把跨窗口的即时感受带进完全隔离或正在清理的会话。"""
+    return not purge_open and mode in {IsolationMode.per_window, IsolationMode.continuous}
+
+
+async def choice_state_visible(
+    session: AsyncSession, *, actor_id: str, window_id: str, subject_id: str | None,
+) -> bool:
+    # 选择时还没有正文的受众快照。用已确认的说话人检查隔离设置。
+    # 没有说话人时只核对窗口范围，不据此推断群成员的身份或关系。
+    audience = subject_id or Window.subject_id
+    query = select(SessionPolicyRow.mode, open_purge_exists(audience)).select_from(Window).outerjoin(
+        SessionPolicyRow, SessionPolicyRow.subject_id == audience,
+    ).where(
+        Window.id == window_id, Window.actor_id == actor_id, Window.archived.is_(False),
+        Window.recovery_owner_subject_id.is_(None),
+    )
+    if subject_id:
+        query = query.where(or_(Window.visibility == "group_scope", Window.subject_id == subject_id))
+    row = (await session.execute(query)).one_or_none()
+    if row is None:
+        return False
+    mode, purge_open = row
+    return allows_current_state(mode if mode is not None else IsolationMode.per_window, purge_open=purge_open)
 
 
 @dataclass(frozen=True)
@@ -176,8 +203,6 @@ class AudienceSnapshot:
         if window_visibility == "group_scope" and whole_group_source_ids:
             # Current originals stay local in isolated mode. Strip out foreign
             # IDs even when the endpoints were separated after model selection.
-            from sqlalchemy import select
-
             from ling.infra.group_identity import retained_original
             from ling.infra.models import Message
 

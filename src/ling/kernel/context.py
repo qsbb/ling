@@ -1292,6 +1292,7 @@ class ContextCompiler:
         window_row = await self._conversation.get_window_for_turn(
             window_id, subject_id=subject_id
         )
+        from ling.domains.audience import allows_current_state
         from ling.kernel.audience import AudienceSnapshot, visibility_set
         from ling.kernel.visibility import group_id_from_window_ref, is_group_visibility
 
@@ -3149,7 +3150,7 @@ class ContextCompiler:
         except Exception as exc:  # noqa: BLE001 - 状态文件不可用时仍可读取独立的情绪记录
             logger.debug("角色状态上下文不可用 type=%s", type(exc).__name__)
         notice_contribution = None
-        if not purge_in_progress and snapshot.mode.value != "sealed":
+        if allows_current_state(snapshot.mode.value, purge_open=purge_in_progress):
             if (current_turn_id and not initiative and getattr(window_row, "channel", None) == "onebot"
                     and recall_connector is not None and is_group == snapshot.is_group):
                 from ling.kernel.onebot_notices import current_notices

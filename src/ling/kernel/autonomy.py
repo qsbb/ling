@@ -136,12 +136,13 @@ class Situation:
     authored_background: str = ""
     setting_source: str | None = None
     relationship_sources: tuple[str, ...] = ()
+    show_current_state: bool = True
 
     @property
     def energy_label(self) -> str:
         from ling.domains.presence.service import describe_availability
 
-        return describe_availability(self.availability)
+        return describe_availability(self.availability) if self.show_current_state else ""
 
     @property
     def resting(self) -> bool:
@@ -572,7 +573,8 @@ def _describe(
         parts.append(f"是否问句：{'是' if ctx.is_question else '否'}")
     if situation is not None:
         # 只陈述状态，不规定语气——怎么表达由人设和模型决定
-        parts.append(f"我此刻：{situation.energy_label}")
+        if energy := situation.energy_label:
+            parts.append(f"我此刻：{energy}")
         if situation.load_text:
             parts.append(situation.load_text)
         if situation.affect_text:
@@ -938,7 +940,7 @@ def make_persona_reader(
 
 
 def make_situation_reader(
-    session: object,
+    session: AsyncSession,
     *,
     actor_id: str,
     window_id: str,
@@ -957,19 +959,28 @@ def make_situation_reader(
     """
 
     async def _read() -> Situation:
+        from ling.domains.audience import choice_state_visible
         from ling.domains.presence.load import InteractionLoadService
         from ling.domains.presence.service import PresenceService
 
+        try:
+            visible = await choice_state_visible(
+                session, actor_id=actor_id, window_id=window_id, subject_id=subject_id,
+            )
+        except Exception as exc:
+            logger.info("无法核实会话隔离设置，跳过跨窗口状态 type=%s", type(exc).__name__)
+            visible = False
+        # 保留睡眠与实际可用性供调度判断。可用性不必进入模型请求。
         availability = "unknown"
         load_text = ""
         band = "low"
         try:
-            view = await PresenceService(session, actor_id=actor_id, policy=life_policy).snapshot()  # type: ignore[arg-type]
+            view = await PresenceService(session, actor_id=actor_id, policy=life_policy).snapshot()
             availability = view.availability
         except Exception as exc:  # noqa: BLE001 - 状态读不到按未知处理
             logger.info("presence 读取失败: %s", type(exc).__name__)
         try:
-            load = await InteractionLoadService(session, actor_id=actor_id).level(  # type: ignore[arg-type]
+            load = await InteractionLoadService(session, actor_id=actor_id).level(
                 scope_key=window_id
             )
             band = load.band
@@ -978,11 +989,15 @@ def make_situation_reader(
             logger.info("交互负担读取失败: %s", type(exc).__name__)
         # 情绪也要进"要不要开口"的判断。原来它只进措辞提示，于是她的判断
         # 对情绪完全免疫——而用户明确要求情绪可以影响回复意愿。
+        if not visible:
+            return Situation(
+                availability=availability, load_band=band, load_text=load_text, show_current_state=False,
+            )
         affect_text = ""
         try:
             from ling.domains.affect.service import AffectService
 
-            affect = AffectService(session, actor_id=actor_id)  # type: ignore[arg-type]
+            affect = AffectService(session, actor_id=actor_id)
             tones: list[str] = []
             global_view = await affect.current()
             if global_view.tone_hint():
@@ -1000,7 +1015,7 @@ def make_situation_reader(
         from ling.kernel.relationship_setting import background
 
         setting = await background(
-            session, actor_id=actor_id, window_id=window_id, subject_id=subject_id, group=False,  # type: ignore[arg-type]
+            session, actor_id=actor_id, window_id=window_id, subject_id=subject_id, group=False,
         ) if subject_id else None
         relationship_hint = ""
         group_relationship_hint = ""
@@ -1010,7 +1025,7 @@ def make_situation_reader(
                 from ling.kernel.relationship_review import choice_notes
 
                 personal, group_relationship_hint = await choice_notes(
-                    session, actor_id=actor_id, window_id=window_id, subject_id=subject_id,  # type: ignore[arg-type]
+                    session, actor_id=actor_id, window_id=window_id, subject_id=subject_id,
                     persona_id=persona_id, group_policy=group_memory_policy, observed=sources,
                 )
                 if personal:

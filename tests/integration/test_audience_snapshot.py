@@ -346,6 +346,63 @@ async def test_sealed_does_not_inject_any_affect(logged_in: TestEnv, affect_fall
     _ = Visibility  # 保持 import 有用
 
 
+@pytest.mark.parametrize("reason", ["private", "group", "group_speaker", "pending_purge"])
+async def test_choice_respects_same_state_boundary_as_the_reply(logged_in: TestEnv, reason, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from ling.domains.affect.service import AffectService
+    from ling.domains.presence.service import PresenceService
+    from ling.infra.models import MemoryPurgeTombstone, SessionPolicyRow
+    from ling.kernel.autonomy import AutonomyTurnService, make_situation_reader
+    from tests.integration.test_autonomy_choice import _Config, _group, _private, _Router
+
+    env = logged_in
+    group = reason.startswith("group")
+    wid = await _window(env, visibility="group_scope" if group else "subject_private")
+    subject = "other_speaker" if reason == "group_speaker" else None if group else env.subject_id
+
+    async def resting(self):
+        return SimpleNamespace(availability="resting")
+
+    monkeypatch.setattr(PresenceService, "snapshot", resting)
+    async with session_scope() as db:
+        affect = AffectService(db, actor_id=env.settings.actor_id)
+        await affect.nudge("tired", 0.8, scope="global")
+        await affect.nudge("uneasy", 0.9, scope="window", window_id=wid)
+
+    async def prompt():
+        async with session_scope() as db:
+            router = _Router()
+            read = make_situation_reader(
+                db, actor_id=env.settings.actor_id, window_id=wid, subject_id=subject,
+                persona_id=env.settings.persona_id, include_activity=True,
+            )
+            assert (await read()).resting  # Scheduling still sees the real availability.
+            await AutonomyTurnService(
+                router=router, config_reader=_Config(), situation_reader=read,
+            ).choose(_group() if group else _private(), text="还有新消息吗")
+            [call] = router.calls
+            return "\n".join(m.content for m in call["messages"])
+
+    ordinary = await prompt()
+    assert "疲倦" in ordinary and "不安" in ordinary and "我此刻：" in ordinary
+    if reason == "pending_purge":
+        async with session_scope() as db:
+            db.add(MemoryPurgeTombstone(
+                id="purge_choice_self", subject_id=env.subject_id, generation=1, state="pending",
+            ))
+    elif reason == "group_speaker":
+        async with session_scope() as db:
+            db.add(SessionPolicyRow(subject_id=subject, mode="sealed"))
+    else:
+        assert (await env.client.put("/v1/isolation", json={"mode": "sealed"})).is_success
+
+    isolated = await prompt()
+    assert "还有新消息吗" in isolated
+    assert "疲倦" not in isolated and "不安" not in isolated
+    assert "我此刻的情绪" not in isolated and "我此刻：" not in isolated
+
+
 async def test_window_affect_does_not_cross_windows(logged_in: TestEnv, affect_fallback_without_living_state) -> None:
     """窗口局部情绪只在本窗口可见。"""
     from ling.domains.affect.service import AffectService
