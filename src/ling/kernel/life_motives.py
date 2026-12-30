@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -54,6 +55,17 @@ class MotiveProjection:
     persona_id: str = ""
     config_revision: int = 0
 
+    def fitting(self, accepts: Callable[[MotiveProjection], bool]) -> MotiveProjection:
+        """Retain the paired wish and reservation together, trying later options if one cannot fit."""
+        if not self.items or accepts(self):
+            return self
+        selected = replace(self, items=())
+        for item in self.items:
+            candidate = replace(selected, items=(*selected.items, item))
+            if accepts(candidate):
+                selected = candidate
+        return selected
+
     def aliases(self, *, prefix: str = "") -> dict[str, MotiveView]:
         return {f"{prefix}m{n}": value for n, value in enumerate(self.items, 1)}
 
@@ -86,7 +98,7 @@ def view(row: LifeMotive) -> MotiveView:
 
 async def read_motive_projection(
     db: AsyncSession, settings: Settings, *, cfg: EffectiveConfig, now: datetime,
-    budget: int | None = 420, active_only: bool = False,
+    budget: int | None = 420, active_only: bool = False, alongside: dict[str, str] | None = None,
 ) -> MotiveProjection:
     if not enabled(settings) or not can_retain(cfg):
         return MotiveProjection()
@@ -104,7 +116,9 @@ async def read_motive_projection(
         rows[1:], key=lambda item: hashlib.sha256(f"{day}:{item.id}".encode()).digest(),
     )
     entries: list[MotiveView] = []
-    bound: dict[str, str] = {}
+    # A private decision may already depend on earlier work or a prior thought.
+    # Keep other eligible motives when one would exceed the provenance ledger.
+    bound = dict(alongside or {})
     limit = cfg.memory.max_injected_memories
     for row in ordered:
         if row.updated_at > now or (row.state == "shelved" and local_day(row.updated_at, timezone) >= day):
