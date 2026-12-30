@@ -3525,15 +3525,13 @@ class ContextCompiler:
             # 由她自己决定（人设自由度），代码只负责把事实摆出来。
             if role == "assistant":
                 content += msg.generation_note
-                if wants_earlier:
-                    # An assistant history entry can otherwise look like a new draft
-                    # between tool calls. The timestamp is creation, not delivery.
-                    where = "本群" if is_group else "本次私聊"
-                    when = ""
-                    if history_local_now and msg.created_at and msg.created_at.tzinfo:
-                        local = msg.created_at.astimezone(history_local_now.tzinfo)
-                        when = f"，记录于 {_history_stamp(local)}"
-                    content += f"（{where}中你发过的话{when}）"
+                if wants_earlier and history_local_now and msg.created_at and msg.created_at.tzinfo:
+                    # Distinguish another day's history from a draft between tool
+                    # calls. The timestamp is creation, not delivery.
+                    local = msg.created_at.astimezone(history_local_now.tzinfo)
+                    if local.date() < history_local_now.date():
+                        where = "本群" if is_group else "本次私聊"
+                        content += f"（{where}中你发过的话，记录于 {_history_stamp(local)}）"
             if getattr(msg, "retracted_at", None) is not None:
                 content = f"{content}{RETRACTED_NOTE}"
             elif not is_group and role == "user" and msg.handled_as == "ignored":
