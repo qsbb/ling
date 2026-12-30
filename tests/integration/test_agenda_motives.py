@@ -16,6 +16,7 @@ from ling.infra.db import independent_session_scope, session_scope
 from ling.infra.models import ScheduleSegmentRow
 from ling.infra.motives import LifeMotive
 from tests.integration.test_agenda_progress import FOCUS, _focus, _outline
+from tests.integration.test_life_model_routing import publish
 from tests.integration.test_life_motives import BIRD, MOTIVES, _visible
 from tests.integration.test_life_motives import motive_gap as motive_gap  # noqa: F401
 from tests.integration.test_life_timeline import TZ
@@ -136,6 +137,9 @@ async def test_saved_plan_keeps_its_actual_sources_when_offered_set_rotates_and_
     logged_in, motive_gap, route, monkeypatch,
 ):
     paths = _desk(logged_in)
+    # With one entry the newest change always occupies the only place. Other
+    # capacities rotate by day and random row ids, so five dates prove nothing.
+    await publish(logged_in.client, {"memory": {"max_injected_memories": 1}})
     saved = await _remember(logged_in, motive_gap)
     monkeypatch.setattr(config, "get_settings", worker.get_settings)
     proof = await _proof(route)
@@ -143,18 +147,15 @@ async def test_saved_plan_keeps_its_actual_sources_when_offered_set_rotates_and_
     async with independent_session_scope() as db:
         original = await db.get_one(LifeMotive, saved["id"])
         key = next(key for key in original.sources if key.startswith("work:"))
-        for n in range(10):
-            motives.remember(
-                db, actor=original.actor_id, persona=original.persona_id,
-                opportunity=f"other-{n}", now=route.now + timedelta(seconds=n),
-                change=motives.MotiveChange("remember_motive", None, f"另一件小事{n}"),
-                sources=original.sources,
-            )
-    for _ in range(5):
-        route.now += timedelta(days=1)
-        if BIRD not in str((await _observe(route)).model_facts()):
-            break
-    assert BIRD not in str((await _observe(route)).model_facts())
+        motives.remember(
+            db, actor=original.actor_id, persona=original.persona_id,
+            opportunity="other", now=route.now + timedelta(minutes=1),
+            change=motives.MotiveChange("remember_motive", None, "另一件小事"),
+            sources=original.sources,
+        )
+    route.now += timedelta(days=1)
+    visible = str((await _observe(route)).model_facts())
+    assert "另一件小事" in visible and BIRD not in visible
     assert await _current(route, proof)
     async with session_scope() as db:
         original = await db.get_one(LifeMotive, saved["id"])
