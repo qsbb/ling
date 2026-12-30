@@ -238,6 +238,59 @@ async def test_local_gallery_permission_and_page_numbers(logged_in, monkeypatch)
     assert not player.downloads
 
 
+@pytest.mark.parametrize("slow", ["choosing", "reading", "leases"])
+async def test_video_step_holds_each_request_through_recovery(logged_in, monkeypatch, slow):
+    from dataclasses import replace
+
+    from sqlalchemy import text
+
+    from ling.infra.models import BehaviorModelCallRow
+    from ling.kernel import video_sessions, video_worker
+    from ling.ports.config import RequestPolicy
+
+    player = Playback(logged_in, monkeypatch)
+    effective = video_worker.effective
+    generate = player.stream
+
+    async def configured(db, settings):
+        cfg = await effective(db, settings)
+        return replace(
+            cfg, request_policy=RequestPolicy(timeout_seconds=460),
+            providers={k: replace(p, timeout_seconds=460) for k, p in cfg.providers.items()},
+        )
+
+    async def concurrent(config, *, messages, **kwargs):
+        phase = "choosing" if kwargs["profile"] == "life.action" else "reading"
+        if phase == "reading" and slow == "leases":
+            async with session_scope() as db:
+                remaining = await db.scalar(text(
+                    "SELECT EXTRACT(EPOCH FROM lease_until - clock_timestamp()) "
+                    "FROM media_slots WHERE phase = 'active'"
+                ))
+                assert remaining > 460
+                reserved = await db.scalar(select(BehaviorModelCallRow.lease_until).where(
+                    BehaviorModelCallRow.kind == "video_watch", BehaviorModelCallRow.state == "reserved",
+                ))
+                assert reserved > player.clock + timedelta(seconds=460)
+        elif phase == slow:
+            player.clock += timedelta(seconds=330)
+            async with session_scope() as db:
+                await video_sessions.recover(db, player.settings.actor_id, player.clock)
+            await player.advance(0, "frames", 1)
+        elif slow == "reading" and phase == "choosing":
+            player.clock += timedelta(seconds=180)
+        async for result in generate(config, messages=messages, **kwargs):
+            yield result
+
+    monkeypatch.setattr(video_worker, "effective", configured)
+    monkeypatch.setattr(player, "stream", concurrent)
+    await player.enqueue([BV])
+    await player.start("long-video")
+    result = await player.advance(0, "frames", 1)
+    assert len(player.prompts) == len(player.seen) == len(player.downloads) == 1
+    assert result.checkpoint["video_session"]["count"] == 1
+
+
 async def test_two_workers_claim_same_batch_once_and_reject_user_completion(logged_in, monkeypatch):
     player = Playback(logged_in, monkeypatch)
     await player.enqueue([BV])

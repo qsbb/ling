@@ -38,12 +38,12 @@ class VideoLease:
 
 
 @asynccontextmanager
-async def acquire_video(row, revision, now, *, local=False):
+async def acquire_video(row, revision, now, *, local=False, lease_seconds=slot.DEFAULT_LEASE_SECONDS):
     """Hold the global media slot through checkpoint commit, never a DB connection."""
     async with session_scope() as db:
         lease = await slot.acquire(
             db, kind=slot.KIND_VIDEO_WATCH if local else slot.KIND_BILIBILI_FEED,
-            window_id="", actor_id=row.actor_id,
+            window_id="", actor_id=row.actor_id, lease_seconds=lease_seconds,
         )
     handle = lease.handle
     if not handle:
@@ -56,6 +56,7 @@ async def acquire_video(row, revision, now, *, local=False):
         async with session_scope() as db:
             reservation = await reserve_video_call(
                 db, actor_id=row.actor_id, idempotency_key=f"public:{row.id}:{revision}", now=now,
+                lease_seconds=lease_seconds,
             )
             call_id = reservation.call_id
             if not call_id:

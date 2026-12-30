@@ -49,6 +49,12 @@ async def active(db, actor: str, *, lock: bool = False) -> ActivityRow | None:
     return await db.scalar(query)
 
 
+def claim_expired(claim: dict, now: datetime) -> bool:
+    # Keep the original recovery window for sessions started before per-stage leases.
+    seconds = claim.get("lease_seconds", DEFAULT_LEASE_SECONDS)
+    return now >= datetime.fromisoformat(claim["at"]) + timedelta(seconds=seconds)
+
+
 async def recover(db, actor: str, now: datetime) -> None:
     """A dead worker must not leave its claim visible as a live viewing session."""
     row = await active(db, actor)
@@ -56,7 +62,7 @@ async def recover(db, actor: str, now: datetime) -> None:
         return
     state = row.checkpoint[KEY]
     token = state.get("claim")
-    stale = token and now >= datetime.fromisoformat(token["at"]) + timedelta(seconds=DEFAULT_LEASE_SECONDS)
+    stale = token and claim_expired(token, now)
     if not stale and await owner_current(db, state["subject"]):
         try:
             if await library.generation(db, state["subject"]) == state["generation"]:

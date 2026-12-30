@@ -120,6 +120,42 @@ class Loop:
 
 
 @pytest.mark.parametrize("video", [False, True])
+async def test_second_worker_does_not_interrupt_waiting_for_public_material(logged_in, monkeypatch, video):
+    from ling.kernel import activity_search
+    from ling.ports.config import RequestPolicy
+
+    loop = Loop(logged_in, await activity(logged_in), monkeypatch)
+    await loop.run(0, {**PUBLIC, "source": "bilibili"} if video else PUBLIC)
+    original = activity_reading.request_behavior
+    read_config = activity_search._config
+
+    async def configured(db, settings):
+        cfg = await read_config(db, settings)
+        return replace(
+            cfg, request_policy=RequestPolicy(timeout_seconds=460),
+            providers={k: replace(v, timeout_seconds=460) for k, v in cfg.providers.items()},
+        )
+
+    async def while_reading(*args, **kwargs):
+        loop.now += timedelta(seconds=280)
+        second = await loop.run(1, OPEN)
+        assert second.state == "running" and second.checkpoint["step"] == 1
+        if video:
+            async with session_scope() as db:
+                reserved = await db.scalar(select(BehaviorModelCallRow.lease_until).where(
+                    BehaviorModelCallRow.kind == "video_watch", BehaviorModelCallRow.state == "reserved",
+                ))
+                assert reserved > loop.now
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(activity_search, "_config", configured)
+    monkeypatch.setattr(activity_reading, "request_behavior", while_reading)
+    row = await loop.run(1, OPEN)
+    assert row.checkpoint["step"] == 2 and row.checkpoint["observation"]["reading"]["note"]
+    assert len(loop.materials) == 1 and len(loop.fetches) == len(loop.decisions) == 2
+
+
+@pytest.mark.parametrize("video", [False, True])
 async def test_pause_next_day_resume_and_settle_only_understood_range(logged_in, monkeypatch, video):
     loop = Loop(logged_in, await activity(logged_in), monkeypatch, native=video)
     search = {**PUBLIC, "source": "bilibili"} if video else PUBLIC

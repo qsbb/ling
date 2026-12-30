@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import sqlalchemy as sa
 
@@ -14,7 +14,7 @@ from ling.domains.activity_sources import source_current
 from ling.domains.agenda.observation_sources import autonomous_life_epoch
 from ling.domains.media import library
 from ling.domains.media.describe import VIDEO_PROFILE
-from ling.domains.media.slot import DEFAULT_LEASE_SECONDS
+from ling.domains.media.slot import model_lease_seconds
 from ling.domains.media.watch import video_quota_denial
 from ling.domains.persona.profile import media_material
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
@@ -272,7 +272,7 @@ async def _claim(settings, activity_id, revision, now):
             return None
         video = deepcopy(row.checkpoint[sessions.KEY])
         if existing := video.get("claim"):
-            if now < datetime.fromisoformat(existing["at"]) + timedelta(seconds=DEFAULT_LEASE_SECONDS):
+            if not sessions.claim_expired(existing, now):
                 return None
             # An orphaned reader may have spent model quota. Recover via a fresh decision.
             await sessions.pause(db, row, "上次执行未完成，确认后可继续", now)
@@ -301,7 +301,9 @@ async def _claim(settings, activity_id, revision, now):
                 await sessions.end(db, row, now, "本轮已没有新的可读内容")
             return None
         token = new_id("look")
-        video.update(stage="choosing", claim={"token": token, "at": now.isoformat()})
+        video.update(stage="choosing", claim={
+            "token": token, "at": now.isoformat(), "lease_seconds": model_lease_seconds(cfg.model_lease("life.action")),
+        })
         sessions.replace_state(row, video)
         return Turn(row, token, revision, cfg, {
             "角色与兴趣": narrative, "当前时间": now.isoformat(), "候选": options,
@@ -315,6 +317,8 @@ async def _current(db, settings, turn: Turn, now, *, lock=False, claim_only=Fals
         raise Changed("活动已变更")
     if claim_only:
         return row
+    if sessions.claim_expired(row.checkpoint[sessions.KEY]["claim"], now):
+        raise Changed("视频处理占用已失效")
     _, _, stamp = await _authority(db, settings, row, now)
     if stamp != turn.stamp:
         raise Changed("人设、休息状态或授权已更新，请重新决定")
@@ -381,7 +385,7 @@ async def _browse(settings, turn: Turn, response, clock, check) -> None:
         _advance(db, row, video, now)
 
 
-async def _decide(settings, router, turn: Turn, clock, check) -> tuple[int, str] | None:
+async def _decide(settings, router, turn: Turn, clock, check) -> tuple[int, str, int] | None:
     if not router:
         raise Changed("当前没有可用的决策模型")
     await check()
@@ -427,6 +431,10 @@ async def _decide(settings, router, turn: Turn, clock, check) -> tuple[int, str]
             video["reason"] = "她略过了这条" if action == "skip" else "她留到稍后看"
             _advance(db, row, video, now)
             return None
+        # The decision and the reading are distinct requests, sometimes on different providers.
+        profile = VIDEO_PROFILE if action in ("frames", "album") else "life.action"
+        lease = model_lease_seconds(turn.config.model_lease(profile), preparation=activity_reading.OPEN_TIMEOUT)
+        video["claim"].update(at=now.isoformat(), lease_seconds=lease)
         video.update(stage="reading", mode=action, reason="")
         sessions.replace_state(row, video)
         await db.flush()
@@ -434,7 +442,7 @@ async def _decide(settings, router, turn: Turn, clock, check) -> tuple[int, str]
             row.id, receipt_ref=turn.claim, at=now, foreground=True, focus="浏览视频",
             step="已选中一条", last_operation="准备读取", resume_point="接着上次确认的位置",
         )
-    return number, action
+    return number, action, lease
 
 
 async def _commit(settings, turn: Turn, number, action, proof, reason, lease, now):
@@ -490,7 +498,7 @@ async def step(settings, router, *, activity_id: str, revision: int, clock) -> N
         selected = await _decide(settings, router, turn, clock, check)
         if selected is None:
             return
-        number, action = selected
+        number, action, lease_seconds = selected
         entry, item, _ = turn.cards[number]
         if action in ("frames", "album"):
             denial = await video_quota_denial(
@@ -499,7 +507,7 @@ async def step(settings, router, *, activity_id: str, revision: int, clock) -> N
             if denial:
                 raise Changed(denial)
         async with activity_reading.acquire_video(
-            turn.activity, turn.revision, clock(), local=item.platform == "douyin",
+            turn.activity, turn.revision, clock(), local=item.platform == "douyin", lease_seconds=lease_seconds,
         ) as media:
             if media.reason:
                 raise Changed(media.reason)

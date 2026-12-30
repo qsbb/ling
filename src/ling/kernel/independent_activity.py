@@ -1193,6 +1193,8 @@ async def step(
         row = await load(session, lock=True)
         if row is None:
             return
+        if activity_search.in_progress(row, revision, now):
+            return
         if video_sessions.is_session(row):
             from ling.kernel import video_worker
 
@@ -1621,7 +1623,9 @@ async def step(
     async with session_scope() as session:
         now = clock()
         row = await load(session, lock=True)
-        if row is None or await pause_for_rest(session, row, now, generation) is None:
+        if row is None or activity_search.in_progress(row, revision, now):
+            return
+        if await pause_for_rest(session, row, now, generation) is None:
             return
         if not await check_result(session, row, now):
             return

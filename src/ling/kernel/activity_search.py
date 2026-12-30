@@ -12,6 +12,8 @@ from typing import TypeGuard
 from ling.capabilities.tools import ToolOutcome, ToolRegistry
 from ling.capabilities.web_search import WEB_SEARCH_TOOL_ID, register_web_search, search_sources
 from ling.domains.activity_sources import source_current
+from ling.domains.media import slot
+from ling.domains.media.describe import VIDEO_PROFILE
 from ling.domains.persona.profile import visible_entries
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.infra.db import session_scope
@@ -96,13 +98,14 @@ async def _topics(db, config) -> list[str]:
     ]
 
 
-async def offer(db, settings, row, intent) -> dict:
+async def offer(db, settings, row, intent, *, config=None) -> dict:
     if not await _self_initiated(db, row, intent) or emergency_stopped(settings):
         return {}
     previous = row.checkpoint.get("observation") or {}
     if previous and previous.get("tool") != WEB_SEARCH_TOOL_ID:
         return {}
-    config = await _config(db, settings)
+    if config is None:
+        config = await _config(db, settings)
     used = {r["source"] for r in row.checkpoint.get("public_searches", [])}
     enabled = search_sources(config.dialogue, settings.brave_search_api_key)
     sources = [s for s in enabled if s not in used]
@@ -163,6 +166,15 @@ async def _new_topic(settings, router, clock) -> tuple[str, list[str]]:
     return _public_topic(picked.get("query")), interests
 
 
+def in_progress(row, revision: int, now: datetime) -> bool:
+    """Duplicate checks and the original reader must agree on the same reservation."""
+    claim = row.checkpoint.get("public_search_pending")
+    if not claim or claim["step"] != revision:
+        return False
+    seconds = claim.get("lease_seconds", activity_reading.OPEN_TIMEOUT + 10)
+    return now < datetime.fromisoformat(claim["at"]) + timedelta(seconds=seconds)
+
+
 @asynccontextmanager
 async def execute(settings, router, row, revision, data, decision, clock):
     # Keep resource ownership across the outer write transaction even on early exits.
@@ -218,7 +230,8 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
             intent = await db.get(IntentRow, fresh.intent_id)
             if not intent or (intent.explicit_deadline and intent.expires_at and clock() >= intent.expires_at):
                 return False
-            allowed = await offer(db, settings, fresh, intent)
+            cfg = await _config(db, settings)
+            allowed = await offer(db, settings, fresh, intent, config=cfg)
             available = (number in allowed.get("可打开的编号及进度", {}) if opening
                          else selected in allowed.get("来源", ()))
             if (not available or not await source_current(db, fresh)
@@ -233,12 +246,20 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
                     return False
                 cursor = current
             if checking:
-                return claim == reservation
+                return claim == reservation and in_progress(fresh, revision, clock())
             if claim and claim["step"] == revision:
-                duplicate = clock() - datetime.fromisoformat(claim["at"]) < timedelta(
-                    seconds=activity_reading.OPEN_TIMEOUT + 10
-                )
+                duplicate = in_progress(fresh, revision, clock())
                 return False
+            if opening:
+                profile = VIDEO_PROFILE if source == "bilibili" else "life.action"
+                request = cfg.model_lease(profile)
+                reservation.update(
+                    at=clock().isoformat(),
+                    lease_seconds=(
+                        slot.model_lease_seconds(request, preparation=activity_reading.OPEN_TIMEOUT)
+                        if source == "bilibili" else activity_reading.OPEN_TIMEOUT + request.total_seconds()
+                    ),
+                )
             fresh.checkpoint = {**fresh.checkpoint, "public_search_pending": reservation}
         blocked = emergency_stopped(settings)
         return not blocked
@@ -249,7 +270,9 @@ async def read(settings, router, row, revision, data, decision, clock, stack):
 
         lease = activity_reading.VideoLease()
         if source == "bilibili":
-            lease = await stack.enter_async_context(activity_reading.acquire_video(row, revision, clock()))
+            lease = await stack.enter_async_context(activity_reading.acquire_video(
+                row, revision, clock(), lease_seconds=reservation["lease_seconds"],
+            ))
             lease.cursor = cursor
 
         async def recheck():
