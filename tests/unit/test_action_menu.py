@@ -211,7 +211,11 @@ def test_short_action_examples_do_not_suppress_private_speech():
         assert menu.parse(prefix + marker).body == prefix + marker
     example = menu.parse(f"<<动作 {menu.code} 原文>>\n{marker}")
     assert example.literal and example.body == marker and not example.actions
-    assert Candidate(ActionMenu()).feed(marker) == marker
+    no_menu = Candidate(ActionMenu())
+    assert not no_menu.feed(marker)
+    blocked = no_menu.finish()
+    assert blocked.rejected and not no_menu.reselect_private(blocked)
+    assert Candidate(ActionMenu()).feed("示例：" + marker) == "示例：" + marker
     call = ActionMenu(call=True)
     assert call.issue([]) and Candidate(call).feed(marker) == marker
     assert menu.parse(f"<<动作 {menu.code} 引用 m1>>\n示例\n{marker}").body == f"示例\n{marker}"
@@ -222,10 +226,10 @@ def test_short_action_examples_do_not_suppress_private_speech():
         assert visible + selected.body == sample and not selected.actions and not selected.rejected
 
 
-@pytest.mark.parametrize("stale", [True, False])
-async def test_follow_up_is_text_only_and_does_not_stream_a_prior_action(stale):
+@pytest.mark.parametrize("answer", ["<<动作 {code} 戳 u1>>\n错误", "<<贴表情 m1 👍>>\n错误", "补答"])
+async def test_follow_up_is_text_only_and_does_not_stream_a_prior_action(answer):
     menu = _offered()
-    answer = f"<<动作 {menu.code} 戳 u1>>\n错误" if stale else "补答"
+    answer = answer.format(code=menu.code)
     calls = []
 
     class Router:
@@ -256,7 +260,7 @@ async def test_follow_up_is_text_only_and_does_not_stream_a_prior_action(stale):
     )
     assert len(calls) == 1 and all(m.content != menu.prompt for m in calls[0])
     streamed = "".join(queue.get_nowait().data["text"] for _ in range(queue.qsize()))
-    assert streamed == result == ("" if stale else answer)
+    assert streamed == result == ("补答" if answer == "补答" else "")
 
 
 def test_code_excludes_both_visible_text_and_recent_decisions(monkeypatch):
