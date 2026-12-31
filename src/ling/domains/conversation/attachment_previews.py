@@ -9,6 +9,7 @@ from datetime import datetime
 
 from sqlalchemy import and_, select
 
+from ling.domains.media.chat_video import video_file
 from ling.infra.memory_privacy import hidden_media_source
 from ling.infra.models import MediaEvidenceRow, MessageAttachment, utcnow
 
@@ -44,7 +45,8 @@ def preview(row: MessageAttachment, evidence: MediaEvidenceRow | None, hidden: b
     # Only the opaque fingerprint can cross the HTTP boundary. Changing an attachment
     # in place invalidates the old rendering even if its public path stays identical.
     version = hashlib.sha256(json.dumps((
-        row.id, row.message_id, row.window_id, row.content_sha256, row.kind, refs, row.evidence_id,
+        row.id, row.message_id, row.window_id, row.content_sha256, row.kind, row.display_name,
+        row.size_bytes, row.ordinal, refs, row.evidence_id,
         bound, end.isoformat() if end else None,
     ), sort_keys=True).encode()).hexdigest()[:24]
     local = bound if bound and bound.startswith("file:") else None
@@ -55,6 +57,11 @@ def preview(row: MessageAttachment, evidence: MediaEvidenceRow | None, hidden: b
         reason = "expired"
     elif (row.evidence_id or refs.get("evidence_bound")) and (evidence is None or hidden):
         reason = "evidence_lost"
-    elif local is None and remote is None:
+    elif video_file(row.kind, row.display_name):
+        if not refs.get("file_id") or refs.get("segment_type") != "file":
+            reason = "missing"
+    elif local is None and remote is None and not (
+        row.kind == "video" and (refs.get("media_ref") or refs.get("history_lookup"))
+    ):
         reason = "missing"
     return Preview(version, end, reason, local, remote)

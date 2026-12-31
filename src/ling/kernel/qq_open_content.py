@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.service import ConversationService, QuoteAttachment, ReplyReference
+from ling.domains.media.chat_video import video_file
 from ling.domains.media.routing import VISUAL_KINDS, use_dialogue_original
 from ling.infra.models import MessageAttachment, Window
 from ling.infra.platform_window import split_window_ref
@@ -80,6 +81,14 @@ async def open_content(
     ref = ReplyReference(platform_message_id, message, attachments=(item,))
     if parts[1] == "private" and row.kind not in VISUAL_KINDS | {"forward", "link"}:
         return blank
+    if parts[1] == "group" and video_file(row.kind, row.display_name):
+        from ling.kernel.qq_file_video import watch_selected_file
+
+        return await watch_selected_file(
+            session, row=row, window=window, origin=origin, connector=connector, router=router,
+            config_reader=config_reader, dialogue_original=dialogue_original, platform_id=platform_message_id,
+            group=parts[2], author=message.sender_subject_id,
+        )
     if (dialogue_original and row.kind in VISUAL_KINDS and config_reader is not None
             and use_dialogue_original(await config_reader.effective(), row.kind)):
         from ling.kernel.qq_direct_media import direct_original

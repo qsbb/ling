@@ -12,6 +12,7 @@ import { QuoteBlock, parseQuotedMessageText, type QuoteReference } from './chat/
 import { AlertIcon, CheckIcon, PinIcon, RefreshIcon, StopIcon } from './Icons';
 import { PROMPT_DRAWER_ID, PROMPT_ENTRY_LABEL } from './PromptDrawer';
 import { AttachmentPreview, previewKey, type OpenPreview } from './chat/AttachmentPreview';
+import { VideoAttachment } from './chat/VideoAttachment';
 import { PlatformAvatar } from './PlatformAvatar';
 import { RecallCard, RecallUnavailableCard } from './RecallCard';
 import { VoicePlayer, type VoiceMessageView } from './VoicePlayer';
@@ -794,6 +795,9 @@ function MessageAttachments({
         const key = previewKey(att, index);
         const label = cleanText(att.label) ?? MEDIA_LABELS[att.kind] ?? '附件';
         if (att.kind === 'face') return <QQNativeFace key={key} id={att.face_id} />;
+        if (att.kind === 'video' && att.attachment_id && (att.preview_url || att.preview_status)) {
+          return <VideoAttachment key={key} att={att} label={label} icon={<MediaKindIcon kind="video" />} />;
+        }
         if (att.kind === 'image' || att.kind === 'sticker') {
           return <AttachmentPreview key={key} att={att} label={label} own={own}
             icon={<MediaKindIcon kind={att.kind} />} open={onPreviewImage} />;

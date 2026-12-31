@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from ling.capabilities.tools import ToolHandler, ToolRisk, ToolSpec
 from ling.domains.conversation.service import ConversationService
+from ling.domains.media.chat_video import video_file
 from ling.domains.media.routing import VISUAL_KINDS, use_dialogue_original
 from ling.domains.media.service import CHAT_MEDIA_KINDS
 from ling.infra.db import session_scope
@@ -212,8 +213,9 @@ class QQBrowse:
         rows = (await db.execute(select(MessageAttachment, IdempotencyKey.result_ref).join(
             IdempotencyKey, IdempotencyKey.key == MessageAttachment.message_id,
         ).where(MessageAttachment.message_id.in_(ids), MessageAttachment.window_id == window.id,
-                MessageAttachment.actor_id == window.actor_id, MessageAttachment.kind.in_(VISUAL_KINDS),
+                MessageAttachment.actor_id == window.actor_id, MessageAttachment.kind.in_(VISUAL_KINDS | {"file"}),
                 IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE))).all()
+        rows = [(a, mid) for a, mid in rows if a.kind != "file" or video_file(a.kind, a.display_name)]
         reader = existing
         if reader is None:
             if not rows:
@@ -325,7 +327,7 @@ class QQBrowse:
             if row["message_id"] != self.current_mid and row["message_id"] not in self.batch_media_mids:
                 continue
             for item in row["attachments"]:
-                if use_dialogue_original(self.config, item["kind"]):
+                if not item.get("from_file") and use_dialogue_original(self.config, item["kind"]):
                     opened = json.loads(await self.open({"message_id": row["message_id"], "item_number": item["number"]}))
                     immediate.append({"number": item["number"], "state": opened["state"]})
         if immediate:

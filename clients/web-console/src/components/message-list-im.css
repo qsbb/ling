@@ -752,3 +752,37 @@
 }
 
 .message__media-label { overflow-wrap: anywhere; }
+
+.message__clip {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.message__clip .message__media {
+  margin: 0;
+  text-align: start;
+  min-height: 44px;
+  border-style: solid;
+  cursor: pointer;
+}
+.message__clip .message__media:disabled { cursor: default; }
+.message__clip .message__media:not(:disabled):hover { border-color: var(--accent); }
+.message__clip .message__media-icon { width: 30px; height: 30px; border-radius: 50%; }
+.message__clip .message__media-icon svg { width: 21px; height: 21px; }
+.message__clip video {
+  display: block;
+  width: min(360px, 100%);
+  max-height: 52vh;
+  background: #111;
+  border-radius: 10px;
+}
+.message__clip-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  gap: 6px;
+}
+.message__clip-caption .ghost-button { flex-shrink: 0; font-size: inherit; }

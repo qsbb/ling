@@ -83,6 +83,9 @@ LONG_VIDEO_SECONDS = 120.0
 # 视频下载上限。视频比图片大得多，但 20MB 已经能覆盖手机拍的短视频；
 # 再大就超出"看一眼"的合理成本。
 MAX_VIDEO_BYTES = 20 * 1024 * 1024
+# Match the QQ transport budget for chat. Keep the public library upload and
+# native model input budgets separate from locally sampled chat attachments.
+MAX_CHAT_VIDEO_BYTES = 32 * 1024 * 1024
 # 单次 ffmpeg 抽帧的超时。抽 16 帧是秒级的事，卡住说明文件坏了。
 FFMPEG_TIMEOUT = 60.0
 
@@ -311,7 +314,7 @@ async def extract_frames(
         raise VideoReadError("本机没有 ffmpeg，取不到视频内容")
     if not data:
         raise VideoReadError("视频内容为空")
-    if len(data) > MAX_VIDEO_BYTES:
+    if len(data) > MAX_CHAT_VIDEO_BYTES:
         raise VideoReadError(f"视频太大（{len(data) // (1024 * 1024)}MB）")
 
     with tempfile.TemporaryDirectory(prefix="ling-video-") as tmp:
@@ -399,6 +402,7 @@ __all__ = [
     "LONG_VIDEO_SECONDS",
     "MARKER_RE",
     "MAX_FRAMES",
+    "MAX_CHAT_VIDEO_BYTES",
     "MAX_VIDEO_BYTES",
     "TARGET_FPS",
     "FrameSample",

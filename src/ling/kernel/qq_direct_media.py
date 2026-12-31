@@ -5,12 +5,19 @@ import asyncio
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.media.chat_video import verified_mime
 from ling.domains.media.service import MediaEvidenceService
-from ling.domains.media.video import MAX_VIDEO_BYTES
+from ling.domains.media.video import (
+    MAX_CHAT_VIDEO_BYTES,
+    MAX_VIDEO_BYTES,
+    VideoReadError,
+    extract_frames,
+    guess_video_suffix,
+)
 from ling.infra.models import MessageAttachment, Window
 from ling.kernel.quote_media import current_media_source
 from ling.kernel.quote_resolver import ContentOrigin
-from ling.ports.channel import ChannelError
+from ling.ports.channel import AttachmentReadError, ChannelError
 from ling.ports.model import ChatMessageIn, ImagePart, VideoPart
 
 
@@ -31,6 +38,14 @@ def _original_mime(data: bytes, kind: str, provided: str) -> str | None:
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return "image/webp"
     return declared if declared.startswith("image/") else None
+
+
+async def video_frames(data: bytes, mime: str, platform_id: str, ordinal: int) -> ChatMessageIn:
+    frames = await extract_frames(data, suffix=guess_video_suffix(mime), timed_upload=True)
+    return ChatMessageIn(
+        role="user", content=f"QQ 消息 {platform_id} 的附件 {ordinal + 1}（视频抽帧，仅部分画面，无音轨）",
+        images=tuple(ImagePart.from_bytes(frame, "image/jpeg") for frame in frames.frames),
+    )
 
 
 async def direct_original(db: AsyncSession, *, window: Window, origin: ContentOrigin, connector,
@@ -58,8 +73,14 @@ async def direct_original(db: AsyncSession, *, window: Window, origin: ContentOr
             data, mime = await fetch(evidence.media_ref)
     except (TimeoutError, ChannelError, ValueError, OSError):
         return "failed", None
-    if not data or (row.kind == "video" and len(data) > MAX_VIDEO_BYTES):
+    if not data or (row.kind == "video" and len(data) > MAX_CHAT_VIDEO_BYTES):
         return "unavailable", None
+    if row.kind == "video" and len(data) > MAX_VIDEO_BYTES:
+        try:
+            sample = await video_frames(data, await verified_mime(data), platform_id, row.ordinal)
+        except (AttachmentReadError, VideoReadError, OSError):
+            return "unsupported_type", None
+        return ("original_attached", sample) if await source() else ("unavailable", None)
     mime = _original_mime(data, row.kind, mime)
     if not mime:
         return "unsupported_type", None

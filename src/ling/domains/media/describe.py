@@ -48,6 +48,7 @@ from ling.domains.media.service import (
     MediaEvidenceService,
 )
 from ling.domains.media.video import (
+    MAX_CHAT_VIDEO_BYTES,
     MAX_VIDEO_BYTES,
     extract_frames,
     guess_video_suffix,
@@ -261,12 +262,14 @@ class VisualReader:
 
     async def read_video(
         self, data: bytes, mime: str, *, mode: str, recheck: AuthorizationCheck | None = None,
-        before_call: AuthorizationCheck | None = None,
+        before_call: AuthorizationCheck | None = None, verified_file: bool = False,
     ) -> VideoRead:
-        if len(data) > MAX_VIDEO_BYTES:
+        if len(data) > MAX_CHAT_VIDEO_BYTES:
             raise MediaReadError(f"视频太大（{len(data) // (1024 * 1024)}MB）")
 
         fallback_reason: str | None = None
+        if mode == "native" and len(data) > MAX_VIDEO_BYTES:
+            fallback_reason = "原片超出原生输入预算，改为在本地抽帧"
         # 媒体类型不是视频（例如本地落盘的后缀不认识、或引用缺 mime）时
         # **不要**硬塞给原生模式：那会发出 `data:application/octet-stream`，
         # 供应商要么报错要么"看到坏字节"。退回抽帧——ffmpeg 自己会看容器头，
@@ -298,7 +301,12 @@ class VisualReader:
         if mode != "native" or fallback_reason is not None:
             if fallback_reason:
                 record("media", "describe", "degraded", stage="frames", code="video_fallback", fallback=True)
-            sample = await extract_frames(data, suffix=guess_video_suffix(mime))
+            if verified_file or len(data) > MAX_VIDEO_BYTES:
+                # For group files and large clips, pin the demuxer and sample by duration.
+                suffix = ".webm" if data.startswith(b"\x1aE\xdf\xa3") else ".mp4"
+                sample = await extract_frames(data, suffix=suffix, timed_upload=True)
+            else:
+                sample = await extract_frames(data, suffix=guess_video_suffix(mime))
             prompt = (
                 f"{VIDEO_DESCRIBE_PROMPT}你只看到了按时间排列的 {sample.count} 帧。"
                 "只描述可见片段，不推断帧间动作、声音或结局。"

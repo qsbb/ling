@@ -25,6 +25,7 @@ from ling.domains.conversation.service import (
     split_window_ref,
     visible_to_model,
 )
+from ling.domains.media.chat_video import video_file
 from ling.domains.media.service import CHAT_MEDIA_KINDS
 from ling.infra.models import (
     IdempotencyKey,
@@ -537,7 +538,9 @@ class QQViewport:
             for a in by_message[row.id]:
                 num = a.ordinal + 1
                 self._items[mid, num] = a.id
-                chips.append({"number": num, "kind": a.kind, "name": _label(a.display_name, 150),
+                clip = group and video_file(a.kind, a.display_name)
+                chips.append({"number": num, "kind": "video" if clip else a.kind, "name": _label(a.display_name, 150),
+                              **({"from_file": True} if clip else {}),
                               "size_bytes": a.size_bytes, **previews.get(a.id, {})})
             name, account = members[row.id]
             entry = {

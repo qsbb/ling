@@ -1992,6 +1992,7 @@ class ConversationService:
         platform_kinds = {"image": "image", "emoji": "sticker", "audio": "voice",
                           "video": "video", "file": "file", "onlinefile": "file"}
         from ling.domains.conversation import attachment_previews
+        from ling.domains.media.chat_video import video_file
 
         records = await self._session.execute(
             attachment_previews.attachments(self._actor_id, window_id)
@@ -2002,11 +2003,15 @@ class ConversationService:
             if kind is None:
                 continue
             ref = record.platform_ref or {}
+            if video_file(record.kind, record.display_name):
+                owner = await self._session.get(Window, window_id)
+                if owner and owner.channel == "onebot" and owner.visibility == "group_scope":
+                    kind = "video"
             face_id = ref.get("element_id") if ref.get("segment_type") == "face" else None
             item: dict[str, Any] = {"kind": "face" if face_id else kind, "evidence_id": record.evidence_id,
                                     "face_id": face_id, "label": record.display_name,
                                     "platform": True, "segment_type": ref.get("segment_type")}
-            if kind in ("image", "sticker") and not face_id:
+            if kind in ("image", "sticker", "video") and not face_id:
                 preview = attachment_previews.preview(record, evidence, hidden)
                 item.update(attachment_id=record.id, preview_version=preview.version,
                             preview_status=preview.reason, preview_expires_at=preview.expires)

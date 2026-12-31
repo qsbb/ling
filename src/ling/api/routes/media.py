@@ -65,6 +65,7 @@ from ling.api.deps import CurrentAuth, DbSession, SettingsDep, authorize_message
 from ling.api.errors import LingError, not_found
 from ling.domains.media import exports as exports_mod
 from ling.domains.media.assets import AssetNotFound, AssetView, load_asset
+from ling.domains.media.chat_video import verified_mime, video_file
 from ling.domains.media.image_format import sniff_image_mime as _sniff_image_mime
 from ling.domains.media.playback import (
     VoiceAsset,
@@ -75,7 +76,7 @@ from ling.domains.media.playback import (
 )
 from ling.domains.media.storage import GeneratedMediaStorage, MediaStorageError
 from ling.infra.security import load_signing_root_key
-from ling.ports.channel import ChannelError, MediaFetchError
+from ling.ports.channel import AttachmentReadError, ChannelError, ChannelErrorKind, MediaFetchError
 
 logger = logging.getLogger("ling.api.media")
 
@@ -174,7 +175,7 @@ def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
         return None
 
 
-def _audio_response(
+def _playback_response(
     *,
     data: bytes,
     mime_type: str,
@@ -182,12 +183,7 @@ def _audio_response(
     etag: str | None = None,
     extra_headers: dict[str, str] | None = None,
 ) -> Response:
-    """把字节包成一支持 Range 的响应。**授权在此之前完成。**
-
-    `Cache-Control: private`：音频是私密内容，允许浏览器缓存以便拖动不重新
-    下载，但绝不允许中间代理（CDN/共享缓存）存一份。`no-store` 会让每次拖动
-    都重新拉整段，反而是更差的选择。
-    """
+    """为已授权的媒体生成支持 Range 的响应。QQ 视频用临时播放地址，覆盖默认缓存策略。"""
     size = len(data)
     headers: dict[str, str] = {
         "Accept-Ranges": "bytes",
@@ -258,7 +254,7 @@ async def get_generated_media(
         logger.error("生成媒体记录存在但文件缺失：digest=%s", row.digest[:12])
         raise not_found(_MEDIA_MISSING) from None
 
-    return _audio_response(
+    return _playback_response(
         data=data,
         mime_type=row.mime_type,
         range_header=request.headers.get("range"),
@@ -632,13 +628,17 @@ async def get_message_attachment_preview(
                 MessageAttachment.id == attachment_id, MessageAttachment.message_id == message_id,
                 Message.window_id == session_id, Message.retracted_at.is_(None),
                 Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
-                MessageAttachment.kind.in_(("image", "emoji")),
+                MessageAttachment.kind.in_(("image", "emoji", "video", "file")),
             )
         )).first()
         if pair is None or origin.actor_id != settings.actor_id:
             raise not_found(_MEDIA_MISSING)
         row, evidence, hidden = pair
-        return origin, row.platform_ref or {}, attachment_previews.preview(row, evidence, hidden)
+        if row.kind == "file" and (
+            not video_file(row.kind, row.display_name) or origin.visibility != "group_scope"
+        ):
+            raise not_found(_MEDIA_MISSING)
+        return origin, row, attachment_previews.preview(row, evidence, hidden)
 
     async def route_for(origin: Window, ref: dict):
         receiver = ref.get("receiver")
@@ -670,7 +670,10 @@ async def get_message_attachment_preview(
             return "wrong_route"
         return connector, receipt
 
-    window, ref, preview = await resolve(auth)
+    window, row, preview = await resolve(auth)
+    ref = row.platform_ref or {}
+    video = row.kind in {"file", "video"}
+
     def fail(reason: str) -> Response:
         return _preview_failure(attachment_id, preview.version, reason)
 
@@ -678,38 +681,72 @@ async def get_message_attachment_preview(
         return fail(preview.reason)
     loaded = _read_local_preview_image(
         preview.local, media_root=settings.data_dir / "media",
-    ) if preview.local else None
+    ) if preview.local and not video else None
     if loaded is not None:
         data, mime = loaded
     else:
-        if not preview.remote:
+        if not preview.remote and not video:
             return fail("missing")
         route = await route_for(window, ref)
         if isinstance(route, str):
             return fail(route)
         connector, receipt = route
         verify = getattr(connector, "verified_recovery_receiver", None)
+        reverify = video
         # Never keep a read transaction open during the login probe or download.
         await session.commit()
         if (not callable(verify) or await verify(refresh=True) != receipt.account
                 or receiver_for(request.app, connector, receipt.instance) != receipt):
             failure = "unverified"
         else:
+            from ling.kernel.qq_attachment_source import group_video, renewed_attachment
+
+            parts = split_window_ref(window.platform_reference)
+            group = parts[2] if parts and parts[1] == "group" else ""
             failure = None
+            mime = ""
             try:
-                data, _ = await connector.fetch_media(preview.remote)
+                if row.kind == "file":
+                    data, mime = await group_video(session, connector, window, row, group)
+                else:
+                    try:
+                        if not preview.remote:
+                            raise MediaFetchError(ChannelErrorKind.unsupported, "缺少链接",
+                                                  code="media_address_missing", called=False)
+                        data, _ = await connector.fetch_media(preview.remote)
+                    except MediaFetchError as exc:
+                        if exc.http_status not in {401, 403, 404, 410} and preview.remote:
+                            raise
+                        fresh_source = await renewed_attachment(session, connector, window, row)
+                        url = fresh_source.media_ref if fresh_source else None
+                        if not url or url == preview.remote or not url.startswith(("https://", "http://")):
+                            raise
+                        reverify = True
+                        data, _ = await connector.fetch_media(url)
+                    if video:
+                        mime = await verified_mime(data)
+            except AttachmentReadError as exc:
+                failure = {"too_large": "oversize", "unsupported_type": "format", "expired": "expired",
+                           "channel_unavailable": "unsupported"}.get(exc.state, "network")
             except ChannelError as exc:
                 failure = _download_outcome(exc)
+        if reverify and not failure and (not callable(verify) or await verify(refresh=True) != receipt.account):
+            return fail("unverified")
         session.expire_all()
-        current, current_ref, fresh = await resolve(await connection_auth(request, session))
+        current, current_row, fresh = await resolve(await connection_auth(request, session))
         if fresh.reason:
             return fail(fresh.reason)
-        if fresh.version != preview.version or await route_for(current, current_ref) != route:
+        if fresh.version != preview.version or await route_for(current, current_row.platform_ref) != route:
             return fail("source_changed")
         if failure:
             return fail(failure)
         if receiver_for(request.app, connector, receipt.instance) != receipt:
             return fail("unverified")
+        if video:
+            return _playback_response(
+                data=data, mime_type=mime, range_header=request.headers.get("range"),
+                extra_headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+            )
         image_mime = _sniff_image_mime(data)
         if len(data) > _MAX_PREVIEW_IMAGE_BYTES:
             return fail("oversize")
