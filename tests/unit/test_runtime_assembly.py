@@ -60,6 +60,8 @@ async def test_settings_only_and_missing_connection_factory_are_distinct():
 def test_worker_manifest_reports_actual_bindings_and_guards_miswiring(monkeypatch):
     snapshot = worker.dispatch_manifest()
     assert snapshot["life.plan"] == ("manual",)
+    assert snapshot["life.wake_reflection"] == ("outbox",)
+    assert worker.HANDLERS["life.wake_reflection"] is worker.handle_wake_reflection
     assert snapshot["desktop.activity.decide"] == ("legacy",)
     assert snapshot["schedule.observation-replan"] == ("periodic", "outbox")
     assert snapshot["media.video.read"] == ("media",)
