@@ -217,6 +217,33 @@ def quoted_actions(material: Iterable[str]) -> frozenset[str]:
     return frozenset(found)
 
 
+def format_issue(raw: str, *, json_choice: bool) -> str:
+    """Describe an already rejected draft without retaining its text or parameters."""
+    text = raw.strip()
+    if not text:
+        return "empty"
+    if json_choice and text.startswith("{"):
+        return "json"
+    if not text.startswith("<<<"):
+        return "missing"
+    if text.count(_REPLY) > 1:
+        return "multiple"
+    if _REPLY in text:
+        if _END not in text:
+            return "unclosed"
+        if not text.endswith(_END):
+            return "trailing"
+        body = text.partition(_REPLY)[2][:-len(_END)]
+        if any(not part.strip() for part in body.split(_SPLIT)):
+            return "empty"
+        if any(_CONTROL.search(part) for part in body.split(_SPLIT)):
+            return "nested"
+    for name, empty in _HEAD.findall(text):
+        if not empty and f"<<<{name}/>>>" not in text:
+            return "unclosed"
+    return "combination"
+
+
 def parse_group_output(
     raw: str,
     *,

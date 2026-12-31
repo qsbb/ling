@@ -290,6 +290,8 @@ async def test_bad_group_tags_get_one_fresh_choice_before_delivery(room, draft, 
         ("retry", "failed" if code == "group_format" else "succeeded", code),
     ]
     assert "内部草稿" not in str(rows)
+    assert rows[0]["format_issue"] == ("trailing" if "尾巴" in draft else "unclosed")
+    assert rows[1].get("format_issue") == ("unclosed" if code == "group_format" else None)
     logs = await room.env.client.get("/v1/logs/inbound")
     (entry,) = logs.json()["items"]
     assert "内部草稿" not in logs.text

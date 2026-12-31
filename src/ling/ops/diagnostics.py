@@ -140,6 +140,16 @@ ACTION_FAILURES = {
     "private_unfinished_tool": "私聊工具调用没有完整结束",
     "group_format": "群聊动作格式无效",
 }
+_GROUP_FORMAT = {
+    "empty": "缺少内容或分段为空",
+    "missing": "未以群聊标签开头",
+    "json": "重选结果不是有效的单项选择",
+    "multiple": "重复声明回复",
+    "unclosed": "动作标签未闭合",
+    "trailing": "回复结束后仍有内容",
+    "nested": "正文中混入动作标记",
+    "combination": "标签、参数或动作组合无效",
+}
 _REASONS = {
     **ACTION_FAILURES,
     "invalid_model_output": "模型输出未通过格式校验",
@@ -400,6 +410,8 @@ def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
             data[key] = value
         if key in ("stage", "code", "task", "profile") and _TOKEN.fullmatch(value):
             data[key] = value
+        if key == "format_issue" and value in _GROUP_FORMAT:
+            data[key] = value
         if (
             key in ("instance_id", "model_id", "provider_id")
             and _MODEL.fullmatch(value)
@@ -462,6 +474,8 @@ def description(data: dict[str, Any]) -> tuple[str, str]:
     elif "timeout" in code and not reason:
         reason = "等待超时"
     message = f"{label} · {reason or OUTCOMES[outcome]}"
+    if action == "group_decision" and data.get("format_issue") in _GROUP_FORMAT:
+        message += " · " + _GROUP_FORMAT[data["format_issue"]]
     if data.get("called") is False and action in {"candidate", "probe"}:
         message += " · 未发起请求"
     if data.get("output_chars") == 0:

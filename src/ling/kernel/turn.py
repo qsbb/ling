@@ -6663,10 +6663,17 @@ class _StreamState:
             return
         # These are decision counts, independent of later transport receipts.
         # No action arguments, message bodies or rejected drafts enter diagnostics.
+        issue = None
+        if code in {"group_format", "group_missing_label"}:
+            from ling.capabilities.group_tags import format_issue
+
+            issue = format_issue(
+                self.candidate.held, json_choice=self.group_retry and not self.candidate.menu.preselected,
+            )
         record(
             "dialogue", "group_decision", outcome,
             stage="retry" if self.group_retry else "first", code=code,
-            owner_only=True, is_group=True,
+            owner_only=True, is_group=True, format_issue=issue,
         )
         self.group_recorded = True
 
