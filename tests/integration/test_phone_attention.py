@@ -69,6 +69,123 @@ async def _phone(env):
         return await PhoneService(db, actor_id=env.settings.actor_id).current()
 
 
+async def _meal_activity(env, *, end, brief=True):
+    from ling.domains.presence.service import PresenceService
+    from ling.infra.models import ActivityRow, ScheduleSegmentRow
+    from ling.kernel.independent_activity import consider
+    from tests.integration.test_work import Model
+
+    await _seed_ready_segment(kind="meal", title="午饭")
+    async with session_scope() as db:
+        (await db.get_one(ScheduleSegmentRow, "seg_qa_now")).end_at = end
+    await worker.handle_life_tick({})
+    async with session_scope() as db:
+        aid = await db.scalar(select(ActivityRow.id).where(ActivityRow.schedule_segment_id == "seg_qa_now"))
+    model = Model(
+        {"action": "body", "kind": "drink", "movement": "喝了一口水"},
+        {"subject": "self", "recipient": "self", "outcome": "partial", "portion": 5},
+    ) if brief else Model({"action": "simulate"})
+    await consider(env.settings, model, source_activity_id=aid, now=utcnow())
+    await worker.handle_life_tick({})
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        assert row.state == "running" and row.simulation_action == ("喝水（部分）" if brief else "午饭")
+        presence = PresenceService(db, actor_id=env.settings.actor_id)
+        if brief:
+            scene = await presence.scene()
+            assert scene.activity_id != aid and not scene.describe()
+        else:
+            assert (await presence.scene()).activity_id == aid
+    return aid
+
+
+@pytest.mark.parametrize("look", [True, False])
+async def test_brief_action_leaves_group_available_until_meal_boundary(logged_in, monkeypatch, endpoint, look):
+    from ling.kernel.group_focus import make_focused_readiness
+    from tests.integration.test_phone_schedule_fallback import _dashboard, _phone_section
+
+    env = logged_in
+    await _prepare(env, monkeypatch)
+    mid, wid = await _enqueue(env)
+    end = utcnow() + timedelta(minutes=12, seconds=23)
+    await _meal_activity(env, end=end)
+    data = _phone_section(await _dashboard(env))["data"]
+    assert data["next_look_interval_minutes"] == 30
+    async with session_scope() as db:
+        policy = SimpleNamespace(quiet_start=(0, 0), quiet_end=(0, 0), rest_may_skip=True)
+        ready = make_focused_readiness(
+            session=db, window=await db.get_one(Window, wid), policy=policy, timezone=None,
+        )
+        choice = await ready(utcnow())
+        assert choice.can_look and choice.scene == "unknown"
+    endpoint.script.extend([LOOK, PASS] if look else [({"content": '{"action":"leave"}'}, "stop")])
+    await worker.handle_attention_tick({})
+    info = json.loads(endpoint.requests[0]["messages"][1]["content"])
+    assert info["当前计划类别"] == "meal" and "眼前" not in info and "喝水" not in str(info)
+    phone = await _phone(env)
+    assert phone.next_look_at == end
+    assert (phone.last_looked_at is not None) is look
+    async with session_scope() as db:
+        assert (await db.get_one(Message, mid)).attention_state == ("seen" if look else "unseen")
+
+
+async def test_momentary_action_does_not_delay_a_private_ticket(logged_in, monkeypatch):
+    from ling.domains.presence.service import PresenceService
+    from ling.infra.models import AttentionTicketRow
+    from tests.integration import test_attention_tickets as tickets
+
+    env = logged_in
+    monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
+    await tickets._setup(env)
+    aid = await _meal_activity(env, end=utcnow() + timedelta(minutes=40))
+    async with session_scope() as db:
+        # 升级前已提交的整段专注也应当立即失效。
+        presence = PresenceService(db, actor_id=env.settings.actor_id)
+        await presence.commit_scene(state="focus", activity_id=aid, source_event_ids=["schedule_segment:seg_qa_now"])
+        scene = await presence.scene()
+        assert scene.expired and not scene.describe()
+    await tickets._say(env, "午安", 45601)
+    async with session_scope() as db:
+        ticket = (await db.scalars(select(AttentionTicketRow))).one()
+        assert ticket.wait_reason == "burst" and not ticket.busy_kind
+    assert await tickets.process_due_tickets(env.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
+    incoming, = await tickets._rows(["午安"])
+    assert incoming.attention_state == "seen"
+
+
+async def test_ongoing_meal_keeps_its_own_cadence_and_busy_state(logged_in, monkeypatch):
+    from ling.infra.models import ScheduleSegmentRow
+    from ling.kernel.attention_state import current_attention
+
+    env = logged_in
+    actor = env.settings.actor_id
+    monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
+    end = utcnow() + timedelta(minutes=18)
+    await _meal_activity(env, end=end, brief=False)
+    async with session_scope() as db:
+        now = utcnow()
+        current = await current_attention(db, actor, now)
+        _, schedule = await phone_attention.current_schedule(db, actor, now)
+        interval = current.phone_interval(PhoneService(db, actor_id=actor), schedule)
+        assert current.availability.busy
+        assert interval.minutes == 30 and interval.ends_at == end
+
+        # 父段仍在进行，细化步骤有自己的类别和边界，不能沿用笼统的专注间隔。
+        parent = await db.get_one(ScheduleSegmentRow, "seg_qa_now")
+        parent.is_leaf = False
+        await db.flush()
+        step_end = end - timedelta(minutes=10)
+        db.add(ScheduleSegmentRow(
+            id="seg_qa_step", plan_id=parent.plan_id, actor_id=actor, parent_id=parent.id, parent_key=parent.id,
+            layer="hour", kind="chore", title="收拾桌子", start_at=now, end_at=step_end, status="current",
+            commitment_level="tentative", is_leaf=True, revision_created=parent.revision_created, source="rule",
+        ))
+        await db.flush()
+        _, schedule = await phone_attention.current_schedule(db, actor, now)
+        interval = current.phone_interval(PhoneService(db, actor_id=actor), schedule)
+        assert interval.minutes == 20 and interval.ends_at == step_end
+
+
 @pytest.mark.parametrize(("selection", "finish"), [
     ('{"action":"leave"}', "stop"), ('{"action":"look","index":true}', "stop"),
     ('{"action":"look","index":2}', "stop"), ('{"action":"look","index":1}', "length"),
@@ -186,6 +303,7 @@ async def test_sleep_plan_is_a_reminder_while_awake(logged_in, monkeypatch, endp
 @pytest.mark.parametrize("waiting", [True, False])
 async def test_actual_attention_beats_a_different_plan(logged_in, monkeypatch, endpoint, waiting):
     from ling.domains.activity.service import ActivityService
+    from ling.infra.models import ScheduleSegmentRow
     from ling.kernel.ticket_availability import current_ticket_availability
     from tests.integration.test_phone_schedule_fallback import _dashboard, _phone_section
 
@@ -194,6 +312,8 @@ async def test_actual_attention_beats_a_different_plan(logged_in, monkeypatch, e
     await _enqueue(logged_in)
     await _seed_ready_segment(kind="work" if waiting else "social", title="无关的安排")
     async with session_scope() as db:
+        # An unrelated short plan must not truncate the real foreground interval.
+        (await db.get_one(ScheduleSegmentRow, "seg_qa_now")).end_at = utcnow() + timedelta(minutes=3)
         tasks = ActivityService(db, actor_id=actor)
         item = await tasks.propose(kind="work", origin="tool_receipt", visibility="actor_private")
         await tasks.transition(item.activity_id, "running")

@@ -32,7 +32,13 @@ from ling.domains.attention.service import (
 from ling.domains.conversation.service import pending_group_input, visible_to_model
 from ling.domains.fallback import DependencyValue
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
-from ling.domains.phone.service import DEFAULT_IDLE_MINUTES, PhoneService, ScheduleNow, schedule_at
+from ling.domains.phone.service import (
+    DEFAULT_IDLE_MINUTES,
+    PhoneInterval,
+    PhoneService,
+    ScheduleNow,
+    schedule_at,
+)
 from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.service import _in_quiet_hours
 from ling.infra.models import (
@@ -90,7 +96,7 @@ async def record_qq_view(
         async with session.begin_nested():
             _, schedule = await current_schedule(session, actor_id, at)
             attention = await current_attention(session, actor_id, at)
-            minutes = attention.phone_interval(phone, schedule).minutes
+            minutes = attention.phone_interval(phone, schedule).minutes_from(at)
     except Exception as exc:  # noqa: BLE001
         logger.info("手机间隔暂用空档值 type=%s", type(exc).__name__)
         minutes = DEFAULT_IDLE_MINUTES
@@ -240,7 +246,7 @@ class Selection:
     actor_id: str
     until: datetime
     stamp: datetime
-    interval: int
+    interval: PhoneInterval
     revision: int
     notice: Notification | None
     interested: bool
@@ -324,7 +330,7 @@ async def finish_choice(
             notice = replace(current, observation=notice.observation, attention=notice.attention)
     # Genuine leave uses the normal schedule. Errors and invalidated choices only
     # delay another attempt by the scheduler's minimum model interval.
-    delay = (timedelta(minutes=selection.interval) if selection.status == "leave"
+    delay = (timedelta(minutes=selection.interval.minutes_from(now)) if selection.status == "leave"
              else timedelta(seconds=MIN_LLM_INTERVAL_SECONDS))
     changed = await session.scalar(update(PhoneStateRow).where(
         PhoneStateRow.actor_id == actor_id, PhoneStateRow.state == "idle",
@@ -461,7 +467,7 @@ async def _choose(
             "群通知选择 profile=life.action status=%s timeout_s=%s first_ms=%s elapsed_ms=%d fallback=%s",
             status, timeout, first_ms, (monotonic() - start) * 1000, fallback,
         )
-        return Selection(actor_id, until, stamp, interval.minutes, effective.revision, picked, interested, status)
+        return Selection(actor_id, until, stamp, interval, effective.revision, picked, interested, status)
 
     if background is not None:
         background.start(decide)

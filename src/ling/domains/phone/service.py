@@ -153,6 +153,14 @@ class PhoneInterval:
 
     minutes: int
     resolved: ResolvedInput[int]
+    ends_at: datetime | None = None
+
+    def minutes_from(self, now: datetime) -> float:
+        """基于日程的间隔只在该时段有效。跨过边界后让调度重新核实占用。"""
+        if self.ends_at is None:
+            return self.minutes
+        remaining = (self.ends_at - now) / timedelta(minutes=1)
+        return min(self.minutes, max(remaining, 0))
 
     @property
     def used_default(self) -> bool:
@@ -244,7 +252,7 @@ class PhoneService:
         return True
 
     async def observe_qq_view(
-        self, *, message_count: int, now: datetime | None = None, next_in_minutes: int | None = None,
+        self, *, message_count: int, now: datetime | None = None, next_in_minutes: float | None = None,
     ) -> None:
         """An explicit successful QQ viewport action; not a physical unlock, reply or read receipt."""
         from sqlalchemy.dialects.postgresql import insert
@@ -318,7 +326,7 @@ class PhoneService:
         return self._view(row)
 
     async def schedule_next(
-        self, *, minutes: int, now: datetime | None = None
+        self, *, minutes: float, now: datetime | None = None
     ) -> PhoneView:
         """只改"下次什么时候看"，不动状态。
 
@@ -365,7 +373,10 @@ class PhoneService:
             ),
             default=DEFAULT_IDLE_MINUTES, default_reason=reason, allow_degraded=True,
         )
-        return PhoneInterval(minutes=resolved.value, resolved=resolved)
+        return PhoneInterval(
+            minutes=resolved.value, resolved=resolved,
+            ends_at=dependency.value.ends_at if dependency.value and not resolved.used_default else None,
+        )
 
     @staticmethod
     def interval_from_attention(kind: str, *, resting: bool = False) -> PhoneInterval:
@@ -390,7 +401,8 @@ class PhoneService:
         """
         interval = self.interval_from_schedule(dependency)
         log_fallback(interval.resolved, consumer="phone.next_look")
-        view = await self.schedule_next(minutes=interval.minutes, now=now)
+        moment = now or utcnow()
+        view = await self.schedule_next(minutes=interval.minutes_from(moment), now=moment)
         return view, interval
 
 

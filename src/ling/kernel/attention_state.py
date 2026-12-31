@@ -26,9 +26,11 @@ class AttentionNow:
     stopping_place: bool | None = None
     # 仅复查本次选择，禁止将内部标识传给模型。
     version: tuple[object, ...] = ()
+    scheduled_activity: bool = False
 
     def phone_interval(self, phone: PhoneService, schedule: DependencyValue[ScheduleNow]) -> PhoneInterval:
-        if self.kind:
+        # 日程场景由父段建立，手机按当前最具体的步骤安排。独立前台任务有自己的节奏。
+        if self.kind and not (self.scheduled_activity and schedule.value):
             return phone.interval_from_attention(self.kind, resting=self.resting)
         return phone.interval_from_schedule(schedule)
 
@@ -94,4 +96,7 @@ async def current_attention(session: AsyncSession, actor: str, now: datetime) ->
         # Keep the internal cadence. The ticket may mention being busy, never
         # infer a specific action from an attention category.
         busy = Availability(busy.kind, ordinary_kind="focus")
-    return AttentionNow(busy, scene.state, version=(body.generation, scene.activity_id, scene.committed_at))
+    return AttentionNow(
+        busy, scene.state, version=(body.generation, scene.activity_id, scene.committed_at),
+        scheduled_activity=scene.is_schedule_simulation,
+    )
