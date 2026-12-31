@@ -1428,6 +1428,31 @@ function importBody(files: File[]) {
   `superseded_segment_count` 计数——用来标"计划改动过"。
 - `anchor_kind=sleep` 表示为休息预留的时段。是否开始睡觉要核对实际记录。
 
+#### 身体详情与模拟睡眠
+
+仅主人账号可以访问 `GET /v1/life/body`。响应不缓存。`timezone` 为角色作息时区，
+`sleep_sessions[]` 按最近一次入睡倒序列出最近七个本地日的记录，归入醒来日
+（仍在睡时归到当前日）。同一就寝时段内明确续睡的记录合并展示。闭目小休、
+尝试失败、已撤回或失效的记录不计入睡眠。昨晚的主睡还会提供 `recap_day`，
+供当天摘要使用。即使在午夜前已醒，次日仍可回顾，时长只计入原来的归属日。
+
+| 字段 | 含义 |
+| --- | --- |
+| `id`、`kind`、`day` | 首段记录 ID、主睡 `main` / 小睡 `nap` / 打盹 `doze` / 补觉 `catch_up`、归属日 |
+| `summary`、`feeling` | 自然语言经过与可空的醒后自述。自述异步生成，未生成时只显示经过 |
+| `started_at`、`through`、`ended_at` | 开始、已记录到的时刻、实际结束时刻。未结束时最后一项为 `null` |
+| `sleep_seconds`、`awake_seconds`、`longest_seconds`、`awakenings` | 实睡、间隙、最长连续睡眠的秒数，以及中途醒来的次数 |
+| `interrupted`、`wake_reason` | 最后一段是否中断及来源。手动 `owner`、轻唤 `gentle`、即时响应 `immediate`、来电 `call`，无来源为 `null` |
+| `stages[]` | 每段含 `started_at`、`ended_at` 和 `stage`。浅睡 `N1` / `N2`、深睡 `N3`、快速眼动 `REM`、确认的清醒间隙 `W`、已睡但未分期 `S` |
+
+分期只模拟已过去的时间。中途醒因已知时，对应的 `W` 段还提供 `wake_reason`。
+通过 `POST /v1/life/body` 的 `action=profile` 保存
+`profile.sleep_stages`，默认开启，修改只影响新入睡的片段。历史时长不补造分期。
+所有操作带上当前的 `generation`。轻声叫醒用 `action=gentle_wake`，每次新尝试提供
+独立的 `stimulus_id`，重试复用同一个值。`wake_result` 可为 `awake`、`stirred`、
+`asleep` 或 `unknown`。只有 `awake` 结束这次睡眠。直接结束休息用 `action=interrupt`。
+若记录已经变化，收到 HTTP 409 时先重新读取。
+
 ### 11.5 `facts[]` 中的活动与选择
 
 每条包含 `activity_id`、`kind`、`state`、`origin`、`evidence_kind`、`started_at`、
@@ -1777,7 +1802,9 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 | `scene.note` | 面向查看者的简短状态或缺失原因 |
 | `scene.simulation_name` | 有权查看进行中的日程模拟时，提供活动名称。散步和外出办事都可使用 `errand` 处理消息节奏，界面用此名称区分两者 |
 | `scene.valid_until` | 这次模拟场景的有效期限。到期收起正在发生的描述，重新读取后核对结果 |
-| `availability` | 根据精力和社交负担得出的可用性，与当前场景独立 |
+| `availability` | `available` 或 `low`，仅描述交流负担，不能据此判断是否在忙或睡着 |
+| `social_load` | 当前模拟社交负担，与睡眠记录独立 |
+| `sleep_summary` | 可选的自然语言睡眠经过，仅主人可见。无可用记录或无权查看时为 `null`。醒后本人感受只在主人的身体详情中显示 |
 | `describe`、`describe_note` | 为兼容旧客户端保留的空字符串 |
 | `fallback` | 见 §13.2，`upstream=scene` |
 

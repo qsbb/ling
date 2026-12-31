@@ -94,5 +94,5 @@ async def test_cancelled_waiter_does_not_prevent_later_read(web_env):
                 await asyncio.gather(waiter, return_exceptions=True)
     async with factory() as observer:
         row = await PresenceService(observer, actor_id='independent-cancel')._row()
-        assert (row.energy, row.social_load, row.revision) == (70, 20, 0)
+        assert (row.energy, row.social_load, row.revision) == (None, 20, 0)
         assert await observer.scalar(select(1)) == 1

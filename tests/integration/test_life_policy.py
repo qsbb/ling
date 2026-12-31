@@ -1,8 +1,6 @@
 """⑧ 生活与活动 的设置面：生活节奏从设置写进 presence 与 agenda。
 
-这些参数原来散在两个域的模块级常量里（场景 TTL、精力衰减、社交负担、
-同时挂几件小事）。抽成策略是因为它们直接决定「像不像人」——精力掉太快
-显得虚弱，社交负担恢复太慢会一直不想说话。
+旧版客户端可能仍提交精力衰减配置。忽略废弃字段，同时保留同次提交的有效设置。
 
 三条硬约束（本文件钉住）：
 
@@ -22,7 +20,7 @@ from ling.domains.agenda.service import AgendaService
 from ling.domains.presence.service import PresenceService
 from ling.infra.db import session_scope
 from ling.ports.config import LifePolicy
-from ling.settings.service import _life_policy
+from ling.settings.service import _life_policy, effective_from_payload, payload_from_effective
 from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
@@ -31,7 +29,6 @@ ACTOR = "actor_ling"
 
 DEFAULTS = {
     "scene_ttl_minutes": 15,
-    "energy_decay_per_hour": 1.5,
     "social_load_per_turn": 3.0,
     "social_load_decay_per_hour": 6.0,
     "max_live_plans": 4,
@@ -70,7 +67,6 @@ async def test_life_roundtrip(logged_in: TestEnv) -> None:
     )
     assert body["life"] == {
         "scene_ttl_minutes": 40,
-        "energy_decay_per_hour": 3.0,
         "social_load_per_turn": 8.0,
         "social_load_decay_per_hour": 12.0,
         "max_live_plans": 2,
@@ -86,7 +82,7 @@ async def test_life_partial_update_keeps_other_fields(logged_in: TestEnv) -> Non
 
     assert body["life"]["max_live_plans"] == 6
     assert body["life"]["scene_ttl_minutes"] == 40, "没传的字段被重置了"
-    assert body["life"]["energy_decay_per_hour"] == DEFAULTS["energy_decay_per_hour"]
+    assert body["life"]["social_load_per_turn"] == DEFAULTS["social_load_per_turn"]
 
 
 async def test_memory_and_life_do_not_overwrite_each_other(logged_in: TestEnv) -> None:
@@ -110,7 +106,7 @@ async def test_memory_and_life_do_not_overwrite_each_other(logged_in: TestEnv) -
     [
         ("scene_ttl_minutes", 0),
         ("scene_ttl_minutes", 5000),
-        ("energy_decay_per_hour", -1),
+        ("social_load_per_turn", -1),
         ("social_load_per_turn", 200),
         ("social_load_decay_per_hour", -0.5),
         ("max_live_plans", 0),
@@ -126,6 +122,16 @@ async def test_out_of_range_is_rejected(
     assert response.status_code == 422, response.text
 
 
+def test_old_life_config_reads_and_exports_without_retired_fields() -> None:
+    legacy = {"energy_decay_per_hour": 3, "energy_recover_per_hour": 8, "scene_ttl_minutes": 45}
+    config = effective_from_payload(
+        {"life": legacy}, revision=7, persona_default="", log_denials_default=True,
+    )
+    assert config.life == LifePolicy(scene_ttl_minutes=45)
+    assert payload_from_effective(config)["life"] == {**DEFAULTS, "scene_ttl_minutes": 45}
+    assert legacy["energy_decay_per_hour"] == 3
+
+
 def test_dirty_value_is_clamped_on_read() -> None:
     policy = _life_policy(
         {
@@ -137,7 +143,7 @@ def test_dirty_value_is_clamped_on_read() -> None:
         }
     )
     assert policy.scene_ttl_minutes == 1440
-    assert policy.energy_decay_per_hour == 0.0
+    assert not hasattr(policy, "energy_decay_per_hour")
     assert policy.social_load_per_turn == DEFAULTS["social_load_per_turn"]
     assert policy.social_load_decay_per_hour == 100.0
     assert policy.max_live_plans == 1

@@ -326,6 +326,7 @@ async def refresh_config_if_stale(runtime: ChatRuntime) -> None:
 
 async def _confirm_transcription(
     session: AsyncSession, source: TranscribedInput, *, actor_id: str, window_id: str,
+    commit_input: bool = True,
 ) -> None:
     """慢决策之后按原作业、来源消息与授权复核，和轮次接收一起提交。"""
     job = await session.get(AsrJob, source.job_id, populate_existing=True, with_for_update=True)
@@ -350,8 +351,9 @@ async def _confirm_transcription(
         or message.recalled_at is not None or message.retracted_at is not None
     ):
         raise TranscriptionError("cancelled", "原消息已变更或撤回")
-    job.submission = "committed"
-    job.submitted_at = datetime.now(UTC)
+    if commit_input:
+        job.submission = "committed"
+        job.submitted_at = datetime.now(UTC)
 
 
 async def _lock_decision_target(
@@ -637,7 +639,37 @@ async def receive_input(
         )
     quotes_work_invitation = False
     if forget is None:
+        from ling.domains.presence.availability import rest
+        from ling.domains.work.service import serialize
         from ling.kernel.private_interaction import can_share_dialogue
+        from ling.kernel.sleep_interrupt import interrupt_sleep
+
+        # 网页和已授权的设备对话需要本人现在参与。控制请求、重放和失效转写不会走到这里。
+        db = conversation.session
+        woke = None
+        if (await rest(db, settings.actor_id, datetime.now(UTC))).mode == "sleep":
+            await serialize(db, settings.actor_id)
+            await _lock_decision_target(db, window, source)
+            if body.verify_device:
+                await body.verify_device(db)
+            if voice:
+                await _confirm_transcription(
+                    db, voice, actor_id=settings.actor_id, window_id=window.id, commit_input=False,
+                )
+            existing = await conversation.find_turn(window.id, body.client_turn_id)
+            if existing is not None:
+                return await replay_existing(existing)
+            now = datetime.now(UTC)
+            state = await rest(db, settings.actor_id, now)
+            if state.mode == "sleep":
+                woke = await interrupt_sleep(
+                    db, actor=settings.actor_id, cfg=await config.effective(), now=now,
+                    generation=state.generation, reason="immediate",
+                )
+                if not woke:
+                    raise LingError(ErrorCode.conflict, "当前睡眠状态已变化，请重试", status_code=409)
+            # 不持角色锁等待模型。只有这份输入后续被接收时才产生已读证据。
+            await db.commit()
 
         # The chooser may run on a separate profile. Give it the fact of
         # the reply, never the old message, excerpt or any reading data.
@@ -667,6 +699,8 @@ async def receive_input(
             )
         if decision.model_status is not ModelStatus.not_asked:
             await _lock_decision_target(conversation.session, window, source)
+        if woke:
+            await woke.finish_choice(db)
     else:
         decision = TurnChoice(respond=True, reason="处理定向遗忘请求")
 

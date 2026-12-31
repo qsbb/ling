@@ -106,7 +106,6 @@ describe('LifeNowPage unified tabs and single h1', () => {
           return json({
             life: {
               scene_ttl_minutes: 30,
-              energy_decay_per_hour: 5,
               social_load_per_turn: 3,
               social_load_decay_per_hour: 2,
               max_live_plans: 3,
@@ -149,7 +148,8 @@ describe('LifeNowPage unified tabs and single h1', () => {
       expect(screen.getByRole('tab', { name: '生活节奏' }).getAttribute('aria-selected')).toBe('true'),
     );
     await screen.findByText('场景有效期（分钟）');
-    const cost = screen.getByRole('spinbutton', { name: '精力每小时消耗' }) as HTMLInputElement;
+    expect(screen.queryByRole('spinbutton', { name: /精力/ })).toBeNull();
+    const cost = screen.getByRole('spinbutton', { name: '每轮对话的社交负担' }) as HTMLInputElement;
     const publish = screen.getByRole('button', { name: '保存并发布' }) as HTMLButtonElement;
     expect(publish.disabled).toBe(true);
     fireEvent.change(cost, { target: { value: '101' } });
@@ -158,7 +158,7 @@ describe('LifeNowPage unified tabs and single h1', () => {
     fireEvent.change(cost, { target: { value: '0.5' } });
     expect(publish.disabled).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: '放弃修改' }));
-    expect(cost.value).toBe('5');
+    expect(cost.value).toBe('3');
     expect(publish.disabled).toBe(true);
     expect(container.querySelectorAll('h1')).toHaveLength(1);
     expect(screen.getByRole('heading', { level: 1, name: '世界' })).toBeTruthy();

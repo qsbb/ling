@@ -361,10 +361,10 @@ async def test_choice_respects_same_state_boundary_as_the_reply(logged_in: TestE
     wid = await _window(env, visibility="group_scope" if group else "subject_private")
     subject = "other_speaker" if reason == "group_speaker" else None if group else env.subject_id
 
-    async def resting(self):
-        return SimpleNamespace(availability="resting")
+    async def high_load(self):
+        return SimpleNamespace(availability="low")
 
-    monkeypatch.setattr(PresenceService, "snapshot", resting)
+    monkeypatch.setattr(PresenceService, "snapshot", high_load)
     async with session_scope() as db:
         affect = AffectService(db, actor_id=env.settings.actor_id)
         await affect.nudge("tired", 0.8, scope="global")
@@ -377,7 +377,7 @@ async def test_choice_respects_same_state_boundary_as_the_reply(logged_in: TestE
                 db, actor_id=env.settings.actor_id, window_id=wid, subject_id=subject,
                 persona_id=env.settings.persona_id, include_activity=True,
             )
-            assert (await read()).resting  # Scheduling still sees the real availability.
+            assert (await read()).availability == "low"  # Scheduling still sees the real availability.
             await AutonomyTurnService(
                 router=router, config_reader=_Config(), situation_reader=read,
             ).choose(_group() if group else _private(), text="还有新消息吗")

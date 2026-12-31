@@ -138,7 +138,6 @@
             "availability": "string",
             "describe": "string",
             "describe_note": "string",
-            "energy": "integer",
             "fallback": {
               "reason": "string",
               "source": "string",
@@ -152,6 +151,7 @@
               "origin": "string",
               "state": "string"
             },
+            "sleep_summary": "null",
             "social_load": "integer"
           },
           "status": "string"

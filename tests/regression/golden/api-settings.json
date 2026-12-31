@@ -252,7 +252,6 @@
         "string"
       ],
       "life": {
-        "energy_decay_per_hour": "number",
         "max_live_plans": "integer",
         "scene_ttl_minutes": "integer",
         "social_load_decay_per_hour": "number",

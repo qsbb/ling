@@ -198,9 +198,12 @@ async def test_agenda_keeps_plans_commitments_goals_apart(logged_in) -> None:
             assert isinstance(data[key], list), key
 
 
-@pytest.mark.parametrize(("energy", "expected"), [(75, "available"), (40, "low"), (10, "resting")])
-async def test_presence_exposes_single_availability_conclusion(logged_in, energy, expected) -> None:
-    """低精力也不能展示“状态正常”或把给模型的语气指令交给总览。"""
+@pytest.mark.parametrize(
+    ("energy", "load", "expected"),
+    [(75, 0, "available"), (10, 0, "available"), (10, 90, "low"), (90, 90, "low")],
+)
+async def test_presence_exposes_single_availability_conclusion(logged_in, energy, load, expected) -> None:
+    """只依据社交负担描述交流状态，不展示旧分数或模型指令。"""
     from ling.domains.presence.service import PresenceService
     from ling.infra.db import session_scope
 
@@ -208,7 +211,7 @@ async def test_presence_exposes_single_availability_conclusion(logged_in, energy
         presence = PresenceService(session, actor_id=logged_in.settings.actor_id)
         row = await presence.settle()
         row.energy = energy
-        row.social_load = 0
+        row.social_load = load
         await session.flush()
         assert bool((await presence.snapshot()).describe()) == (expected != "available")
     response = await logged_in.client.get("/v1/dashboard?scope=core")
@@ -216,7 +219,7 @@ async def test_presence_exposes_single_availability_conclusion(logged_in, energy
     section = response.json()["sections"]["presence"]
     assert section["status"] == "ok"
     data = section["data"]
-    assert data["availability"] == expected
+    assert data["availability"] == expected and "energy" not in data
     assert data["describe"] == data["describe_note"] == ""
     assert data["scene"]["note"]
 

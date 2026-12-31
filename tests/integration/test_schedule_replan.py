@@ -1093,7 +1093,7 @@ async def test_low_reserves_inform_the_choice(web_env: TestEnv, decision: str) -
     assert router.calls == 1
     # The provider request must still contain the projected values from the
     # recorded PresenceState, now in the common observation protocol.
-    assert '"label": "精力", "value": 9, "unit": "/100"' in router.prompts[0]
+    assert '"label": "精力"' not in router.prompts[0]
     assert '"label": "饱腹度", "value": 2, "unit": "/100"' in router.prompts[0]
     assert outcome.state == ("accepted" if decision == "accept" else "declined"), outcome
 

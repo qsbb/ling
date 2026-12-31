@@ -36,7 +36,7 @@ async def test_snapshot_projects_the_same_decay_without_writing(logged_in: TestE
         view = await presence.snapshot(now=now)
         await session.refresh(row)
         assert before == (row.energy, row.social_load, row.satiety, row.settled_at, row.revision)
-        assert view.energy > before[0] and view.social_load < before[1] and view.satiety < before[2]
+        assert not hasattr(view, "energy") and view.social_load < before[1] and view.satiety < before[2]
         assert view == await presence.view(now=now)
         assert row.revision == before[-1] + 1
 
@@ -45,14 +45,14 @@ async def test_snapshot_sees_committed_changes_without_initializing_an_actor(log
     actor = "new-presence"
     async with session_scope() as session:
         view = await PresenceService(session, actor_id=actor).snapshot()
-        assert view.energy == 70
+        assert view.satiety == 70
         assert await session.get(PresenceState, actor) is None
     async with session_scope() as seed:
         await PresenceService(seed, actor_id=actor).settle()
     async with session_scope() as reader:
         cached = await reader.get(PresenceState, actor)
-        assert cached.energy == 70
+        assert cached.satiety == 70
         async with session_scope() as writer:
             row = await writer.get(PresenceState, actor)
-            row.energy = 10
-        assert (await PresenceService(reader, actor_id=actor).snapshot()).energy == 10
+            row.satiety = 10
+        assert (await PresenceService(reader, actor_id=actor).snapshot()).satiety == 10

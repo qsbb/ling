@@ -487,7 +487,7 @@ async function openRoute(
     if (pathname === '/v1/sessions') return route.fulfill(json({ sessions: [] }));
     if (pathname === '/v1/dashboard') return route.fulfill(json(DASHBOARD));
     if (pathname === '/v1/settings/config') return route.fulfill(json({
-      life: { scene_ttl_minutes: 45, max_live_plans: 4, energy_decay_per_hour: 2,
+      life: { scene_ttl_minutes: 45, max_live_plans: 4,
         social_load_per_turn: 1, social_load_decay_per_hour: 1.5 },
     }));
     if (pathname === '/v1/life/timeline') {
@@ -3736,5 +3736,102 @@ for (const width of [1440, 375, 320]) {
     await expect.poll(() => note.count(), {timeout: 12_000}).toBe(0);
     expect(await today.innerText()).toContain(focus);
     expect(mock.calls.posts).toHaveLength(1);
+  }, TIMEOUT);
+}
+
+for (const width of [320, 375, 1440]) {
+  it(`睡眠记录在 ${width}px 先读自然语言，再查主睡、回笼、短睡与分期缺口`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: width === 320 ? 1060 : 900 }, 'life-presence');
+    await page.clock.setFixedTime(new Date('2026-11-08T15:00:00+08:00'));
+    const start = '2026-11-07T23:00:00+08:00';
+    let cursor = Date.parse(start);
+    const stages = ([
+      ['N1', 6], ['N2', 22], ['N3', 32], ['N2', 20], ['REM', 10], ['N2', 24], ['N3', 26], ['N2', 26], ['REM', 14],
+      ['W', 60], ['N1', 8], ['N2', 32], ['N3', 16], ['N2', 28], ['REM', 36], ['S', 30], ['?', 20], ['N2', 28], ['REM', 42],
+    ] as const).map(([stage, minutes]) => {
+      const started_at = new Date(cursor).toISOString();
+      cursor += minutes * 60000;
+      return { stage, started_at, ended_at: new Date(cursor).toISOString(),
+        ...(stage === 'W' && { wake_reason: 'call' }) };
+    });
+    const end = new Date(cursor).toISOString();
+    const main = {
+      id: 'main', day: '2026-11-08', kind: 'main', started_at: start, through: end, ended_at: end,
+      summary: '昨晚半夜醒过一回，躺了好一阵才又睡着。', feeling: '早上醒来，还想再眯一会儿。',
+      sleep_seconds: 24000, awake_seconds: 3600, awakenings: 1, longest_seconds: 10800, interrupted: false, stages,
+    };
+    const napStart = '2026-11-08T13:00:00+08:00';
+    const napEnd = '2026-11-08T13:20:00+08:00';
+    const nap = {
+      id: 'nap', day: main.day, kind: 'nap', started_at: napStart, through: napEnd, ended_at: napEnd,
+      summary: '小睡时被叫醒了。', feeling: null, wake_reason: 'call', sleep_seconds: 1200, awake_seconds: 0,
+      awakenings: 0, longest_seconds: 1200, interrupted: true, stages: [{stage:'S', started_at:napStart, ended_at:napEnd}],
+    };
+    const earlier = {
+      ...nap, id: 'doze', day: '2026-11-07', kind: 'doze', started_at: '2026-11-07T14:00:00+08:00',
+      through: '2026-11-07T14:00:15+08:00', ended_at: '2026-11-07T14:00:15+08:00', summary: '打了个盹，已经醒了。',
+      wake_reason: null, interrupted: false, sleep_seconds: 15, longest_seconds: 15,
+      stages: [{ stage:'S', started_at:'2026-11-07T14:00:00+08:00', ended_at:'2026-11-07T14:00:15+08:00' }],
+    };
+    await page.route('**/v1/life/body', route => route.fulfill(json({
+      profile: { traits:'', food:true, water:true, voice:true }, generation: 1, mode: 'awake', bedtime: false,
+      timezone: 'Asia/Shanghai', water: 50, satiety: 65, events: [], sleep_sessions: [nap, main, earlier],
+    })));
+    await page.reload();
+    const hero = page.getByTestId('life-presence');
+    const inspect = hero.getByRole('button', { name: /查看睡眠经过/ });
+    await inspect.waitFor();
+    expect(await hero.innerText()).toContain(main.summary);
+    expect(await hero.innerText()).toContain(main.feeling);
+    expect(await hero.innerText()).not.toMatch(/小时|分期|精力/);
+    expect(await page.locator('.sleep-chart').count()).toBe(0);
+    if (process.env.SHOTS_DIR) await hero.screenshot({path: `${process.env.SHOTS_DIR}/sleep-hero-${width}.png`});
+    await inspect.press('Enter');
+    const record = page.getByRole('region', { name: '睡眠记录' });
+    const chart = record.locator('.sleep-chart');
+    await chart.waitFor();
+    expect(await record.evaluate(el => el.contains(document.activeElement))).toBe(true);
+    const text = await record.innerText();
+    expect(text).toContain('前一天 23:00–07:00');
+    expect(text).toContain('睡了 6 小时 40 分');
+    expect(text).toContain('中途醒来 1 次');
+    expect(text).not.toContain('来电叫醒');
+    expect(text).toContain('清醒 1 小时');
+    expect(text).toContain('这一天共睡 7 小时');
+    expect(text).toContain('已睡，未分期 30 分');
+    expect(text).toContain('记录缺失 20 分');
+    expect(text).toContain('只统计已确认的部分');
+    expect(await chart.locator('.sleep-chart__labels span').allTextContents()).toEqual(['清醒', 'REM', '浅睡', '深睡']);
+    const ratio = await chart.locator('i[data-stage=W]').evaluate(el => el.clientWidth / el.parentElement!.clientWidth);
+    expect(ratio).toBeCloseTo(1 / 8, 2);
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      await assertNoHorizontalOverflow(page, '睡眠记录 ' + width + theme, ['page']);
+      expect(await chart.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      if (process.env.SHOTS_DIR) await record.screenshot({path: `${process.env.SHOTS_DIR}/sleep-${width}-${theme}.png`});
+    }
+    if (width === 320) await page.setViewportSize({width, height: 568});
+    await chart.locator('summary').press('Enter');
+    await assertNoHorizontalOverflow(page, '夜醒经过 ' + width, ['page']);
+    expect(await chart.innerText()).toMatch(/02:00–03:00[\s\S]*清醒（来电叫醒），随后又睡着/);
+    expect((await record.innerText()).match(/来电叫醒/g)).toHaveLength(1);
+    expect(await chart.innerText()).toMatch(/浅睡 N1[\s\S]*浅睡 N2/);
+    if (process.env.SHOTS_DIR) await chart.locator('li').filter({ hasText: '来电叫醒' }).screenshot({
+      path: `${process.env.SHOTS_DIR}/sleep-wake-${width}.png`,
+    });
+    await record.getByRole('combobox', { name: '睡眠时段' }).selectOption('nap');
+    expect(await record.innerText()).toContain('来电叫醒');
+    expect(await record.innerText()).toContain('已睡，未分期 20 分');
+    expect(await record.innerText()).not.toMatch(/醒后自述|REM|记录缺失 20 分/);
+    await record.getByRole('combobox', { name: '睡眠日期' }).selectOption(earlier.day);
+    expect(await record.innerText()).toContain('睡了 15 秒');
+    expect(await record.innerText()).toContain('14:00:00–14:00:15');
+    expect(await record.innerText()).not.toMatch(/来电|主睡|小睡/);
+    await inspect.click();
+    expect(await record.innerText()).toContain(main.feeling);
+    await page.getByRole('button', { name: '身体设定' }).click();
+    await page.getByRole('radio', { name: '关闭', exact: true }).check();
+    await assertNoHorizontalOverflow(page, '身体设定 ' + width, ['page']);
   }, TIMEOUT);
 }

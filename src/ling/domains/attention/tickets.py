@@ -54,7 +54,7 @@ logger = logging.getLogger("ling.domains.attention.tickets")
 MAX_BURST_WAIT = timedelta(seconds=3)
 #: 连发合并：攒满几条就不再等。
 MAX_BURST_COUNT = 4
-#: 再忙也会在这么久之内看到（防止"休息/睡着"变成无限期黑洞）。
+#: 清醒时即使在歇着，也会在这么久之内再看。
 MAX_WAIT = timedelta(hours=12)
 #: 认领后若运行者停止续租，其他副本最迟在这个间隔后可接手。
 LEASE = timedelta(seconds=300)
@@ -446,13 +446,18 @@ async def postpone_ticket(
     *,
     due_at: datetime,
     now: datetime | None = None,
+    asleep: bool = False,
 ) -> AttentionTicketRow | None:
-    """她瞄了一眼时仍在睡/休息：消息保持未读，推迟到 ``due_at`` 再看。"""
+    """复核时仍无法查看，消息保持未读，推迟到 ``due_at`` 再看。"""
     moment = now or utcnow()
     row = await _owned(session, ticket_id, generation, now=moment)
     if row is None:
         return None
     row.postponed = int(row.postponed or 0) + 1
+    if asleep:
+        # 更早的紧急来源可能已撤回，或是她排队后才睡着。不要因下一次空闲扫描全量开窗。
+        row.wait_reason = "busy"
+        row.busy_kind = f"{_ORDINARY_KIND_PREFIX}asleep"
     # 推迟不算失败重试。
     row.attempts = max(0, int(row.attempts or 0) - 1)
     return await _return_to_pending(session, row, due_at=due_at, now=moment)
@@ -495,7 +500,7 @@ async def retry_later(
 async def wake_busy(
     session: AsyncSession, *, actor_id: str, now: datetime | None = None
 ) -> int:
-    """她忙完了：所有「因为忙在等」的票据立刻到期。返回改动条数。"""
+    """忙完可提前看。睡眠期间积压的各窗口保留自己的复查时刻。"""
     moment = now or utcnow()
     result = await session.execute(
         update(AttentionTicketRow)
@@ -503,6 +508,7 @@ async def wake_busy(
             AttentionTicketRow.actor_id == actor_id,
             AttentionTicketRow.state == "pending",
             AttentionTicketRow.wait_reason == "busy",
+            AttentionTicketRow.busy_kind.is_distinct_from(f"{_ORDINARY_KIND_PREFIX}asleep"),
             AttentionTicketRow.due_at > moment,
         )
         .values(due_at=moment, updated_at=moment)

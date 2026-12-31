@@ -616,7 +616,7 @@ class DreamService:
             )
             return self._outcome_from_row(row, calls=0, reason_code="missed_window")
 
-        cues = await self._select_cues(window, fact_filter=plan_filter)
+        cues = await self._select_cues(window, fact_filter=plan_filter, observed_at=moment)
         if not cues:
             row = await self._store(
                 sleep_date=sleep_date,
@@ -771,7 +771,7 @@ class DreamService:
     # ---------------------------------------------------------- 候选素材
 
     async def _select_cues(
-        self, window: NightWindow, *, fact_filter: FactFilter | None
+        self, window: NightWindow, *, fact_filter: FactFilter | None, observed_at: datetime
     ) -> list[ScoredCue]:
         candidates: list[Candidate] = []
         signals = await self._signals(window)
@@ -781,7 +781,7 @@ class DreamService:
         candidates.extend(self._signal_candidates(signals))
         candidates.extend(await self._unfinished_candidates(window))
         # 设定只提供背景。特质的字段名不是发生过的动作，熟悉度分数也不能凭空生成梦里的人。
-        body = await self._body_candidate(window.wake_at)
+        body = await self._body_candidate(min(window.wake_at, observed_at))
         if body is not None:
             candidates.append(body)
         return select_cues(
@@ -1003,19 +1003,17 @@ class DreamService:
         state = await PresenceService(
             self._session, actor_id=self._actor_id, policy=await published_life_policy(self._session)
         ).planning(now)
-        energy = float(state["energy"])
         satiety = float(state.get("satiety", 100))
-        ambience = max(0.0, min(1.0, max((60.0 - energy) / 60.0, (60.0 - satiety) / 60.0)))
+        ambience = max(0.0, min(1.0, (60.0 - satiety) / 60.0))
         if ambience <= 0.0:
             return None
-        action = "身体很沉" if (60.0 - energy) >= (60.0 - satiety) else "胃里空空"
         return Candidate(
             cue_id=f"cue:body:{self._actor_id}",
             kind="body",
             provenance="presence",
             source_ref=f"presence:{self._actor_id}",
             occurred_at=None,
-            as_tuple=CueTuple(person="自己", action=action),
+            as_tuple=CueTuple(person="自己", action="胃里空空"),
             body_ambience=ambience,
             # 身体状态只是氛围色（调研 §2.2：身体刺激的对照实验是阴性），
             # 不能自己凑够"两个来源"。

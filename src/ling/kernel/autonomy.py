@@ -117,10 +117,10 @@ class Situation:
     """她此刻的处境。只作为**输入**给模型，不作为语气指令。
 
     用户明确要求行为风格由人设决定，所以这里给的只是状态事实
-    （当前的精力和本会话的交流负担），怎么表达由模型/人设决定。
+    （整体和本会话的交流负担），怎么表达由模型/人设决定。
     """
 
-    availability: str = "available"  # available / low / resting
+    availability: str = "available"  # available / low / unknown
     load_band: str = "low"  # low / medium / high
     load_text: str = ""
     # 当前情绪（粗粒度）。**只作为状态事实给模型**，不规定它该怎么用——
@@ -141,14 +141,10 @@ class Situation:
     previous_reply: PrivateReplyStatus | None = None
 
     @property
-    def energy_label(self) -> str:
+    def social_label(self) -> str:
         from ling.domains.presence.service import describe_availability
 
         return describe_availability(self.availability) if self.show_current_state else ""
-
-    @property
-    def resting(self) -> bool:
-        return self.availability == "resting"
 
 
 @dataclass(frozen=True)
@@ -320,7 +316,7 @@ class AutonomyTurnService:
                 skip_code=baseline.skip_code,
             )
 
-        # 低精力是判断材料。实际睡眠与用户指定的等待由收信入口处理。
+        # 社交负担仅供参考。实际睡眠与用户指定的等待由收信入口处理。
         if (combine_private and not ctx.is_group and not assessment.note
                 and situation.previous_reply in {None, PrivateReplyStatus.confirmed}
                 and situation.availability == "available" and situation.load_band == "low"
@@ -584,8 +580,8 @@ def _describe(
             parts.append(f"上次处理本私聊来信时，{situation.previous_reply.value}")
     if situation is not None:
         # 只陈述状态，不规定语气——怎么表达由人设和模型决定
-        if energy := situation.energy_label:
-            parts.append(f"我此刻：{energy}")
+        if social := situation.social_label:
+            parts.append(f"我此刻：{social}")
         if situation.load_text:
             parts.append(situation.load_text)
         if situation.affect_text:
@@ -961,7 +957,7 @@ def make_situation_reader(
     life_policy: LifePolicy | None = None,
     group_memory_policy: MemoryPolicy | None = None,
 ):
-    """构造处境读取器：精力/倦怠 + 这个窗口的交互负担。
+    """构造处境读取器：整体社交负担与本窗口的交互负担。
 
     **按窗口取负担**是刻意的：群里的烦躁不能影响对私聊对象的态度，
     那会变成跨受众泄露。
@@ -981,7 +977,7 @@ def make_situation_reader(
         except Exception as exc:
             logger.info("无法核实会话隔离设置，跳过跨窗口状态 type=%s", type(exc).__name__)
             visible = False
-        # 保留睡眠与实际可用性供调度判断。可用性不必进入模型请求。
+        # 负担可影响选择入口，但私密状态仍按可见范围提供。
         availability = "unknown"
         load_text = ""
         band = "low"

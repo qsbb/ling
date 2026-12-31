@@ -31,7 +31,7 @@ const readable: Record<Panel, (d: Row) => boolean> = {
   activity: d => text(d.kind) && text(d.state),
   affect: d => text(d.emotion) && Number.isFinite(d.intensity),
   presence: d => (d.availability === 'available' || d.availability === 'low' || d.availability === 'resting')
-    && Number.isFinite(d.energy) && Number.isFinite(d.social_load)
+    && Number.isFinite(d.social_load) && (d.sleep_summary == null || text(d.sleep_summary))
     && (d.scene == null || (object(d.scene) && text(d.scene.state) && typeof d.scene.expired === 'boolean')),
   proactive: d => typeof d.pending_count === 'number' && Number.isInteger(d.pending_count) && d.pending_count >= 0
     && typeof d.delivery_enabled === 'boolean' && (d.top == null || object(d.top)),

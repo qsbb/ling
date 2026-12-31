@@ -37,6 +37,7 @@ class TicketResume:
     retry_outage: bool = False
     failed_turn_id: str | None = None
     retry_attempt: int | None = None
+    sleep_deferred: bool = False
 
     async def settle_merged(
         self, session: AsyncSession, *, window_id: str, subject_id: str, turn_id: str,

@@ -298,7 +298,7 @@ async def finish_choice(
         return [], None
     notice = selection.notice
     if notice is not None:
-        from ling.domains.presence.body import rest
+        from ling.domains.presence.availability import on_call, rest
 
         effective = await config.effective()
         window = await session.get(Window, notice.window_id, populate_existing=True)
@@ -309,7 +309,7 @@ async def finish_choice(
         )
         if (
             not window or effective.revision != selection.revision or quiet
-            or (await rest(session, actor_id, now)).occupied
+            or (await rest(session, actor_id, now)).occupied or await on_call(session, actor_id, now)
             or focused_mode(settings, window) != "off"
             or not await notice.authorized(session, actor_id)
             or (selection.interested and not await _interest(session, notice, now=now, effective=effective))
@@ -392,7 +392,7 @@ async def _choose(
     else:
         presence = await PresenceService(session, actor_id=actor_id, policy=effective.life).snapshot(now=now)
         state_inputs = {
-            "精力": presence.energy, "社交负担": presence.social_load, "状态": presence.availability,
+            "社交负担": presence.social_load, "状态": presence.availability,
         }
     interests = [await _interest(session, n, now=now, effective=effective) for n in notices]
     observation = {
@@ -484,11 +484,10 @@ async def _select_phone_window(
 ) -> tuple[list[str], Notification | None]:
     """只为已启用行为模型的普通延迟群消息增加一次选择。未选中时保留未读。"""
     now = utcnow()
-    from ling.domains.presence.body import rest
+    from ling.domains.presence.availability import on_call, rest
 
-    if (await rest(session, settings.actor_id, now)).occupied and not (
-        await config.effective()
-    ).dialogue.direct_inbound_debug:
+    # 直入只适用于当前事件，不让无人触发的后台轮询趁睡眠或通话补读其他窗口。
+    if (await rest(session, settings.actor_id, now)).occupied or await on_call(session, settings.actor_id, now):
         for key in due:
             await scheduler.defer_claim(key, now=now)
         return [], None

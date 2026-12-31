@@ -145,12 +145,12 @@ def _patch_dashboard_services(
         return LifePolicy()
 
     monkeypatch.setattr(dashboard_module, "published_life_policy", fake_life_policy)
+    monkeypatch.setattr("ling.kernel.sleep_context.sleep_note", AsyncMock(return_value="昨晚睡到天亮。"))
 
     class _StubPresenceService(PresenceService):
         async def snapshot(self):  # noqa: ANN202
             return SimpleNamespace(
                 availability="available",
-                energy=80,
                 social_load=10,
                 describe=lambda: "",
             )
@@ -288,7 +288,9 @@ async def test_dashboard_deduplicates_actor_timezone_and_actor_day(
     )
 
     assert tz_calls == ["subject-owner"]
-    assert body["sections"]["presence"]["data"]["energy"] == 80
+    presence = body["sections"]["presence"]["data"]
+    assert presence["social_load"] == 10 and "energy" not in presence
+    assert presence["sleep_summary"] == "昨晚睡到天亮。"
     assert body["sections"]["presence"]["data"]["scene"]["state"] == "unknown"
     assert body["sections"]["proactive"]["status"] == "empty"
     assert session.rollbacks == 0

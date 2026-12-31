@@ -56,10 +56,10 @@ const STATE_LABEL: Record<string, string> = {
   cancelled: '取消',
 };
 
-const AVAILABILITY_LABEL: Record<string, string> = {
-  available: '可以聊',
-  low: '有点乏',
-  resting: '在休息',
+// 旧版 resting 没有提供交流负担的判断，也不能据此认定她在休息。
+const LOAD_LABEL: Record<string, string> = {
+  available: '正常',
+  low: '较重',
 };
 
 const PLAN_LEVEL_LABEL: Record<string, string> = {
@@ -293,8 +293,8 @@ function emptyText(title: string): string {
   switch (title) {
     case '此刻':
       return '暂无当前活动记录';
-    case '可用性':
-      return '暂时没有可用性记录。';
+    case '交流负担':
+      return '暂时没有交流负担记录。';
     case '情绪':
       return '暂时没有状态记录。';
     case '手机':
@@ -611,7 +611,7 @@ export function DashboardBody({
   const appointments = s.agenda?.status === 'ok' ? s.agenda.data?.appointments : null;
   const presence = s.presence?.status === 'ok' ? s.presence.data : null;
   const affect = s.affect?.status === 'ok' ? s.affect.data : null;
-  const availability = presence && AVAILABILITY_LABEL[String(presence.availability)];
+  const loadLabel = presence && LOAD_LABEL[String(presence.availability)];
   const pending = s.proactive?.status === 'ok' ? Number(s.proactive.data?.pending_count ?? 0) : 0;
   const status = useRef<HTMLDetailsElement>(null);
   const bound = s.connectivity?.data?.bound_model_roles;
@@ -633,8 +633,8 @@ export function DashboardBody({
           now={<>
             <div className="dash-board__actions">
               <DashboardZone id="now" title="此刻" />
-              {!needsModel && availability && (
-                <span className={'availability ' + String(presence?.availability)}>{availability}</span>
+              {!needsModel && loadLabel && (
+                <span className={'availability ' + String(presence?.availability)}>交流负担{loadLabel}</span>
               )}
               {!needsModel && <button type="button" className="button day-chat" onClick={onOpenChat}>去聊天</button>}
             </div>
@@ -674,6 +674,7 @@ export function DashboardBody({
                   {affect.cause ? <span>{String(affect.cause)}</span> : null}
                 </p>
               ) : null}
+              {owner && presence?.sleep_summary && <p className="day-thought">{presence.sleep_summary}</p>}
             </div>
             {/*
               媒体活动与手机状态相互独立。
@@ -733,13 +734,11 @@ export function DashboardBody({
           <details className="dash-board__details" ref={status}>
             <summary>状态详情</summary>
             <div className="dash-board__current">
-              <Card title="可用性" span={3} section={s.presence} onRetry={onRetry}>
+              <Card title="交流负担" span={3} section={s.presence} onRetry={onRetry}>
                 {(d) => (
                   <p className="dash-now__line">
-                    <strong>{AVAILABILITY_LABEL[String(d.availability)] ?? '未知'}</strong>
-                    <span className="dash-now__kind">
-                      精力 {String(d.energy ?? '?')} · 社交负担 {String(d.social_load ?? '?')}
-                    </span>
+                    <strong>{String(d.social_load ?? '?')}</strong>
+                    {loadLabel && <span className="dash-now__kind">{loadLabel}</span>}
                   </p>
                 )}
               </Card>

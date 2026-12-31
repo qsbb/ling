@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.activity.service import ActivityService
+from ling.domains.presence import sleep
 from ling.domains.presence.availability import Rest as Rest
 from ling.domains.presence.availability import rest as rest
 from ling.domains.presence.clock import adjust, interval, project
@@ -115,7 +117,9 @@ class Body:
             .order_by(BodyEpisode.occurred_at.desc(), BodyEpisode.id.desc())
         )
 
-    async def view(self, now: datetime, *, movement: str = "", owner: bool = False) -> dict:
+    async def view(
+        self, now: datetime, *, movement: str = "", owner: bool = False, zone: ZoneInfo | None = None,
+    ) -> dict:
         row = await self.db.get(PresenceState, self.actor, populate_existing=True)
         current = project(row, now, self.policy) if row else None
         data = current.body if current else {}
@@ -127,10 +131,18 @@ class Body:
             until=data.get("until") if mode != "awake" else None,
             generation=data.get("generation", 0),
             profile=profile.model_dump(),
-            energy=current.energy if current else 70,
             satiety=(current.satiety if current else 70) if profile.food else None,
             water=round(data.get("water", 70)) if profile.water else None,
         )
+        zone = zone or ZoneInfo("UTC")
+        reports = await sleep.sessions(self.db, self.actor, self.persona, now, zone, detail=owner)
+        if owner:
+            state.update(timezone=zone.key, sleep_sessions=reports)
+        elif reports:
+            if note := sleep.recent(reports, now, zone, private=True):
+                state.update(sleep_summary=note)
+            if history := sleep.history(reports):
+                state.update(sleep_history=history)
         events = []
         for event in await self.db.scalars(self._events(now).limit(64)):
             p = event.proposal
@@ -162,15 +174,35 @@ class Body:
                 break
         return {**state, "events": events}
 
-    async def interrupt(self, now: datetime, generation: int) -> bool:
+    async def sleep_stage(self, now: datetime) -> str | None:
+        reports = await sleep.sessions(self.db, self.actor, self.persona, now, ZoneInfo("UTC"))
+        if not reports or reports[0]["ended_at"] or not reports[0]["stages"]:
+            return None
+        stage = reports[0]["stages"][-1]["stage"]
+        return stage if stage in {"N1", "N2", "N3", "REM"} else None
+
+    async def interrupt(
+        self, now: datetime, generation: int, *, wake_reason: str = "owner"
+    ) -> bool:
+        if wake_reason not in sleep.WAKE_REASONS:
+            raise ValueError("未知唤醒来源")
         row = await self.presence.settle(now=now)
         if generation != row.body.get("generation", 0) or interval(row.body, now) == "awake":
             return False
-        event = await self.db.get(BodyEpisode, row.body["episode"], with_for_update=True)
-        if not event or event.actor_id != self.actor or event.persona_id != self.persona:
-            return False
-        event.until = now
-        event.result = {**event.result, "interrupted": True}
+        if key := row.body.get("episode"):
+            event = await self.db.get(BodyEpisode, key, with_for_update=True, populate_existing=True)
+            # Occupancy follows the actor across a persona switch. Only the
+            # episode bound to this exact interval can be ended here.
+            if (not event or event.actor_id != self.actor
+                    or event.proposal.get("kind") != row.body["mode"]
+                    or event.occurred_at != datetime.fromisoformat(row.body["since"])
+                    or event.until != datetime.fromisoformat(row.body["until"])
+                    or event.invalidated_at or not event.until or not event.occurred_at <= now < event.until):
+                return False
+            event.until = now
+            event.result = {**event.result, "interrupted": True, "wake_reason": wake_reason}
+            if event.persona_id == self.persona:
+                await sleep.offer_reflection(self.db, event)
         _advance(row, until=now.isoformat())
         await self.db.flush()
         return True
@@ -356,6 +388,20 @@ class Body:
                 if limit <= now:
                     return None
                 until = min(limit, now + timedelta(minutes=proposal.minutes))
+                if kind == "sleep":
+                    purpose = proposal.sleep_kind or ("nap" if activity_id else "main")
+                    facts.update(sleep_kind=purpose, stage_version=sleep.VERSION if profile.sleep_stages else None)
+                    if not activity_id:
+                        root, _ = await sleep_span(self.db, self.actor, segment)
+                        facts["sleep_anchor"] = root
+                        if previous_id := row.body.get("episode"):
+                            previous = await self.db.get(BodyEpisode, previous_id)
+                            if (previous and previous.actor_id == self.actor
+                                    and previous.persona_id == self.persona and experienced(previous)
+                                    and previous.until and previous.occurred_at < previous.until <= now
+                                    and previous.result.get("sleep_anchor") == root
+                                    and not previous.result.get("got_up")):
+                                facts["sleep_after"] = previous.id
                 _advance(
                     row, mode=kind, since=now.isoformat(), until=until.isoformat(), episode=key
                 )
@@ -385,6 +431,8 @@ class Body:
         )
         self.db.add(event)
         await self.db.flush()
+        if kind == "sleep" and until:
+            await sleep.offer_reflection(self.db, event)
         if activity:
             await ActivityService(self.db, actor_id=self.actor).refresh_simulation(activity.id)
             await self.db.flush()

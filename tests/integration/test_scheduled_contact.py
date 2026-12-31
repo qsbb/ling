@@ -225,10 +225,10 @@ async def test_day_plan_chooses_by_need_then_reconsiders_in_only_that_private_wi
         assert word not in prompt
     snapshot = json.loads(prompt.split("输入快照（JSON）：\n")[-1])
     facts = {fact.get("label"): fact.get("value") for fact in snapshot["life"]["facts"]}
-    assert {key: facts[key] for key in ("精力", "饱腹度", "水分余量", "社交负担")} == {
-        "精力": 57, "饱腹度": 47, "水分余量": 64, "社交负担": 35,
+    assert {key: facts[key] for key in ("饱腹度", "水分余量", "社交负担")} == {
+        "饱腹度": 47, "水分余量": 64, "社交负担": 35,
     }
-    assert "current_energy_satiety" not in snapshot
+    assert "精力" not in facts and "current_body" not in snapshot
     assert all("熟悉" not in card for card in snapshot["life"]["people"].values())
     assert sorted(card["用户设定的好感"] for card in snapshot["life"]["people"].values()) == [12, 85]
     first, second = await _rows()
@@ -333,7 +333,7 @@ async def test_refinement_considers_fresh_state_and_can_add_a_short_private_slot
     _clock(monkeypatch, START - timedelta(minutes=30))
     async with session_scope() as db:
         body = await db.get(PresenceState, ACTOR)
-        body.energy = 33
+        body.satiety = 33
         body.settled_at = worker.utcnow()
         await IntentService(db, actor_id=ACTOR).create(
             kind="travel", title="借个背包装行李", target_start_day=TOMORROW, target_end_day=TOMORROW,
@@ -357,7 +357,7 @@ async def test_refinement_considers_fresh_state_and_can_add_a_short_private_slot
     await worker.handle_schedule_refine(job.payload)
     _, prompt = router.plans
     life = json.loads(prompt.split("输入：\n")[-1])["life"]
-    assert life["模拟身体"]["energy"] == 33 and "去看候鸟" in str(life)
+    assert "energy" not in life["模拟身体"] and life["模拟身体"]["satiety"] == 33 and "去看候鸟" in str(life)
     assert "喜欢慢慢挑日用品" in str(life)
     row, = await _rows()
     assert row.target_window_id == "b" and row.reason == "问问能否借个背包"

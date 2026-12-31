@@ -35,8 +35,8 @@ class Scene(StrictModel):
 
 
 class Presence(StrictModel):
-    availability: Literal["available", "low", "resting"]
-    energy: StrictInt
+    availability: Literal["available", "low"]
+    sleep_summary: str | None = None
     social_load: StrictInt
     scene: Scene
     fallback: FallbackNotice

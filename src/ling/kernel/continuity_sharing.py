@@ -513,7 +513,7 @@ async def activity_draft_context(
     )()
     inputs.context.update({
         "当前时间": now.astimezone(ZoneInfo(zone)).isoformat(),
-        "当前精力": situation.energy_label,
+        "交流状态": situation.social_label,
         "当前心情": situation.affect_text or None,
         "对这段对话的感受": situation.load_text or None,
         "彼此的关系": situation.relationship_hint or None,

@@ -65,7 +65,7 @@ async def test_presence_in_real_requests(logged_in, monkeypatch, purpose, altern
         async def substitute(reader):
             reading = await observe(reader)
             assert reading is not None
-            status = replace(reading.status, social_load=94, availability="resting")
+            status = replace(reading.status, social_load=94, availability="low")
             return replace(reading, status=status)
 
         monkeypatch.setattr(MaterialReader, "presence", substitute)
@@ -83,13 +83,13 @@ async def test_presence_in_real_requests(logged_in, monkeypatch, purpose, altern
 
     async with session_scope() as db:
         db.add(PresenceState(
-            actor_id=actor, energy=58, social_load=86, settled_at=utcnow(),
+            actor_id=actor, energy=10, social_load=36, settled_at=utcnow(),
             body={"profile": {"food": False}, "water": 27, "note": "体感内部备注"},
         ))
     if purpose == "chat":
         prompt = await chat_input(env, monkeypatch, await _window(env))
-        assert ("当前模拟精力较低" if alternate else "当前可用于交流的精力有限") in prompt
-        assert ("当前可用于交流的精力有限" if alternate else "当前模拟精力较低") not in prompt
+        assert ("最近的交流负担较重" in prompt) is alternate
+        assert "当前模拟精力" not in prompt and "可用于交流的精力" not in prompt
         assert "更短" not in prompt and "回复可以短" not in prompt
         assert "social_load" not in prompt and "体感内部备注" not in prompt
     else:
@@ -98,8 +98,8 @@ async def test_presence_in_real_requests(logged_in, monkeypatch, purpose, altern
         assert await advance(env.settings, model)
         (observation,) = model.inputs
         life = observation["生活"]
-        assert life["social_load"] == (94 if alternate else 86)
-        assert life["availability"] == ("resting" if alternate else "low")
+        assert life["social_load"] == (94 if alternate else 36)
+        assert life["availability"] == ("low" if alternate else "available") and "energy" not in life
         assert life["water"] == 27 and "satiety" not in life
         assert "实际休息" in life and "作息" in life
         assert "体感内部备注" not in str(observation)

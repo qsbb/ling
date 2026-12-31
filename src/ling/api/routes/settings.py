@@ -176,7 +176,6 @@ class LifePolicyIn(BaseModel):
     """⑧ 生活与活动 的策略。不含作息——那在 actor_routines 表里按 actor 存。"""
 
     scene_ttl_minutes: int | None = Field(default=None, ge=1, le=1440)
-    energy_decay_per_hour: float | None = Field(default=None, ge=0, le=100)
     social_load_per_turn: float | None = Field(default=None, ge=0, le=100)
     social_load_decay_per_hour: float | None = Field(default=None, ge=0, le=100)
     max_live_plans: int | None = Field(default=None, ge=1, le=20)
@@ -505,7 +504,6 @@ async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -
         },
         "life": {
             "scene_ttl_minutes": effective.life.scene_ttl_minutes,
-            "energy_decay_per_hour": effective.life.energy_decay_per_hour,
             "social_load_per_turn": effective.life.social_load_per_turn,
             "social_load_decay_per_hour": effective.life.social_load_decay_per_hour,
             "max_live_plans": effective.life.max_live_plans,

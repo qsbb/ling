@@ -42,7 +42,7 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
     monkeypatch.setattr(phone, "current_schedule", AsyncMock(return_value=("UTC", schedule)))
     monkeypatch.setattr(phone, "PersonaService", lambda *_: SimpleNamespace(get_or_none=AsyncMock(return_value=None)))
     monkeypatch.setattr(phone, "PresenceService", lambda *a, **k: SimpleNamespace(snapshot=AsyncMock(return_value=(
-        SimpleNamespace(energy=50, social_load=10, availability="available")
+        SimpleNamespace(social_load=10, availability="available")
     ))))
     monkeypatch.setattr(phone, "_interest", AsyncMock(return_value=False))
     monkeypatch.setattr(phone, "current_worker_source", AsyncMock(return_value=True))
@@ -131,7 +131,7 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
         assert session.scalars.await_count == 2 + int(tokens == 1200)  # only successful checks read messages
         offered.append(fact)
     else:
-        assert "facts" not in model and model["精力"] == 50 and not requests
+        assert "facts" not in model and "精力" not in model and model["社交负担"] == 10 and not requests
     attention.return_value = AttentionNow(version=("different-activity",))
     assert not await picked.authorized(session, settings.actor_id)
     assert session.scalars.await_count == 2 + int(tokens == 1200)

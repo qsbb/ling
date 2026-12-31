@@ -1288,7 +1288,7 @@ def test_outline_prompt_carries_zones_and_stays_inside_input_budget() -> None:
         routine=routine,
         anchors=sleep_anchors_for_day(PLAN_DAY, SHANGHAI, routine),
         experiences=[item.text for item in memory.evidenced_experiences],
-        presence={"energy": 70, "satiety": 60},
+        presence={"satiety": 60},
         places=[{"id": f"place_{index}", "name": "书房里的落地窗边"} for index in range(12)],
         intents=zone,
         memory=memory,

@@ -9,7 +9,13 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from ling.domains.agenda.nights import windows
-from ling.domains.agenda.timeline import boundary_view, load_commitment_anchors, load_day_plan
+from ling.domains.agenda.timeline import (
+    boundary_view,
+    load_commitment_anchors,
+    load_day_plan,
+    resolve_plan_timezone,
+    resolve_zone,
+)
 from ling.domains.presence.body import Body, rest, sleep_span
 from ling.domains.presence.outcomes import (
     BEDTIME,
@@ -80,7 +86,7 @@ def _bedtime_origin(actor, identity, attempt, after, ended):
     return origin
 
 
-async def offer_bedtime(db, actor, segment, now, *, attempt=0, after=0, busy=0, ended=None):
+async def offer_bedtime(db, actor, segment, now, *, attempt=0, after=0, busy=0, ended=None, available_at=None):
     if (await rest(db, actor, now)).occupied:
         return
     identity, end = await sleep_span(db, actor, segment)
@@ -102,21 +108,22 @@ async def offer_bedtime(db, actor, segment, now, *, attempt=0, after=0, busy=0, 
         origin.extend(["busy", busy])
         payload["busy"] = busy
     key = "bed_" + work.digest(origin)[:48]
-    await db.execute(
+    return await db.scalar(
         insert(OutboxEvent)
         .values(
             id=key,
             topic=TOPIC,
             payload=payload,
-            available_at=now,
+            available_at=available_at or now,
         )
         .on_conflict_do_nothing(index_elements=[OutboxEvent.id])
+        .returning(OutboxEvent.id)
     )
 
 
 async def living(db, settings, cfg, now, title=""):
     body = Body(db, settings.actor_id, cfg.persona_id, cfg.life)
-    return await body.view(now, movement=title)
+    return await body.view(now, movement=title, zone=resolve_zone((await resolve_plan_timezone(db))[0]))
 
 
 async def work_context(db, actor, now):
@@ -188,11 +195,14 @@ async def perform(
         # A crashed call leaves an unresolved attempt. Never reroll its outcome.
         db.add(IdempotencyKey(id=new_id("idem"), scope="life.initiative", key=key))
         body = Body(db, actor, cfg.persona_id, cfg.life)
-        inputs = await body.view(now, movement=proposal.movement + proposal.region)
+        inputs = await body.view(
+            now, movement=proposal.movement + proposal.region,
+            zone=resolve_zone((await resolve_plan_timezone(db))[0]),
+        )
         if inputs["generation"] != baseline["generation"]:
             return
         prompt = REST_ONSET if proposal.kind in {"sleep", "rest"} else SIMULATE
-        context: dict = {"自己的模拟身体": inputs, "尝试的动作": proposal.model_dump()}
+        context: dict = {"自己的模拟身体": inputs, "尝试的动作": proposal.model_dump(exclude_none=True)}
         if proposal.kind in {"eat", "drink"} and (
             not proposal.resume or any(event["id"] == proposal.resume for event in baseline["events"])
         ):
@@ -309,6 +319,35 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, ende
         },
         profile="life.action",
     )
+    if choice.get("action") == "get_up" and (ended or after):
+        async with session_scope() as db:
+            await work.serialize(db, "initiative:" + source)
+            await work.serialize(db, actor)
+            when = clock()
+            current = await solitude.config(db, settings)
+            if (when >= limit or emergency_stopped(settings) or current.revision != cfg.revision
+                    or current.persona_id != cfg.persona_id or await _initiative_taken(db, actor, source)
+                    or await boundaries.attention(db, actor, when) != focus
+                    or not await _source(db, actor, when, segment, None)):
+                return
+            row = await db.get(PresenceState, actor, with_for_update=True)
+            if not row or row.body.get("generation") != baseline["generation"]:
+                return
+            prior = await db.get(BodyEpisode, row.body.get("episode")) if row.body.get("episode") else None
+            if (not prior or prior.actor_id != actor or prior.persona_id != cfg.persona_id
+                    or prior.invalidated_at or not prior.until or prior.until > when
+                    or prior.proposal.get("kind") != "sleep" or prior.segment_id not in (identity, segment)
+                    or prior.result.get("outcome") != "done" or (ended and prior.id != ended)):
+                return
+            prior.result = {**prior.result, "got_up": {
+                "segment": segment, "at": when.isoformat(), "end": limit.isoformat(),
+            }}
+            row.body = {**row.body, "generation": baseline["generation"] + 1}
+            row.revision += 1
+            db.add(IdempotencyKey(
+                id=new_id("idem"), scope="life.initiative", key=work.digest([actor, source])
+            ))
+        return
     if choice.get("action") == "wait":
         minutes = choice.get("minutes", 15)
         if type(minutes) is int and 1 <= minutes <= 480:
@@ -350,3 +389,62 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, ende
         focus=focus,
         clock=clock,
     )
+
+
+async def wake_reflection(settings, router, *, episode, end, clock=utcnow):
+    """One private wake memory. A stale job cannot describe the next sleep or overwrite a correction."""
+    from datetime import datetime
+
+    from ling.domains.presence.sleep import history, sessions
+    from ling.kernel.independent_activity import _decision
+
+    actor = settings.actor_id
+    expected = datetime.fromisoformat(end)
+
+    async def snapshot(db, cfg, now):
+        if now < expected or emergency_stopped(settings):
+            return None
+        row = await db.get(PresenceState, actor)
+        if not row or row.body.get("episode") != episode or (await rest(db, actor, now)).occupied:
+            return None
+        event = await db.get(BodyEpisode, episode)
+        if (not event or event.actor_id != actor or event.persona_id != cfg.persona_id
+                or event.invalidated_at or event.until != expected or "wake_feeling" in event.result):
+            return None
+        zone = resolve_zone((await resolve_plan_timezone(db))[0])
+        if now.astimezone(zone).date() != expected.astimezone(zone).date():
+            return None
+        reports = await sessions(db, actor, cfg.persona_id, now, zone, detail=False)
+        if not reports or reports[0]["sources"][-1] != episode:
+            return None
+        return event, reports[0], row.body.get("generation")
+
+    async with session_scope() as db:
+        cfg = await solitude.config(db, settings)
+        initial = await snapshot(db, cfg, clock())
+        if not initial:
+            return
+        _, report, generation = initial
+    response = await _decision(
+        settings, router,
+        "回想自己刚睡过的这一觉。根据人设与这段实际经过，用第一人称自然地说说睡得怎样、"
+        "醒来时身体有什么感觉。可以没什么感觉，也可以记不清。不要推断病因、他人、具体梦境或未提供的事，"
+        "不用分数、等级、钟点或监测术语，不说接下来已经做了什么。这是私下的感受，不向别人发消息。"
+        '只返回 JSON，字段 feeling 写一两句短话，想不起来就留空。',
+        {"睡眠经过": report["summary"], "这一觉的实际时长": history([report])[0]}, profile="life.action",
+    )
+    feeling = response.get("feeling")
+    if not isinstance(feeling, str) or len(feeling) > 160 or any(c.isdigit() for c in feeling):
+        return
+    async with session_scope() as db:
+        await work.serialize(db, actor)
+        current = await solitude.config(db, settings)
+        if current.persona_id != cfg.persona_id or current.revision != cfg.revision:
+            return
+        now = clock()
+        latest = await snapshot(db, current, now)
+        if not latest or latest[1:] != (report, generation):
+            return
+        event = latest[0]
+        event.result = {**event.result, "wake_feeling": feeling.strip() or None,
+                        "felt_at": now.isoformat(), "feeling_sources": report["sources"]}

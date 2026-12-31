@@ -5501,7 +5501,6 @@ async def _advance_timeline_boundaries(
         return []  # A late tick must not close an offer that arrived after its snapshot.
     scheduled = [await activity.follow_calendar_projection(item, now=now) for item in scheduled]
     presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
-    await presence.settle_rest_boundary(now=now)
     view = await boundary_view(session, actor_id=actor_id, now=now)
     from ling.domains.presence.body import rest
     from ling.kernel.simulated_life import offer_bedtime
@@ -5616,6 +5615,13 @@ async def handle_work_notice(payload: dict) -> None:
     from ling.kernel.independent_activity import _decision
 
     await recognize(get_settings(), _MEMORY_ROUTER, payload, decide=_decision)
+
+
+@handler("life.wake_reflection")
+async def handle_wake_reflection(payload: dict) -> None:
+    from ling.kernel.simulated_life import wake_reflection
+
+    await wake_reflection(get_settings(), _MEMORY_ROUTER, **payload)
 
 
 @handler("life.bedtime")
@@ -5744,7 +5750,6 @@ async def handle_life_tick(payload: dict) -> None:
 
         policy = await published_life_policy(session)
         presence = PresenceService(session, actor_id=actor_id, policy=policy)
-        await presence.settle_rest_boundary(now=now)
         due = await agenda.due_plans(now=now, for_update=True)
         due_ids = {plan.plan_id for plan in due}
         scheduled = [a for a in await activity.scheduled() if a.plan_id and not a.schedule_segment_id]
@@ -6686,7 +6691,7 @@ async def _schedule_consolidation(
     ## 为什么不在窗口结束后才投
 
     整理要在**夜里**做（用户对"睡眠时压缩"的理解就是这样），而且它与
-    跨夜结算（`sleep.settle`）是两件事：结算算的是饥饿/精力这类数值，
+    跨夜结算（`sleep.settle`）是两件事：结算处理全局情绪，
     整理动的是记忆行。分开投递，一个失败不影响另一个。
     """
     from ling.infra.models import MemoryConsolidationRow

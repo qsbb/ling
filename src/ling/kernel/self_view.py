@@ -123,6 +123,14 @@ class SelfViewBuilder:
             return view
 
         await self._add_presence(view)
+        if not self._is_group and not self._scope.purge_open:
+            from ling.kernel.sleep_context import sleep_note
+
+            if note := await sleep_note(self._session, self._actor_id, self._scope.now):
+                view.fragments.append(SelfFragment(
+                    text="最近的睡眠经过（醒后感受由你自己体会）：" + note,
+                    source="sleep", origin=Origin.simulated, visibility=Visibility.subject_private,
+                ))
         await self._add_scene(view)
         # Ordinary chat does not consume the actor calendar: streamed replies,
         # retained prompts and connector queues have no per-delivery witness.
@@ -154,7 +162,7 @@ class SelfViewBuilder:
                 text=text,
                 source="presence",
                 origin=Origin.simulated,
-                # 精力是角色私有的：群聊里说"我有点累"会显得在向所有人索取情绪价值
+                # 整体社交负担只供角色参考。
                 visibility=(
                     Visibility.actor_private if self._is_group else Visibility.subject_private
                 ),

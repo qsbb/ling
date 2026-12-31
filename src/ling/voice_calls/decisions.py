@@ -147,7 +147,7 @@ async def choose(
         rules = await boundaries(db, target, proactive=occasion != "listen")
         observation = {
             "你": persona.decision_context("private", audience="private", limit=3200),
-            "此刻": situation.energy_label,
+            "此刻": situation.social_label,
             "处境": [
                 s
                 for s in (

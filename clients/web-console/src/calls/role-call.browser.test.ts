@@ -32,7 +32,7 @@ beforeAll(async () => {
 afterEach(async () => { await context?.close(); });
 afterAll(async () => { await browser?.close(); await server?.close(); });
 
-async function open(width: number, preview = false, stall = false) {
+async function open(width: number, preview = false, stall = false, endBeforeConnect?: string) {
   context = await browser.newContext({ viewport: { width, height: 800 } });
   const page = await context.newPage();
   page.setDefaultTimeout(8500);
@@ -89,6 +89,7 @@ async function open(width: number, preview = false, stall = false) {
       if (frame.type === 'bind') send('bound', { capture, captions, up_hz:16000, down_hz:24000, protocol,
         ttl_ms:30000, mic_window:16000, purpose:preview?'preview':'call' });
       if (frame.type === 'ready') {
+        if (endBeforeConnect) return send('ended', { reason: endBeforeConnect });
         send('connected', { mic_id:capture ? 1 : null });
         if (preview) speak(1);
       }
@@ -151,6 +152,14 @@ async function open(width: number, preview = false, stall = false) {
   return {page,tracks,received,packets,writes,errors,button,send,speak,captureScreen,fits,
     disconnect: () => socket.close({code:1011})};
 }
+
+it('电话响过却未接听，不能透露她是否被叫醒或当成拒接', async () => {
+  const {page, button, errors} = await open(375, false, false, 'missed');
+  await button('只听和打字').click();
+  await page.getByText('无人接听。', { exact:true }).waitFor();
+  expect(await page.locator('.vcall-role').innerText()).not.toMatch(/睡|醒|拒接|暂不可用/);
+  expect(errors).toEqual([]);
+}, 15000);
 
 it('移动端只听和打字，音频线程按输出时钟回报，打断清除未播字幕', async () => {
   const {page,tracks,received,writes,errors,button,send,speak,captureScreen,fits} = await open(340);

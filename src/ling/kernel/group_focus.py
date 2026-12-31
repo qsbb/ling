@@ -101,7 +101,7 @@ def make_focused_readiness(
         # The real scene can decide whether she is free to look; it must not
         # be exposed to the group model when it comes from her private calendar.
         restricted = await CalendarLineage(session, window.actor_id).scene(scene)
-        # Energy/social load is independent of this scene. Keep the projection
+        # Social load is independent of this scene. Keep the projection
         # identical to an absent scene rather than signaling hidden calendar data.
         return FocusedReadiness(
             True, "can_look", "unknown" if restricted else scene.state, live.availability,

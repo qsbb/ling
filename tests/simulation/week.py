@@ -224,7 +224,7 @@ async def replay(env, monkeypatch, trace, *, base, key, model, days=7, transport
                 await worker._advance_timeline_boundaries(session, actor_id=actor, now=now)
                 await worker._advance_timeline_boundaries(session, actor_id=actor, now=now)
                 presence = await PresenceService(session, actor_id=actor).snapshot(now=now)
-                current["energy"] = presence.energy
+                current["social_load"] = presence.social_load
                 current["availability"] = presence.availability
             trace["stage"] = "motive"
             current["offers"] = await worker.drain_outbox(only_topic=life.CONSIDER, limit=2)

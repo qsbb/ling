@@ -61,7 +61,7 @@ from ling.infra.group_claims import (
     eligible_for_group_poll,
     pending_direct_source,
 )
-from ling.infra.group_limits import GroupLimit, period
+from ling.infra.group_limits import GroupLimit, exhausted, period
 from ling.infra.models import GroupArrival, IdempotencyKey, Message, Operation, Turn, Window
 from ling.infra.platform_messages import media_event_key
 from ling.infra.security import new_id
@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from ling.infra.security import SecretBox
     from ling.kernel.cadence import GroupInterestPlan
     from ling.kernel.inbound_intake import MixedAudioClaim
+    from ling.kernel.sleep_interrupt import Wake
     from ling.models.router import ModelRouter
     from ling.ports.channel import ChannelConnector, GroupJargonAudience
     from ling.settings.window_policy import RuntimeWindowSnapshot
@@ -1435,19 +1436,33 @@ class InboundBridge:
                 media_note=media_note,
             )
 
+        from ling.domains.presence.availability import rest
+        from ling.infra.models import utcnow
         from ling.kernel.inbound_intake import (
             group_jargon_audience,
             plan_group_interest,
             record_group_interest,
         )
 
+        # 点名优先匹配发言人，不等于她听见了手机。睡着时保留原件给轮询，
+        # 也不要提前把单独的 @ 认领到一个并不会运行的直入轮次上。
+        at_entry = await rest(self._session, self._actor_id, utcnow())
+        sleeping_group = (
+            is_group and at_entry.mode == "sleep" and command is None
+            and (
+                not effective.dialogue.group_reply_delivery_enabled
+                or (not self.direct_inbound_debug and (
+                    not _looks_urgent(text) or targets_other or address is GroupAddress.quote_other
+                ))
+            )
+        )
         if is_group and not observe:
             # 重投沿用当时已经决定的分段计划，不能重新判断一次或再写一条用户消息。
             previous_turn = await self._session.scalar(select(Turn).where(
                 Turn.window_id == window.id, Turn.client_turn_id == client_turn_id[:128],
                 Turn.state == "completed",
             ))
-            if (address is GroupAddress.ordinary and command is None and text.strip()
+            if (not sleeping_group and address is GroupAddress.ordinary and command is None and text.strip()
                     and (resume_message_id is None or retry_source)):
                 from ling.domains.attention.service import GroupAttentionScheduler
 
@@ -1495,15 +1510,11 @@ class InboundBridge:
         interest = None
         jargon_audience = None
         focused_group = False
-        resting_group = False
-        if (
+        resting_group = sleeping_group or (
             is_group and not self.direct_inbound_debug and not addressed
             and not observe and command is None and not _looks_urgent(text)
-        ):
-            from ling.domains.presence.service import resting_now
-            from ling.infra.models import utcnow
-
-            resting_group = await resting_now(self._session, self._actor_id, utcnow())
+            and at_entry.mode == "rest"
+        )
         if onebot and group_id and not observe and command is None and not addressed and not _looks_urgent(text):
             from ling.kernel.group_focus import focused_mode
 
@@ -1602,7 +1613,8 @@ class InboundBridge:
                 **({"reply_to_message_id": quoted_id} if focused_group and quoted_id else {}),
             )
             # 同上：这条也可能被撤回。映射不属于"回复"，属于"消息存在过"。
-            await self._remember_platform_message_id(observed_row.message_id, envelope)
+            if wake_source is None:
+                await self._remember_platform_message_id(observed_row.message_id, envelope)
             if command is None:
                 await self._note_continuity_input(window, observed_row, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(observed_row, envelope, subject_id, text, quoted_id)
@@ -1620,7 +1632,9 @@ class InboundBridge:
             #                 换个配置也不该变；
             #   普通群消息     是**策略**问题（配置说群消息先攒着）。
             # 混着说会让"为什么没回"在日志里说谎。
-            reason = "只能看，没资格让她主动开口" if observe else "群里的普通消息"
+            reason = "只能看，没资格让她主动开口" if observe else (
+                "她正在睡觉，群消息仍未读" if sleeping_group else "群里的普通消息"
+            )
             return BridgeResult(
                 accepted=True,
                 reason=reason,
@@ -1697,6 +1711,40 @@ class InboundBridge:
                     turn_id=ticket.failed_turn_id, decision="reply", handled_as="failed",
                     processing_status="failed", processing_reason="turn_failed", processing_stage="generation",
                 )
+        elif not is_group and at_entry.mode == "sleep":
+            # 私聊平台可能在她睡着后重投部分送达的旧事件。沿用原选择，让下方只续发原稿。
+            completed_turn = await conversation.find_turn(window.id, client_turn_id[:128])
+            if completed_turn and completed_turn.state == "completed":
+                from ling.domains.conversation.service import visible_to_model
+
+                saved_input = await self._session.scalar(select(Message).where(
+                    Message.turn_id == completed_turn.id, Message.window_id == window.id, Message.role == "user",
+                    Message.sender_subject_id == subject_id, Message.retracted_at.is_(None),
+                    Message.recalled_at.is_(None), visible_to_model(),
+                ))
+                if not saved_input:
+                    return BridgeResult(
+                        accepted=True, reason="原消息已撤回或不可用", subject_id=subject_id, window_id=window.id,
+                        turn_id=completed_turn.id, decision="silence", processing_status="ignored",
+                        processing_reason="wake_source_unavailable",
+                    )
+                previous_input = saved_input
+        # 设置回执可以由程序完成。边界偏好生效后的回复仍需本人参与。
+        automatic = command is not None and command.kind != "boundary"
+        sleeping = at_entry.mode == "sleep"
+        if is_group and not sleeping:
+            sleeping = (await rest(self._session, self._actor_id, utcnow())).mode == "sleep"
+        needs_generation = previous_input is None or bool(ticket and ticket.retry_attempt)
+        woke = None
+        if sleeping and not automatic and needs_generation and not (audio and audio.restored):
+            admission = await self._before_waking(
+                window=window, subject_id=subject_id, envelope=envelope, text=text,
+                source_id=resume_message_id, ticket=ticket, is_group=is_group,
+                addressed=addressed, targets_other=targets_other or address is GroupAddress.quote_other,
+            )
+            if isinstance(admission, BridgeResult):
+                return admission
+            woke = admission
         decision_endpoint = effective.speech_endpoint
         decision: TurnChoice | None
         with collect_calls("group_choice" if is_group else "decision", decision_endpoint) as decision_calls:
@@ -1707,6 +1755,8 @@ class InboundBridge:
                 )
             elif audio and audio.restored:
                 decision = TurnChoice(respond=True, reason=audio.restored.handled_reason or "") if not group_browse else None
+            elif automatic and sleeping:
+                decision = TurnChoice(respond=not is_group or addressed, reason="处理设置请求")
             else:
                 decision = await self._decide(
                     window, text, subject_id, is_group,
@@ -1725,6 +1775,8 @@ class InboundBridge:
                     recent_exchange=exchange.note if exchange else "",
                     attention_note=ticket.note if ticket is not None else scene_note,
                 ) if not group_browse else None
+        if woke:
+            await woke.finish_choice(self._session)
         if ticket is not None:
             await ticket.require_current(self._session)
         if is_group and decision is not None and decision.model_status in (ModelStatus.error, ModelStatus.unbound):
@@ -1974,7 +2026,7 @@ class InboundBridge:
             turn_id=turn.id,
             handled_as="replied" if decision and not pending_choice else None,
             handled_reason=decision.reason if decision else None,
-            attention_state="seen" if viewed or command is not None else pending_state,
+            attention_state="seen" if viewed or (command is not None and not sleeping) else pending_state,
             sender_subject_id=subject_id,
         )
         self.diagnostic_message_id = user_row.message_id
@@ -3998,6 +4050,82 @@ class InboundBridge:
             return None
         field = getattr(self._runtime_snapshot.resolved, key)
         return {"key": f"dialogue.{key}", "source": field.source, "value": field.value}
+
+    async def _before_waking(
+        self, *, window: Window, subject_id: str, envelope: InteractionEnvelope, text: str,
+        source_id: str | None, ticket: TicketResume | None, is_group: bool, addressed: bool, targets_other: bool,
+    ) -> BridgeResult | Wake | None:
+        """临近唤醒时重验原件和当前权限，不把票据上的旧优先级当作授权。"""
+        from ling.domains.conversation.service import visible_to_model
+        from ling.domains.presence.availability import rest
+        from ling.domains.work.service import serialize
+        from ling.infra.models import utcnow
+        from ling.kernel.sleep_interrupt import interrupt_sleep
+        from ling.settings.window_policy import runtime_window_snapshot_in_session
+
+        db = self._session
+        await serialize(db, self._actor_id)
+        now = utcnow()
+        state = await rest(db, self._actor_id, now)
+        if state.mode != "sleep":
+            await db.commit()
+            return None
+        if ticket:
+            await ticket.require_current(db)
+        source_ids = ticket.message_ids if ticket else ((source_id,) if source_id else ())
+        current = await db.scalar(select(Window.id).where(
+            Window.id == window.id, Window.actor_id == self._actor_id, Window.subject_id == window.subject_id,
+            Window.channel == window.channel, Window.visibility == window.visibility, Window.archived.is_(False),
+            Window.recovery_owner_subject_id.is_(None), Window.contact_unavailable_reason.is_(None),
+        ).with_for_update())
+        allowed = current and await self._group_sender_allowed(envelope)
+        urgent = _looks_urgent(text)
+        if allowed and source_ids:
+            originals = (await db.execute(select(Message.id, Message.text).where(
+                Message.id.in_(source_ids), Message.window_id == window.id, Message.role == "user",
+                Message.sender_subject_id == subject_id, Message.retracted_at.is_(None),
+                Message.recalled_at.is_(None), visible_to_model(),
+            ).with_for_update())).all()
+            allowed = len(originals) == len(source_ids)
+            if ticket:
+                urgent = any(_looks_urgent(row.text) for row in originals)
+        if not allowed:
+            if ticket and current:
+                ticket.sleep_deferred = True
+            return BridgeResult(
+                accepted=True, reason="来信已撤回或接收资格改变", subject_id=subject_id, window_id=window.id,
+                decision="silence", processing_status="ignored", processing_reason="wake_source_unavailable",
+            )
+        cfg = self._config_service()
+        snapshot = await runtime_window_snapshot_in_session(db, cfg, window.id)
+        policy = snapshot.config.dialogue
+        if ticket and policy.reply_when_available and not urgent:
+            ticket.sleep_deferred = True
+            return BridgeResult(
+                accepted=True, reason="仍在睡眠中", subject_id=subject_id, window_id=window.id,
+                decision="deferred_attention", processing_status="waiting", processing_reason="ticket_sleeping",
+            )
+        if is_group:
+            budget = snapshot.resolved.group_turn_budget.value
+            if (not policy.group_reply_delivery_enabled
+                    or not (policy.direct_inbound_debug or (urgent and not targets_other))
+                    or (not addressed and exhausted(budget, await self._recent_actor_turns(window.id, budget)))):
+                if source_id:
+                    original = await db.get(Message, source_id)
+                    if original and original.attention_state == "unseen" and not original.turn_id:
+                        original.handled_reason = None
+                return BridgeResult(
+                    accepted=True, reason="群消息保持未读", subject_id=subject_id, window_id=window.id,
+                    decision="deferred_attention", processing_status="waiting", processing_reason="group_attention_wait",
+                )
+        woke = await interrupt_sleep(
+            db, actor=self._actor_id, cfg=await cfg.effective(), now=utcnow(),
+            generation=state.generation, reason="immediate", is_group=is_group,
+        )
+        if not woke and (await rest(db, self._actor_id, utcnow())).mode == "sleep":
+            raise WindowOriginConflictError("当前睡眠归属已变化")
+        await db.commit()
+        return woke
 
     async def _group_sender_allowed(self, envelope: InteractionEnvelope) -> bool:
         # 直接点名按原接收规则复查。后台主动参与的账号授权范围更窄。

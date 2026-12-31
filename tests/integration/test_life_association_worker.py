@@ -83,7 +83,7 @@ async def test_new_slot_uses_one_body_view_and_keeps_the_distinct_social_load(
     assert route.calls == ["life.action"]
     packet = json.loads(route.last_observation)
     body = packet["自己的模拟身体"]
-    assert body["energy"] == 42 and body["satiety"] == 36 and body["mode"] == "awake"
+    assert "energy" not in body and body["satiety"] == 36 and body["mode"] == "awake"
     assert "当前状态" not in packet
     if enabled:
         observed = [x for x in packet["这一刻的观察"] if x["kind"] == "模拟身体"]
@@ -232,7 +232,7 @@ async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_time
     )
     async with session_scope() as db:
         state = await PresenceService(db, actor_id=actor).settle(now=route.now)
-        state.energy = 53
+        state.satiety = 53
         leaf = await db.get_one(ActivityRow, source["source_activity_id"])
         intent = await IntentService(db, actor_id=actor).propose(
             kind="act", source_kind="self", source_ref=f"segment:{leaf.schedule_segment_id}",
@@ -266,7 +266,8 @@ async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_time
     # This follow-up does not include the initial slot's Body.view.
     packet = json.loads(route.last_observation)
     assert "自己的模拟身体" not in packet
-    assert any(fact.get("label") == "精力" and fact.get("value") == 53 for fact in packet["这一刻的观察"])
+    assert any(fact.get("label") == "饱腹度" and fact.get("value") == 53 for fact in packet["这一刻的观察"])
+    assert all(fact.get("label") != "精力" for fact in packet["这一刻的观察"])
     assert "此刻已经观察到停止点" in route.entries[-1]
     async with session_scope() as db:
         row = await db.get_one(ActivityRow, ident)

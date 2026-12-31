@@ -170,7 +170,7 @@ function dashboardPayload() {
       presence: {
         status: 'ok',
         as_of: asOf,
-        data: { availability: 'available', energy: 82, social_load: 12, describe: '状态正常，可以随时说话' },
+        data: { availability: 'available', sleep_summary: null, social_load: 12, describe: '状态正常，可以随时说话' },
       },
       phone: { status: 'empty', as_of: '2026-10-30T05:39:00Z', data: null },
       today_outline: { status: 'ok', as_of: asOf, data: {

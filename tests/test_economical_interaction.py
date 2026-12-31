@@ -68,15 +68,15 @@ async def test_same_private_request_makes_choice_and_speaks(logged_in, monkeypat
         assert intent and "答辩" in intent.goal and intent.window_id == source.window_id
 
 
-@pytest.mark.parametrize("availability", ["available", "low", "resting"])
+@pytest.mark.parametrize("availability", ["available", "low", "unknown"])
 @pytest.mark.parametrize("respond", [True, False])
-async def test_private_choice_uses_energy_without_forcing_silence(
+async def test_private_choice_uses_social_context_without_forcing_silence(
     logged_in, monkeypatch, endpoint, availability, respond,
 ):
     await _configure(logged_in, monkeypatch, availability=availability)
     text = "今天的书真好看。"
     reply = "我也喜欢这本书。"
-    # Both low and resting describe energy. Neither input simulates actual sleep.
+    # High or unknown social load still leaves both choices open.
     combined = availability == "available"
     if not combined:
         verdict = '{"respond":true}' if respond else '{"respond":false}'
@@ -94,7 +94,7 @@ async def test_private_choice_uses_energy_without_forcing_silence(
     assert events[0][1]["decision"] == ("pending" if combined else decision)
     if not combined:
         assert events[0][1]["model_status"] == "ok"
-        assert Situation(availability=availability).energy_label in first
+        assert Situation(availability=availability).social_label in first
         if respond:
             second = _prompt(endpoint.requests[1])
             assert text in second and CHOICE_PROMPT not in second and PRIVATE_CHOICE_PROMPT not in second

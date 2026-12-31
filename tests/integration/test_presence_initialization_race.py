@@ -52,7 +52,7 @@ def _synchronize_missing_reads(monkeypatch: pytest.MonkeyPatch, actor_id: str) -
     return backend_pids
 
 
-def _values(row: PresenceState) -> tuple[int, int, int, int]:
+def _values(row: PresenceState) -> tuple[int | None, int, int, int]:
     return row.energy, row.social_load, row.satiety, row.revision
 
 
@@ -73,7 +73,7 @@ async def test_concurrent_postgres_first_reads_are_safe(web_env, monkeypatch):
         asyncio.gather(worker(), worker(), return_exceptions=True), timeout=30
     )
     assert len(backend_pids) == 2 and len(set(backend_pids)) == 2
-    assert results == [(70, 20, 70, 0), (70, 20, 70, 0)]
+    assert results == [(None, 20, 70, 0), (None, 20, 70, 0)]
     async with session_scope() as session:
         rows = list(
             (
@@ -83,7 +83,7 @@ async def test_concurrent_postgres_first_reads_are_safe(web_env, monkeypatch):
             ).all()
         )
         assert len(rows) == 1
-        assert _values(rows[0]) == (70, 20, 70, 0)
+        assert _values(rows[0]) == (None, 20, 70, 0)
 
 
 async def test_existing_values_and_other_actors_remain_independent(web_env):
@@ -104,11 +104,11 @@ async def test_existing_values_and_other_actors_remain_independent(web_env):
         new = await PresenceService(session, actor_id="different-actor")._row()
         assert _values(existing) == (23, 61, 41, 7)
         assert existing.settled_at == timestamp
-        assert _values(new) == (70, 20, 70, 0)
+        assert _values(new) == (None, 20, 70, 0)
         assert existing.actor_id != new.actor_id
     async with session_scope() as session:
         assert _values(await session.get(PresenceState, "existing-actor")) == (23, 61, 41, 7)
-        assert _values(await session.get(PresenceState, "different-actor")) == (70, 20, 70, 0)
+        assert _values(await session.get(PresenceState, "different-actor")) == (None, 20, 70, 0)
 
 
 async def test_concurrent_different_actors_keep_separate_states(web_env):
@@ -139,7 +139,7 @@ async def test_concurrent_different_actors_keep_separate_states(web_env):
     assert len(backend_pids) == 2 and len(set(backend_pids)) == 2
     assert results == [
         ("parallel-existing", (24, 52, 39, 4)),
-        ("parallel-new", (70, 20, 70, 0)),
+        ("parallel-new", (None, 20, 70, 0)),
     ]
 
 
@@ -165,7 +165,7 @@ async def test_second_postgres_transaction_can_initialize_after_first_rolls_back
     factory = get_session_factory()
     async with factory() as first, factory() as second:
         row = await PresenceService(first, actor_id="rollback-race")._row()
-        assert _values(row) == (70, 20, 70, 0)
+        assert _values(row) == (None, 20, 70, 0)
         missing_seen = asyncio.Event()
         original_get = AsyncSession.get
 
@@ -187,7 +187,7 @@ async def test_second_postgres_transaction_can_initialize_after_first_rolls_back
             await asyncio.wait_for(missing_seen.wait(), timeout=10)
             await first.rollback()
             surviving = await asyncio.wait_for(task, timeout=10)
-            assert _values(surviving) == (70, 20, 70, 0)
+            assert _values(surviving) == (None, 20, 70, 0)
             assert await second.scalar(select(1)) == 1
             await second.commit()
         finally:
@@ -195,7 +195,7 @@ async def test_second_postgres_transaction_can_initialize_after_first_rolls_back
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
     async with factory() as observer:
-        assert _values(await observer.get(PresenceState, "rollback-race")) == (70, 20, 70, 0)
+        assert _values(await observer.get(PresenceState, "rollback-race")) == (None, 20, 70, 0)
 
 
 async def test_concurrent_committed_nondefault_values_are_preserved(web_env, monkeypatch):
@@ -312,7 +312,7 @@ async def test_postgres_initialization_preserves_values_and_caller_rollback(
         writer.add(PresenceState(actor_id="pg-unrelated", energy=13))
         await writer.flush()
         created = await PresenceService(writer, actor_id="pg-new")._row()
-        assert _values(created) == (70, 20, 70, 0)
+        assert _values(created) == (None, 20, 70, 0)
         assert writer.in_transaction()
         assert await observer.get(PresenceState, "pg-new") is None
         assert await observer.get(PresenceState, "pg-unrelated") is None
@@ -330,5 +330,5 @@ async def test_postgres_initialization_preserves_values_and_caller_rollback(
         existing = await PresenceService(session, actor_id="pg-existing")._row()
         assert _values(existing) == (22, 44, 66, 8)
         created = await PresenceService(session, actor_id="pg-other")._row()
-        assert _values(created) == (70, 20, 70, 0)
+        assert _values(created) == (None, 20, 70, 0)
         await session.commit()

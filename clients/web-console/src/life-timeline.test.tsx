@@ -646,6 +646,15 @@ describe('梦卡片三态', () => {
     expect(html).not.toContain('私有');
   });
 
+  it('没有留下梦境片段时，不推断当晚是否做过梦', () => {
+    const html = renderToStaticMarkup(h(DreamCardView, {
+      dream: { schema_version: 'v1', status: 'no_dream', origin: 'simulated', visibility: 'actor_private',
+        title: null, narrative: null, restricted: false },
+    }));
+    expect(html).toContain('当晚没有留下梦境片段');
+    expect(html).not.toMatch(/当晚没有梦|未记录正文/);
+  });
+
   it('restricted=true → 有记录但你看不到正文（不是"没有记录"）', () => {
     const restricted: DreamCard = {
       schema_version: 'v1',

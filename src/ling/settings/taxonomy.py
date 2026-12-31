@@ -177,7 +177,7 @@ CATEGORIES: tuple[Category, ...] = (
             SubGroup("routine_scene", "作息与场景", StorageKind.config_revision),
             SubGroup("activity_goal", "活动与目标", StorageKind.business_table),
         ),
-        # 策略面走 /v1/settings/config 的 life 段（场景 TTL、精力衰减、
+        # 策略面走 /v1/settings/config 的 life 段（场景 TTL、
         # 社交负担、同时挂几件小事）。/v1/activity 与 /v1/goals 是**内容管理**，
         # 不是设置。作息（几点醒/几点睡）不在这里——它按 actor 存在
         # actor_routines 表，再放一份到配置就是第二份权威。

@@ -1697,14 +1697,9 @@ class BodyEpisode(Base):
 
 
 class PresenceState(Base, TimestampMixin):
-    """角色此刻的"生活状态"（精力、社交负担）。
+    """同一角色的社交负担、饱腹和模拟身体状态。
 
-    **不是人格**，也不是生理指标——它是模拟出来的状态，只用于决定
-    "这次回复多长、要不要主动、要不要追问"，绝不作为拒绝用户的理由。
-
-    单独成表而不是塞进 ``ActorState``：后者是版本栅栏（每次事件递增），
-    这里是被时间与事件共同推进的投影，两者变化频率差一个数量级
-    （栅栏每条事件都变，精力按小时衰减）。
+    由时间和实际事件共同推进，与每次事件递增的 ActorState 版本栅栏分开。
     """
 
     __tablename__ = "presence_states"
@@ -1715,11 +1710,11 @@ class PresenceState(Base, TimestampMixin):
     )
 
     actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    # 0-100。低精力只影响表达长度与主动意愿，**不影响是否回答**
-    energy: Mapped[int] = mapped_column(Integer, default=70, server_default="70")
-    # 0-100。高社交负担时少追问，同样不影响回答
+    # 仅保留历史列；业务不再读取或更新，也不从旧值推测体感。
+    energy: Mapped[int | None] = mapped_column(Integer)
+    # 0-100。社交负担只提供交流背景，不能推断是否忙碌或睡着。
     social_load: Mapped[int] = mapped_column(Integer, default=20, server_default="20")
-    # 0-100 饱腹（模拟值，不是生理指标）。与 energy 共用同一个 `settled_at`
+    # 0-100 饱腹（模拟值，不是生理指标）。与社交负担共用同一个 `settled_at`
     # 惰性结算：不另起"饥饿 tick"。默认 70 是**模拟初值**，不伪造过去的餐食。
     satiety: Mapped[int] = mapped_column(
         Integer, default=70, server_default=sa.text("70")

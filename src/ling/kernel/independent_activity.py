@@ -739,7 +739,7 @@ async def consider(
     if fixed:
         # A private class/shift grants no free text, contact or device action.
         motive = _SLOT_CHOICE + '这次是固定安排。只返回 {"action":"simulate"} 或 {"action":"rest"} 略过。'
-        decision_input = {**slot, "当前状态": {"精力": baseline["energy"], "饱腹": baseline["satiety"]}}
+        decision_input = {**slot, "当前状态": {"饱腹": baseline["satiety"]}}
     else:
         motive += '选择原安排时只返回 {"action":"simulate"}，略过时只返回 {"action":"rest"}。这两种选择都只写 action。'
         if not creative_options:

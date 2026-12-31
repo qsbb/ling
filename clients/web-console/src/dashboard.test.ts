@@ -987,7 +987,7 @@ describe('§5 总览布局：区块顺序与栅格跨度', () => {
       timezone: 'Asia/Shanghai',
       sections: {
         activity: { status: 'ok', as_of: asOf, data: { state: 'running', kind: 'reading', place_id: 'home', origin: 'simulated' } },
-        presence: { status: 'ok', as_of: asOf, data: { availability: 'available', energy: 80, social_load: 10 } },
+        presence: { status: 'ok', as_of: asOf, data: { availability: 'available', social_load: 10 } },
         affect: { status: 'ok', as_of: asOf, data: { emotion: 'calm', intensity: 0.4 } },
         phone: { status: 'ok', as_of: asOf, data: { state: 'idle', last_looked_at: asOf } },
         proactive: { status: 'ok', as_of: asOf, data: { pending_count: 1, delivery_enabled: true } },

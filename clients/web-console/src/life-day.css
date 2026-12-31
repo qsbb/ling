@@ -721,3 +721,76 @@
 .life-hero .life-plan-link { margin-top: 12px; font-size: 13px; }
 .life-plan-status { display: inline-block; margin-left: .6rem; font-size: 12px; color: var(--ink-soft); }
 .life-next__title { overflow-wrap: anywhere; }
+
+.sleep-record {
+  scroll-margin-top: 5rem;
+  margin-block: 18px 24px;
+  padding: clamp(12px, 3vw, 24px);
+  background: var(--paper-raised);
+  border-radius: var(--radius-lg);
+  line-height: 1.7;
+}
+.sleep-record__heading,
+.sleep-record__facts,
+.sleep-chart__totals {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  font-size: 13px;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+.sleep-record__heading h3 { color: var(--ink); margin: 0 auto 0 0; font: 500 19px var(--font-serif); }
+.sleep-record__heading label { display: flex; gap: 8px; align-items: center; }
+.sleep-record__heading select { width: auto; max-width: 100%; }
+.sleep-record > p { margin: 12px 0 0; }
+.sleep-record__feeling { padding-left: 12px; border-left: 2px solid var(--accent); color: var(--ink-soft); }
+.sleep-record summary { cursor: pointer; width: fit-content; color: var(--accent); padding-block: 9px; }
+.sleep-record > details > summary { margin-block: 8px; }
+.sleep-record > details > p { margin-block: 8px; color: var(--ink-soft); font-size: 13px; }
+.sleep-record__facts { padding-block: 10px; border-top: 1px solid var(--line); }
+.sleep-chart { margin: 0; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--ink-soft); }
+.sleep-chart figcaption { margin-top: 6px; color: var(--ink); }
+.sleep-chart__grid {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 12px;
+  margin-block: 12px;
+  font-size: 12px;
+}
+.sleep-chart__labels { display: grid; grid-auto-rows: 32px; align-items: center; }
+.sleep-chart__tracks {
+  position: relative;
+  background: linear-gradient(to bottom, var(--line) 1px, transparent 1px) 0 0 / 100% 25%,
+              linear-gradient(to right, var(--line) 1px, transparent 1px) 0 0 / 25% 100%;
+  box-shadow: inset -1px -1px var(--line);
+}
+.sleep-chart__tracks i {
+  position: absolute;
+  transform: translateY(-50%);
+  height: 14px;
+  border-radius: 3px;
+  background: var(--accent);
+  min-width: 1px;
+}
+.sleep-chart i[data-stage="W"] { background: var(--warn); }
+.sleep-chart i[data-stage="REM"] { background: color-mix(in srgb, var(--accent) 36%, #a67ec5); }
+.sleep-chart i[data-stage="N3"] { background: color-mix(in srgb, var(--accent) 50%, var(--ink)); }
+.sleep-chart i:is([data-stage="S"], [data-stage="?"]) {
+  height: 100%;
+  top: 0;
+  transform: none;
+  border-radius: 0;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.sleep-chart i[data-stage="?"] {
+  background: repeating-linear-gradient(-45deg, transparent 0 4px, var(--line-strong) 4px 6px);
+}
+.sleep-chart__times { grid-column: 2; display: flex; justify-content: space-between; }
+.sleep-chart__totals > span { display: flex; align-items: center; gap: 6px; }
+.sleep-chart .sleep-chart__totals i[data-stage] { height: 14px; width: 14px; border: 1px solid var(--line); }
+.sleep-chart ol { list-style: none; padding: 0; margin: 0; }
+.sleep-chart li { display: flex; flex-wrap: wrap; gap: 0 12px; border-top: 1px solid var(--line); padding-block: 6px; }
+.sleep-chart li span:nth-child(2) { color: var(--ink); }
+.sleep-chart li span:last-child { margin-left: auto; }
