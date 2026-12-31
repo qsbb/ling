@@ -80,7 +80,7 @@ from ling.kernel.autonomy import (
 from ling.kernel.decision import DecisionContext, GroupAddress, classify_text
 from ling.kernel.group_arrivals import group_registered, inputs_current
 from ling.kernel.living_effects import flush_effects, queue_for_target, queue_incoming
-from ling.kernel.living_receipts import default_onebot_origin
+from ling.kernel.living_receipts import default_onebot_origin, previous_private_reply
 from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
 from ling.kernel.private_reply import TicketResume
 from ling.kernel.qq_browse import QQBrowse, mentioned_card_kinds
@@ -1720,7 +1720,7 @@ class InboundBridge:
                     channel_mentioned=envelope.mentions_actor or bool(self._mention_ids),
                     replied_to_actor=replied_to_actor,
                     targets_other=targets_other,
-                    group_source=resume_message_id,
+                    source_id=resume_message_id,
                     group_envelope=envelope if is_group else None,
                     recent_exchange=exchange.note if exchange else "",
                     attention_note=ticket.note if ticket is not None else scene_note,
@@ -4023,7 +4023,7 @@ class InboundBridge:
         channel_mentioned: bool = False,
         replied_to_actor: bool = False,
         targets_other: bool = False,
-        group_source: str | None = None,
+        source_id: str | None = None,
         group_envelope: InteractionEnvelope | None = None,
         recent_exchange: str = "",
         observed_input: str = "",
@@ -4064,6 +4064,7 @@ class InboundBridge:
         if is_group:
             self.diagnostic_addressed = ctx.addressed_to_actor or ctx.explicitly_asked
         speaker = subject_id if not is_group else None
+        group_source = source_id if is_group else None
         memory = None
         if is_group and group_source and self._runtime_snapshot:
             speaker = await self._session.scalar(select(Message.sender_subject_id).where(
@@ -4083,11 +4084,16 @@ class InboundBridge:
             include_activity=True,
             life_policy=self._runtime_snapshot.config.life if self._runtime_snapshot else None,
         )
-        if attention_note:
+        if attention_note or not is_group:
             base_reader = situation_reader
 
             async def situation_reader():  # noqa: ANN202 - 与 make_situation_reader 同形
-                return replace(await base_reader(), attention_text=attention_note)
+                situation = await base_reader()
+                previous = None
+                if not is_group and situation.show_current_state:
+                    current = (*self._merged_message_ids, source_id) if source_id else ()
+                    previous = await previous_private_reply(self._session, window, subject_id, current)
+                return replace(situation, attention_text=attention_note, previous_reply=previous)
 
         async def authorized() -> bool:
             pilot = pilot_dispatch.get()

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.capabilities.chunking import MAX_PARTS_GROUP, plan_parts
 from ling.capabilities.delivery import PART_SCOPE
@@ -17,6 +18,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.infra.onebot_identity import account_digest
+from ling.kernel.decision import PrivateReplyStatus
 from ling.ports.channel import delivery_text_digest
 
 
@@ -49,6 +51,72 @@ def _matches(data: dict, window: Window, plan: str, ordinal: int) -> bool:
         if window.platform_account_ref and data.get("onebot_account") != account_digest(window.platform_account_ref):
             return False
     return True
+
+
+async def previous_private_reply(
+    db: AsyncSession, window: Window, subject_id: str, current_ids: tuple[str, ...],
+) -> PrivateReplyStatus | None:
+    """只核对本批之前最近的来信，不跨过沉默、撤回或仍在处理的消息追溯旧失败。"""
+    if (window.visibility not in {"subject_private", "window_private"} or window.subject_id != subject_id
+            or window.archived or window.recovery_owner_subject_id or window.channel == "web"):
+        return None
+    latest = select(Message.id).where(Message.window_id == window.id, Message.role == "user")
+    if current_ids:
+        first = select(func.min(Message.sequence)).where(
+            Message.window_id == window.id, Message.id.in_(current_ids),
+        ).correlate(None).scalar_subquery()
+        latest = latest.where(Message.sequence < first)
+    previous = latest.order_by(Message.sequence.desc()).limit(1).correlate(None).scalar_subquery()
+    reply = aliased(Message)
+    # 只读本次尝试的状态，不读取正文或解封待续发的段落。
+    rows = (await db.execute(select(
+        Turn.id, Turn.attempt, Turn.state, Message.handled_as, reply.id.label("reply_id"),
+        reply.state.label("reply_state"), reply.output_modality, reply.speech_delivery_state,
+        reply.delivery_confirmed_at, reply.pending_group_delivery.is_not(None).label("partial"),
+    ).select_from(Message).join(Turn, Turn.id == Message.turn_id).outerjoin(reply, and_(
+        reply.turn_id == Turn.id, reply.window_id == window.id, reply.attempt == Turn.attempt, reply.role == "actor",
+    )).where(
+        Message.id == previous, Message.sender_subject_id == subject_id, Turn.window_id == window.id,
+        Message.handled_as.in_(("failed", "replied")), Message.recovery_record_only.is_(False),
+        Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+        reply.retracted_at.is_(None), reply.recalled_at.is_(None), reply.memory_hidden_at.is_(None),
+        reply.recall_attempted_at.is_(None), reply.recovery_record_only.is_not(True),
+    ).limit(2))).all()
+    if len(rows) != 1:
+        return None
+    prior = rows[0]
+    if prior.state == "failed" and prior.handled_as == "failed" and not prior.delivery_confirmed_at:
+        return PrivateReplyStatus.generation_failed
+    if prior.state not in {"completed", "stopped"} or prior.reply_state not in {"completed", "stopped"}:
+        return None
+    if prior.delivery_confirmed_at:
+        return PrivateReplyStatus.partial if prior.partial else PrivateReplyStatus.confirmed
+    if prior.output_modality == "voice":
+        return {
+            "delivered": PrivateReplyStatus.confirmed,
+            "uncertain": PrivateReplyStatus.uncertain,
+            "failed": PrivateReplyStatus.send_failed,
+        }.get(prior.speech_delivery_state)
+    if prior.handled_as != "failed":
+        return None
+    # 生成成功不意味着发出。即使没有确认回执，也要区分发送失败和结果未知。
+    plan = f"plan_{prior.id}"
+    part = (await db.execute(select(Operation.state, Operation.payload).join(
+        IdempotencyKey, IdempotencyKey.result_ref == Operation.id,
+    ).where(
+        IdempotencyKey.scope == PART_SCOPE, IdempotencyKey.key == f"{plan}:1",
+        Operation.kind == "delivery", Operation.actor_id == window.actor_id, Operation.subject_id == subject_id,
+    ))).one_or_none()
+    if (not part or not _matches(part.payload, window, plan, 1)
+            or part.payload.get("reply_message_id") != prior.reply_id
+            or type(part.payload.get("reply_attempt")) is not int
+            or part.payload.get("reply_attempt") != prior.attempt):
+        return None
+    if part.state == "failed":
+        return PrivateReplyStatus.send_failed
+    if part.state == "uncertain":
+        return PrivateReplyStatus.uncertain
+    return None
 
 
 async def confirmed_segments(
