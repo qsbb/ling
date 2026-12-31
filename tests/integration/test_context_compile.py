@@ -33,6 +33,27 @@ async def _window(env: TestEnv, *, visibility: str = "subject_private") -> tuple
     return session_id, env.subject_id
 
 
+@pytest.mark.parametrize("global_id", ["persona_global", ""])
+async def test_sleep_uses_global_snapshot_even_with_window_persona(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, global_id: str,
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from ling.kernel import sleep_context
+
+    window_id, subject_id = await _window(logged_in)
+    config = replace(dialogue_config(8192), persona_id=global_id)
+    read_sessions = AsyncMock(wraps=sleep_context.sessions)
+    monkeypatch.setattr(sleep_context, "sessions", read_sessions)
+    async with session_scope() as db:
+        await ContextCompiler(db, persona_id="persona_window", model_config=config).compile(
+            subject_id=subject_id, window_id=window_id, user_text="早上好",
+        )
+    read_sessions.assert_awaited_once()
+    assert read_sessions.await_args.args[2] == global_id
+
+
 async def test_current_user_message_not_duplicated(logged_in: TestEnv) -> None:
     session_id, subject_id = await _window(logged_in)
     # 模拟请求路径：先把用户消息落库（同一 turn）

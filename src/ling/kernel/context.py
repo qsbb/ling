@@ -1906,6 +1906,8 @@ class ContextCompiler:
                     time_zone=history_local_now.tzinfo if history_local_now else None,
                     initialize_presence=bool(current_turn_id),
                     purge_open=purge_in_progress,
+                    # Sleep belongs to the actor, even when the window overrides its dialogue persona.
+                    global_persona_id=self._model_config.persona_id if self._model_config else None,
                     life_policy=self._model_config.life if self._model_config else None,
                 ).build()
                 self_view = self_view.for_ordinary_turn()

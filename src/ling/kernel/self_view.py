@@ -96,6 +96,7 @@ class SelfViewBuilder:
         window_visibility: str | None = None,
         time_zone: tzinfo | None = None,
         purge_open: bool = False,
+        global_persona_id: str | None = None,
         life_policy: LifePolicy | None = None,
         initialize_presence: bool = False,
     ) -> None:
@@ -106,6 +107,7 @@ class SelfViewBuilder:
         # sealed 时不注入任何跨窗口自我状态（见 ADR-0004）
         self._sealed = sealed
         self._is_group = is_group
+        self._global_persona_id = global_persona_id
         self._initialize_presence = initialize_presence
         self._scope = ChatScope(
             actor_id, utcnow(), subject_id, window_id, sealed, is_group, life_policy, purge_open,
@@ -126,7 +128,9 @@ class SelfViewBuilder:
         if not self._is_group and not self._scope.purge_open:
             from ling.kernel.sleep_context import sleep_note
 
-            if note := await sleep_note(self._session, self._actor_id, self._scope.now):
+            if note := await sleep_note(
+                self._session, self._actor_id, self._scope.now, global_persona_id=self._global_persona_id,
+            ):
                 view.fragments.append(SelfFragment(
                     text="最近的睡眠经过（醒后感受由你自己体会）：" + note,
                     source="sleep", origin=Origin.simulated, visibility=Visibility.subject_private,
