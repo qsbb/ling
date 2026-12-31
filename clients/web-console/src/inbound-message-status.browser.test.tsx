@@ -90,6 +90,32 @@ async function openLogs(state: {
 }
 
 describe('入站消息状态 /logs Chromium', () => {
+  it.each([[375, 'light'], [1280, 'dark'], [375, 'dark'], [1280, 'light']] as const)(
+    '文字送达与贴表情结果分别可查（%i %s）', async (width, theme) => {
+      const delivered = phase('delivered', 'delivery_confirmed', '平台已确认送达');
+      const page = await openLogs({ reads: 0, items: [
+        inbound('accepted', delivered, { is_group: true, emoji_likes: [{ status: 'accepted' }] }),
+        inbound('declined', delivered, { is_group: true, emoji_likes: [{ status: 'rejected', code: 4087 }] }),
+        inbound('unknown', delivered, { is_group: true, emoji_likes: [{ status: 'uncertain' }] }),
+      ] }, { selectView: false });
+      await page.setViewportSize({ width, height: 760 });
+      await page.evaluate((value) => localStorage.setItem('ling.theme', value), theme);
+      await page.goto(address + '/logs?view=messages');
+      await page.getByRole('searchbox', { name: '搜索消息记录' }).fill('4087');
+      await page.getByText('最近 3 条中匹配 1 条').waitFor();
+      await page.getByText('贴表情被拒绝', { exact: true }).waitFor();
+      await page.locator('.sys-row').click();
+      await page.getByRole('heading', { name: delivered.reason_label }).waitFor();
+      await page.getByText('贴表情 · 平台已拒绝（错误码 4087）').waitFor();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.reload();
+      await page.getByText('发送不确定', { exact: true }).click();
+      await page.getByText('最近 3 条中匹配 1 条').waitFor();
+      await page.locator('.sys-row').click();
+      await page.getByText('贴表情 · 结果未确认，请先核对原消息').waitFor();
+    }, 15000,
+  );
+
   it.each([
     [375, 'light', false], [1280, 'dark', false], [375, 'dark', false], [1280, 'light', false],
     [375, 'light', true], [1280, 'dark', true], [375, 'dark', true], [1280, 'light', true],

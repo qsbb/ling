@@ -36,6 +36,25 @@ function elapsed(entry: Trace) {
   return duration >= 0 ? duration : null;
 }
 
+const reactionResults = {
+  accepted: '接口已受理，客户端是否显示尚未核实',
+  rejected: '平台已拒绝',
+  uncertain: '结果未确认，请先核对原消息',
+  failed: '执行失败',
+};
+
+function reactions(entry: Trace) {
+  return (entry.emoji_likes ?? []).map(like =>
+    '贴表情 · ' + reactionResults[like.status] + (like.code == null ? '' : '（错误码 ' + like.code + '）'));
+}
+
+function reactionIssue(entry: Trace) {
+  const likes = entry.emoji_likes;
+  if (likes?.some(like => like.status === 'uncertain')) return '贴表情结果未确认';
+  if (likes?.some(like => like.status === 'rejected')) return '贴表情被拒绝';
+  if (likes?.some(like => like.status === 'failed')) return '贴表情失败';
+}
+
 function matched(entry: Trace, mode: keyof typeof modes, records: Map<string, Trace>) {
   switch (mode) {
     case 'missed':
@@ -47,7 +66,8 @@ function matched(entry: Trace, mode: keyof typeof modes, records: Map<string, Tr
       return !!next && next.current.status === 'delivered' &&
         (entry.current.status !== 'delivered' || entry.history.some((phase) => phase.status === 'waiting'));
     }
-    case 'uncertain': return entry.current.status === 'delivery_unknown';
+    case 'uncertain': return entry.current.status === 'delivery_unknown' ||
+      entry.emoji_likes?.some(like => like.status === 'uncertain');
     case 'tools': return entry.tools?.rejected || entry.tools?.executed.some(
       run => run.search_state === 'unreadable' ||
         ['failed', 'timeout', 'denied', 'unknown', 'unsupported'].includes(run.outcome)) || false;
@@ -106,6 +126,7 @@ function MessageDetail({ entry, limit, siblings, path }: { entry: Trace; limit: 
     {code && <p>错误码 <code>{code}</code></p>}
     {retry && <p>{retry.reason === 'group_action_retry' ? '首次群聊动作格式无效' : '首次私聊动作声明无效'}，本轮已请求重新生成 1 次。</p>}
     <p>{current.reason === 'group_observe_only' ? '本条群消息仅允许观察，不进入待回复队列。' : advice[current.status]}</p>
+    {reactions(entry).map((result, i) => <p key={i}>{result}</p>)}
     {ms !== null && <p>已记录阶段跨度 <strong>{ms.toLocaleString()} ms</strong></p>}
     {current.parts_total != null && current.parts_sent != null && <p>渠道已确认 {current.parts_sent} / {current.parts_total} 段</p>}
     <div className="sys-actions">
@@ -167,7 +188,8 @@ export function Messages({ viewer, entry, messageId = '', onebot = '', symptom =
   const lookup = new Map(items.map((item) => [item.id, item]));
   const search = query.trim().toLowerCase();
   const visible = items.filter((item) => matched(item, mode, lookup) &&
-    [sourceName(item), item.channel, item.id, item.current.reason_label, failureCode(item.current) ?? '', formatLogTime(item.current.at)]
+    [sourceName(item), item.channel, item.id, item.current.reason_label, failureCode(item.current) ?? '',
+      formatLogTime(item.current.at), ...reactions(item)]
       .some((field) => field.toLowerCase().includes(search)));
   const selected = visible.find((item) => item.id === picked) ?? visible[0];
   return <>
@@ -196,6 +218,7 @@ export function Messages({ viewer, entry, messageId = '', onebot = '', symptom =
         onClick={() => pick(item.id)}>
         <span><strong>{sourceName(item)}</strong><time>{formatLogTime(item.current.at)}</time></span>
         <span><span>{item.current.reason === 'group_observe_only' ? '仅观察' : statuses[item.current.status]}</span>{mode==='slow' && elapsed(item) != null ? <strong>{(elapsed(item)!/1000).toFixed(1)} 秒</strong> : <code title={item.id}>{shortId(item.id)}</code>}</span>
+        {reactionIssue(item) && <small>{reactionIssue(item)}</small>}
       </button>)}
       {!visible.length && <p>{items.length ? '没有匹配的记录。' : focused ? '在当前范围内没有找到这条记录。' : onebot ? '这条连接还没有可核实的普通对话记录。' : '没有找到入站记录，请核对接入状态与采集范围。'}
         {viewer.role === 'owner' && !items.length && !focused && !onebot && <Link to="/settings/connectors">查看渠道与设备 →</Link>}</p>}

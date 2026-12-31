@@ -66,9 +66,8 @@ class FakeOneBot:
             return httpx.Response(
                 200, json={"status": "failed", "retcode": 100, "data": None}
             )
-        return httpx.Response(
-            200, json={"status": "ok", "retcode": 0, "data": {"message_id": 9001}}
-        )
+        data = {"result": True} if action == "set_msg_emoji_like" else {"message_id": 9001}
+        return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": data})
 
 
 def _simulate_send_intervals(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1253,6 +1253,13 @@ class ReplyTarget(StrictModel):
     at_user_refs: list[str] = Field(default_factory=list)
 
 
+class EmojiLikeReceipt(StrictModel):
+    """只传递动作状态和数值错误码，不跨进程传递平台错误原文。"""
+
+    status: Literal["accepted", "rejected", "uncertain", "failed"]
+    code: StrictInt | None = None
+
+
 class DeliveryReceipt(StrictModel):
     schema_version: Literal["v1"] = SCHEMA_VERSION
     receipt_id: IdStr
@@ -1263,6 +1270,7 @@ class DeliveryReceipt(StrictModel):
     observed_at: datetime
     detail: str | None = None
     actions: list[LightInteractionAction] = Field(default_factory=list)
+    emoji_likes: list[EmojiLikeReceipt] = Field(default_factory=list)
 
 
 class MemoryProposal(StrictModel):

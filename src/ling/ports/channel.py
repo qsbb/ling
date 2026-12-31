@@ -113,12 +113,14 @@ class ChannelError(Exception):
 
     def __init__(
         self, kind: ChannelErrorKind, message: str, *, retriable: bool = False, reason: str = "",
+        platform_code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
         self.message = message
         self.retriable = retriable
         self.reason = reason
+        self.platform_code = platform_code if type(platform_code) is int and platform_code != 0 else None
 
 
 class MediaFetchError(ChannelError):

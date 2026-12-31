@@ -39,6 +39,7 @@ from ling.contracts.v1 import (
     DeliveryReceipt,
     DeliveryState,
     EmojiLikeAction,
+    EmojiLikeReceipt,
     InputPart,
     InteractionEnvelope,
     LightInteractionAction,
@@ -62,6 +63,7 @@ from ling.ports.channel import (
     ReceiptQuery,
     StickerCollection,
     delivery_text_digest,
+    emoji_like_result,
 )
 
 from .message import (
@@ -330,8 +332,8 @@ class OneBotV11Connector(ChannelConnector):
         voice_segments = await self._voice_segments_for(message)
         group_id = self._target_id(message.window_ref) if message.is_group else None
         if message.actions and not (message.text or images or voice_segments):
-            completed, errors = await self._send_light_actions(message, group_id=group_id)
-            if not completed and errors:
+            completed, errors, likes = await self._send_light_actions(message, group_id=group_id)
+            if not completed and errors and not likes:
                 raise next((exc for exc in errors if exc.kind is ChannelErrorKind.uncertain), errors[0])
             state = DeliveryState.delivered
             if errors:
@@ -347,6 +349,7 @@ class OneBotV11Connector(ChannelConnector):
                 observed_at=_now(),
                 detail="；".join(error.message for error in errors) or None,
                 actions=completed,
+                emoji_likes=likes,
             )
         dropped_reply: str | None = None
         if reply_to and self._known_message_set and str(reply_to) not in self._known_message_set:
@@ -397,7 +400,7 @@ class OneBotV11Connector(ChannelConnector):
             )
             data = await self._call(action, params)
 
-        completed, action_errors = await self._send_light_actions(message, group_id=group_id)
+        completed, action_errors, likes = await self._send_light_actions(message, group_id=group_id)
 
         platform_message_id = None
         if isinstance(data, dict):
@@ -427,6 +430,7 @@ class OneBotV11Connector(ChannelConnector):
             observed_at=_now(),
             detail="；".join(notes) if notes else None,
             actions=completed,
+            emoji_likes=likes,
         )
 
     def _reserve_light_action(self, kind: str, group_id: str | None, limit: int) -> None:
@@ -465,19 +469,33 @@ class OneBotV11Connector(ChannelConnector):
         data = await self._call(
             "set_msg_emoji_like", {"message_id": platform_id, "emoji_id": resolved, "set": True},
         )
-        if isinstance(data, dict) and data.get("result") is False:
-            raise ChannelError(ChannelErrorKind.rejected, "平台拒绝贴表情回应")
+        if data is None:
+            # Only a current observation of this adapter makes an explicit null meaningful.
+            from ling.capabilities.qq_snowluma import VERSION as snow_version
+
+            if (getattr(self, "_qq_observed_version", None) == snow_version
+                    and getattr(self, "_qq_version_until", 0) > time.monotonic()):
+                return resolved
+        response = emoji_like_result(data)
+        if response == "rejected":
+            raise ChannelError(
+                ChannelErrorKind.rejected, "平台拒绝贴表情回应",
+                platform_code=data.get("result") if isinstance(data, dict) else None,
+            )
+        if response == "uncertain":
+            raise ChannelError(ChannelErrorKind.uncertain, "平台未确认贴表情结果")
         return resolved
 
     async def _send_light_actions(
         self, message: OutboundMessage, *, group_id: str | None,
-    ) -> tuple[list[LightInteractionAction], list[ChannelError]]:
+    ) -> tuple[list[LightInteractionAction], list[ChannelError], list[EmojiLikeReceipt]]:
         actions = [
             *message.actions,
             *(PokeAction(target_user_ref=target) for target in message.poke_targets),
         ]
         completed: list[LightInteractionAction] = []
         errors: list[ChannelError] = []
+        likes: list[EmojiLikeReceipt] = []
         seen: set[tuple[str, str, str | None]] = set()
         for action in actions:
             key: tuple[str, str, str | None]
@@ -494,6 +512,7 @@ class OneBotV11Connector(ChannelConnector):
                         action.message_ref, action.emoji_id, group_id=group_id,
                     )
                     completed.append(action.model_copy(update={"emoji_id": emoji_id}))
+                    likes.append(EmojiLikeReceipt(status="accepted"))
                 else:
                     target = action.target_user_ref
                     if action.group_id is not None and action.group_id != group_id:
@@ -508,7 +527,13 @@ class OneBotV11Connector(ChannelConnector):
                     completed.append(action.model_copy(update={"group_id": group_id}))
             except ChannelError as exc:
                 errors.append(exc)
-        return completed, errors
+                if isinstance(action, EmojiLikeAction):
+                    likes.append(EmojiLikeReceipt(
+                        status="uncertain" if exc.kind is ChannelErrorKind.uncertain
+                        else "rejected" if exc.kind is ChannelErrorKind.rejected else "failed",
+                        code=exc.platform_code,
+                    ))
+        return completed, errors, likes
 
     async def send_voice(
         self,
@@ -1385,6 +1410,12 @@ class OneBotV11Connector(ChannelConnector):
             raise ChannelError(ChannelErrorKind.uncertain, "OneBot 响应缺少回执字段")
         status = str(body.get("status") or "")
         retcode = body.get("retcode")
+        if action == "set_msg_emoji_like":
+            if type(retcode) is not int or (retcode == 0 and (status != "ok" or "data" not in body)):
+                raise ChannelError(ChannelErrorKind.uncertain, "OneBot 未返回可核实的贴表情回执")
+            # 平台错误文字可能回显原消息，只保留动作的数值错误码。
+            if retcode:
+                body = {"status": status, "retcode": retcode}
         if action in {"send_private_msg", "send_group_msg"}:
             # 上游 wording 有时会回显整条私聊和签名 URL。发送只留协议字段。
             if type(retcode) is not int:
@@ -1398,7 +1429,8 @@ class OneBotV11Connector(ChannelConnector):
                 (status == "ok" and retcode == 0)
                 or (status == "failed" and retcode in (1404, 400, 1400, 1200, 200))
             ):
-                raise ChannelError(ChannelErrorKind.uncertain, "OneBot WS 未返回可核实的动作回执")
+                raise ChannelError(ChannelErrorKind.uncertain, "OneBot WS 未返回可核实的动作回执",
+                                   platform_code=retcode)
             # Third party error text can contain the original payload or a URL.
             if retcode and action != "get_group_file_url":
                 body = {"status": status, "retcode": retcode}
@@ -1432,7 +1464,7 @@ class OneBotV11Connector(ChannelConnector):
         if status == "async" or retcode == 1:
             # 异步提交：结果未知，不能算成功也不能算失败
             raise ChannelError(
-                ChannelErrorKind.uncertain, detail_or("异步处理，结果未知", body)
+                ChannelErrorKind.uncertain, detail_or("异步处理，结果未知", body), platform_code=retcode,
             )
         # ---- NapCat 的实际错误码（`OneBotAction.ts`，见调研 §4.5）----
         #
@@ -1457,16 +1489,18 @@ class OneBotV11Connector(ChannelConnector):
                 ChannelErrorKind.uncertain,
                 detail_or(f"OneBot 动作内部异常 retcode={retcode}（可能已发送）", body),
                 reason="delivery_timeout" if body.get("wording") == "发送超时" else "",
+                platform_code=retcode,
             )
         if retcode == 1404:
             raise ChannelError(
                 ChannelErrorKind.unsupported,
                 detail_or("OneBot 实现不支持该 API retcode=1404", body),
-                retriable=False,
+                retriable=False, platform_code=retcode,
             )
         raise ChannelError(
             ChannelErrorKind.rejected, detail_or(f"OneBot 调用失败 retcode={retcode}", body),
             reason="invalid_request" if retcode in {400, 1400} else "",
+            platform_code=retcode,
         )
 
     async def _call_http(self, action: str, params: dict) -> object:
@@ -1474,6 +1508,7 @@ class OneBotV11Connector(ChannelConnector):
 
         url = f"{self._config.api_base.rstrip('/')}/{action}"
         headers = {"Content-Type": "application/json"}
+        outbound = action in {"send_private_msg", "send_group_msg", "set_msg_emoji_like", "send_poke"}
         download = bounded_business.get() and action in {
             "download_file_stream", "download_file_image_stream", "download_file_record_stream",
         }
@@ -1508,13 +1543,17 @@ class OneBotV11Connector(ChannelConnector):
                         # This is a small control response, never the file bytes.
                         raw = await bounded_body(streaming, limit) if streaming.status_code == 200 else b""
                     except AttachmentReadError:
-                        raise ChannelError(ChannelErrorKind.rejected, "平台读取响应超过限制或编码无效") from None
+                        raise ChannelError(
+                            ChannelErrorKind.uncertain if outbound else ChannelErrorKind.rejected,
+                            "平台读取响应超过限制或编码无效",
+                        ) from None
                     response = httpx.Response(streaming.status_code, content=raw)
             else:
                 response = await client.post(url, json=params, headers=headers)
         except httpx.HTTPError as exc:
-            if action in {"send_private_msg", "send_group_msg"} and isinstance(
-                exc, (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError),
+            if outbound and isinstance(
+                exc, (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout,
+                      httpx.RemoteProtocolError, httpx.DecodingError),
             ):
                 raise ChannelError(
                     ChannelErrorKind.uncertain, f"OneBot 未返回发送回执: {type(exc).__name__}",
@@ -1534,19 +1573,21 @@ class OneBotV11Connector(ChannelConnector):
             raise ChannelError(
                 ChannelErrorKind.unauthorized,
                 f"OneBot 鉴权失败（{response.status_code}）：检查 access_token",
-                retriable=False,
+                retriable=False, platform_code=response.status_code,
             )
         if response.status_code == 404:
             raise ChannelError(
                 ChannelErrorKind.unsupported,
                 f"OneBot 实现不支持该 API: {action}",
-                retriable=False,
+                retriable=False, platform_code=response.status_code,
             )
         if response.status_code == 429:
-            raise ChannelError(ChannelErrorKind.rate_limited, "OneBot 接口限流（HTTP 429）", retriable=True)
-        if action in {"send_private_msg", "send_group_msg"} and response.status_code >= 500:
+            raise ChannelError(ChannelErrorKind.rate_limited, "OneBot 接口限流（HTTP 429）",
+                               retriable=True, platform_code=429)
+        if outbound and response.status_code >= 500:
             raise ChannelError(
-                ChannelErrorKind.uncertain, f"OneBot 服务异常（HTTP {response.status_code}），投递结果待核对"
+                ChannelErrorKind.uncertain, f"OneBot 服务异常（HTTP {response.status_code}），投递结果待核对",
+                platform_code=response.status_code,
             )
         if bounded_business.get() and response.status_code >= 500:
             raise ChannelError(ChannelErrorKind.uncertain, "平台异常，不能确认动作是否生效")
@@ -1554,7 +1595,7 @@ class OneBotV11Connector(ChannelConnector):
             raise ChannelError(
                 ChannelErrorKind.rejected,
                 f"OneBot 返回 {response.status_code}",
-                retriable=False,
+                retriable=False, platform_code=response.status_code,
             )
         if download:
             from .business import decode_download_stream
