@@ -37,6 +37,15 @@ async def _setup(env, monkeypatch, *, debug, budget=3, reply_text=REPLY):
     generations = []
 
     async def stream(config, *, messages, **kwargs):
+        if kwargs["profile"] == "life.action" and "群通知" in messages[0].content:
+            # Choose the unopened notification before the group model sees its content.
+            packet = json.loads(messages[-1].content)
+            notice, = packet["群通知"]
+            assert PROMPT not in str(notice) and REPLY not in str(notice)
+            answer = json.dumps({"action": "look", "index": notice["序号"], "device": packet["可选设备"][0]})
+            yield ModelChunk(delta=answer), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer, finish_reason="stop")
+            return
         if kwargs["profile"] == "dialogue.group":
             prompt = messages[-1].content
             # 先由模型同意点名建立已送达的上文，单独记录后续普通消息的判断。
