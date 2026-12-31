@@ -90,14 +90,18 @@ async function openLogs(state: {
 }
 
 describe('入站消息状态 /logs Chromium', () => {
-  it.each([[375, 'light'], [1280, 'dark'], [375, 'dark'], [1280, 'light']] as const)(
-    '消息排查能搜索错误码，仅展示本轮的重试记录（%i %s）', async (width, theme) => {
-      const reason = 'private_action_unoffered';
-      const failed = phase('generation_failed', reason, '动作或对象不在本轮私聊菜单内', { turn_id: 'new' });
-      const retry = phase('processing', 'private_action_retry', '私聊动作声明无效，正在重新生成', { turn_id: 'new' });
+  it.each([
+    [375, 'light', false], [1280, 'dark', false], [375, 'dark', false], [1280, 'light', false],
+    [375, 'light', true], [1280, 'dark', true], [375, 'dark', true], [1280, 'light', true],
+  ] as const)(
+    '消息排查能搜索错误码，仅展示本轮的重试记录（%i %s 群聊=%s）', async (width, theme, is_group) => {
+      const reason = is_group ? 'group_format' : 'private_action_unoffered';
+      const failed = phase('generation_failed', reason, is_group ? '群聊动作格式无效' : '动作或对象不在本轮私聊菜单内', { turn_id: 'new' });
+      const retry = phase('processing', is_group ? 'group_action_retry' : 'private_action_retry',
+        is_group ? '群聊动作格式无效，正在重新生成' : '私聊动作声明无效，正在重新生成', { turn_id: 'new' });
       const page = await openLogs({ reads: 0, items: [
-        inbound('before', phase('provider_failed', 'provider_error', '模型调用未完成', { turn_id: 'old' }), { history: [retry] }),
-        inbound('after', failed, { history: [retry] }),
+        inbound('before', phase('provider_failed', 'provider_error', '模型调用未完成', { turn_id: 'old' }), { is_group, history: [retry] }),
+        inbound('after', failed, { is_group, history: [retry] }),
       ] }, { selectView: false });
       await page.setViewportSize({ width, height: 760 });
       await page.evaluate((value) => localStorage.setItem('ling.theme', value), theme);
@@ -109,7 +113,8 @@ describe('入站消息状态 /logs Chromium', () => {
       await page.locator('.sys-row').click();
       await page.getByRole('heading', { name: failed.reason_label }).waitFor();
       await page.getByText(reason, { exact: true }).waitFor();
-      expect(await page.getByText(/本轮已请求重新生成 1 次/).isVisible()).toBe(true);
+      const label = is_group ? '首次群聊动作格式无效' : '首次私聊动作声明无效';
+      expect(await page.getByText(label + '，本轮已请求重新生成 1 次。').isVisible()).toBe(true);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }, 15000,
   );

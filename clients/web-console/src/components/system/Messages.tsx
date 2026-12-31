@@ -98,12 +98,13 @@ function MessageDetail({ entry, limit, siblings, path }: { entry: Trace; limit: 
   const ms = elapsed(entry);
   const turn = current.turn_id;
   const code = failureCode(current);
-  const retried = turn && history.some((phase) => phase.turn_id === turn && phase.reason === 'private_action_retry');
+  const retry = turn && history.find((phase) => phase.turn_id === turn &&
+    (phase.reason === 'private_action_retry' || phase.reason === 'group_action_retry'));
   const batch = turn ? siblings.filter((other) => other.id !== entry.id && other.current.turn_id === turn) : [];
   return <>
     <h2>{current.reason_label || statuses[current.status]}</h2>
     {code && <p>错误码 <code>{code}</code></p>}
-    {retried && <p>首次私聊动作声明无效，本轮已请求重新生成 1 次。</p>}
+    {retry && <p>{retry.reason === 'group_action_retry' ? '首次群聊动作格式无效' : '首次私聊动作声明无效'}，本轮已请求重新生成 1 次。</p>}
     <p>{current.reason === 'group_observe_only' ? '本条群消息仅允许观察，不进入待回复队列。' : advice[current.status]}</p>
     {ms !== null && <p>已记录阶段跨度 <strong>{ms.toLocaleString()} ms</strong></p>}
     {current.parts_total != null && current.parts_sent != null && <p>渠道已确认 {current.parts_sent} / {current.parts_total} 段</p>}
