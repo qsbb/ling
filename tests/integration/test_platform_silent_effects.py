@@ -90,14 +90,14 @@ async def test_silent_ticket_keeps_distinct_originals_only_in_the_decision(logge
     from ling.infra.models import utcnow
     from ling.kernel.attention_tickets_runtime import process_due_tickets
     from tests.integration import test_attention_tickets as tickets
-    from tests.integration.test_autonomy_choice import _Router
+    from tests.integration.test_attention_tickets import TicketRouter
     from tests.integration.test_tools_turn_wiring import _draft as draft_settings
     from tests.integration.test_tools_turn_wiring import _publish
 
     env = logged_in
     fake = await tickets._setup(env)
     await _publish(env, await draft_settings(env, {"dialogue": {"private_may_stay_silent": True}}))
-    choices = _Router(reply='{"respond":false,"reason":"只是听着","length":"brief"}')
+    choices = TicketRouter(reply='{"respond":false,"reason":"只是听着","length":"brief"}')
     monkeypatch.setattr(env.app.state, "router", choices)
     symbols = _symbols(env)
     texts = ["小雨伞", "小雨伞", "字" * DECISION_TEXT_LIMIT, "蓝莓汽水"]
@@ -107,7 +107,8 @@ async def test_silent_ticket_keeps_distinct_originals_only_in_the_decision(logge
         assert not await db.scalar(select(OutboxEvent.id).filter_by(topic=TOPIC))
     assert _counts(symbols, env) == {"小雨伞": 0, "蓝莓汽水": 0}
     assert await process_due_tickets(env.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
-    prompt, = [c["messages"][-1].content for c in choices.calls if c["profile"] == "life.action"]
+    notice, prompt = [c["messages"][-1].content for c in choices.calls if c["profile"] == "life.action"]
+    assert "直接提醒" in notice and texts[0] not in notice
     assert "\n".join(texts) in prompt
     async with independent_session_scope() as db:
         originals = (await db.scalars(select(Message).order_by(Message.sequence))).all()

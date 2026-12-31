@@ -16,8 +16,7 @@ from ling.ports.config import EffectiveConfig
 from ling.ports.model import ModelError, ModelErrorKind
 from tests.integration.conftest import TestEnv
 from tests.integration.test_attention_polling import _Chooser
-from tests.integration.test_attention_tickets import _say, _setup
-from tests.integration.test_autonomy_choice import _Router
+from tests.integration.test_attention_tickets import TicketRouter, _say, _setup
 from tests.integration.test_onebot_loop import CFG, GROUP, _event_body, _post
 from tests.integration.test_tools_turn_wiring import _draft, _publish
 
@@ -196,13 +195,14 @@ async def test_private_qq_view_marks_only_displayed_messages_and_preserves_ticke
 async def test_private_silence_clears_burst_but_only_records_visible_text(logged_in: TestEnv, monkeypatch):
     await _setup(logged_in)
     await _publish(logged_in, await _draft(logged_in, {"dialogue": {"private_may_stay_silent": True}}))
-    router = _Router(reply='{"respond":false,"reason":"group_budget_exceeded","length":"brief"}')
+    router = TicketRouter(reply='{"respond":false,"reason":"group_budget_exceeded","length":"brief"}')
     monkeypatch.setattr(logged_in.app.state, "router", router)
     texts = ["第一句", "字" * DECISION_TEXT_LIMIT, "后面还有一句", "最后一句"]
     for i, text in enumerate(texts):
         assert (await _say(logged_in, text, 940 + i))["decision"] == "deferred_attention"
     assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
-    (prompt,) = [c["messages"][-1].content for c in router.calls if c["profile"] == "life.action"]
+    notice, prompt = [c["messages"][-1].content for c in router.calls if c["profile"] == "life.action"]
+    assert "直接提醒" in notice and texts[0] not in notice
     assert "\n".join(texts) in prompt
     async with session_scope() as db:
         rows = (await db.scalars(select(Message).where(Message.role == "user").order_by(Message.sequence))).all()
@@ -212,7 +212,7 @@ async def test_private_silence_clears_burst_but_only_records_visible_text(logged
 
 async def test_unavailable_private_generation_cannot_read_a_pending_ticket(logged_in: TestEnv, monkeypatch):
     await _setup(logged_in)
-    router = _Router(error=ModelError(ModelErrorKind.unavailable, "模型不可用"))
+    router = TicketRouter(error=ModelError(ModelErrorKind.unavailable, "模型不可用"))
     monkeypatch.setattr(logged_in.app.state, "router", router)
     for mid, text in [(941, "有空吗"), (942, "约个时间吧")]:
         assert (await _say(logged_in, text, mid))["decision"] == "deferred_attention"

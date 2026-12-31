@@ -27,7 +27,6 @@ from ling.domains.agenda.intents import IntentService
 from ling.domains.agenda.timeline import ensure_day_plan, local_minute_instant, plan_day_window
 from ling.domains.goals.service import GoalsService
 from ling.domains.identity.service import IdentityService
-from ling.domains.phone import DEFAULT_IDLE_MINUTES
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityForeground,
@@ -740,7 +739,7 @@ async def test_ready_gap_until_sleep_keeps_state_and_next_plan(
     assert before["today_outline"]["data"]["items"] == []
     assert before["agenda"]["status"] == "empty"
     assert before["phone"]["data"]["fallback"]["state"] == "ready"
-    assert before["phone"]["data"]["next_look_interval_minutes"] == DEFAULT_IDLE_MINUTES
+    assert not before["phone"]["data"].get("expected_devices")
     sleep = await _insert_segment(
         plan_id, start_at=_at(DAY, 23), end_at=_at(NEXT_DAY, 0), title="睡觉",
         anchor_kind="sleep", commitment_level="confirmed", is_leaf=False,
@@ -896,6 +895,7 @@ async def test_private_calendar_ancestor_does_not_change_member_summary_scene_or
             phone = await session.get(PhoneStateRow, ACTOR)
             assert phone is not None
             phone.next_look_at = now + timedelta(minutes=35)
+            phone.opportunity = {"manual": True, "last_device": "computer"}
             phone.last_result = "私人事务"
             session.add_all([
                 ActivityRow(
@@ -916,7 +916,7 @@ async def test_private_calendar_ancestor_does_not_change_member_summary_scene_or
         assert owner["presence"]["data"]["scene"]["state"] == "focus"
         assert owner["phone"]["data"]["next_look_at"]
         assert owner["phone"]["data"]["last_result"] == "私人事务"
-        assert owner["phone"]["data"]["next_look_interval_minutes"] != DEFAULT_IDLE_MINUTES
+        assert owner["phone"]["data"]["last_device"] == "computer"
         after = await _core(client)
         assert [item["segment_id"] for item in after["today_outline"]["data"]["items"]] == [public]
         for key in ("activity", "today_outline", "presence", "phone"):

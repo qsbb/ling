@@ -764,7 +764,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 # 与 Web 路径同源：本进程预热过的密钥缓存。入站轮次同样会
                 # 走记忆检索，没有它就只能用环境变量那条腿。
                 secret_reader=getattr(state, "secret_cache", {}).get,
-                private_ticket=_ticket_resume[3] if _ticket_resume else None,
+                private_ticket=_ticket_resume[3] if _ticket_resume and not _ticket_resume[3].group_address else None,
             )
         from ling.infra.group_routing import ManagedReceiver
 
@@ -845,7 +845,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                     ticket=_ticket_resume[3],
                 )
                 await _ticket_resume[3].require_current(session)
-                if result.turn_id and result.window_id and result.subject_id:
+                if not _ticket_resume[3].group_address and result.turn_id and result.window_id and result.subject_id:
                     await _ticket_resume[3].settle_merged(
                         session, window_id=result.window_id, subject_id=result.subject_id, turn_id=result.turn_id,
                     )
@@ -963,7 +963,10 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
         # 让平台重投；票据续跑没有平台重投，由票据循环据此重试——重试时
         # bridge 只续发剩下的段，不再调一次模型。只在续跑时带这个键，
         # 平台上报的应答保持原样。
-        outcome["retry"] = bool(result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered)
+        outcome["retry"] = bool(
+            (result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered)
+            or (_ticket_resume[3].group_address and result.retry_choice)
+        )
     return outcome
 
 

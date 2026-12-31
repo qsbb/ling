@@ -774,29 +774,13 @@ def test_plan_parts_overflow_merges_instead_of_dropping() -> None:
 # ---------------------------------------------------------------- 调度间隔一致
 
 
-def test_attention_tick_is_faster_than_poll_intervals() -> None:
-    """调度间隔必须**小于**轮询器自己的间隔。
+def test_attention_tick_is_registered_independently_of_life_and_delivery() -> None:
+    """扫描只发现新输入，不能等到下一次生活安排或投递核对才检查。"""
+    from ling.worker import ATTENTION_TICK_SECONDS, PERIODIC_JOBS, handle_attention_tick
 
-    这条曾经被违反：轮询器挂在 300 秒的收集器块里，而它自己的间隔是
-    基础 30 秒 / 聚焦 8 秒——于是"聚焦 8 秒"永远不会发生，
-    那些数字只是纸面参数，功能形同不存在。
-
-    这是个很容易再犯的错：加一个新 handler 时顺手塞进已有的定时块。
-    """
-    from ling.domains.attention.service import (
-        BASE_INTERVAL_SECONDS,
-        FOCUS_INTERVAL_SECONDS,
-    )
-    from ling.worker import ATTENTION_TICK_SECONDS
-
-    assert ATTENTION_TICK_SECONDS < BASE_INTERVAL_SECONDS, (
-        f"调度 {ATTENTION_TICK_SECONDS}s 慢于基础轮询 {BASE_INTERVAL_SECONDS}s，"
-        "轮询会被调度拖后腿"
-    )
-    assert ATTENTION_TICK_SECONDS < FOCUS_INTERVAL_SECONDS, (
-        f"调度 {ATTENTION_TICK_SECONDS}s 慢于聚焦轮询 {FOCUS_INTERVAL_SECONDS}s，"
-        "聚焦加速形同不存在"
-    )
+    tick, = [job for job in PERIODIC_JOBS if job.topic == "attention.tick"]
+    assert tick.run is handle_attention_tick and tick.interval == ATTENTION_TICK_SECONDS
+    assert tick.interval > 0 and tick.payload == {}
 
 
 async def test_guarded_isolates_failures() -> None:

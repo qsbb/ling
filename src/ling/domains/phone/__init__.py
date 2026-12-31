@@ -1,27 +1,19 @@
-"""看一眼手机：她与手机的关系（上次/下次/此刻在不在看）。
-
-`schedule_dependency` / `PhoneInterval` 是"上游（日程）不可用就用自己的
-默认节奏"这条契约在本域的落点，见 `ling.domains.fallback`。
-"""
+"""角色共用的设备预期、通知选择与实际查看记录。"""
 
 from ling.domains.phone.service import (
-    ACTIVITY_INTERVAL_MINUTES,
-    DEFAULT_IDLE_MINUTES,
     UPSTREAM_SCHEDULE,
-    PhoneInterval,
     PhoneService,
     PhoneView,
     ScheduleNow,
     schedule_dependency,
+    schedule_reference,
 )
 
 __all__ = [
-    "ACTIVITY_INTERVAL_MINUTES",
-    "DEFAULT_IDLE_MINUTES",
     "UPSTREAM_SCHEDULE",
-    "PhoneInterval",
     "PhoneService",
     "PhoneView",
     "ScheduleNow",
     "schedule_dependency",
+    "schedule_reference",
 ]

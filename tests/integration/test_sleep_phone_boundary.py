@@ -6,7 +6,6 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.domains.attention import tickets as ticket_claims
-from ling.domains.attention.availability import SLEEP_RECHECK
 from ling.domains.presence.service import PresenceService
 from ling.infra import models
 from ling.infra.db import session_scope
@@ -31,7 +30,7 @@ async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
     # The same 40-minute check crosses Shanghai midnight except in the same-day cases.
     boundary = agenda._at((21 if continuation == "same_day" else 23) * 60 + 30)
     check = boundary + timedelta(minutes=40)
-    wake = check + SLEEP_RECHECK
+    wake = check + timedelta(minutes=11, seconds=3)
     now = boundary - timedelta(minutes=35)
     async with session_scope() as session:
         await save_user_timezone(session, subject_id=logged_in.subject_id, raw=agenda.TZ)
@@ -101,13 +100,14 @@ async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
 
     now = check
     if asleep:
-        assert await process_due_tickets(logged_in.app, now=now) == ["postponed"]
+        expected = [] if continuation == "sleep" else ["postponed"]
+        assert await process_due_tickets(logged_in.app, now=now) == expected
         assert not tickets._sends(peer)
         unread, = await tickets._rows([text])
         assert unread.id == original.id and unread.attention_state == "unseen" and not unread.turn_id
         async with session_scope() as session:
             ticket = (await session.scalars(select(models.AttentionTicketRow))).one()
-            assert ticket.state == "pending" and ticket.due_at == wake
+            assert ticket.state == "pending" and ticket.wait_context and ticket.due_at <= now
             before = await ticket_availability.current_ticket_availability(
                 session, actor, now=wake - timedelta(microseconds=1),
             )
@@ -119,5 +119,5 @@ async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
     assert seen.id == original.id and seen.attention_state == "seen" and seen.turn_id
     sends = tickets._sends(peer)
     assert sends
-    assert await process_due_tickets(logged_in.app, now=now + SLEEP_RECHECK) == []
+    assert await process_due_tickets(logged_in.app, now=now + timedelta(hours=1)) == []
     assert tickets._sends(peer) == sends

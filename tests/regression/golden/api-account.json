@@ -127,8 +127,7 @@
               "state": "string",
               "upstream": "string",
               "used": "boolean"
-            },
-            "next_look_interval_minutes": "integer"
+            }
           },
           "status": "string"
         },

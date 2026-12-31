@@ -1118,7 +1118,7 @@ class ActorDayView:
         self, session: AsyncSession, *, actor_id: str, subject_id: str, is_owner: bool,
         now: datetime | None = None, include_body: bool = False,
     ) -> ActorDayView:
-        """总览与手机间隔使用同一份受众投影，先过滤，再选择当前或下一段。"""
+        """总览与设备预期使用同一份受众投影，先过滤，再选择当前或下一段。"""
         segments = await visible_segments(
             session, actor_id, self.segments, subject_id=subject_id, is_owner=is_owner,
         )

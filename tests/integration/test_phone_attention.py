@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from ling import worker
-from ling.domains.phone import DEFAULT_IDLE_MINUTES, PhoneService, schedule_dependency
+from ling.domains.phone import PhoneService, schedule_dependency
 from ling.infra.db import session_scope
 from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
 from ling.kernel import phone_attention
@@ -110,7 +110,7 @@ async def test_brief_action_leaves_group_available_until_meal_boundary(logged_in
     end = utcnow() + timedelta(minutes=12, seconds=23)
     await _meal_activity(env, end=end)
     data = _phone_section(await _dashboard(env))["data"]
-    assert data["next_look_interval_minutes"] == 30
+    assert data["fallback"]["source"] == "upstream" and not data.get("expected_devices")
     async with session_scope() as db:
         policy = SimpleNamespace(quiet_start=(0, 0), quiet_end=(0, 0), rest_may_skip=True)
         ready = make_focused_readiness(
@@ -123,7 +123,8 @@ async def test_brief_action_leaves_group_available_until_meal_boundary(logged_in
     info = json.loads(endpoint.requests[0]["messages"][1]["content"])
     assert info["当前计划类别"] == "meal" and "眼前" not in info and "喝水" not in str(info)
     phone = await _phone(env)
-    assert phone.next_look_at == end
+    assert phone.next_look_at is None
+    assert datetime.fromisoformat(info["预计结束"]) == end
     assert (phone.last_looked_at is not None) is look
     async with session_scope() as db:
         assert (await db.get_one(Message, mid)).attention_state == ("seen" if look else "unseen")
@@ -153,7 +154,7 @@ async def test_momentary_action_does_not_delay_a_private_ticket(logged_in, monke
     assert incoming.attention_state == "seen"
 
 
-async def test_ongoing_meal_keeps_its_own_cadence_and_busy_state(logged_in, monkeypatch):
+async def test_ongoing_meal_keeps_its_step_and_busy_state(logged_in, monkeypatch):
     from ling.infra.models import ScheduleSegmentRow
     from ling.kernel.attention_state import current_attention
 
@@ -166,9 +167,8 @@ async def test_ongoing_meal_keeps_its_own_cadence_and_busy_state(logged_in, monk
         now = utcnow()
         current = await current_attention(db, actor, now)
         _, schedule = await phone_attention.current_schedule(db, actor, now)
-        interval = current.phone_interval(PhoneService(db, actor_id=actor), schedule)
         assert current.availability.busy
-        assert interval.minutes == 30 and interval.ends_at == end
+        assert schedule.value.kind == "meal" and schedule.value.ends_at == end
 
         # 父段仍在进行，细化步骤有自己的类别和边界，不能沿用笼统的专注间隔。
         parent = await db.get_one(ScheduleSegmentRow, "seg_qa_now")
@@ -182,8 +182,7 @@ async def test_ongoing_meal_keeps_its_own_cadence_and_busy_state(logged_in, monk
         ))
         await db.flush()
         _, schedule = await phone_attention.current_schedule(db, actor, now)
-        interval = current.phone_interval(PhoneService(db, actor_id=actor), schedule)
-        assert interval.minutes == 20 and interval.ends_at == step_end
+        assert schedule.value.kind == "chore" and schedule.value.ends_at == step_end
 
 
 @pytest.mark.parametrize(("selection", "finish"), [
@@ -201,7 +200,7 @@ async def test_no_valid_selection_never_reads_or_sends(logged_in, monkeypatch, e
     status = "leave" if selection == '{"action":"leave"}' else "invalid"
     assert f"群通知暂未打开 status={status}" in caplog.text
     view = await _phone(logged_in)
-    assert view.next_look_at and view.last_looked_at is None and view.last_result is None
+    assert view.next_look_at is None and view.last_looked_at is None and view.last_result is None
     async with session_scope() as db:
         msg = await db.get(Message, mid)
         cursor = await db.get(AttentionCursorRow, wid)
@@ -241,7 +240,7 @@ async def test_pick_one_keeps_other_unseen_and_schedules_from_completion(logged_
         assert (await db.get(Message, second)).attention_state == "seen"
     assert not any("send_" in i["action"] for i in fake.sent)
     view = await _phone(logged_in)
-    assert view.last_looked_at >= now and view.next_look_at - view.last_looked_at == timedelta(minutes=45)
+    assert view.last_looked_at >= now and view.next_look_at is None
 
 
 @pytest.mark.parametrize("state", ["sleep", "quiet", "watching", "early"])
@@ -254,7 +253,7 @@ async def test_wait_does_not_advance_a_read(logged_in, monkeypatch, endpoint, st
 
         await _sleep(logged_in)
         data = _phone_section(await _dashboard(logged_in))["data"]
-        assert data["next_look_interval_minutes"] == 0 and data["fallback"]["upstream"] == "presence"
+        assert not data.get("expected_devices") and not data.get("next_look_at")
     elif state == "quiet":
         from zoneinfo import ZoneInfo
 
@@ -289,7 +288,7 @@ async def test_sleep_plan_is_a_reminder_while_awake(logged_in, monkeypatch, endp
         state = await current_ticket_availability(db, logged_in.settings.actor_id)
         assert not state.asleep
     data = _phone_section(await _dashboard(logged_in))["data"]
-    assert data["next_look_interval_minutes"] == DEFAULT_IDLE_MINUTES
+    assert data["fallback"]["source"] == "upstream" and not data.get("next_look_at")
     endpoint.script.extend([LOOK, PASS])
     await worker.handle_attention_tick({})
     info = json.loads(endpoint.requests[0]["messages"][1]["content"])
@@ -297,7 +296,7 @@ async def test_sleep_plan_is_a_reminder_while_awake(logged_in, monkeypatch, endp
     async with session_scope() as db:
         assert (await db.get(Message, mid)).attention_state == "seen"
     phone = await _phone(logged_in)
-    assert phone.next_look_at == phone.last_looked_at + timedelta(minutes=DEFAULT_IDLE_MINUTES)
+    assert phone.last_looked_at and phone.next_look_at is None
 
 
 @pytest.mark.parametrize("waiting", [True, False])
@@ -325,15 +324,14 @@ async def test_actual_attention_beats_a_different_plan(logged_in, monkeypatch, e
         assert state.kind == ("free" if waiting else "focus")
         assert not state.ordinary.busy
     data = _phone_section(await _dashboard(logged_in))["data"]
-    minutes = DEFAULT_IDLE_MINUTES if waiting else 45
-    assert data["next_look_interval_minutes"] == minutes
+    assert not data.get("expected_devices") and not data.get("next_look_at")
     endpoint.script.extend([LOOK, PASS])
     await worker.handle_attention_tick({})
     info = json.loads(endpoint.requests[0]["messages"][1]["content"])
     assert info["眼前"]["等环境"] is waiting and info["眼前"]["有停点"]
     assert "甲班同学录" not in str(endpoint.requests)
     phone = await _phone(logged_in)
-    assert phone.next_look_at == phone.last_looked_at + timedelta(minutes=minutes)
+    assert phone.last_looked_at and phone.next_look_at is None
 
 
 @pytest.mark.parametrize("reason", [
@@ -382,7 +380,10 @@ async def test_two_workers_share_one_opportunity_and_old_view_cannot_overwrite(w
 
     async def reserve():
         async with session_scope() as db:
-            return await PhoneService(db).reserve_opportunity(now=now, minutes=DEFAULT_IDLE_MINUTES)
+            from ling.domains.phone import opportunity
+
+            turn = opportunity.Opportunity("scene", "scene")
+            return bool(await opportunity.reserve(db, "actor_ling", turn, now=now, hold=timedelta(seconds=20), direct=False))
 
     assert sorted(await asyncio.gather(reserve(), reserve())) == [False, True]
     async with session_scope() as db:
@@ -618,7 +619,10 @@ async def test_notification_wait_is_independent_and_resumes_only_its_own_choice(
     assert not jobs.busy
     if outcome == "timeout":
         assert finished == ["timeout"] and "群通知暂未打开 status=timeout" in caplog.text
-        assert (await _phone(env)).next_look_at - utcnow() < timedelta(minutes=1)
+        assert (await _phone(env)).next_look_at is None
+        async with session_scope() as db:
+            row = await db.get(PhoneStateRow, env.settings.actor_id)
+            assert "retry_at" in row.opportunity and "closed" not in row.opportunity
     elif outcome == "shutdown":
         assert not finished
     else:

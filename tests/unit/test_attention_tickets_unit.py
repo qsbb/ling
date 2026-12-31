@@ -8,11 +8,7 @@ import pytest
 
 from ling.domains.attention.availability import (
     FREE,
-    GLANCE_DELAYS,
-    MIN_GLANCE,
-    SLEEP_RECHECK,
     Availability,
-    glance_delay,
     read_availability,
 )
 from ling.domains.attention.tickets import MAX_BURST_COUNT, MAX_BURST_WAIT, _schedule
@@ -50,31 +46,14 @@ def test_read_availability(scene, activity, expired, kind) -> None:  # noqa: ANN
     assert got.busy is (kind != "free")
 
 
-def test_glance_delay_free_is_zero_and_asleep_is_recheck() -> None:
-    assert glance_delay(FREE, pending_count=3, window_id="w") == timedelta(0)
-    # 睡着时连发也不缩短（静音），只是定时复查醒没醒
-    asleep = Availability("asleep")
-    assert glance_delay(asleep, pending_count=1, window_id="w") == SLEEP_RECHECK
-    assert glance_delay(asleep, pending_count=9, window_id="w") == SLEEP_RECHECK
-
-
-def test_glance_delay_shrinks_with_repeated_messages_but_has_a_floor() -> None:
-    focus = Availability("focus")
-    delays = [glance_delay(focus, pending_count=n, window_id="win_x") for n in range(1, 8)]
-    base = GLANCE_DELAYS["focus"]
-    assert base * 0.8 <= delays[0] <= base * 1.2
-    # 每多一条大致减半（抖动 ±20% 之内单调不增要求太强，只比较隔一条）
-    assert delays[2] < delays[0]
-    assert delays[4] < delays[2]
-    assert min(delays) >= MIN_GLANCE
-    assert delays[-1] == MIN_GLANCE
-
-
-def test_glance_delay_is_reproducible_per_window() -> None:
-    focus = Availability("focus")
-    assert glance_delay(focus, pending_count=1, window_id="a") == glance_delay(
-        focus, pending_count=1, window_id="a"
-    )
+@pytest.mark.parametrize("kind", ["focus", "rest", "errand", "asleep", "call"])
+def test_only_burst_assembly_depends_on_message_count(kind: str) -> None:
+    for n in range(1, 8):
+        first_at = NOW - timedelta(milliseconds=120)
+        busy, reason = _due(availability=Availability(kind), first_at=first_at, count=n)
+        available, _ = _due(first_at=first_at, count=n)
+        assert busy == available and reason == "busy"
+        assert busy == _due(window_id="win_b", availability=Availability(kind), first_at=first_at, count=n)[0]
 
 
 # ------------------------------------------------------------------ 到期时刻
@@ -129,7 +108,7 @@ def test_busy_waits_for_a_glance_and_urgent_never_waits() -> None:
     focus = Availability("focus")
     due, reason = _due(availability=focus)
     assert reason == "busy"
-    assert due - NOW >= GLANCE_DELAYS["focus"] * 0.8
+    assert due == NOW + timedelta(seconds=1)
     due, reason = _due(availability=focus, urgent=True)
     assert (due, reason) == (NOW, "urgent")
     # 一旦有一条紧急，后面再来的普通消息也不会把它推回去
@@ -145,12 +124,12 @@ def test_busy_is_ignored_when_reply_when_available_is_off() -> None:
     assert due == NOW + timedelta(seconds=1)
 
 
-def test_more_messages_while_busy_bring_the_glance_earlier() -> None:
+def test_more_messages_do_not_override_the_original_burst_boundary() -> None:
     focus = Availability("focus")
     first = NOW - timedelta(minutes=1)
     one, _ = _due(availability=focus, first_at=first, count=1)
     three, _ = _due(availability=focus, first_at=first, count=3)
-    assert three < one
+    assert three == one == first + MAX_BURST_WAIT
 
 
 # ------------------------------------------------------------------ 处境说明
@@ -164,7 +143,7 @@ def test_note_for_a_glance_while_busy_states_facts_only() -> None:
         now=NOW,
         count=3,
     )
-    assert "在外面办事" in note and "瞄了一眼" in note
+    assert "在外面办事" in note and "看到" in note and "手机" not in note
     assert "这 3 条消息" in note and "12 分钟前" in note
     # 只陈述事实，不规定语气（ATTENTION-DESIGN §0）
     for word in ("应该", "道歉", "冷淡", "热情", "必须"):
@@ -179,7 +158,7 @@ def test_note_after_she_is_free_mentions_how_late_and_why() -> None:
         now=NOW,
         count=1,
     )
-    assert note.startswith("你刚有空看手机")
+    assert note.startswith("你现在看到")
     assert "1 小时 35 分钟前" in note and "在睡觉" in note
 
 
@@ -258,6 +237,7 @@ async def test_flush_retry_after_seen_commit_resumes_instead_of_cancelling(
     from ling.domains.attention.tickets import ClaimedTicket
 
     row = SimpleNamespace(
+        group_address=None,
         id="atk_retry_1",
         actor_id="actor_1",
         window_id="win_1",
@@ -339,6 +319,7 @@ async def test_flush_retry_still_cancels_when_all_seen_messages_were_recalled(
     from ling.domains.attention.tickets import ClaimedTicket
 
     row = SimpleNamespace(
+        group_address=None,
         id="atk_recalled_1",
         actor_id="actor_1",
         window_id="win_1",
@@ -408,6 +389,7 @@ async def test_return_to_pending_preserves_urgent_flag_and_due_at_on_merge(
     retry_backoff_due = NOW + timedelta(seconds=10)
 
     retrying = SimpleNamespace(
+        group_address=None,
         id="atk_urgent",
         window_id="win_1",
         message_ids=["m1"],
@@ -459,6 +441,7 @@ async def test_return_to_pending_preserves_urgent_flag_and_due_at_on_merge(
 
     # 对照：普通 burst 票据并入 busy 票据时，不误升级为 urgent
     retrying_plain = SimpleNamespace(
+        group_address=None,
         id="atk_plain",
         window_id="win_1",
         message_ids=["m3"],
@@ -503,6 +486,7 @@ async def test_flush_clears_stale_reply_to_when_latest_message_recalled(
     from ling.domains.attention.tickets import ClaimedTicket
 
     row = SimpleNamespace(
+        group_address=None,
         id="atk_fallback_1",
         actor_id="actor_1",
         window_id="win_1",

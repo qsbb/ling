@@ -46,7 +46,8 @@ async def test_sleep_burst_and_resumption_share_receipt(logged_in: TestEnv) -> N
         due = await session.scalar(select(AttentionTicketRow.due_at))
     assert due is not None
     recheck = await _items(logged_in)
-    assert {r["current"]["next_check_at"] for r in recheck} == {due.isoformat()}
+    assert all(r["current"]["reason"] == "ticket_sleeping" for r in recheck)
+    assert all(not r["current"].get("next_check_at") for r in recheck)
     assert not _sends(fake)
     await _sleep(logged_in, awake=True)
     assert await process_due_tickets(logged_in.app, now=now + timedelta(minutes=50)) == ["done"]

@@ -1,26 +1,4 @@
-"""私聊待看票据的执行者：到点把一段未读消息交回正常入站链路。
-
-设计见 `infra.models.AttentionTicketRow` 与 docs/ATTENTION-DESIGN.md §4.1/§4.2。
-
-## 跑在哪里
-
-API 进程的 lifespan 里（与语音转写的 `asr_runtime.worker_loop` 同一处），因为
-平台连接器在这个进程里。多副本时靠票据的条件认领 + 代次保证同一张票据只有
-一个处理者；处理者崩溃后租约过期，别的副本会重新认领（bridge 侧的轮次幂等
-与分段幂等保证不会重复生成、重复发送）。
-
-## 每张到期票据怎么处理
-
-1. 取出票据里**仍可见、仍未读**的消息；一条都不剩（全撤回了）就作废。
-2. 她此刻仍在睡觉、或在休息且「休息时可以先不回」开着 → 消息保持未读，
-   推迟复查（不进决策、不调模型）。等了超过 `MAX_WAIT` 就不再推迟。
-   其他忙碌（办事/专注/歇着）→ 这是「瞄一眼通知」，照常进决策，由人设决定
-   要不要先简短回一句。
-3. 写一句**只陈述事实**的处境说明（"你刚有空看手机，最早一条是 25 分钟前
-   发来的"），连同这段消息交给 `process_inbound_payload(_ticket_resume=...)`。
-4. 结果：成功 → done；可重投的失败 / 没有全部送达 → 退避重试（最多
-   `MAX_ATTEMPTS` 次，续发只发剩下的段）；其余业务拒绝 → done。
-"""
+"""私聊与群内点名共用一个通知入口。选中会话后再按原件、权限及投递状态续跑。"""
 
 from __future__ import annotations
 
@@ -32,20 +10,19 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from ling.domains.attention.availability import FREE, SLEEP_RECHECK, Availability
+from ling.domains.attention.availability import FREE, Availability
 from ling.domains.attention.tickets import (
     LEASE,
-    MAX_WAIT,
     ClaimedTicket,
-    claim_due,
     finish,
     postpone_ticket,
     retry_later,
     saved_ordinary_kind,
-    wake_busy,
 )
 from ling.infra.db import independent_session_scope, session_scope
 from ling.infra.models import AttentionTicketRow, Message, utcnow
+from ling.kernel.notification_tickets import Admission, next_admission
+from ling.kernel.phone_attention import situation
 from ling.kernel.ticket_availability import current_ticket_availability as _current_availability
 
 __all__ = [
@@ -64,10 +41,6 @@ POLL_SECONDS = 0.5
 MAX_CONCURRENT = 4
 # 给短暂的数据库故障预留第二次续约机会。睡眠、休息和待认领阶段不续租。
 _RENEW_INTERVAL = LEASE.total_seconds() / 3
-#: 多久复查一次「她忙完了没」，忙完就让所有因忙在等的票据立刻到期。
-BUSY_RECHECK_SECONDS = 60.0
-#: 休息中瞄到消息时的推迟间隔（"休息时可以先不回"开着）。
-REST_RECHECK = timedelta(minutes=20)
 #: 晚于这个时长才看到，才在处境里写"最早一条是多久前发来的"。
 LATE_NOTE_AFTER = timedelta(minutes=2)
 
@@ -98,9 +71,9 @@ def attention_note_for(
 ) -> str:
     """她看到这段消息时的处境说明。**只陈述事实，不规定语气**（ATTENTION-DESIGN §0）。
 
-    - 仍在忙（瞄一眼）："你此刻在外面办事，抽空瞄了一眼手机，看到这 3 条消息
+    - 仍在忙（瞄一眼）："你此刻在外面办事，看到这 3 条消息
       （最早一条是 12 分钟前发来的）。"
-    - 忙完了才看到："你刚有空看手机，看到这 2 条消息（最早一条是 40 分钟前
+    - 忙完了才看到："你现在看到这 2 条消息（最早一条是 40 分钟前
       发来的，之前你在睡觉）。"
     - 只是连发合并、没耽搁："对方连着发了 3 条，你一起看到了。"；单条且没
       耽搁返回空串（不往提示词里塞废话）。
@@ -113,13 +86,13 @@ def attention_note_for(
         return ""
     if availability.busy:
         when = f"（最早一条是 {_ago(waited)}发来的）" if late else ""
-        return f"你此刻{availability.label}，抽空瞄了一眼手机，看到{many}{when}。"
+        return f"你此刻{availability.label}，看到{many}{when}。"
     if late:
         before = ""
         if waited_kind:
             label = Availability(waited_kind).label
             before = f"，之前你{label}"
-        return f"你刚有空看手机，看到{many}（最早一条是 {_ago(waited)}发来的{before}）。"
+        return f"你现在看到{many}（最早一条是 {_ago(waited)}发来的{before}）。"
     if count > 1:
         return f"对方连着发了 {count} 条，你一起看到了。"
     return ""
@@ -225,7 +198,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
                 Message.handled_as.is_(None), Message.turn_id.is_(None), Message.retracted_at.is_not(None),
             ))
             changed = set(untouched) != missing
-        if not visible or changed:
+        if not visible or changed or (row.group_address and visible != ids):
             cancelled = await finish(
                 session, claim.ticket_id, claim.generation, state="cancelled",
                 error="ticket_source_changed" if changed else "no_visible_messages", now=moment,
@@ -253,13 +226,13 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         and reply_when_available
         and availability.busy
         and (availability.asleep or calling or (
-            availability.kind == "rest" and rest_may_skip and moment - first_at < MAX_WAIT
+            availability.kind == "rest" and rest_may_skip
         ))
     ):
-        recheck = SLEEP_RECHECK if availability.asleep or calling else REST_RECHECK
         async with session_scope() as session:
             active = await postpone_ticket(
-                session, claim.ticket_id, claim.generation, due_at=moment + recheck, now=moment,
+                session, claim.ticket_id, claim.generation, due_at=moment, now=moment,
+                wait_context=(await situation(session, actor_id, moment)).turn.key,
                 asleep=availability.asleep,
             )
         if active is not None:
@@ -271,9 +244,9 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
             reason = {"asleep": "ticket_sleeping", "rest": "ticket_resting"}.get(
                 availability.ordinary.kind, "ticket_busy")
             await publish_inbound(
-                channel=row.channel, is_group=False, message_ids=tuple(visible),
+                channel=row.channel, is_group=bool(row.group_address), message_ids=tuple(visible),
                 status="waiting", reason=reason,
-                ticket_id=active.id, next_check_at=active.due_at, settings=flags,
+                ticket_id=active.id, settings=flags,
             )
             logger.info("待看票据推迟 ticket=%s", claim.ticket_id)
             return "postponed" if active.id == claim.ticket_id else "merged"
@@ -304,7 +277,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         envelope = envelope.model_copy(update={"reply_to": None})
     # 合并票据只保存最后一封信。撤回后仅剩一条可见也不一定对应那封信。
     resume = TicketResume(
-        message_ids=tuple(visible), note=note, claim=claim,
+        message_ids=tuple(visible), note=note, claim=claim, group_address=row.group_address,
         single_received_at=envelope.received_at if ids == visible == [latest_message_id] else None,
     )
     started = time.monotonic()
@@ -334,7 +307,8 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     if resume.sleep_deferred:
         async with session_scope() as session:
             active = await postpone_ticket(
-                session, claim.ticket_id, claim.generation, due_at=moment + SLEEP_RECHECK, now=moment, asleep=True,
+                session, claim.ticket_id, claim.generation, due_at=moment, now=moment, asleep=True,
+                wait_context=(await situation(session, actor_id, moment)).turn.key,
             )
         if not active:
             return "lost"
@@ -356,68 +330,52 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     return "done" if done else "lost"
 
 
+async def _run_admission(app, admission: Admission, *, now: datetime | None = None) -> str:  # noqa: ANN001
+    claim = admission.claim
+    try:
+        return await _flush(app, claim, now=now)
+    except Exception as exc:  # noqa: BLE001 - one failed channel must not strand other conversations
+        logger.exception("待看票据处理异常 ticket=%s", claim.ticket_id)
+        async with session_scope() as session:
+            result = await retry_later(
+                session, claim.ticket_id, claim.generation, error=type(exc).__name__, now=now or utcnow(),
+            )
+            return result or "lost"
+    finally:
+        await admission.finish(now or utcnow())
+
+
 async def process_due_tickets(app, *, now: datetime | None = None, limit: int = 5) -> list[str]:  # noqa: ANN001
-    """认领并**依次**处理到期票据，返回各自的结局。测试与手动驱动用它。"""
-    async with session_scope() as session:
-        claims = await claim_due(session, now=now, limit=limit)
+    """使用与后台相同的顺序，每次切换前读一遍最新处境。"""
     results: list[str] = []
-    for claim in claims:
-        try:
-            results.append(await _flush(app, claim, now=now))
-        except Exception as exc:  # noqa: BLE001 - 一张失败不能拖垮其余
-            logger.exception("待看票据处理异常 ticket=%s", claim.ticket_id)
-            async with session_scope() as session:
-                result = await retry_later(
-                    session, claim.ticket_id, claim.generation, error=type(exc).__name__, now=utcnow(),
-                )
-            results.append(result or "lost")
+    for _ in range(limit):
+        admission = await next_admission(app, now=now)
+        if admission is None:
+            break
+        if isinstance(admission, str):
+            results.append(admission)
+            if admission == "skipped":
+                continue
+            break
+        result = await _run_admission(app, admission, now=now)
+        results.append(result)
+        if result not in {"done", "cancelled"}:
+            break
     return results
-
-
-async def _wake_if_free(app) -> int:  # noqa: ANN001
-    actor_id = str(app.state.settings.actor_id)
-    async with session_scope() as session:
-        availability = await _current_availability(session, actor_id)
-        if availability.busy:
-            return 0
-        return await wake_busy(session, actor_id=actor_id)
 
 
 async def ticket_loop(app) -> None:  # noqa: ANN001
     """常驻循环：到期就处理（并发上限 `MAX_CONCURRENT`），空转时短暂休眠。"""
-    gate = asyncio.Semaphore(MAX_CONCURRENT)
     running: set[asyncio.Task] = set()
-    last_busy_check = 0.0
-
-    async def _run(claim: ClaimedTicket) -> None:
-        async with gate:
-            try:
-                await _flush(app, claim)
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("待看票据处理异常 ticket=%s", claim.ticket_id)
-                with contextlib.suppress(Exception):
-                    async with session_scope() as session:
-                        await retry_later(session, claim.ticket_id, claim.generation,
-                                          error=type(exc).__name__, now=utcnow())
-
     try:
         while True:
             try:
-                if time.monotonic() - last_busy_check >= BUSY_RECHECK_SECONDS:
-                    last_busy_check = time.monotonic()
-                    woke = await _wake_if_free(app)
-                    if woke:
-                        logger.info("她忙完了：%d 张待看票据提前到期", woke)
-                free_slots = MAX_CONCURRENT - len(running)
-                claims: list[ClaimedTicket] = []
-                if free_slots > 0:
-                    async with session_scope() as session:
-                        claims = await claim_due(session, limit=free_slots)
-                for claim in claims:
-                    task = asyncio.create_task(_run(claim), name=f"ticket:{claim.ticket_id}")
+                admission = await next_admission(app) if len(running) < MAX_CONCURRENT else None
+                if isinstance(admission, Admission):
+                    task = asyncio.create_task(_run_admission(app, admission), name=f"ticket:{admission.claim.ticket_id}")
                     running.add(task)
                     task.add_done_callback(running.discard)
-                if not claims:
+                elif admission != "skipped":
                     await asyncio.sleep(POLL_SECONDS)
             except asyncio.CancelledError:
                 raise

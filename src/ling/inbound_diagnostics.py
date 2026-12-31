@@ -126,6 +126,11 @@ REASONS = {
     "delivery_partial": "平台只确认了部分投递",
     "delivery_uncertain": "投递结果不确定，未得到完整回执",
     "delivery_not_confirmed": "未能确认投递成功",
+    "ticket_unavailable": "暂时无法查看，消息保持未读",
+    "ticket_skip": "这次略过了该会话，消息保持未读",
+    "ticket_leave": "这次决定先放下，消息保持未读",
+    "ticket_later": "已安排稍后再看，消息保持未读",
+    "ticket_mention": "群里有人找她，等待决定是否查看",
     "ticket_burst": "正在等待你说完",
     "ticket_followup": "收到补充，正在一起看",
     "delivery_interrupted": "已发部分获确认，收到补充后停止发送剩余内容",
@@ -622,7 +627,10 @@ async def recent_inbound(
                     AttentionTicketRow.id,
                     AttentionTicketRow.state,
                     AttentionTicketRow.due_at,
-                    (AttentionTicketRow.last_error == "no_visible_messages").label("withdrawn"),
+                    AttentionTicketRow.wait_context,
+                    AttentionTicketRow.wait_reason,
+                    AttentionTicketRow.group_address,
+                    AttentionTicketRow.last_error.in_(("no_visible_messages", "ticket_source_changed")).label("withdrawn"),
                     AttentionTicketRow.last_error.is_not(None).label("errored"),
                     AttentionTicketRow.updated_at,
                 ).where(AttentionTicketRow.id.in_([r.ticket_id for r in rows if r.ticket_id]))
@@ -789,8 +797,15 @@ async def recent_inbound(
             and current["reason"]
             not in {"turn_checking", "generation_timeout_pending_delivery", "asr_queued", "model_deferred"}
         ):
-            if ticket.state == "pending":
-                current = {**current, "next_check_at": ticket.due_at.astimezone(UTC).isoformat()}
+            if ticket.state == "pending" and ticket.wait_context:
+                reason = f"ticket_{ticket.wait_reason}"
+                overlay = _phase(
+                    "waiting", reason if reason in REASONS else "ticket_unavailable", ticket.updated_at,
+                    settings=current.get("settings"),
+                )
+            elif ticket.state == "pending":
+                if not ticket.group_address or ticket.errored:
+                    current = {**current, "next_check_at": ticket.due_at.astimezone(UTC).isoformat()}
             elif ticket.state == "claimed":
                 overlay = _phase("processing", "ticket_claimed", ticket.updated_at)
             elif ticket.state == "cancelled":

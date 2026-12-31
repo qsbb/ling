@@ -1,17 +1,4 @@
-"""上游（日程 / 场景）不可用时，两个消费点回退到自身默认参数。
-
-用户原话：「当看手机时间什么的这种依赖日程什么的上游的，当上游依赖不可用时
-回退到自己的默认参数」。设计见 `docs/UX-FIXES-2026-11-09.md` §4。
-
-这里用**真 PostgreSQL** 覆盖四件事：
-
-1. 日程 `pending` / `failed` / `empty` / `unavailable` → 看手机节奏用本域默认，
-   且响应里 `fallback.used=true` 带人话理由；
-2. 日程 `ready` → 用上游参数，`fallback.used=false`；
-3. 场景过期 / 未知 → 回退到 `unknown`（不冒充"她还在做 X"）；
-4. **负向**：回退路径不新增 `activities` / `self_experiences`，不改
-   `day_plans` / `scene_commits`。
-"""
+"""缺少有效日程时设备状态未知。场景、计划参考和实际查看记录分别验收。"""
 
 from __future__ import annotations
 
@@ -21,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import func, select
 
-from ling.domains.phone import DEFAULT_IDLE_MINUTES, PhoneService, schedule_dependency
+from ling.domains.phone import PhoneService, schedule_dependency, schedule_reference
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
@@ -130,7 +117,7 @@ async def test_phone_uses_domain_default_when_schedule_not_usable(
     state: str,
     error_code: str | None,
 ) -> None:
-    """日程没生成 / 生成失败 / 只是规则兜底 → 看手机节奏用自己的默认值。"""
+    """日程没生成 / 生成失败 / 只是规则兜底 → 保持设备未知。"""
     await _seed_plan(state=state, error_code=error_code)
     body = await _dashboard(logged_in)
 
@@ -141,7 +128,7 @@ async def test_phone_uses_domain_default_when_schedule_not_usable(
     assert fallback["source"] == "domain_default", fallback
     assert fallback["upstream"] == "schedule", fallback
     assert fallback["reason"], "回退必须带人话理由"
-    assert section["data"]["next_look_interval_minutes"] == DEFAULT_IDLE_MINUTES
+    assert not section["data"].get("expected_devices") and "next_look_interval_minutes" not in section["data"]
 
 
 async def test_phone_falls_back_when_there_is_no_plan_row(logged_in: TestEnv) -> None:  # noqa: F811
@@ -185,62 +172,34 @@ async def test_phone_falls_back_when_schedule_read_times_out(
     # 响应里给的是**人话**（"读不到"），预算细节留在日志/单测里——
     # 用户不需要知道 300 ms，排查的人需要（见 test_read_within_budget_*）。
     assert "读不到" in (fallback["reason"] or ""), fallback
-    assert section["data"]["next_look_interval_minutes"] == DEFAULT_IDLE_MINUTES
+    assert not section["data"].get("expected_devices") and "next_look_interval_minutes" not in section["data"]
 
 
-async def test_applying_the_interval_logs_one_human_line(
-    logged_in: TestEnv,  # noqa: F811
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """真正**采用**这个节奏时（写 next_look_at），回退要留一条人话行为日志。"""
-    from ling.domains.fallback import DependencyState, DependencyValue
+async def test_expected_devices_are_not_read_evidence_or_private_plan_text(logged_in: TestEnv) -> None:  # noqa: F811
+    from ling.infra.models import ScheduleSegmentRow
 
-    async with session_scope() as session:
-        svc = PhoneService(session, actor_id=ACTOR)
-        with caplog.at_level("INFO"):
-            view, interval = await svc.schedule_next_from_upstream(
-                DependencyValue(state=DependencyState.pending, upstream="schedule"),
-                now=datetime(2026, 11, 9, 10, 0, tzinfo=UTC),
-            )
-
-    assert interval.used_default is True
-    assert interval.minutes == DEFAULT_IDLE_MINUTES
-    assert view.next_look_at == datetime(2026, 11, 9, 10, 10, tzinfo=UTC)
-    lines = [r.getMessage() for r in caplog.records if r.name == "ling.behavior"]
-    assert any("这次用了默认参数" in line and "日程" in line for line in lines), lines
-
-
-async def test_applying_upstream_interval_does_not_log_fallback(
-    logged_in: TestEnv,  # noqa: F811
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """上游可用时不记回退日志（否则日志会被"一切正常"刷满）。"""
-    from ling.domains.fallback import DependencyState, DependencyValue
-    from ling.domains.phone.service import ScheduleNow
-
-    async with session_scope() as session:
-        svc = PhoneService(session, actor_id=ACTOR)
-        with caplog.at_level("INFO"):
-            view, interval = await svc.schedule_next_from_upstream(
-                DependencyValue(
-                    state=DependencyState.ready,
-                    upstream="schedule",
-                    value=ScheduleNow(kind="focus", title="写代码", ends_at=None),
-                ),
-                now=datetime(2026, 11, 9, 11, 0, tzinfo=UTC),
-            )
-
-    assert interval.used_default is False
-    assert interval.minutes == 45
-    assert view.next_look_at == datetime(2026, 11, 9, 11, 45, tzinfo=UTC)
-    assert not [r for r in caplog.records if r.name == "ling.behavior"]
+    await _seed_ready_segment(kind="work", title="演示")
+    async with session_scope() as db:
+        item = await db.get_one(ScheduleSegmentRow, "seg_qa_now")
+        item.attention = {"importance": "私人缘由", "phone": {"available": True, "notices": False},
+                          "computer": {"in_use": True, "purpose": "私人用途", "available": False}}
+    body = await _dashboard(logged_in)
+    section = _phone_section(body)
+    assert section["status"] == "empty"
+    assert set(section["data"]) == {"fallback", "expected_devices"}
+    devices = section["data"]["expected_devices"]
+    assert devices["phone"] == {"available": True, "in_use": None, "notices": False}
+    assert devices["computer"] == {"available": False, "in_use": True, "notices": None}
+    assert "私人" not in str(devices)
+    async with session_scope() as db:
+        assert (await PhoneService(db, actor_id=ACTOR).current()).next_look_at is None
 
 
 async def test_phone_uses_degraded_plan_as_reference(logged_in: TestEnv) -> None:  # noqa: F811
     """规则兜底的日程可以调**行为参数**（`source=upstream`），但状态如实写 degraded。
 
     这是一条边界：`degraded` 能当"计划参考"，不能当"她正在做 X"的事实。
-    所以这里允许它影响看手机节奏，同时在标记里保留 `state=degraded`。
+    所以这里允许参考计划，同时在标记里保留 `state=degraded`。
     """
     await _seed_ready_segment(kind="work", title="上班")
     # `_seed_plan` 已建了今天的行；这里只把状态改成规则兜底，段不动
@@ -259,7 +218,7 @@ async def test_phone_uses_degraded_plan_as_reference(logged_in: TestEnv) -> None
     assert data["fallback"]["used"] is False, data["fallback"]
     assert data["fallback"]["state"] == "degraded"
     assert data["fallback"]["source"] == "upstream"
-    assert data["next_look_interval_minutes"] == 45
+    assert not data.get("expected_devices") and "next_look_interval_minutes" not in data
 
 
 # ---------------------------------------------------------------- 2. 可用 → 用上游
@@ -317,7 +276,7 @@ async def _seed_ready_segment(*, kind: str, title: str) -> None:
 
 
 async def test_phone_uses_upstream_when_schedule_ready(logged_in: TestEnv) -> None:  # noqa: F811
-    """日程 ready 且此刻有段 → 用上游的节奏，`fallback.used=false`。"""
+    """日程 ready 且此刻有段 → 可参考计划，`fallback.used=false`。"""
     await _seed_ready_segment(kind="focus", title="写代码")
 
     body = await _dashboard(logged_in)
@@ -326,9 +285,7 @@ async def test_phone_uses_upstream_when_schedule_ready(logged_in: TestEnv) -> No
     assert fallback["used"] is False, fallback
     assert fallback["source"] == "upstream"
     assert fallback["state"] == "ready"
-    assert data["next_look_interval_minutes"] == 45, (
-        "focus 的节奏应来自上游（45 分钟），而不是默认 10 分钟"
-    )
+    assert not data.get("expected_devices") and "next_look_interval_minutes" not in data
 
 
 # ---------------------------------------------------------------- 3. 场景过期
@@ -467,15 +424,11 @@ async def test_schedule_dependency_reads_only_current_plan_segments(web_env: Tes
     assert ready.value.kind == "work"
 
 
-async def test_phone_interval_default_is_not_old_value(web_env: TestEnv) -> None:  # noqa: F811
-    """`interval_from_schedule` 的默认值来自本域常量，**不是**上一次读到的上游。"""
+def test_schedule_reference_never_reuses_a_previous_steps_devices() -> None:
     from ling.domains.fallback import DependencyState, DependencyValue
+    from ling.domains.phone import ScheduleNow
 
-    async with session_scope() as session:
-        svc = PhoneService(session, actor_id=ACTOR)
-        # 如果实现偷偷缓存了上一次上游给的值（focus → 45），这里会拿到 45
-        interval = svc.interval_from_schedule(
-            DependencyValue(state=DependencyState.failed, upstream="schedule")
-        )
-    assert interval.minutes == DEFAULT_IDLE_MINUTES
-    assert interval.used_default is True
+    step = ScheduleNow("focus", "", None, {"computer": {"in_use": True}})
+    assert schedule_reference(DependencyValue(DependencyState.ready, step)).value == step
+    absent = schedule_reference(DependencyValue(DependencyState.failed, upstream="schedule"))
+    assert absent.used_default and absent.value.attention is None

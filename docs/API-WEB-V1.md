@@ -1551,7 +1551,7 @@ owner 的判定：`role=owner`，或登录账号绑在 owner 的 subject 上。
 即使标记为非叶段也会展示。已结束的时段不参与摘要。`ready` 且无 `now`
 表示日程已生成，当前没有可展示的计划段。实际活动另见 `sections.activity`。
 
-摘要和手机间隔先按查看者过滤时段，子段继承父段的隐私范围。
+摘要和设备预期先按查看者过滤时段，子段继承父段的隐私范围。
 私人日历只对主人可见。源自个人承诺的时段只向该承诺对应的主体返回，
 并复核承诺是否仍有效。
 
@@ -1733,7 +1733,7 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 
 ### 13.1 一句话规则
 
-日程空档、尚未生成、生成失败或读取超时时，手机间隔使用默认值，并保留各自的上游状态。
+日程空档、尚未生成、生成失败或读取超时时，设备预期保持未知，并保留各自的上游状态。
 场景缺失或过期时返回 `unknown`。这两个结果都不代表发生了新的活动。
 
 ### 13.2 `fallback` 标记（`FallbackNotice`）
@@ -1761,17 +1761,19 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 
 ### 13.3 当前两处落点
 
-**`sections.phone.data`**（看手机）
+**`sections.phone.data`**（消息查看）
 
 | 字段 | 含义 |
 | --- | --- |
-| `next_look_interval_minutes` | 按可见日程估计的手机查看间隔。睡眠为 0，空档默认 10 分钟 |
-| `next_look_at` | 已登记的下一次查看机会，仅主人可见 |
+| `expected_devices` | 仅主人可见。可选的 `phone` 和 `computer` 对象表示本段日程的预期 |
+| `next_look_at` | 已明确安排的复看时间，仅主人可见。换了处境或到期后不再展示旧时间 |
+| `last_device` | 最近确认查看时所选的设备，取 `phone`、`computer` 或未知，仅主人可见 |
 | `last_result` | 最近一次查看的结果，仅主人可见 |
 | `fallback` | 见 §13.2，`upstream=schedule` |
 
-空态也返回 `next_look_interval_minutes` 与 `fallback`，不会凭空填入查看记录。
-`next_look_at` 仅表示调度机会，查看事实以 `last_looked_at` 等实际记录为准。
+每种设备的 `available`、`in_use`、`notices` 分别表示方便切到聊天、正在使用、能察觉提醒。三个字段各自允许 `true`、`false` 和 `null`。设备预期不包含用途、重要性或其他日程原文。
+
+空态返回 `fallback`，有依据时还可返回 `expected_devices`。查看事实以 `last_looked_at` 等实际记录为准。接口移除了原来的 `next_look_interval_minutes`，客户端应允许没有预约的情况。
 
 **`sections.media.data`**（正在忙什么：媒体活动）
 

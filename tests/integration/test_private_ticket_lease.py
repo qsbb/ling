@@ -24,8 +24,7 @@ from ling.kernel.bridge import WindowSendGate
 from ling.kernel.self_recall import RECALL_PROMPT
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
-from tests.integration.test_attention_tickets import _say, _sends, _setup
-from tests.integration.test_autonomy_choice import _Router
+from tests.integration.test_attention_tickets import TicketRouter, _say, _sends, _setup
 from tests.integration.test_onebot_loop import FakeOneBot
 from tests.integration.test_tools_turn_wiring import _draft, _publish
 from tests.integration.test_turn_lifecycle_logs import _events
@@ -47,7 +46,10 @@ async def _pause(logged_in, monkeypatch, at, *, burst=False, replacement=None):
 
     async def stream(config, *, profile, messages, **kwargs):
         system = messages[0].content or ""
-        if system == RECALL_PROMPT:
+        if system.startswith("有人直接找你"):
+            assert profile == "life.action" and "直接提醒" in messages[-1].content
+            answer = '{"action":"look","index":1,"device":"phone"}'
+        elif system == RECALL_PROMPT:
             answer = '{"action":"continue"}'
         elif CHOICE_PROMPT in system:
             await pause("choose")
@@ -374,7 +376,7 @@ async def test_cancelled_processing_stops_renewal_and_remains_reclaimable(logged
 async def test_reclaim_after_committed_silence_does_not_ask_for_another_choice(logged_in, monkeypatch):
     fake = await _setup(logged_in)
     await _publish(logged_in, await _draft(logged_in, {"dialogue": {"private_may_stay_silent": True}}))
-    router = _Router(reply='{"respond":false,"reason":"先不回","length":"brief"}')
+    router = TicketRouter(reply='{"respond":false,"reason":"先不回","length":"brief"}')
     monkeypatch.setattr(logged_in.app.state, "router", router)
     for index, text in enumerate(["发过来了", "有空再看"]):
         assert (await _say(logged_in, text, 83204 + index))["decision"] == "deferred_attention"
@@ -385,10 +387,10 @@ async def test_reclaim_after_committed_silence_does_not_ask_for_another_choice(l
 
     monkeypatch.setattr(runtime, "finish", interrupted_finish)
     assert await process_due_tickets(logged_in.app, now=now) == ["lost"]
-    assert len(router.calls) == 1
+    assert len(router.calls) == 2 and router.calls[0]["profile"] == "life.action"
     monkeypatch.setattr(runtime, "finish", tickets.finish)
     await process_due_tickets(logged_in.app, now=now + tickets.LEASE)
-    assert len(router.calls) == 1 and not _sends(fake)
+    assert len(router.calls) == 2 and not _sends(fake)
     async with independent_session_scope() as db:
         rows = (await db.scalars(select(Message).where(Message.role == "user"))).all()
         assert len(rows) == 2 and all(r.seen_at and r.handled_as == "ignored" for r in rows)

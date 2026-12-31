@@ -1970,7 +1970,10 @@ async def test_private_action_reselection(logged_in, endpoint, clock_executions,
     else:
         endpoint.script.append(({"content": "这次收到了。"}, "stop"))
     if ticket:
-        endpoint.script.insert(0, ({"content": '{"respond":true,"reason":"收到问候","length":"normal"}'}, "stop"))
+        endpoint.script[:0] = [
+            ({"content": '{"action":"look","index":1}'}, "stop"),
+            ({"content": '{"respond":true,"reason":"收到问候","length":"normal"}'}, "stop"),
+        ]
 
     result = (await _post(logged_in, _event_body())).json()
     assert result["accepted"], result
@@ -1980,7 +1983,8 @@ async def test_private_action_reselection(logged_in, endpoint, clock_executions,
     retried = case not in {"after_tool", "truncated"}
     requests = endpoint.requests
     if ticket:
-        decision, *requests = requests
+        notice, decision, *requests = requests
+        assert "直接提醒" in str(notice["messages"]) and "你好" not in str(notice["messages"])
         assert "要不要回应" in decision["messages"][0]["content"]
     assert len(requests) == (1 if case == "truncated" else 2)
     if case != "no_tools":

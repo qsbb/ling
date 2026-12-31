@@ -25,7 +25,7 @@ it('shows current activity and recent changes before the schedule, then distingu
   expect(await screen.findByText('画水彩')).toBeTruthy();
   expect(screen.getByText('给薄荷浇了水')).toBeTruthy();
   expect(card('今天的安排').getByText(/正在读取/)).toBeTruthy();
-  expect(card('手机').getByText(/正在读取/)).toBeTruthy();
+  expect(card('消息查看').getByText(/正在读取/)).toBeTruthy();
   expect(screen.queryByText(/暂时读不到/)).toBeNull();
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
     '/v1/dashboard?scope=core&layout=overview', '/v1/dashboard?scope=details&layout=overview',

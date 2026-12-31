@@ -864,6 +864,12 @@ class InboundBridge:
         ticket: TicketResume | None = None,
     ) -> BridgeResult:
         self._ticket = ticket
+        # Group input uses its own address, mention chain and visibility. A
+        # private ticket's aggregation / recovery must never be applied here.
+        group_ticket = ticket if ticket and ticket.group_address else None
+        if group_ticket:
+            await group_ticket.require_current(self._session)
+            ticket = None
         received_at = envelope.received_at if resume_message_id is None else None
         if ticket is not None:
             received_at = ticket.single_received_at
@@ -877,6 +883,8 @@ class InboundBridge:
         # 还要决定往 `Window.visibility` 写什么，所以错误会落进数据库，
         # 之后 turn.py / worker.py 全都跟着错。
         is_group = is_group_window_ref(envelope.window_ref)
+        if group_ticket and not is_group:
+            raise WindowOriginConflictError("群提醒不能在私聊中继续")
         identity = IdentityService(self._session)
         prepared_route: tuple[Window, bool] | None = None
         if (is_group and self._trusted_instance_key and self._trusted_instance_key[0] == "onebot"
@@ -1016,7 +1024,7 @@ class InboundBridge:
             # window retains its established subject and access scope.
             subject_id = window.subject_id
         self._runtime_snapshot = runtime_snapshot
-        self.direct_inbound_debug = ticket is None and runtime_snapshot.config.dialogue.direct_inbound_debug
+        self.direct_inbound_debug = self._ticket is None and runtime_snapshot.config.dialogue.direct_inbound_debug
         self._persona_id = runtime_snapshot.persona
         has_new_audio = resume_message_id is None and any(
             part.modality.value == "audio" for part in envelope.parts
@@ -1139,7 +1147,10 @@ class InboundBridge:
             browse.quoted_mid = envelope.reply_to
             browse.address = address
             browse.preselected = is_group and not browse.native_tools
-        group_browse = browse is not None and is_group and browse.native_tools
+        # A selected group may be readable even when sending is disabled.
+        # In that case the reply turn (including native browsing) will never run.
+        group_browse = (browse is not None and is_group and browse.native_tools
+                        and (not group_ticket or effective.dialogue.group_reply_delivery_enabled))
         if browse is not None and (envelope.attachments if is_group else incoming_visual) and not readable:
             # Pure media is visible, not a mandate to generate or fetch.
             readable = "群友分享了一项内容" if is_group else "对方发来了图片或视频"
@@ -1266,7 +1277,7 @@ class InboundBridge:
             await self._session.commit()
 
         # 单条失败重试延用原件。即使后来切换到后台处理，也不能多写一条。
-        user_sent_voice = has_new_audio or (resume_message_id is not None and ticket is None)
+        user_sent_voice = has_new_audio or (resume_message_id is not None and self._ticket is None)
         retry_source = None
         if is_group and resume_message_id is None:
             retry_source = await pending_direct_source(
@@ -1456,13 +1467,42 @@ class InboundBridge:
                 ))
             )
         )
+        if group_ticket:
+            original_ids = group_ticket.message_ids
+            current_ids = tuple(await self._session.scalars(select(Message.id).where(
+                Message.window_id == window.id, Message.sender_subject_id == subject_id,
+                Message.role == "user", Message.id.in_(original_ids),
+                Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+            ).order_by(Message.sequence)))
+            if (current_ids != original_ids or observe or not resume_message_id
+                    or not (address.value == group_ticket.group_address or (
+                        group_ticket.group_address == "at_self" and address is GroupAddress.ordinary
+                        and len(original_ids) > 1
+                    ))):
+                return BridgeResult(
+                    accepted=True, reason="群提醒的来源或对象已变化", subject_id=subject_id, window_id=window.id,
+                    decision="record_only", processing_status="ignored", processing_reason="group_route_changed",
+                )
+            self._mention_ids = original_ids[:-1]
+            if self._mention_ids:
+                address = GroupAddress.at_self
+                addressed = self.diagnostic_addressed = True
+                if browse:
+                    browse.address, browse.mention_ids = address, self._mention_ids
+            if sleeping_group:
+                group_ticket.sleep_deferred = True
+                return BridgeResult(
+                    accepted=True, reason="仍在睡眠中", subject_id=subject_id, window_id=window.id,
+                    decision="deferred_attention", processing_status="waiting", processing_reason="ticket_sleeping",
+                )
         if is_group and not observe:
             # 重投沿用当时已经决定的分段计划，不能重新判断一次或再写一条用户消息。
             previous_turn = await self._session.scalar(select(Turn).where(
                 Turn.window_id == window.id, Turn.client_turn_id == client_turn_id[:128],
                 Turn.state == "completed",
             ))
-            if (not sleeping_group and address is GroupAddress.ordinary and command is None and text.strip()
+            if ((not sleeping_group or self._attention_tickets) and address is GroupAddress.ordinary
+                    and command is None and text.strip()
                     and (resume_message_id is None or retry_source)):
                 from ling.domains.attention.service import GroupAttentionScheduler
 
@@ -1504,6 +1544,22 @@ class InboundBridge:
                     processing_status="ignored", processing_hard_rule=True,
                     processing_reason="wake_source_unavailable" if enabled else "group_reply_delivery_disabled",
                 )
+
+        if (
+            is_group and addressed and not observe and not self.direct_inbound_debug and not group_ticket
+            and self._attention_tickets and command is None and not _looks_urgent(text)
+            and not has_new_audio and (not resume_message_id or wake_source is not None)
+            and window.channel in _TICKET_CHANNELS and pilot_dispatch.get() is None
+            and await self._defer_group_attention()
+        ):
+            # Reserve the exact sender and source before returning to the connector.
+            # Another member's mention must not overwrite this reply target.
+            return await self._enter_ticket(
+                envelope, window=window, subject_id=subject_id, text=text, display_text=display_text,
+                media_ids=media_ids, media_note=media_note, selection_key=direct_selection_key(client_turn_id),
+                group_address=GroupAddress.at_self.value if self._mention_ids else address.value,
+                wake_source=wake_source,
+            )
 
         group_id = group_id_from_window_ref(envelope.window_ref) if window.channel == "onebot" else None
         onebot = window.channel == "onebot"
@@ -1678,7 +1734,7 @@ class InboundBridge:
         conversation = ConversationService(
             self._session, actor_id=self._actor_id, persona_id=self._persona_id
         )
-        registered = False
+        registered = group_ticket is not None
         if is_group and not group_browse and not (audio and audio.restored):
             # 群内判断需要依赖真实来源。先登记未读和直入归属，再调用模型；
             # 不持数据库锁等待推理，也不让轮询把同一个输入作为新来源。
@@ -1688,7 +1744,7 @@ class InboundBridge:
                 attention_state="unseen", handled_reason=key,
             )
             resume_message_id = self.diagnostic_message_id = pending.message_id
-            if wake_source is None:
+            if wake_source is None and not group_ticket:
                 await self._remember_platform_message_id(resume_message_id, envelope)
                 registered = True
             await self._session.commit()
@@ -2033,7 +2089,7 @@ class InboundBridge:
         # 记下"这条入站消息的真实平台 id"：上下文要给模型看 `[msg_id:…]`，
         # 而 `messages` 表只有本地 id。映射写进 `idempotency_keys`
         # （scope=platform_msgid，key=本地消息 id）——不新增表、不改迁移。
-        if wake_source is None and ticket is None:
+        if wake_source is None and self._ticket is None:
             if not registered:
                 await self._remember_platform_message_id(user_row.message_id, envelope)
             input_platform_id = self._platform_message_id(envelope)
@@ -3793,8 +3849,11 @@ class InboundBridge:
         display_text: str,
         media_ids: list[str],
         media_note: str | None,
+        selection_key: str | None = None,
+        group_address: str | None = None,
+        wake_source: Message | None = None,
     ) -> BridgeResult:
-        """收下这条私聊消息、标未读、登记进窗口的待看票据，然后立即返回。
+        """收下这条直接提醒、标未读、登记进窗口的待看票据，然后立即返回。
 
         立即返回很关键：OneBot 的 WebSocket 是**逐帧串行**处理的
         （`ws_client.run` 里 `await self.handle_raw(raw)`），在这里等待会让
@@ -3808,14 +3867,15 @@ class InboundBridge:
             self._session, actor_id=self._actor_id, persona_id=self._persona_id
         )
         row = await conversation.adopt_input(
-            None, window.id,
+            wake_source.id if wake_source else None, window.id,
             role="user",
             text=display_text,
-            attention_state="unseen",
+            attention_state="unseen", handled_reason=selection_key,
             sender_subject_id=subject_id,
         )
         # 撤回要靠平台 id 找到本地那行；续跑时也按本地 id 查回平台 id。
-        await self._remember_platform_message_id(row.message_id, envelope)
+        if not wake_source:
+            await self._remember_platform_message_id(row.message_id, envelope)
         availability = await current_ticket_availability(self._session, self._actor_id)
         snapshot = self._runtime_snapshot
         reply_when_available = bool(
@@ -3826,6 +3886,10 @@ class InboundBridge:
         stored = envelope.model_copy(update={
             "parts": [part for part in envelope.parts if part.modality.value == "text"],
         })
+        if wake_source:
+            from ling.contracts.v1 import InputPart, Modality
+
+            stored = stored.model_copy(update={"parts": [InputPart(modality=Modality.text, text=text)]})
         trusted = (
             {"scope": self._trusted_instance_key[0], "instance_id": self._trusted_instance_key[1]}
             if self._trusted_instance_key is not None else None
@@ -3842,7 +3906,7 @@ class InboundBridge:
             trusted_instance=trusted,
             availability=availability,
             reply_when_available=reply_when_available,
-            urgent=_looks_urgent(text),
+            urgent=_looks_urgent(text), group_address=group_address, mention_ids=self._mention_ids,
             now=moment,
         )
         # 由统一入站事务连同事件认领一起提交。
@@ -3850,7 +3914,7 @@ class InboundBridge:
             logger,
             logging.INFO,
             event_name="inbound_ticketed",
-            message="私聊消息进入待看票据",
+            message="直接提醒进入待看票据",
             attributes={
                 "window_id": window.id,
                 "ticket_id": noted.ticket_id,
@@ -3860,7 +3924,9 @@ class InboundBridge:
                 "due_in_ms": max(0, int((noted.due_at - moment).total_seconds() * 1000)),
             },
         )
-        if noted.wait_reason == "busy" and availability.ordinary.busy:
+        if group_address:
+            reason = "群里有人找她，等她决定是否打开"
+        elif noted.wait_reason == "busy" and availability.ordinary.busy:
             reason = f"她{availability.ordinary.label}，等她瞄到消息或忙完再看"
         elif noted.wait_reason == "urgent":
             reason = "看起来很急，马上看"
@@ -3875,14 +3941,14 @@ class InboundBridge:
             decision="deferred_attention",
             media_evidence_ids=media_ids,
             media_note=media_note,
-            processing_status="waiting", processing_reason=f"ticket_{noted.wait_reason}",
-            processing_setting=(
+            processing_status="waiting", processing_reason="ticket_mention" if group_address else f"ticket_{noted.wait_reason}",
+            processing_setting=None if group_address else (
                 {"key": "dialogue.reply_when_available", "source": "global", "value": True}
                 if noted.wait_reason == "busy"
                 else {"key": "dialogue.inbound_merge_enabled", "source": "global", "value": True}
                 if noted.wait_reason == "burst" else None
             ),
-            processing_next_check_at=noted.due_at, processing_busy_kind=noted.busy_kind,
+            processing_next_check_at=None if group_address else noted.due_at, processing_busy_kind=noted.busy_kind,
             processing_ticket_id=noted.ticket_id, processing_message_id=row.message_id,
             processing_message_ids=noted.message_ids, processing_observed_at=moment,
         )

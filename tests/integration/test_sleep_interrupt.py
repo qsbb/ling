@@ -8,9 +8,9 @@ from sqlalchemy import select
 
 from ling.domains.presence.availability import attention, rest
 from ling.infra.db import session_scope
-from ling.infra.models import BodyEpisode, Message, OutboxEvent, utcnow
+from ling.infra.models import AttentionTicketRow, BodyEpisode, Message, OutboxEvent, utcnow
 from ling.infra.voice_calls import VoiceCall
-from ling.kernel.attention_tickets_runtime import _wake_if_free, process_due_tickets
+from ling.kernel.attention_tickets_runtime import process_due_tickets
 from ling.ports.model import ModelChunk
 from tests.integration.test_attention_tickets import (
     _prompt_text,
@@ -101,7 +101,9 @@ async def test_web_wake_does_not_open_qq_and_replay_cannot_wake(logged_in):
     result = await env.client.post(f"/v1/sessions/{window}/turns", json=body)
     assert result.status_code == 200, result.text
     assert await _mode(env) == "awake"
-    assert await _wake_if_free(env.app) == 0
+    async with session_scope() as db:
+        pending = await db.scalar(select(AttentionTicketRow))
+        assert pending.state == "pending" and pending.attempts == 0
     assert not _sends(fake)
     assert (await _rows([ordinary]))[0].attention_state == "unseen"
     assert await process_due_tickets(env.app, now=utcnow() + timedelta(minutes=16)) == ["done"]

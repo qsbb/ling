@@ -2655,24 +2655,10 @@ class WorldPlace(Base, TimestampMixin):
 
 
 class PhoneStateRow(Base, TimestampMixin):
-    """她跟手机的关系：上次什么时候看、下次什么时候看、此刻在不在看。
+    """手机与电脑的共同查看进度。
 
-    ## 为什么单独一张表
-
-    不用 `activities.checkpoint` 塞：那是**某个活动自己的进度快照**，
-    生命周期跟着活动走（活动结束就冻结）。看手机是**跨活动**的持续状态——
-    写日记时也在看手机，出去吃饭时也在看手机，它不属于任何一个活动。
-
-    ## 为什么"下次"要单独存，而不是算出来
-
-    因为它**不是**"上次 + 固定间隔"。规则是：这次看完了才开始计时，
-    而且在忙、在睡、刚聊完都会改间隔。存下来才能回答界面上那句
-    「下次看手机 17:05」——现算的话每次刷新数字都不一样，人会看出来假。
-
-    ## 状态机
-
-    ``idle``（没在看）→ 到点了 / 被 @ 叫醒 → ``watching``（在看）
-    → 收起 → 回到 ``idle``，**并把下次时间从现在起算**。
+    next_look_at 只记录本人的复看安排。opportunity 保存处境版本和短期处理权，
+    不含会话正文、账号、收件人或设备操作凭证。
     """
 
     __tablename__ = "phone_states"
@@ -2694,7 +2680,7 @@ class PhoneStateRow(Base, TimestampMixin):
     )
     # 上一轮看的时候有没有接话（给界面显示「没接话」/「回了谁」）
     last_result: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # 那段时间本来在做什么（"在写日记"），界面上用来解释为什么是这个间隔
+    # 旧的私人说明，不在总览投影。
     last_context: Mapped[str | None] = mapped_column(String(128), nullable=True)
     opportunity: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -3381,7 +3367,7 @@ class AttentionCursorRow(Base, TimestampMixin):
     两者都会把简单查询变成全表更新。
 
     ``lease_until`` 配合 ``SKIP LOCKED`` 防多 worker 重复处理同一窗口。
-    ``focused_until`` 是"正在看这个群"的租约——**带 TTL 的状态，不是事件**。
+    focus_context 和 wait_context 分别记录这次处境中的继续关注与略过。
     """
 
     __tablename__ = "attention_cursor"
@@ -3414,21 +3400,10 @@ class AttentionCursorRow(Base, TimestampMixin):
 
 
 class AttentionTicketRow(Base, TimestampMixin):
-    """私聊的「待看票据」：消息已经收下、还没进她的决策（docs/ATTENTION-DESIGN.md §3）。
+    """待看的直接提醒。接收、选中会话、模型读到原件和实际投递分别记录。
 
-    一张票据 = 同一窗口里**一段还没看的消息**。两种等待共用它：
-
-    - **连发合并**：有空时最后一条到达后再等一小会儿（默认 1 秒，从第一条起
-      最多 3 秒 / 4 条），把连着发的几条当成一段话一起看、只回一次；
-    - **忙时先放着**：她在忙/休息/睡觉时，票据推迟到她「瞄一眼通知」或忙完
-      的时刻；期间新来的消息并进同一张票据。
-
-    票据只表示「会去看」，**不是已经看见**：到期后由 API 进程的票据循环按
-    最后一条消息重新走正常入站链路（与语音转写续跑同一条路），那时才把消息
-    标成 ``seen``。
-
-    同一窗口同时最多一张 ``pending``（部分唯一索引）；正在处理（``claimed``）
-    期间新来的消息开一张新票据，交给下一次处理。
+    同一私聊至多一张待处理票据，可合并连发。群内点名按原件记录，保留每次
+    点名的发送人和投递目标。同一窗口内的处理互斥，失败恢复沿用原认领代次检查。
     """
 
     __tablename__ = "attention_tickets"
@@ -3461,19 +3436,19 @@ class AttentionTicketRow(Base, TimestampMixin):
     first_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    # 为什么在等：burst（等对方说完）/ busy（她在忙，等她瞄一眼或忙完）
+    # 接收时的合并、忙碌或紧急原因，以及后续暂不可用、略过、放下或预约。
     wait_reason: Mapped[str] = mapped_column(String(16), default="burst")
     wait_context: Mapped[str | None] = mapped_column(String(64), nullable=True)
     group_address: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 可向普通对话说明的等待类型（ok:kind）；旧的无来源标签不再讲述。
     busy_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    # 她忙完的时刻（已知时）。瞄一眼之后仍在忙、选择先放着，就推到这里。
+    # 兼容旧记录。新选择按实际处境和本人预约判断。
     free_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     state: Mapped[str] = mapped_column(String(16), default="pending")
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claim_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    # 处理时被「仍在休息」推迟过几次（防止无限推迟，见 tickets.MAX_POSTPONES）
+    # 保留未读的次数，仅供诊断。
     postponed: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     last_error: Mapped[str | None] = mapped_column(String(200), nullable=True)
 

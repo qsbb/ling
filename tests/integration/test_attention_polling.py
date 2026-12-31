@@ -348,12 +348,7 @@ async def test_silence_marks_all_ignored(logged_in: TestEnv) -> None:  # noqa: A
 # ---------------------------------------------------------------- 冷却
 
 
-async def test_cooldown_blocks_second_call(logged_in: TestEnv) -> None:  # noqa: ARG001
-    """冷却期内再次轮询**不调模型**。
-
-    这是"聚焦加速不退化成逐条调用"的关键：轮询可以 8 秒一次，
-    但决策受最小间隔（默认 15 秒）约束。
-    """
+async def test_success_does_not_set_a_cooldown_or_read_a_message_twice(logged_in: TestEnv) -> None:
     window_id = await _group_window(logged_in, "冷却群")
     await _seed_unseen(window_id, ["第一波"])
     chooser = _Chooser()
@@ -364,24 +359,21 @@ async def test_cooldown_blocks_second_call(logged_in: TestEnv) -> None:  # noqa:
         first = await scheduler.poll_window(window_id, chooser=chooser, now=now)
     assert first.llm_calls == 1
 
-    # 5 秒后又来一条（在冷却期内）
+    # 一次新的输入可以立即处理。无新消息时再次扫描不应再调。
     await _seed_unseen(window_id, ["第二波"], start_seq=100)
     async with session_scope() as session:
         scheduler = GroupAttentionScheduler(session, actor_id=ACTOR)
         second = await scheduler.poll_window(
             window_id, chooser=chooser, now=now + timedelta(seconds=5)
         )
-    assert second.decision == "skipped"
-    assert second.llm_calls == 0
-    assert len(chooser.calls) == 1, "冷却期内又调了一次模型"
-
-    # 过了冷却期就能调
+    assert second.read_count == 1 and second.llm_calls == 1
+    assert len(chooser.calls) == 2
     async with session_scope() as session:
         scheduler = GroupAttentionScheduler(session, actor_id=ACTOR)
         third = await scheduler.poll_window(
             window_id, chooser=chooser, now=now + timedelta(seconds=60)
         )
-    assert third.llm_calls == 1
+    assert third.llm_calls == 0 and len(chooser.calls) == 2
 
 
 async def test_shared_watch_reports_deadline_saved_for_first_message(logged_in: TestEnv) -> None:
@@ -433,39 +425,18 @@ def test_batch_text_short_batch_passes_through() -> None:
 # ---------------------------------------------------------------- 聚焦
 
 
-async def test_focus_makes_polling_faster(logged_in: TestEnv) -> None:  # noqa: ARG001
-    """在看的群，下次轮询时间更近。"""
-    window_id = await _group_window(logged_in, "聚焦群")
+async def test_a_parked_group_does_not_starve_new_input_at_the_limit(logged_in: TestEnv) -> None:
+    first = await _group_window(logged_in, "已略过的群")
+    second = await _group_window(logged_in, "新来的群")
     now = datetime.now(UTC)
-
-    async with session_scope() as session:
-        scheduler = GroupAttentionScheduler(
-            session, actor_id=ACTOR, base_interval=30, focus_interval=8
-        )
-        await scheduler.poll_window(window_id, chooser=_Chooser(), now=now)
-        from ling.infra.models import AttentionCursorRow
-
-        row = await session.get(AttentionCursorRow, window_id)
-        assert row is not None
-        from ling.domains.attention.service import JITTER_SPAN_SECONDS
-
-        base_gap = (row.next_due_at - now).total_seconds()
-        # 30 秒基础间隔 + 0..JITTER_SPAN 的固定抖动（去同拍用）
-        assert 30 <= base_gap <= 30 + JITTER_SPAN_SECONDS, (
-            f"未聚焦时应约 30~{30 + JITTER_SPAN_SECONDS} 秒，实际 {base_gap}"
-        )
-
-        await scheduler.focus(window_id, now=now)
-        await scheduler.poll_window(window_id, chooser=_Chooser(), now=now + timedelta(minutes=1))
-        row = await session.get(AttentionCursorRow, window_id)
-        await session.refresh(row)
-        focus_gap = (row.next_due_at - (now + timedelta(minutes=1))).total_seconds()
-        assert 8 <= focus_gap <= 8 + JITTER_SPAN_SECONDS, (
-            f"聚焦时应约 8~{8 + JITTER_SPAN_SECONDS} 秒，实际 {focus_gap}"
-        )
-
-
-# ---------------------------------------------------------------- 防刷屏上限
+    async with session_scope() as db:
+        scheduler = GroupAttentionScheduler(db, actor_id=ACTOR)
+        old = await scheduler.ensure_cursor(first, now=now - timedelta(minutes=2))
+        old.wait_context = "before"
+        await scheduler.ensure_cursor(second, now=now)
+        await db.flush()
+        assert await scheduler.due_windows(now=now, context="before", limit=1) == [second]
+        assert await scheduler.due_windows(now=now, context="after", limit=1) == [first]
 
 
 async def _add_actor_messages(window_id: str, n: int) -> None:
@@ -570,11 +541,11 @@ async def test_expired_focus_and_mentions_cannot_jump_the_waiting_line(logged_in
             for i, wid in enumerate(ids)
         ]
         cursors[1].mention_deadline = now - timedelta(minutes=1)
-        cursors[2].focused_until = now
+        cursors[2].focus_context = "previous"
         cursors[3].mention_deadline = now + timedelta(seconds=10)
-        cursors[4].focused_until = now + timedelta(seconds=10)
+        cursors[4].focus_context = "current"
         await db.flush()
-        assert await scheduler.due_windows(now=now) == [ids[4], ids[3], *ids[:3]]
+        assert await scheduler.due_windows(now=now, context="current") == [ids[3], ids[4], *ids[:3]]
 
 
 async def test_serial_group_poll_takes_a_fresh_lease_before_inference(logged_in):
@@ -635,10 +606,10 @@ async def test_focused_window_is_polled_first(logged_in: TestEnv) -> None:  # no
         # B 先到期，但 A 在聚焦
         await s.ensure_cursor(b, now=now - timedelta(minutes=5))
         await s.ensure_cursor(a, now=now)
-        await s.focus(a, now=now)
+        (await s.ensure_cursor(a, now=now)).focus_context = "current"
 
     async with session_scope() as session:
-        order = await GroupAttentionScheduler(session, actor_id=ACTOR).due_windows(now=now)
+        order = await GroupAttentionScheduler(session, actor_id=ACTOR).due_windows(now=now, context="current")
         assert a in order and b in order, order
         assert order.index(a) < order.index(b), f"聚焦的群没被优先：{order}"
 
@@ -668,22 +639,17 @@ async def test_mention_pending_beats_plain_unseen(logged_in: TestEnv) -> None:  
         )
 
 
-async def test_jitter_is_deterministic_and_desyncs(logged_in: TestEnv) -> None:  # noqa: ARG001
-    """抖动必须是**固定**的：同一窗口每次都一样，不同窗口不一样。
-
-    用随机数会让"为什么先看这个群"变成不可复现的事。
-    """
-    from ling.domains.attention.service import JITTER_SPAN_SECONDS, _jitter_seconds
-
-    windows = [await _group_window(logged_in, f"抖动群{i}") for i in range(6)]
-    values = [_jitter_seconds(w) for w in windows]
-
-    # 固定：再算一次结果一致
-    assert [_jitter_seconds(w) for w in windows] == values
-    # 有界
-    assert all(0 <= v <= JITTER_SPAN_SECONDS for v in values)
-    # 确实打散了（6 个窗口不该全同拍）
-    assert len(set(values)) > 1, f"所有窗口抖动相同，等于没抖动：{values}"
+async def test_equal_due_times_preserve_deterministic_order_without_jitter(logged_in: TestEnv) -> None:
+    ids = [await _group_window(logged_in, f"同刻到达{i}") for i in range(4)]
+    now = datetime.now(UTC)
+    async with session_scope() as db:
+        scheduler = GroupAttentionScheduler(db, actor_id=ACTOR)
+        for key in reversed(ids):
+            await scheduler.ensure_cursor(key, now=now)
+        assert await scheduler.due_windows(now=now) == sorted(ids)
+        for key in ids:
+            await scheduler.defer_claim(key, now=now)
+        assert await scheduler.due_windows(now=now) == sorted(ids)
 
 
 async def test_windows_per_tick_is_capped(logged_in: TestEnv) -> None:  # noqa: ARG001
@@ -1035,35 +1001,30 @@ async def test_focused_react_owns_exactly_the_chosen_source(logged_in):
         assert (await session.get(Message, ids[0])).handled_reason == FOCUSED_PICKED
 
 
-@pytest.mark.parametrize("cooldown", [False, True])
-async def test_completed_poll_uses_its_next_due_not_the_old_lease(logged_in, cooldown):
+@pytest.mark.parametrize("has_input", [False, True])
+async def test_completed_poll_releases_the_lease_without_a_cooldown(logged_in, has_input):
     window_id = await _group_window(logged_in)
     now = datetime.now(UTC)
     chooser = _Chooser()
-    if cooldown:
+    if has_input:
         await _seed_unseen(window_id, ["还没读的消息"])
     async with session_scope() as session:
         scheduler = GroupAttentionScheduler(session, actor_id=ACTOR)
         cursor = await scheduler.ensure_cursor(window_id, now=now)
-        cursor.focused_until = now + timedelta(minutes=5)
-        if cooldown:
-            cursor.last_call_at = now - timedelta(seconds=5)
+        cursor.last_call_at = now - timedelta(seconds=1)
         await session.flush()
         assert await scheduler.due_windows(now=now) == [window_id]
         assert cursor.lease_until is not None
         result = await scheduler.poll_window(window_id, chooser=chooser, now=now)
-        assert result.decision == ("skipped" if cooldown else "empty")
-        assert not chooser.calls
-        due = cursor.next_due_at
-        assert now < due < now + timedelta(seconds=60)
-    if not cooldown:
-        await _seed_unseen(window_id, ["后来才到的消息"])
+        assert len(chooser.calls) == int(has_input) and result.read_count == int(has_input)
+        assert cursor.lease_until is None and cursor.next_due_at <= now
+        assert not await scheduler.due_windows(now=now, unread_only=True)
+    await _seed_unseen(window_id, ["后来才到的消息"], start_seq=100)
     async with session_scope() as session:
         scheduler = GroupAttentionScheduler(session, actor_id=ACTOR)
-        assert not await scheduler.due_windows(now=due - timedelta(microseconds=1))
-        assert await scheduler.due_windows(now=due) == [window_id]
-        await scheduler.poll_window(window_id, chooser=chooser, now=due)
-        assert len(chooser.calls) == 1
+        assert await scheduler.due_windows(now=now, unread_only=True) == [window_id]
+        await scheduler.poll_window(window_id, chooser=chooser, now=now)
+        assert len(chooser.calls) == 1 + int(has_input)
 
 
 async def test_stale_claim_cannot_release_a_new_claim(logged_in):

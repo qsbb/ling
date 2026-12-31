@@ -2615,7 +2615,11 @@ export interface DashboardData {
     goals: { goal_id: string; title: string; state: string }[];
   };
   phone: {
-    state: string; next_look_interval_minutes: number; fallback: FallbackNotice; watching_app: string | null;
+    state: string; fallback: FallbackNotice; watching_app: string | null;
+    last_device?: 'phone' | 'computer' | null;
+    expected_devices?: Partial<Record<'phone' | 'computer', {
+      available: boolean | null; in_use: boolean | null; notices: boolean | null;
+    }>> | null;
     watching_since: string | null; last_looked_at: string | null; next_look_at: string | null; last_result: string | null;
   };
   relationship: { familiarity: number; trust: number; boundaries: string[]; last_interaction_at: string | null };
@@ -2645,12 +2649,7 @@ export interface DashboardResponse {
     timeline: DashboardSection;
     relationship: DashboardSection;
     connectivity: DashboardSection;
-    /**
-     * 她此刻跟手机的关系。
-     *
-     * 单列一块而不是塞进「此刻」：活动是"她在做什么事"，看手机是"她正低头
-     * 看屏幕"——后者是更短、更频繁的状态切换，两者时间尺度不一样。
-     */
+    /** 查看记录与本段手机、电脑的使用预期。 */
     phone: DashboardSection;
     /**
      * 「今天她可能做什么」：时间轴上的 2–3 条摘要（当前段 / 接下来 / 已约定）。

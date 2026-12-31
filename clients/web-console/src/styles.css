@@ -2918,6 +2918,26 @@ button {
   color: var(--ink-faint);
 }
 
+.dash-devices {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.dash-devices > span {
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+
+.dash-device-history {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
 .dash-now__origin {
   margin: 8px 0 0;
   font-size: 11px;

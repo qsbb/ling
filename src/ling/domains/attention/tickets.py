@@ -1,18 +1,4 @@
-"""私聊待看票据（`attention_tickets`）的登记、认领、推迟与终结。
-
-设计见 `AttentionTicketRow` 的说明与 docs/ATTENTION-DESIGN.md §3/§4。本模块只管
-**状态**：不调模型、不发消息。到期后的处理在 `kernel/attention_tickets_runtime.py`。
-
-## 不变式
-
-1. **同一窗口最多一张 pending**：部分唯一索引兜底；写入前先取窗口级
-   advisory 锁，正常路径不会撞索引。
-2. **到点只有一个处理者**：条件更新 + ``claim_generation``；租约过期的
-   ``claimed`` 可以被重新认领（进程崩溃后的恢复），代次 +1，旧处理者的终结
-   会因代次不符而失效。
-3. **退回 pending 时不丢消息**：若窗口里已经有一张新的 pending，把本票据的
-   消息并到它前面，本票据作废（`_return_to_pending`）。
-"""
+"""可恢复的直接提醒。私聊短暂合并连发，群内点名单独绑定发送人和原件。"""
 
 from __future__ import annotations
 
@@ -25,7 +11,7 @@ from sqlalchemy import ColumnElement, and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from ling.domains.attention.availability import Availability, glance_delay
+from ling.domains.attention.availability import Availability
 from ling.infra.models import AttentionTicketRow, Message, utcnow
 
 __all__ = [
@@ -34,7 +20,6 @@ __all__ = [
     "MAX_ATTEMPTS",
     "MAX_BURST_COUNT",
     "MAX_BURST_WAIT",
-    "MAX_WAIT",
     "ClaimedTicket",
     "TicketNote",
     "burst_quiet",
@@ -45,7 +30,6 @@ __all__ = [
     "postpone",
     "retry_later",
     "saved_ordinary_kind",
-    "wake_busy",
 ]
 
 logger = logging.getLogger("ling.domains.attention.tickets")
@@ -54,8 +38,6 @@ logger = logging.getLogger("ling.domains.attention.tickets")
 MAX_BURST_WAIT = timedelta(seconds=3)
 #: 连发合并：攒满几条就不再等。
 MAX_BURST_COUNT = 4
-#: 清醒时即使在歇着，也会在这么久之内再看。
-MAX_WAIT = timedelta(hours=12)
 #: 认领后若运行者停止续租，其他副本最迟在这个间隔后可接手。
 LEASE = timedelta(seconds=300)
 #: 续跑失败（渠道暂不可用、可重投的处理失败）最多重试几次。
@@ -162,6 +144,7 @@ async def _pending_for_window(
 ) -> AttentionTicketRow | None:
     query = select(AttentionTicketRow).where(
         AttentionTicketRow.window_id == window_id,
+        AttentionTicketRow.group_address.is_(None),
         AttentionTicketRow.state == "pending",
     )
     if exclude is not None:
@@ -191,10 +174,7 @@ def _schedule(
     else:
         burst_due = min(now + burst_quiet(channel), first_at + MAX_BURST_WAIT)
     if reply_when_available and availability.busy:
-        glance = first_at + glance_delay(
-            availability, pending_count=count, window_id=window_id
-        )
-        return max(burst_due, glance), "busy"
+        return burst_due, "busy"
     return burst_due, "burst"
 
 
@@ -211,9 +191,11 @@ async def note_inbound(
     availability: Availability,
     reply_when_available: bool,
     urgent: bool,
+    group_address: str | None = None,
+    mention_ids: tuple[str, ...] = (),
     now: datetime | None = None,
 ) -> TicketNote:
-    """把一条刚收下的私聊消息登记进窗口的待看票据（没有就新建）。
+    """登记私聊或群内点名。不同群消息分别保留发送人、撤回和回复目标。
 
     调用方负责：消息已经以 ``attention_state='unseen'`` 落库、平台 id 已记下。
     本函数只 ``flush``，提交由调用方做。
@@ -222,14 +204,15 @@ async def note_inbound(
 
     moment = now or utcnow()
     await _lock_window(session, window_id)
-    row = await _pending_for_window(session, window_id)
+    row = None if group_address else await _pending_for_window(session, window_id)
     if row is None:
         row = AttentionTicketRow(
             id=new_id("atk"),
             actor_id=actor_id,
             window_id=window_id,
             subject_id=subject_id,
-            message_ids=[message_id],
+            message_ids=[*mention_ids, message_id],
+            group_address=group_address,
             latest_message_id=message_id,
             envelope=envelope,
             channel=channel,
@@ -259,6 +242,7 @@ async def note_inbound(
         row.channel = channel
         row.trusted_instance = trusted_instance
         row.last_at = moment
+        row.wait_context = None
     first_at = _utc(row.first_at) or moment
     due, reason = _schedule(
         now=moment,
@@ -272,6 +256,8 @@ async def note_inbound(
         previous_due=previous_due,
         previous_reason=previous_reason,
     )
+    if group_address:
+        due = moment
     row.due_at = due
     row.wait_reason = reason
     # Only the ordinary projection may survive the scene. Old raw labels have
@@ -290,36 +276,35 @@ async def note_inbound(
     )
 
 
-async def claim_due(
-    session: AsyncSession, *, now: datetime | None = None, limit: int = 5
-) -> list[ClaimedTicket]:
-    """认领到期的票据（含租约已过期的 ``claimed``：处理者崩溃后的恢复）。"""
-    moment = now or utcnow()
-    # 同窗下一批可以继续收，但要等在途的生成或分段投递让出窗口。
-    # 过租约先恢复原票据，不能和新消息同时开两轮。
+def due_tickets(moment: datetime):
+    """按会话互斥。过期的处理权先恢复，下一批继续收，不能同时打开两轮。"""
     running = aliased(AttentionTicketRow)
     in_flight = select(running.id).where(
-        running.window_id == AttentionTicketRow.window_id,
-        running.state == "claimed",
+        running.window_id == AttentionTicketRow.window_id, running.state == "claimed",
     ).exists()
-    rows = (
-        await session.scalars(
-            select(AttentionTicketRow)
-            .where(
-                or_(
-                    (AttentionTicketRow.state == "pending")
-                    & (AttentionTicketRow.due_at <= moment) & ~in_flight,
-                    (AttentionTicketRow.state == "claimed")
-                    & (AttentionTicketRow.lease_until <= moment),
-                )
-            )
-            .order_by(AttentionTicketRow.due_at, AttentionTicketRow.id)
-            .limit(limit)
-            .with_for_update(skip_locked=True)
-        )
-    ).all()
+    ticket = AttentionTicketRow
+    return select(ticket).where(or_(
+        (ticket.state == "pending") & (ticket.due_at <= moment) & ~in_flight,
+        (ticket.state == "claimed") & (ticket.lease_until <= moment),
+    )).order_by((ticket.wait_reason == "urgent").desc(), ticket.due_at, ticket.id)
+
+
+async def claim_due(
+    session: AsyncSession, *, now: datetime | None = None, limit: int = 5, selected: str | None = None,
+) -> list[ClaimedTicket]:
+    """仅认领已选中的票据。补发、租约恢复仍可直接按原顺序认领。"""
+    moment = now or utcnow()
+    query = due_tickets(moment)
+    if selected:
+        query = query.where(AttentionTicketRow.id == selected)
+    rows = (await session.scalars(query.limit(limit).with_for_update(skip_locked=True))).all()
     claimed: list[ClaimedTicket] = []
+    windows: set[str] = set()
     for row in rows:
+        if row.window_id in windows:
+            continue
+        windows.add(row.window_id)
+        row.wait_context = None
         row.state = "claimed"
         row.lease_until = moment + LEASE
         row.claim_generation = int(row.claim_generation or 0) + 1
@@ -376,7 +361,7 @@ async def _return_to_pending(
 ) -> AttentionTicketRow:
     """把一张认领中的票据放回待处理；窗口里已有新 pending 就并进去。"""
     await _lock_window(session, row.window_id)
-    other = await _pending_for_window(session, row.window_id, exclude=row.id)
+    other = None if row.group_address else await _pending_for_window(session, row.window_id, exclude=row.id)
     if other is None:
         row.state = "pending"
         row.due_at = due_at
@@ -419,6 +404,7 @@ async def followup_for(
     pending = await session.scalar(select(AttentionTicketRow).where(
         AttentionTicketRow.window_id == window_id,
         AttentionTicketRow.subject_id == subject_id,
+        AttentionTicketRow.group_address.is_(None),
         AttentionTicketRow.state == "pending",
     ).execution_options(populate_existing=True))
     if pending is None:
@@ -447,6 +433,7 @@ async def postpone_ticket(
     due_at: datetime,
     now: datetime | None = None,
     asleep: bool = False,
+    wait_context: str | None = None,
 ) -> AttentionTicketRow | None:
     """复核时仍无法查看，消息保持未读，推迟到 ``due_at`` 再看。"""
     moment = now or utcnow()
@@ -454,6 +441,7 @@ async def postpone_ticket(
     if row is None:
         return None
     row.postponed = int(row.postponed or 0) + 1
+    row.wait_context = wait_context
     if asleep:
         # 更早的紧急来源可能已撤回，或是她排队后才睡着。不要因下一次空闲扫描全量开窗。
         row.wait_reason = "busy"
@@ -495,22 +483,3 @@ async def retry_later(
     backoff = timedelta(seconds=min(300, 5 * (2 ** max(0, attempts - 1))))
     pending = await _return_to_pending(session, row, due_at=moment + backoff, now=moment)
     return "retry" if pending.id == ticket_id else "merged"
-
-
-async def wake_busy(
-    session: AsyncSession, *, actor_id: str, now: datetime | None = None
-) -> int:
-    """忙完可提前看。睡眠期间积压的各窗口保留自己的复查时刻。"""
-    moment = now or utcnow()
-    result = await session.execute(
-        update(AttentionTicketRow)
-        .where(
-            AttentionTicketRow.actor_id == actor_id,
-            AttentionTicketRow.state == "pending",
-            AttentionTicketRow.wait_reason == "busy",
-            AttentionTicketRow.busy_kind.is_distinct_from(f"{_ORDINARY_KIND_PREFIX}asleep"),
-            AttentionTicketRow.due_at > moment,
-        )
-        .values(due_at=moment, updated_at=moment)
-    )
-    return int(getattr(result, "rowcount", 0) or 0)

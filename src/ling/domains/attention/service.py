@@ -1,32 +1,4 @@
-"""群聊注意力轮询：按频率"刷一下"群，刷到才看。
-
-## 它解决什么
-
-用户需求：「群聊可以以一定频率轮询（模拟人），如果"设定"她目前在看这个群聊，
-轮询频率加快（实时聊天但又不是每条都触发 llm 节省成本）」。
-
-在这之前：普通群消息只落库标 `unseen`，**没有任何调度器去刷**——等于永远看不到。
-
-## 三条硬规则
-
-1. **一次看群合并一批消息**。原生浏览时更正、翻页和工具调用可能产生多次请求，
-   按实际请求记录。
-2. **先决策成功，再标 `seen`**。顺序反了会在模型失败时凭空"看过"——
-   那批消息再也不会被看到，而且没人知道。
-3. **失败不推进游标**。未读留在队列里下次再试。
-
-## 聚焦加速为什么不退化成逐条调用
-
-聚焦只让**轮询**变快（8 秒一次），但**决策**仍受每窗口最小 LLM 间隔约束
-（默认 15 秒）。20 秒内来 10 条消息 → 可能轮询 2 次，但只有 1 次真调模型。
-
-这条和 `min_llm_interval_seconds` 是绑在一起的：去掉它，聚焦就等于逐条调用。
-
-## 成本可证
-
-`PollResult.baseline_calls` 是"每条消息各调一次"的影子基线，
-`llm_calls` 是实际调用数。省了多少可以算，不是靠感觉。
-"""
+"""按新输入合并群消息。租约、故障重试、点名补充窗口与角色的查看意愿相互独立。"""
 
 from __future__ import annotations
 
@@ -60,26 +32,17 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.group_audience import speech_binding as speech_binding
 from ling.infra.group_limits import RECENT_MINUTES, period
-from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
+from ling.infra.models import AttentionCursorRow, AttentionTicketRow, Message, Window, utcnow
 from ling.ports.channel import GroupJargonAudience
 
 # ---------------------------------------------------------------- 参数
 # 全部是**经验初值，需实测**。设计说明见 docs/GROUP-POLLING-DESIGN.md。
 
-BASE_INTERVAL_SECONDS = 30
-"""没在看的群多久刷一次。"""
-
-FOCUS_INTERVAL_SECONDS = 8
-"""正在看的群多久刷一次。"""
-
-MIN_LLM_INTERVAL_SECONDS = 15
-"""同一窗口两次**模型调用**的最小间隔。
-
-这是"聚焦但不逐条调用"的关键：轮询可以 8 秒一次，决策不行。
-"""
+FAILURE_RETRY_SECONDS = 15
+"""模型无有效结果或暂时失败时的退避，不限制成功查看后的会话切换。"""
 
 FOCUS_TTL_MINUTES = 15
-"""「正在看」的租约时长。是状态不是事件。"""
+"""单群话题和回执证据的有效期，不决定何时看群。"""
 
 INTEREST_WATCH_REASON = "phase3_interest_watch"
 
@@ -115,16 +78,6 @@ KEEP_TAIL = 12
 
 LEASE_SECONDS = 60
 """租约时长。多 worker 靠它不重复处理同一窗口。"""
-
-JITTER_SPAN_SECONDS = 6
-"""每个窗口的固定抖动（0..JITTER_SPAN_SECONDS 秒）。
-
-为什么要抖动：所有窗口的 `next_due_at` 会在同一时刻被设成"现在 + 间隔"，
-不抖动的话它们永远同拍到期，每轮都一起挤进来，先看谁全看数据库返回顺序。
-
-用 **窗口 id 的固定偏移**而不是随机数：同一窗口每次的偏移一致，
-行为可预测、可测试；随机数会让"为什么先看这个群"变成不可复现的事。
-"""
 
 MAX_WINDOWS_PER_TICK = 5
 """单次 tick 最多处理几个窗口。防止一次 tick 里串行打太多次模型调用。"""
@@ -236,15 +189,10 @@ class GroupAttentionScheduler:
         session: AsyncSession,
         *,
         actor_id: str,
-        base_interval: int = BASE_INTERVAL_SECONDS,
-        focus_interval: int = FOCUS_INTERVAL_SECONDS,
-        min_llm_interval: int = MIN_LLM_INTERVAL_SECONDS,
     ) -> None:
         self._session = session
         self._actor_id = actor_id
-        self._base = timedelta(seconds=base_interval)
-        self._focus = timedelta(seconds=focus_interval)
-        self._min_llm = timedelta(seconds=min_llm_interval)
+        self._retry = timedelta(seconds=FAILURE_RETRY_SECONDS)
         self._claims: dict[str, datetime] = {}
 
     # ---------------------------------------------------------------- 调度
@@ -264,46 +212,56 @@ class GroupAttentionScheduler:
         await self._session.flush()
         return row
 
-    async def due_windows(
-        self, *, now: datetime | None = None, limit: int | None = None, unread_only: bool = False,
-    ) -> list[str]:
-        """到期待处理的窗口 id，**按该先看谁排好序**。
-
-        优先级（高到低）：
-
-        1. **正在看的群**（`focused_until` 未过期）——她此刻就盯着这个群
-        2. **有 @ 待处理的**（`mention_deadline` 未过期）——有人在等回应
-        3. 其余按 `next_due_at` 先后（最久没看的先看）
-
-        用 ``SKIP LOCKED`` + 租约：多 worker 同时跑不会重复处理同一个窗口
-        （重复处理 = 重复调模型 = 白花钱）。
-        """
-        moment = now or utcnow()
-        effective_limit = min(limit or MAX_WINDOWS_PER_TICK, MAX_WINDOWS_PER_TICK)
+    def _due(self, moment: datetime, *, unread_only: bool):
+        cursor = AttentionCursorRow
+        query = select(cursor).where(
+            cursor.next_due_at <= moment, or_(cursor.lease_until.is_(None), cursor.lease_until <= moment),
+        )
+        if not unread_only:
+            return query
         # Idle windows retain their schedule but need no connector or model snapshot.
         unread = select(Message.id).where(
             Message.window_id == AttentionCursorRow.window_id,
             pending_group_input(AttentionCursorRow.last_sequence),
+            # 选择“等下文”只能因新消息再次进入。过期原件由原清理路径收尾。
+            or_(Message.handled_reason.is_distinct_from(FOCUSED_WATCH),
+                Message.created_at < moment - FOCUSED_SOURCE_TTL),
+        ).exists()
+        addressed = select(AttentionTicketRow.id).where(
+            AttentionTicketRow.window_id == AttentionCursorRow.window_id,
+            AttentionTicketRow.group_address.is_not(None),
+            AttentionTicketRow.state.in_(("pending", "claimed")),
         ).exists()
         active_group = select(Window.id).where(
             Window.id == AttentionCursorRow.window_id, Window.actor_id == self._actor_id,
             Window.visibility == Visibility.group_scope.value, Window.archived.is_(False),
             Window.contact_unavailable_reason.is_(None),
         ).exists()
+        return query.where(unread, active_group, ~addressed)
+
+    async def has_due_input(self, now: datetime) -> bool:
+        """空轮询无需读取日程、在做的事和设备预期。"""
+        query = self._due(now, unread_only=True).with_only_columns(AttentionCursorRow.window_id)
+        return bool(await self._session.scalar(query.limit(1)))
+
+    async def due_windows(
+        self, *, now: datetime | None = None, limit: int | None = None, unread_only: bool = False,
+        context: str | None = None,
+    ) -> list[str]:
+        """同一批未读被略过时，在 LIMIT 前排除它，避免挤掉其他会话。"""
+        moment = now or utcnow()
+        effective_limit = min(limit or MAX_WINDOWS_PER_TICK, MAX_WINDOWS_PER_TICK)
+        query = self._due(moment, unread_only=unread_only)
+        if context:
+            query = query.where(AttentionCursorRow.wait_context.is_distinct_from(context))
         rows = (
             (
                 await self._session.execute(
-                    select(AttentionCursorRow)
-                    .where(
-                        *([unread, active_group] if unread_only else []),
-                        AttentionCursorRow.next_due_at <= moment,
-                        (AttentionCursorRow.lease_until.is_(None))
-                        | (AttentionCursorRow.lease_until <= moment),
-                    )
+                    query
                     .order_by(
                         case(
-                            (AttentionCursorRow.focused_until > moment, 0),
-                            (AttentionCursorRow.mention_deadline > moment, 1),
+                            (AttentionCursorRow.mention_deadline > moment, 0),
+                            (AttentionCursorRow.focus_context == (context or ""), 1),
                             else_=2,
                         ),
                         AttentionCursorRow.next_due_at.asc(),
@@ -339,17 +297,18 @@ class GroupAttentionScheduler:
             return
         cursor.lease_until = None
         if cursor.updated_at <= now and cursor.next_due_at <= now:
-            cursor.next_due_at = now + self._interval(cursor, now)
+            cursor.next_due_at = now
         await self._session.flush()
 
-    async def reclaim_notification(self, window_id: str, *, now: datetime) -> bool:
+    async def reclaim_notification(
+        self, window_id: str, *, now: datetime, mention_deadline: datetime | None = None,
+    ) -> bool:
         """Reopen just the chosen ordinary window, without preempting a newer owner or mention."""
         row = await self._session.scalar(select(AttentionCursorRow).where(
             AttentionCursorRow.window_id == window_id,
             or_(AttentionCursorRow.lease_until.is_(None), AttentionCursorRow.lease_until <= now),
-            or_(AttentionCursorRow.focused_until.is_(None), AttentionCursorRow.focused_until <= now),
-            or_(AttentionCursorRow.mention_deadline.is_(None), AttentionCursorRow.mention_deadline <= now),
-            or_(AttentionCursorRow.last_call_at.is_(None), AttentionCursorRow.last_call_at <= now - self._min_llm),
+            AttentionCursorRow.mention_deadline == mention_deadline,
+            AttentionCursorRow.next_due_at <= now,
         ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
         if row is None:
             return False
@@ -358,14 +317,6 @@ class GroupAttentionScheduler:
         row.updated_at = now
         await self._session.flush()
         return True
-
-    async def focus(self, window_id: str, *, now: datetime | None = None) -> None:
-        """把某窗口标成"正在看"（带 TTL）。由 @ / 刚回复过 / 显式设定触发。"""
-        moment = now or utcnow()
-        row = await self.ensure_cursor(window_id, now=moment)
-        row.focused_until = moment + timedelta(minutes=FOCUS_TTL_MINUTES)
-        row.updated_at = moment
-        await self._session.flush()
 
     async def await_supplement(
         self, window_id: str, *, now: datetime | None = None
@@ -399,8 +350,8 @@ class GroupAttentionScheduler:
         target = moment + timedelta(seconds=MENTION_WAIT_SECONDS)
         # 不允许超过硬截止
         row.next_due_at = min(target, deadline)
-        # 被 @ 立刻进入"正在看"——这也是聚焦加速的触发条件之一
-        row.focused_until = moment + timedelta(minutes=FOCUS_TTL_MINUTES)
+        # 新点名是一次新的机会，等待补充本身不会记成已读。
+        row.wait_context = None
         row.updated_at = moment
         await self._session.flush()
         return row.next_due_at
@@ -539,36 +490,14 @@ class GroupAttentionScheduler:
             )
         if not unseen:
             cursor.lease_until = None
-            cursor.next_due_at = moment + self._interval(cursor, moment)
+            cursor.next_due_at = moment
             cursor.updated_at = moment
             await self._session.flush()
             return PollResult(window_id=window_id, decision="empty")
 
-        # 冷却：同一窗口两次模型调用之间必须隔开。
-        # 没有这条，聚焦就等于逐条调用，省钱无从谈起。
         interest_watch = recheck_interest is not None and any(
             message.handled_reason == INTEREST_WATCH_REASON for message in unseen
         )
-        if cursor.last_call_at is not None and not interest_watch:
-            last = cursor.last_call_at
-            if last.tzinfo is None:
-                from datetime import UTC
-
-                last = last.replace(tzinfo=UTC)
-            if moment - last < self._min_llm:
-                cursor.lease_until = None
-                cursor.next_due_at = last + self._min_llm
-                await self._session.flush()
-                return PollResult(
-                    window_id=window_id,
-                    unseen_count=len(unseen),
-                    baseline_calls=len(unseen),
-                    decision="skipped",
-                    diagnostic_candidates=tuple(m.message_id for m in unseen),
-                    diagnostic_reason="group_poll_cooldown",
-                    diagnostic_next_check=cursor.next_due_at,
-                )
-
         # 先丢掉过期的：她忙了一下午，不该现在去回那条 5 小时前的
         # "下午三点开会"。晚到的回复比没有回复更像故障。
         fresh, stale = self._split_stale(
@@ -588,7 +517,7 @@ class GroupAttentionScheduler:
                 int(cursor.last_sequence or 0), int(stale[-1].sequence or 0)
             )
             cursor.updated_at = moment
-            cursor.next_due_at = moment + self._interval(cursor, moment)
+            cursor.next_due_at = moment
             cursor.lease_until = None
             await self._session.flush()
             missed = PollResult(
@@ -622,7 +551,7 @@ class GroupAttentionScheduler:
         if focused and focused_readiness is not None:
             readiness = await focused_readiness(moment)
             if not readiness.can_look:
-                cursor.next_due_at = moment + self._interval(cursor, moment)
+                cursor.next_due_at = moment
                 cursor.lease_until = None
                 cursor.updated_at = moment
                 skipped = PollResult(
@@ -660,7 +589,7 @@ class GroupAttentionScheduler:
             )
             if not unseen:
                 cursor.lease_until = None
-                cursor.next_due_at = moment + self._base
+                cursor.next_due_at = moment + self._retry
                 await self._session.flush()
                 return PollResult(window_id=window_id, decision="skipped")
             target = unseen[-1]
@@ -681,7 +610,7 @@ class GroupAttentionScheduler:
             # messages it actually displayed, not everything in this batch.
             cursor.last_call_at = moment
             cursor.updated_at = moment
-            cursor.next_due_at = moment + self._interval(cursor, moment)
+            cursor.next_due_at = moment
             result = PollResult(
                 window_id=window_id, unseen_count=len(unseen), decision="browse", browse_claim=claim,
                 target_message_id=target.message_id, batch_text=batch_text,
@@ -787,7 +716,7 @@ class GroupAttentionScheduler:
                 if _reconsidered:
                     # Do not chase a busy room. A later ordinary check can see the new batch.
                     cursor.lease_until = None
-                    cursor.next_due_at = moment + self._base
+                    cursor.next_due_at = moment + self._retry
                     cursor.last_call_at = moment
                     await self._session.flush()
                     return PollResult(
@@ -814,7 +743,7 @@ class GroupAttentionScheduler:
                     return PollResult(window_id=window_id, decision="skipped")
             # 不推进游标、不标 seen：未读留在队列里下次再试
             cursor.lease_until = None
-            cursor.next_due_at = moment + self._base
+            cursor.next_due_at = moment + self._retry
             await self._session.flush()
             failed = PollResult(
                 window_id=window_id,
@@ -837,7 +766,7 @@ class GroupAttentionScheduler:
         ):
             # 未调用、输出无效或模型失败时的基线决策不能充当一次成功查看。
             cursor.lease_until = None
-            cursor.next_due_at = moment + self._base
+            cursor.next_due_at = moment + self._retry
             await self._session.flush()
             return PollResult(
                 window_id=window_id, unseen_count=len(unseen), decision="skipped",
@@ -870,8 +799,7 @@ class GroupAttentionScheduler:
             )
             focus_action = "speak" if respond else "react" if reacts else "watch" if watch else "pass"
             if watch:
-                # Reuse this window's existing scheduler, with a single short recheck.
-                # Keep the read snapshot pending on the first observation, never indefinitely.
+                # 等下文只保留一次已读快照，下一次有新输入才继续。
                 from sqlalchemy import func, update
 
                 observed = await self._session.scalars(update(Message).where(
@@ -883,7 +811,7 @@ class GroupAttentionScheduler:
                 await conversation.record_platform_open(window_id, through_sequence=opened_through)
                 cursor.last_call_at = moment
                 cursor.updated_at = moment
-                cursor.next_due_at = moment + self._min_llm
+                cursor.next_due_at = moment
                 cursor.lease_until = None
                 result = PollResult(
                     window_id=window_id, unseen_count=len(unseen),
@@ -894,7 +822,6 @@ class GroupAttentionScheduler:
                     diagnostic_candidates=tuple(ids),
                     diagnostic_expired=tuple(m.message_id for m in stale),
                     diagnostic_reason="group_poll_watch",
-                    diagnostic_next_check=cursor.next_due_at,
                 )
                 return replace(result, poll_log_id=await self._log(result, moment))
             if (respond or reacts) and selected is not None:
@@ -938,7 +865,7 @@ class GroupAttentionScheduler:
             cursor.last_call_at = moment
         cursor.updated_at = moment
         if participation not in ("listen", "wait", "leave"):
-            cursor.next_due_at = moment + self._interval(cursor, moment)
+            cursor.next_due_at = moment
         cursor.lease_until = None
         await self._session.flush()
 
@@ -1176,18 +1103,6 @@ class GroupAttentionScheduler:
             )
         return poll_log_id
 
-    def _interval(self, cursor: AttentionCursorRow, moment: datetime) -> timedelta:
-        """在看的群刷得勤，否则按基础间隔。两者都加**每窗口固定抖动**。"""
-        base = self._base
-        focused_until = cursor.focused_until
-        if focused_until is not None:
-            if focused_until.tzinfo is None:
-                from datetime import UTC
-
-                focused_until = focused_until.replace(tzinfo=UTC)
-            if focused_until > moment:
-                base = self._focus
-        return base + timedelta(seconds=_jitter_seconds(cursor.window_id))
 
 
 def _narrate_poll(result: PollResult) -> str:
@@ -1221,17 +1136,6 @@ def _narrate_poll(result: PollResult) -> str:
         tail = f"：{result.reason}" if result.reason else ""
         return f"看消息时出错了{tail}"
     return ""
-
-
-def _jitter_seconds(window_id: str) -> int:
-    """每个窗口固定的 0..JITTER_SPAN_SECONDS 偏移。
-
-    **确定性**，不用随机数：同一个窗口每次都一样，行为可复现。
-    随机数会让"为什么先看这个群"变成无法复现的事。
-    """
-    import zlib
-
-    return zlib.crc32(window_id.encode("utf-8")) % (JITTER_SPAN_SECONDS + 1)
 
 
 async def previous_group_exchange(
@@ -1433,7 +1337,9 @@ def _decision_batch(
     lines: list[str] = []
     remaining = DECISION_TEXT_LIMIT
     for message in messages:
-        text = message.attention_text.strip() or empty_hint
+        text = message.attention_text.strip() or (
+            MENTION_ONLY_HINT if message.handled_reason == AWAITING_MENTION else empty_hint
+        )
         if not text:
             break
         name = names.get(message.sender_subject_id or "", "")[:60]
@@ -1492,20 +1398,17 @@ def build_batch_text(
 
 
 __all__ = [
-    "BASE_INTERVAL_SECONDS",
     "MENTION_HARD_DEADLINE_SECONDS",
     "MENTION_ONLY_HINT",
     "MENTION_WAIT_SECONDS",
-    "FOCUS_INTERVAL_SECONDS",
     "FOCUS_TTL_MINUTES",
     "KEEP_HEAD",
     "KEEP_TAIL",
     "LEASE_SECONDS",
-    "JITTER_SPAN_SECONDS",
     "MAX_BATCH",
     "RELEVANCE_TTL_MINUTES",
     "MAX_WINDOWS_PER_TICK",
-    "MIN_LLM_INTERVAL_SECONDS",
+    "FAILURE_RETRY_SECONDS",
     "GroupAttentionScheduler",
     "make_group_chooser",
     "recent_actor_turns",

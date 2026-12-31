@@ -34,11 +34,15 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
                              platform_account_ref="account", platform_reference="target")
     notice = phone.Notification(window.id, window.trusted_instance_key,
                                 window.platform_account_ref, window.platform_reference, ("private-message-id",), at)
-    state = SimpleNamespace(is_watching=False, next_look_at=None)
-    service = SimpleNamespace(current=AsyncMock(return_value=state), reserve_opportunity=AsyncMock(return_value=True),
-                              interval_from_schedule=lambda _: SimpleNamespace(minutes=5, used_default=False))
-    schedule = SimpleNamespace(value=SimpleNamespace(kind="reading"))
-    monkeypatch.setattr(phone, "PhoneService", lambda *a, **k: service)
+    row = SimpleNamespace(state="idle", next_look_at=None, opportunity=None, updated_at=at)
+    schedule = SimpleNamespace(value=phone.ScheduleNow("reading", "private-title", at + timedelta(hours=1)))
+
+    async def reserve(db, actor, turn, **kwargs):
+        row.opportunity = {"scene": turn.scene, "key": turn.key, "claim": "private-token"}
+        return phone.Reservation(actor, "private-token", turn, at + timedelta(minutes=5), at)
+
+    monkeypatch.setattr(phone, "reserve", reserve)
+    monkeypatch.setattr(phone, "priority_waiting", AsyncMock(return_value=False))
     monkeypatch.setattr(phone, "current_schedule", AsyncMock(return_value=("UTC", schedule)))
     monkeypatch.setattr(phone, "PersonaService", lambda *_: SimpleNamespace(get_or_none=AsyncMock(return_value=None)))
     monkeypatch.setattr(phone, "PresenceService", lambda *a, **k: SimpleNamespace(snapshot=AsyncMock(return_value=(
@@ -80,8 +84,7 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
 
     session = SimpleNamespace(
         commit=AsyncMock(),
-        get=AsyncMock(side_effect=lambda cls, *a, **k: window if cls is phone.Window else SimpleNamespace(
-            state="idle", next_look_at=at + timedelta(minutes=5), updated_at=at)),
+        get=AsyncMock(side_effect=lambda cls, *a, **k: window if cls is phone.Window else row),
         scalars=AsyncMock(return_value=["private-message-id"]),
     )
     resume = AsyncMock()
@@ -105,7 +108,7 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
     assert model["当前计划类别"] == "reading"
     assert "群通知" in model
     assert not any(secret in payload for secret in (
-        "private-window-id", "private-message-id", "private-key", "other actor secret", "private-attention-id",
+        "private-window-id", "private-message-id", "private-key", "private-token", "private-title", "other actor secret", "private-attention-id",
     ))
     assert await picked.authorized(session, settings.actor_id)
     if enabled and not paused:

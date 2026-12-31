@@ -9,13 +9,10 @@ import pytest
 from sqlalchemy import select
 
 from ling import worker
-from ling.domains.attention.service import MIN_LLM_INTERVAL_SECONDS
 from ling.infra.db import session_scope
 from ling.infra.models import (
-    AttentionCursorRow,
     DeliveryReceiptRow,
     Message,
-    PhoneStateRow,
     PromptSnapshot,
     utcnow,
 )
@@ -83,19 +80,6 @@ def observe(prompt: str) -> dict:
     }
 
 
-async def make_due(room):
-    # Advance only the clocks. Never edit claims, seen state, focus, or the actor's choices.
-    async with session_scope() as db:
-        before = utcnow() - timedelta(seconds=MIN_LLM_INTERVAL_SECONDS + 1)
-        phone = await db.get(PhoneStateRow, room.env.settings.actor_id)
-        if phone is not None:
-            phone.next_look_at = before
-        for cursor in await db.scalars(select(AttentionCursorRow)):
-            cursor.next_due_at = before
-            if cursor.last_call_at:
-                cursor.last_call_at = before
-
-
 @pytest.mark.parametrize(("debug", "defer", "choose_reply"), [
     (True, True, False),
     (False, False, False),
@@ -124,7 +108,6 @@ async def test_replay(room, debug, defer, choose_reply):
         assert (initial["decision"] == "deferred_attention") is queued
         if queued:
             assert len(room.choices) == before
-            await make_due(room)
             await worker.handle_attention_tick({})
         assert len(room.choices) == before + 1
         prompt = room.choices[-1]

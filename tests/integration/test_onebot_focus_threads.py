@@ -2,15 +2,13 @@
 
 import json
 from dataclasses import replace
-from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
 
 from ling import worker
-from ling.domains.attention.service import MIN_LLM_INTERVAL_SECONDS
 from ling.infra.db import session_scope
-from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
+from ling.infra.models import Message, Window, utcnow
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration import test_onebot_loop as ob
@@ -77,10 +75,6 @@ async def test_group_followup_keeps_speakers_quotes_and_actual_participation(
     monkeypatch.setattr(env.app.state.router, "stream", stream)
 
     async def next_look():
-        async with session_scope() as db:
-            cursor = await db.get(AttentionCursorRow, window_id)
-            cursor.last_call_at = utcnow() - timedelta(seconds=MIN_LLM_INTERVAL_SECONDS)
-            cursor.next_due_at = utcnow()
         await worker.handle_attention_tick({})
 
     await send(712, a, "今晚在哪里拍星星")

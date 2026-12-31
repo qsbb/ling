@@ -333,7 +333,11 @@ for (const width of [1440, 375]) {
     if (skip(ctx)) return;
     const page = await openDashboard(viewport, dashboard({
       state: 'idle', last_looked_at: '2026-11-08T02:10:00Z', next_look_at: '2026-11-08T02:50:00Z',
-      next_look_interval_minutes: 15, fallback: FALLBACK_NOT_USED,
+      last_device: 'computer', fallback: FALLBACK_NOT_USED,
+      expected_devices: {
+        phone: { available: true, in_use: false, notices: true },
+        computer: { available: false, in_use: true, notices: false },
+      },
     }, { scene: { state: 'chat', expired: false, origin: 'simulated' } }));
     const main = page.locator('.dash-board');
     expect(await main.getByText('正在聊天').isVisible()).toBe(true);
@@ -342,7 +346,18 @@ for (const width of [1440, 375]) {
     expect(await main.getByText(/上次查看 .*:10/).isVisible()).toBe(true);
     expect(await main.getByText(/下次考虑查看 .*:50/).isVisible()).toBe(true);
     expect(await main.innerText()).not.toMatch(/默认|暂无查看记录|暂无当前活动记录/);
-    await checkLayout(page);
+    const card = main.getByTestId('dash-消息查看');
+    expect(await card.innerText()).toContain('本段预期');
+    expect(await card.innerText()).toContain('电脑 在用，不便查看，察觉不到提醒');
+    expect(await card.innerText()).toContain('手机 未在用，方便查看，能察觉提醒');
+    expect(await card.innerText()).toMatch(/上次查看 .*:10 · 电脑/);
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+      await checkLayout(page);
+      if (process.env.SHOTS_DIR) await card.screenshot({
+        path: process.env.SHOTS_DIR + '/notification-' + width + '-' + theme + '.png',
+      });
+    }
   }, TIMEOUT);
 }
 

@@ -40,7 +40,10 @@ async def test_followup_during_private_reply(
                 yield chunk
             return
         system = messages[0].content or ""
-        if system == RECALL_PROMPT:
+        if system.startswith("有人直接找你"):
+            assert profile == "life.action" and "直接提醒" in messages[-1].content
+            answer = '{"action":"look","index":1}'
+        elif system == RECALL_PROMPT:
             calls.append(("recall", profile))
             answer = '{"action":"continue"}'
         elif CHOICE_PROMPT in system:

@@ -59,9 +59,10 @@ async def test_reply_fact_reaches_next_burst_without_forcing_speech(
         _LONG_REPLY if outcome == "partial" else draft,
     ]
     silence = '{"respond":false,"reason":"先不说话"}'
+    open_message = '{"action":"look","index":1}'
     if ticket:
-        replies.insert(0, '{"respond":true,"reason":"想回答"}')
-    endpoint.script = [({"content": s}, "stop") for s in [*replies, silence, silence]]
+        replies[:0] = [open_message, '{"respond":true,"reason":"想回答"}']
+    endpoint.script = [({"content": s}, "stop") for s in [*replies, open_message, silence, open_message, silence]]
 
     async def drain():
         assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
@@ -157,8 +158,9 @@ async def test_previous_reply_respects_window_visibility_and_attempt(logged_in, 
         assert await read() is PrivateReplyStatus.confirmed
         await db.merge(SessionPolicyRow(subject_id=window.subject_id, mode="sealed"))
     logged_in.app.state.attention_tickets_active = True
+    endpoint.script.append(({"content": '{"action":"look","index":1}'}, "stop"))
     endpoint.script.append(({"content": '{"respond":false,"reason":"稍后再说"}'}, "stop"))
     await _say(logged_in, "刚才呢", 881)
     assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
-    assert len(endpoint.requests) == 2
-    assert "上次处理本私聊" not in str(endpoint.requests[-1]["messages"])
+    assert len(endpoint.requests) == 3 and "直接提醒" in str(endpoint.requests[-2])
+    assert "上次处理本私聊" not in str(endpoint.requests[-2:])

@@ -414,7 +414,7 @@ async def test_focused_group_rechecks_earlier_sender_even_when_tail_is_allowed(r
         assert a.attention_state == b.attention_state == "unseen"
         assert a.seen_at is b.seen_at is None
         cursor = await db.get(AttentionCursorRow, a.window_id)
-        assert cursor and cursor.focused_until and cursor.focused_until > utcnow()
+        assert cursor and cursor.focus_context and not cursor.wait_context
         cursor.next_due_at = utcnow()
         earlier_id, latest_id = a.id, b.id
     await worker.handle_attention_tick({})
@@ -477,7 +477,7 @@ async def test_worker_attributes_the_reply_to_the_member_it_actually_quoted(room
         assert a.text == earlier and b.text == latest and a.sender_subject_id != b.sender_subject_id
         assert a.attention_state == b.attention_state == "unseen"
         cursor = await db.get(AttentionCursorRow, a.window_id)
-        assert cursor and cursor.focused_until and cursor.focused_until > utcnow()
+        assert cursor and cursor.focus_context and not cursor.wait_context
         cursor.next_due_at = utcnow()
         source, other = (a.id, b.id) if quoted == "70821" else (b.id, a.id)
 
@@ -646,7 +646,7 @@ async def test_listen_or_leave_can_change_the_next_opportunity_without_sending(r
         assert wid
         cursor = await db.get(AttentionCursorRow, wid)
         now = utcnow()
-        focused = bool(cursor and cursor.focused_until and cursor.focused_until > now)
+        focused = bool(cursor and cursor.focus_context and not cursor.wait_context)
         assert focused is listening
         # 下一次常规拿手机尚未到点。只有仍在看的窗口才可继续本次浏览。
         phone = await db.get(PhoneStateRow, room.env.settings.actor_id)

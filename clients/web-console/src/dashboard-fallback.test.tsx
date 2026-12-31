@@ -95,6 +95,21 @@ describe('手机只显示有记录的行为和明确的下次考虑时间', () =
     expect(markup).not.toMatch(/分钟看一次|默认|还没拿起|手机放下|下次考虑|还没有日程/);
   });
 
+  it('单有设备预期时仍保留未读空态，不暴露内部目的', () => {
+    const data = {
+      expected_devices: {
+        phone: { available: true, notices: false, purpose: '私人用途' },
+        computer: { in_use: true, available: false },
+      },
+    };
+    const html = renderPhone(data);
+    expect(html).toContain('暂无查看记录');
+    expect(html).toContain('本段预期');
+    expect(html).toContain('手机 方便查看，察觉不到提醒');
+    expect(html).toContain('电脑 在用，不便查看');
+    expect(html).not.toMatch(/私人用途|上次查看|下次考虑查看/);
+  });
+
   it('只有下次考虑时间也不能推断已经看过', () => {
     const html = renderPhone({ state: 'idle', next_look_at: '2026-11-08T02:31:00Z', fallback: PHONE_FALLBACK_EMPTY });
     expect(html).toContain('暂无查看记录');

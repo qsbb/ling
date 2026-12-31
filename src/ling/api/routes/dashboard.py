@@ -96,7 +96,8 @@ from ling.domains.goals.service import GoalsService
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.memory.service import MemoryService
-from ling.domains.phone.service import PhoneService, schedule_dependency
+from ling.domains.phone.devices import DEVICES
+from ling.domains.phone.service import PhoneService, schedule_dependency, schedule_reference
 from ling.domains.presence.service import PresenceService, SceneView
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.relationship.service import RelationshipService
@@ -693,72 +694,49 @@ async def get_dashboard(
         )
 
     async def phone() -> dict:
-        """她此刻跟手机的关系（在不在看、看什么、下次什么时候看）。
+        """实际查看、主动复看与计划预期分开。只向主人投影设备布尔值。"""
+        from ling.kernel.attention_state import current_attention
+        from ling.kernel.phone_attention import scene_key
 
-        为什么要单列一块：她的状态不只是"在做什么活动"，还有一层更日常的
-        ——**她是不是正在低头看手机**。真人一天解锁几十上百次，那段"在忙别的"
-        的时间里她不回消息，不是因为不想理人。把这件事显式画出来，用户才不会
-        把"没秒回"读成"装死"。
-
-        空态与故障必须分开：从没看过手机（没有记录）是**事实**，返回 empty；
-        读取出错由 `_guard` 标成 unavailable。两者在界面上长得不一样。
-        """
-        from ling.kernel.attention_state import AttentionNow, current_attention
-
-        service = PhoneService(session, actor_id=actor_id)
-        view = await service.current()
-        # 只有主人可用完整占用推算间隔。其他受众仅从可见计划推算，空态也一样。
+        view = await PhoneService(session, actor_id=actor_id).current()
         schedule = await get_actor_day()
         dependency = schedule_dependency(schedule.value, now=snapshot_moment)
         if schedule.state is not DependencyState.ready:
             dependency = DependencyValue(
                 state=schedule.state, upstream="schedule", reason=schedule.reason,
             )
+        reference = schedule_reference(dependency)
+        data: dict[str, object] = {"fallback": _fallback_payload(reference.notice())}
         is_owner = await can_view_calendar()
-        attention = await current_attention(session, actor_id, snapshot_moment) if is_owner else AttentionNow()
-        interval = attention.phone_interval(service, dependency)
-        fallback = _fallback_payload(interval.notice())
-        # 已登记的下一次时间可能由私密日程推导，手机状态表不存该决定的来源。
-        # 非主人只能看到按自己可见时段推算的间隔，空态也不能透露是否存在私密排程。
         next_look_at = view.next_look_at if is_owner else None
-        never_looked = (
-            view.last_looked_at is None
-            and next_look_at is None
-            and view.watching_since is None
-        )
-        if never_looked:
-            # 从没看过手机是**事实**（empty），但"下次该隔多久"是**参数**：
-            # 它照样有值（默认节奏或日程给的），不该跟着状态一起消失——
-            # 否则用户在最常见的空态里反而看不到回退说明。
-            # **不放 `state`**：从没看过就是"没有状态"，编一个 idle 会把
-            # "她没拿过手机"说成"她此刻闲置"。只放参数与它的来源。
-            data: dict[str, object] = {
-                "next_look_interval_minutes": interval.minutes,
-                "fallback": fallback,
-            }
+        plan = reference.value.attention
+        if is_owner and (plan or next_look_at):
+            attention = await current_attention(session, actor_id, snapshot_moment)
+            if next_look_at and (
+                next_look_at <= snapshot_moment or (view.revisit_scene and view.revisit_scene != scene_key(
+                    await get_actor_timezone(), dependency.value, attention,
+                ))
+            ):
+                next_look_at = None
+            if plan and not attention.independent and not attention.resting and attention.availability.kind != "call":
+                devices = {}
+                for name in DEVICES:
+                    values = plan.get(name)
+                    if isinstance(values, dict) and any(isinstance(v, bool) for v in values.values()):
+                        devices[name] = {key: values.get(key) for key in ("available", "notices", "in_use")}
+                if devices:
+                    data["expected_devices"] = devices
+        if view.last_looked_at is None and next_look_at is None and view.watching_since is None:
             return _section(SECTION_EMPTY, data)
-        return _section(
-            SECTION_OK,
-            {
-                "state": view.state,
-                # 上游给出的节奏（或本域默认值）与它的来源。**这是参数，不是事实**：
-                # 它只说"她大概多久看一眼手机"，不说她此刻在做什么。
-                "next_look_interval_minutes": interval.minutes,
-                "fallback": fallback,
-                "watching_app": view.watching_app,
-                "watching_since": (
-                    view.watching_since.isoformat() if view.watching_since else None
-                ),
-                "last_looked_at": (
-                    view.last_looked_at.isoformat() if view.last_looked_at else None
-                ),
-                "next_look_at": next_look_at.isoformat() if next_look_at else None,
-                "last_result": view.last_result if is_owner else None,
-                # **不**投影 `last_context`：它是 128 字符的自由文本，可能是
-                # "群里在聊……" 这类会带出聊天内容的东西。首屏只需要知道
-                # "她在看/看什么 app/下次什么时候看"，不需要那一段。
-            },
-        )
+        return _section(SECTION_OK, {
+            **data,
+            "state": view.state, "watching_app": view.watching_app if is_owner else None,
+            "watching_since": _iso_or_none(view.watching_since),
+            "last_looked_at": _iso_or_none(view.last_looked_at),
+            "next_look_at": _iso_or_none(next_look_at),
+            "last_result": view.last_result if is_owner else None,
+            "last_device": view.last_device if is_owner else None,
+        })
 
     def _iso_or_none(value: object) -> str | None:
         """把可选的时间戳转成 ISO 串；不是 datetime 就返回 None。

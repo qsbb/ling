@@ -254,7 +254,21 @@ export function MediaBody({ data }: { data: Record<string, unknown> }) {
   );
 }
 
-/** 只显示已记录的查看和已排定的考虑时间。推荐间隔不能推导出下一次查看。 */
+function deviceExpectation(devices: unknown, key: 'phone' | 'computer'): string | null {
+  if (!devices || typeof devices !== 'object') return null;
+  const item = (devices as Record<string, unknown>)[key];
+  if (!item || typeof item !== 'object') return null;
+  const { available, in_use, notices } = item as Record<string, unknown>;
+  const facts = [
+    in_use === true ? '在用' : in_use === false ? '未在用' : null,
+    available === true ? '方便查看' : available === false ? '不便查看' : null,
+    notices === false ? '察觉不到提醒' : notices === true ? '能察觉提醒' : null,
+  ].filter(Boolean);
+  if (!facts.length) return null;
+  return (key === 'phone' ? '手机' : '电脑') + ' ' + facts.join('，');
+}
+
+/** 计划预期与实际记录分开显示。 */
 export function PhoneBody({ data, asOf, timezone }: {
   data: Record<string, unknown>;
   asOf?: string;
@@ -281,11 +295,21 @@ export function PhoneBody({ data, asOf, timezone }: {
   const last = format(data.last_looked_at);
   const next = asOf && Date.parse(String(data.next_look_at ?? '')) > Date.parse(asOf)
     ? format(data.next_look_at) : '';
+  const device = data.last_device === 'phone' ? '手机' : data.last_device === 'computer' ? '电脑' : '';
+  const plans = [deviceExpectation(data.expected_devices, 'phone'), deviceExpectation(data.expected_devices, 'computer')];
   return (
-    <p className="dash-now__line">
-      {last ? <strong>上次查看 {last}</strong> : <span className="dash-card__muted">暂无查看记录</span>}
-      {next ? <span className="dash-now__kind">下次考虑查看 {next}</span> : null}
-    </p>
+    <>
+      <p className="dash-now__line dash-device-history">
+        {last ? <strong>上次查看 {last}{device && ' · ' + device}</strong> : <span className="dash-card__muted">暂无查看记录</span>}
+        {next ? <span className="dash-now__kind">下次考虑查看 {next}</span> : null}
+      </p>
+      {plans.some(Boolean) && (
+        <div className="dash-devices">
+          <span>本段预期</span>
+          <div>{plans.map((plan) => plan && <div key={plan}>{plan}</div>)}</div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -297,7 +321,7 @@ function emptyText(title: string): string {
       return '暂时没有交流负担记录。';
     case '情绪':
       return '暂时没有状态记录。';
-    case '手机':
+    case '消息查看':
       return '暂无查看记录';
     case '近期生活':
       return '近三天暂无记录';
@@ -677,7 +701,7 @@ export function DashboardBody({
               {owner && presence?.sleep_summary && <p className="day-thought">{presence.sleep_summary}</p>}
             </div>
             {/*
-              媒体活动与手机状态相互独立。
+              媒体活动与消息查看各自记录。
             */}
             {s.media?.status !== 'empty' && (s.media || data.layout === 'overview') ? (
               <Card title="正在忙什么" span={6} section={s.media} onRetry={onRetry}>
@@ -757,7 +781,7 @@ export function DashboardBody({
                 )}
               </Card>
 
-              <Card title="手机" span={6} section={s.phone} loading={loadingSchedule} renderWhenEmpty onRetry={onRetry}>
+              <Card title="消息查看" span={6} section={s.phone} loading={loadingSchedule} renderWhenEmpty onRetry={onRetry}>
                 {(d) => <PhoneBody data={d} asOf={s.phone?.as_of || data.generated_at} timezone={data.timezone} />}
               </Card>
 

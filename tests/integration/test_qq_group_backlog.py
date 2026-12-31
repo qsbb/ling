@@ -79,7 +79,7 @@ async def test_browse_latest_once_and_wait_for_real_new_message(room, count):
         assert all(m.seen_at is None for m in entries[:-8])
         assert all(m.seen_at and m.attention_state == "seen" for m in entries[-8:])
         cursor = await db.get(AttentionCursorRow, key)
-        assert cursor.focused_until > utcnow() and cursor.lease_until is None
+        assert cursor.focus_context and cursor.lease_until is None
         window = await db.get(Window, key)
         assert window.actor_read_sequence == entries[-1].sequence
     await _next(key)

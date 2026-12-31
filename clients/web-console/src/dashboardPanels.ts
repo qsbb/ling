@@ -67,7 +67,7 @@ function readPanel(name: Panel, raw: unknown): DashboardSection {
     if (raw.status === 'empty') {
       // Only these empty states carry meaningful data. Do not surface stale facts.
       if (name === 'phone') return { status: 'empty', as_of, data: object(data)
-        ? { next_look_interval_minutes: data.next_look_interval_minutes, fallback: data.fallback } : null };
+        ? { expected_devices: data.expected_devices, fallback: data.fallback } : null };
       if (name === 'proactive') return { status: 'empty', as_of, data: object(data)
         ? { delivery_enabled: data.delivery_enabled, gate_reason: data.gate_reason } : null };
       if ((name !== 'today_outline' && name !== 'intent_teaser') || data == null) {

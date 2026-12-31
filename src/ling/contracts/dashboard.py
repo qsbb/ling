@@ -139,12 +139,19 @@ class Connectivity(StrictModel):
     degraded: StrictBool = False
 
 
-class PhoneInterval(StrictModel):
-    next_look_interval_minutes: StrictInt
+class DeviceExpectation(StrictModel):
+    available: StrictBool | None
+    in_use: StrictBool | None
+    notices: StrictBool | None
+
+
+class PhonePlan(StrictModel):
+    expected_devices: dict[Literal["phone", "computer"], DeviceExpectation] | None = None
     fallback: FallbackNotice
 
 
-class Phone(PhoneInterval):
+class Phone(PhonePlan):
+    last_device: Literal["phone", "computer"] | None = None
     state: str
     watching_app: str | None
     watching_since: AwareDatetime | None
@@ -203,7 +210,7 @@ class CurrentPanels(StrictModel):
 
 class SchedulePanels(StrictModel):
     today_outline: Panel[TodayOutlineOut, TodayOutlineOut]
-    phone: Panel[Phone, PhoneInterval]
+    phone: Panel[Phone, PhonePlan]
     agenda: Panel[Agenda, None]
     intent_teaser: Panel[IntentTeaserOut, IntentTeaserOut]
 

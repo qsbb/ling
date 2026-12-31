@@ -15,11 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import unwrap_json_fence
 from ling.domains.attention.participation import IntentionSnapshot, load_intention, save_intention
-from ling.domains.attention.service import (
-    BASE_INTERVAL_SECONDS,
-    FOCUS_INTERVAL_SECONDS,
-    FOCUS_TTL_MINUTES,
-)
 from ling.infra.group_budget import participation_counts
 from ling.infra.group_limits import GroupLimit, period
 from ling.infra.models import (
@@ -257,15 +252,19 @@ async def apply_choice(
     if action not in ACTIONS:
         return True
     now = utcnow()
-    until = None if action == "leave" else now + timedelta(minutes=FOCUS_TTL_MINUTES)
-    delay = {"listen": FOCUS_INTERVAL_SECONDS, "wait": BASE_INTERVAL_SECONDS,
-             "leave": BASE_INTERVAL_SECONDS}[action]
-    due = now + timedelta(seconds=delay)
+    from ling.kernel.phone_attention import situation
+
+    key = (await situation(session, window.actor_id, now)).turn.key
+    progress = {
+        "focus_context": key if action in {"listen", "wait"} else None,
+        "wait_context": key if action == "leave" else None,
+        "next_due_at": now, "focused_until": None, "updated_at": now,
+    }
     await session.execute(insert(AttentionCursorRow).values(
-        window_id=window.id, next_due_at=due, focused_until=until, last_sequence=0,
+        window_id=window.id, last_sequence=0, **progress,
     ).on_conflict_do_update(
         index_elements=[AttentionCursorRow.window_id],
-        set_={"focused_until": until, "next_due_at": due, "updated_at": now},
+        set_=progress,
         where=AttentionCursorRow.mention_deadline.is_(None) | (AttentionCursorRow.mention_deadline < now),
     ))
     # Keep ORM callers in the same transaction aligned with the upsert.

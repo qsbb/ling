@@ -18,7 +18,26 @@ from ling.infra.models import AttentionTicketRow, Message, PromptSnapshot, Turn,
 from ling.kernel.attention_tickets_runtime import process_due_tickets
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from tests.integration.conftest import TestEnv
+from tests.integration.test_autonomy_choice import _Router
 from tests.integration.test_onebot_loop import FakeOneBot, _bind, _event_body, _install, _post
+
+
+class TicketRouter(_Router):
+    """显式选择先打开一条提醒，随后沿用原测试配置的回话判断或故障。"""
+
+    async def stream(self, effective, *, profile, messages, **kwargs):
+        from ling.models.router import StreamOutcome
+        from ling.ports.model import ModelChunk
+
+        if messages[0].content.startswith("有人直接找你"):
+            assert profile == "life.action" and "直接提醒" in messages[-1].content
+            self.calls.append({"profile": profile, "messages": messages})
+            answer = '{"action":"look","index":1}'
+            yield ModelChunk(delta=answer), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
+        else:
+            async for item in super().stream(effective, profile=profile, messages=messages, **kwargs):
+                yield item
 
 
 def _sends(fake: FakeOneBot) -> list[dict]:
@@ -131,16 +150,16 @@ async def test_busy_waits_for_a_glance_then_replies_with_the_situation(logged_in
     assert body["decision"] == "deferred_attention"
     assert "手头有事在做" in body["reason"]
 
-    # 连发合并的 1 秒早过了，但她还没瞄手机
-    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=30)) == []
+    # 连发还未结束时保留未读。本人可以在合并结束后立即决定打开。
+    assert await process_due_tickets(logged_in.app, now=utcnow()) == []
     assert not _sends(fake)
 
-    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(minutes=16)) == ["done"]
+    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
     assert _sends(fake)
     rows = await _rows(["晚上一起吃饭吗"])
     assert rows[0].attention_state == "seen" and rows[0].turn_id
     prompt = await _prompt_text(str(rows[0].turn_id))
-    assert "瞄了一眼手机" in prompt and "手头有事在做" in prompt
+    assert "瞄了一眼手机" not in prompt and "手头有事在做" in prompt and "看到这条消息" in prompt
 
 
 async def test_asleep_postpones_until_awake_without_dropping_the_message(logged_in: TestEnv) -> None:
@@ -168,7 +187,7 @@ async def test_asleep_postpones_until_awake_without_dropping_the_message(logged_
     rows = await _rows(["明天几点出发"])
     assert rows[0].attention_state == "seen"
     prompt = await _prompt_text(str(rows[0].turn_id))
-    assert "你刚有空看手机" in prompt and "在睡觉" in prompt
+    assert "你现在看到" in prompt and "在睡觉" in prompt
     store = TurnTelemetryStore(logged_in.settings.data_dir / TURN_TELEMETRY_FILENAME)
     timing = store.get(str(rows[0].turn_id))
     assert timing and timing["reply_wait_ms"] >= 50 * 60_000 + timing["first_delivery_ms"]

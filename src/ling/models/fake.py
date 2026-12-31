@@ -89,6 +89,11 @@ class FakeProvider:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelChunk]:
         reply = build_fake_reply(request.messages, model_id=request.model_id)
+        if request.profile == "life.action" and any(
+            msg.role == "system" and msg.content.startswith(("有人直接找你，先考虑这些提醒。", "你有一些 QQ 群通知"))
+            for msg in request.messages
+        ):
+            reply = '{"action":"look","index":1}'
         if request.profile == "dialogue.group":
             # 链路测试也要走真实的结构化选择。只看服务端生成的开头两行，
             # 不从群友正文或人设里猜测“是否被点名”。

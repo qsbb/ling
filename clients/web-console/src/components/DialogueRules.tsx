@@ -69,7 +69,7 @@ function ReplyRules(props: PolicyEditorProps) {
             value={merge} onChange={next => edit('inbound_merge_enabled', Number(next))}
             disabled={saving} error={issues.get('inbound_merge_enabled')} />
           <ChoiceRow label="忙碌时的 QQ 私聊" options={['照常判断', '有空才回']}
-            hint={merge ? '可延后查看，紧急消息优先。' : whenAvailable
+            hint={merge ? '她会看当下是否方便用手机或电脑，再决定要不要打开。紧急消息优先。' : whenAvailable
               ? <span className="rule-warning">连发合并已关，有空才回暂不生效。</span>
               : '开启连发合并后，有空才回才会生效。'}
             value={whenAvailable} onChange={next => edit('reply_when_available', Number(next))}
@@ -195,7 +195,7 @@ function GroupDefaults({ values, edit, saving, issues, actions }: PolicyEditorPr
             <span>普通消息处理</span>
             <span>{deferred ? '稍后一起看' : '即时判断'} · {validLimit(limit) ? describeLimit(limit) : '上限未填完整'}</span>
           </summary>
-          <ChoiceRow label="普通消息" hint="选择何时判断是否接话。" options={['即时判断', '稍后一起看']}
+          <ChoiceRow label="普通消息" hint="选“稍后一起看”时，优先考虑有人 @ 她的群。她可以略过，也可以顺手看看其他群。" options={['即时判断', '稍后一起看']}
             value={deferred} onChange={next => edit('group_attention_deferred', next)} disabled={saving}
             error={issues.get('group_attention_deferred')} />
           <div className="policy-limit">

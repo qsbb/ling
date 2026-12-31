@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from ling.domains.phone import DEFAULT_IDLE_MINUTES, PhoneService
+from ling.domains.phone import PhoneService
 from ling.infra.db import session_scope
 from tests.integration.conftest import TestEnv, web_env  # noqa: F401 - fixture
 
@@ -63,15 +63,13 @@ async def test_next_time_counts_from_when_she_put_it_down(web_env: TestEnv) -> N
     assert view.next_look_at != start + timedelta(minutes=10)
 
 
-async def test_default_interval_is_ten_minutes(web_env: TestEnv) -> None:  # noqa: F811
-    """不指定间隔时的默认值：10 分钟。
-
-    经验依据：真人一天主动解锁 80–150 次，清醒 15 小时约 10 分钟一次。
-    """
-    assert DEFAULT_IDLE_MINUTES == 10
+async def test_putting_the_phone_down_creates_no_implicit_appointment(web_env: TestEnv) -> None:  # noqa: F811
     async with session_scope() as session:
-        view = await PhoneService(session).stop_watching(now=T0)
-    assert view.next_look_at == T0 + timedelta(minutes=10)
+        svc = PhoneService(session)
+        await svc.start_watching(now=T0)
+        view = await svc.stop_watching(now=T0)
+        assert view.last_looked_at == T0 and view.next_look_at is None
+        assert not await svc.due(now=T0 + timedelta(days=1))
 
 
 async def test_due_is_false_while_watching(web_env: TestEnv) -> None:  # noqa: F811

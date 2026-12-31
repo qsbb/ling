@@ -9,8 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.domains.activity_sources import source_current
 from ling.domains.attention.availability import FREE, Availability, read_availability
 from ling.domains.evidence_kinds import schedule_outcome
-from ling.domains.fallback import DependencyValue
-from ling.domains.phone.service import PhoneInterval, PhoneService, ScheduleNow
 from ling.domains.presence.availability import on_call
 from ling.domains.presence.body import rest
 from ling.domains.presence.service import PresenceService
@@ -28,12 +26,7 @@ class AttentionNow:
     # 仅复查本次选择，禁止将内部标识传给模型。
     version: tuple[object, ...] = ()
     scheduled_activity: bool = False
-
-    def phone_interval(self, phone: PhoneService, schedule: DependencyValue[ScheduleNow]) -> PhoneInterval:
-        # 日程场景由父段建立，手机按当前最具体的步骤安排。独立前台任务有自己的节奏。
-        if self.kind and not (self.scheduled_activity and schedule.value):
-            return phone.interval_from_attention(self.kind, resting=self.resting)
-        return phone.interval_from_schedule(schedule)
+    independent: bool = False
 
     def for_choice(self) -> dict[str, object]:
         """模型只判断现在能否切换。对话和外发草稿仍按自身受众单独取材。"""
@@ -75,7 +68,7 @@ async def current_attention(session: AsyncSession, actor: str, now: datetime) ->
             return AttentionNow(
                 FREE if free else Availability("focus", ordinary_kind="free"),
                 "free" if free else "focus",
-                waiting=waiting, stopping_place=bool(clue.get("stopping_place")),
+                waiting=waiting, stopping_place=bool(clue.get("stopping_place")), independent=True,
                 version=(body.generation, row.id, pointer.receipt_ref, clue.get("receipt_ref")),
             )
     idle = AttentionNow(version=(body.generation,))
@@ -99,8 +92,7 @@ async def current_attention(session: AsyncSession, actor: str, now: datetime) ->
     if busy.busy and await CalendarLineage(session, actor).scene(scene):
         busy = Availability(busy.kind, ordinary_kind="free")
     elif busy.busy and scene.is_schedule_simulation:
-        # Keep the internal cadence. The ticket may mention being busy, never
-        # infer a specific action from an attention category.
+        # The ticket may mention being busy, never infer a specific action from a category.
         busy = Availability(busy.kind, ordinary_kind="focus")
     return AttentionNow(
         busy, scene.state, version=(body.generation, scene.activity_id, scene.committed_at),

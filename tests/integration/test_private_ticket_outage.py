@@ -30,7 +30,10 @@ async def _outage(env, monkeypatch, *, choice_ok=False, mode="unavailable"):
 
     async def stream(config, *, profile, messages, **kwargs):
         system = messages[0].content or ""
-        if system == RECALL_PROMPT:
+        if system.startswith("有人直接找你"):
+            assert profile == "life.action" and "直接提醒" in messages[-1].content
+            answer = '{"action":"look","index":1,"device":"phone"}'
+        elif system == RECALL_PROMPT:
             answer = '{"action":"continue"}'
         elif CHOICE_PROMPT in system:
             calls.append("choose")

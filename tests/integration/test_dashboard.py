@@ -250,9 +250,7 @@ async def test_phone_is_empty_not_fake(logged_in) -> None:
         # 空态里**不许**出现"她拿过手机"的字段（那是编事实）。
         for forbidden in ("state", "last_looked_at", "next_look_at", "watching_app"):
             assert forbidden not in data, data
-        # 但"下次该隔多久"是**参数**不是事实：它照样有值，并带来源标记，
-        # 否则最常出现的空态里反而看不到"这次用了默认值，因为……"。
-        assert data.get("next_look_interval_minutes") is not None, data
+        assert "next_look_interval_minutes" not in data
         assert "used" in (data.get("fallback") or {}), data
     # 无论哪种状态，都不许把 last_context 那段自由文本透出来
     assert "last_context" not in (section.get("data") or {})

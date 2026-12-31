@@ -4786,8 +4786,8 @@ async def handle_attention_tick(payload: dict) -> None:
             PhoneChoices,
             Selection,
             finish_choice,
-            record_qq_view,
             select_phone_window,
+            situation,
         )
 
         pending = payload.get("_notification")
@@ -4795,12 +4795,16 @@ async def handle_attention_tick(payload: dict) -> None:
             due_windows, notice = await finish_choice(
                 session, selection=pending, scheduler=scheduler, config=config, settings=settings,
             )
-        else:
+        elif await scheduler.has_due_input(now := utcnow()):
+            state = await situation(session, actor_id, now)
             due_windows, notice = await select_phone_window(
-                session, scheduler=scheduler, due=await scheduler.due_windows(unread_only=True),
+                session, scheduler=scheduler, due=await scheduler.due_windows(now=now, unread_only=True, context=state.turn.key),
+                state=state,
                 config=config, settings=settings, router=router,
                 background=pending if isinstance(pending, PhoneChoices) else None,
             )
+        else:
+            due_windows, notice = [], None
         # 是否真的发出去看**已发布配置**，不看 payload。
         # 只在真有窗口到期时读一次：tick 每 5 秒一次，空轮询不该多一次查询。
         reply_delivery_enabled: bool | None = False
@@ -4808,10 +4812,13 @@ async def handle_attention_tick(payload: dict) -> None:
             reply_delivery_enabled = await _group_reply_delivery_enabled(config)
         from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
 
+        read_count = 0
         for window_id in due_windows:
             selected = notice if notice and notice.window_id == window_id else None
             if selected and not await selected.authorized(session, actor_id):
                 await scheduler.defer_claim(window_id, now=utcnow())
+                if selected.claim:
+                    await selected.claim.release(session, utcnow())
                 continue
             snapshot = None
             try:
@@ -4890,8 +4897,7 @@ async def handle_attention_tick(payload: dict) -> None:
                     phone_authorized=partial(selected.authorized, session, actor_id) if selected else None,
                     exchange_authorized=partial(current_worker_source, session, window) if window else None,
                 )
-            if selected and result.read_count:
-                await record_qq_view(session, actor_id=actor_id, message_count=result.read_count)
+            read_count = result.read_count
             can_send = bool(reply_delivery_enabled) and (not result.focused or mode == "on")
             delivery_evidence = _GroupReplyEvidence()
             watched_reaction = (getattr(result, "group_interest", None) or {}).get("decision") == "light_react"
@@ -4989,6 +4995,7 @@ async def handle_attention_tick(payload: dict) -> None:
                     reason=delivery_evidence.reason,
                     calls=browse.model_calls.attempted if browse.model_calls is not None else 0,
                 )
+                read_count = result.read_count
                 calls += result.llm_calls
                 baseline += result.baseline_calls
                 reply_failed += int(result.decision == "failed")
@@ -5094,6 +5101,11 @@ async def handle_attention_tick(payload: dict) -> None:
                     **result.observation(text_delivered=text_delivered, light_delivered=reaction_delivery),
                     **({"light_delivered": light_delivered} if light_delivered is not None else {}),
                 },
+            )
+
+        if notice and notice.claim:
+            await notice.claim.release(
+                session, utcnow(), device=notice.device, read_count=read_count, channel="onebot",
             )
 
     # The owning session_scope has committed. This observability-only write
@@ -6199,9 +6211,7 @@ LIFE_TICK_SECONDS = 300.0
 # 主动候选收集间隔。影子模式，只记录不发送。
 PROACTIVE_COLLECT_SECONDS = 300.0
 
-# 注意力轮询的**调度**间隔。必须显著小于轮询器自己的间隔
-# （基础 30 秒 / 聚焦 8 秒），否则那些间隔只是纸面数字。
-# 原先它挂在 300 秒的收集器块里，等于"聚焦 8 秒"永远不会发生。
+# 后台发现待处理群消息的扫描周期。是否查看、何时再看由当下处境和选择决定。
 ATTENTION_TICK_SECONDS = 5.0
 
 # 向量预计算可以慢：它是后台补积压，早几秒晚几秒无所谓。
@@ -7998,7 +8008,11 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
 
     async def resume_notification(selection: Selection) -> None:
         if not stop.is_set():
-            await _guarded("attention.tick", handle_attention_tick, {"_notification": selection})
+            failure = await _guarded("attention.tick", handle_attention_tick, {"_notification": selection})
+            if failure is None and selection.status in {"look", "skip"} and len(selection.offered) > 1:
+                # Let the next pass consider the remaining conversations immediately.
+                # The shared turn and current permissions are checked again by the handler.
+                last_run.pop("attention.tick", None)
 
     notifications = PhoneChoices(resume_notification)
 

@@ -1,20 +1,4 @@
-"""看一眼手机的状态机。
-
-## 它解决什么
-
-没有这个，她只能两种状态：秒回，或者装死。真人有第三种——**在忙别的**。
-她会隔一阵子拿起手机扫一眼，看有没有人找她，然后放下继续做手头的事。
-
-## 三条规则
-
-1. **下次看手机从"这次看完"开始算**，不是从"开始看"算。
-   否则一次看得久了，下次就会提前到来。
-2. **正在看的时候不排下一次**（`next_look_at` 为空）。界面显示「等她收起」，
-   而不是一个会跳的数字。
-3. **间隔不是固定的**：在忙就拉长，在睡就不排（醒来再说），刚聊完就缩短。
-   真实的间隔由调用方（日程/调度）决定并传进来，这里只负责状态流转。
-   这个模块**不读配置**——它只记账，怎么算间隔是外面的事。
-"""
+"""设备共用的查看记录。日程提供情境，只有明确选择复看才记录下次时间。"""
 
 from __future__ import annotations
 
@@ -28,40 +12,14 @@ from ling.domains.fallback import (
     DependencyState,
     DependencyValue,
     ResolvedInput,
-    is_usable,
-    log_fallback,
     resolve_input,
     state_from_timeline,
 )
 from ling.domains.phone.devices import inherit_attention
 from ling.infra.models import utcnow
 
-DEFAULT_IDLE_MINUTES = 10
-"""日程空档时，两次普通通知查看机会之间的参考间隔。"""
-
 IDLE = "idle"
 WATCHING = "watching"
-# 正在做的活动类别 → 多久看一次手机。日程给不出"现在在做什么"时用
-# `DEFAULT_IDLE_MINUTES`；给了就按这条映射调整（"在忙就拉长"）。
-ACTIVITY_INTERVAL_MINUTES: dict[str, int] = {
-    "work": 45,
-    "focus": 45,
-    "study": 45,
-    "meal": 30,
-    "leisure": 15,
-    "errand": 20,
-    "chat": 5,
-    "reading": 45,
-    "exercise": 45,
-    "walk": 20,
-    "chore": 20,
-    "social": 5,
-    "hobby": 15,
-    "rest": 15,
-    "commute": 20,
-    "free": DEFAULT_IDLE_MINUTES,
-    "commitment": 45,
-}
 UPSTREAM_SCHEDULE = "schedule"
 
 
@@ -151,31 +109,12 @@ def _default_reason(state: DependencyState) -> str:
     }[state]
 
 
-@dataclass(frozen=True)
-class PhoneInterval:
-    """一次"下次多久看手机"的结论：分钟数 + 它从哪来。
-
-    ``minutes == 0`` 的语义是**不排下一次**（睡着），与 `stop_watching`
-    里 ``next_in_minutes=0`` 一致。
-    """
-
-    minutes: int
-    resolved: ResolvedInput[int]
-    ends_at: datetime | None = None
-
-    def minutes_from(self, now: datetime) -> float:
-        """基于日程的间隔只在该时段有效。跨过边界后让调度重新核实占用。"""
-        if self.ends_at is None:
-            return self.minutes
-        remaining = (self.ends_at - now) / timedelta(minutes=1)
-        return min(self.minutes, max(remaining, 0))
-
-    @property
-    def used_default(self) -> bool:
-        return self.resolved.used_default
-
-    def notice(self) -> dict[str, object]:
-        return self.resolved.notice()
+def schedule_reference(dependency: DependencyValue[ScheduleNow]) -> ResolvedInput[ScheduleNow]:
+    """计划未知时不推断在忙或空闲，更不安排一次虚构的查看。"""
+    return resolve_input(
+        dependency, default=ScheduleNow("", "", None), allow_degraded=True,
+        default_reason=_default_reason(dependency.state),
+    )
 
 
 @dataclass(frozen=True)
@@ -189,6 +128,8 @@ class PhoneView:
     next_look_at: datetime | None = None
     last_result: str | None = None
     last_context: str | None = None
+    last_device: str | None = None
+    revisit_scene: str | None = None
 
     @property
     def is_watching(self) -> bool:
@@ -218,7 +159,9 @@ class PhoneService:
             watching_app=row.watching_app,
             watching_since=row.watching_since,
             last_looked_at=row.last_looked_at,
-            next_look_at=row.next_look_at,
+            next_look_at=row.next_look_at if row.opportunity else None,
+            last_device=(row.opportunity or {}).get("last_device"),
+            revisit_scene=(row.opportunity or {}).get("scene") if row.next_look_at else None,
             last_result=row.last_result,
             last_context=row.last_context,
         )
@@ -236,29 +179,6 @@ class PhoneService:
             return False
         return view.next_look_at <= (now or utcnow())
 
-    async def reserve_opportunity(self, *, now: datetime, minutes: float) -> bool:
-        """多个 worker 可领取不同群。只允许一个为同一角色发起选择。"""
-        from sqlalchemy.dialects.postgresql import insert
-
-        from ling.infra.models import PhoneStateRow
-
-        await self._session.execute(insert(PhoneStateRow).values(
-            actor_id=self._actor_id, state=IDLE,
-        ).on_conflict_do_nothing(index_elements=[PhoneStateRow.actor_id]))
-        row = await self._session.get(
-            PhoneStateRow, self._actor_id, with_for_update=True, populate_existing=True,
-        )
-        if row is None or row.state != IDLE:
-            return False
-        if minutes <= 0:
-            row.next_look_at = None
-            return False
-        if row.next_look_at and row.next_look_at > now:
-            return False
-        row.next_look_at = now + timedelta(minutes=minutes)
-        await self._session.flush()
-        return True
-
     async def observe_qq_view(
         self, *, message_count: int, now: datetime | None = None, next_in_minutes: float | None = None,
     ) -> None:
@@ -270,21 +190,27 @@ class PhoneService:
         if message_count < 1:
             return
         at = now or utcnow()
-        values: dict[str, object] = {
-            "last_looked_at": at, "last_result": f"查看了 {message_count} 条 QQ 消息",
-        }
+        from ling.infra.security import new_id
+
+        await self._session.execute(insert(PhoneStateRow).values(
+            actor_id=self._actor_id, state=IDLE,
+        ).on_conflict_do_nothing())
+        row = await self._session.get_one(
+            PhoneStateRow, self._actor_id, with_for_update=True, populate_existing=True,
+        )
+        if row.state != IDLE or (row.last_looked_at and row.last_looked_at > at):
+            return
+        row.last_looked_at = at
+        row.last_result = f"查看了 {message_count} 条 QQ 消息"
         if next_in_minutes is not None:
-            values["next_look_at"] = (
-                at + timedelta(minutes=next_in_minutes) if next_in_minutes > 0 else None
-            )
-        stmt = insert(PhoneStateRow).values(actor_id=self._actor_id, **values)
-        await self._session.scalar(stmt.on_conflict_do_update(
-            # ON CONFLICT does not invoke the column's onupdate. Even an
-            # observation without a new schedule supersedes a pending choice.
-            index_elements=[PhoneStateRow.actor_id], set_={**values, "updated_at": utcnow()},
-            where=(PhoneStateRow.state == IDLE)
-            & (PhoneStateRow.last_looked_at.is_(None) | (PhoneStateRow.last_looked_at <= at)),
-        ).returning(PhoneStateRow), execution_options={"populate_existing": True})
+            row.next_look_at = at + timedelta(minutes=next_in_minutes) if next_in_minutes > 0 else None
+            row.opportunity = {"manual": True}
+        elif "opening" not in (row.opportunity or {}):
+            # A separately confirmed view supersedes a pending choice or a prior
+            # decision to stop. Do not attribute an unspecified device to it.
+            row.next_look_at = None
+            row.opportunity = {"external": new_id("view"), "last_read": at.isoformat()}
+        await self._session.flush()
 
     async def start_watching(
         self,
@@ -302,6 +228,7 @@ class PhoneService:
         row.watching_ref = ref
         row.watching_since = moment
         row.next_look_at = None
+        row.opportunity = {"manual": True}
         if context is not None:
             row.last_context = context[:128]
         await self._session.flush()
@@ -314,11 +241,7 @@ class PhoneService:
         next_in_minutes: int | None = None,
         now: datetime | None = None,
     ) -> PhoneView:
-        """收起手机。**下次时间从这一刻开始算**，不是从开始看那一刻。
-
-        这条是用户明说的：「刷新下次看手机时间，从本次看手机结束之后开始重新计时」。
-        从开始算的话，一次看得久了下次就会提前到来，人会觉得不对劲。
-        """
+        """收起手机。只有主动指定的复看时间才从本次查看结束起算。"""
         moment = now or utcnow()
         row = await self._row(create=True)
         row.state = IDLE
@@ -328,7 +251,8 @@ class PhoneService:
         row.last_looked_at = moment
         if result is not None:
             row.last_result = result[:64]
-        minutes = DEFAULT_IDLE_MINUTES if next_in_minutes is None else next_in_minutes
+        row.opportunity = {"manual": True, "last_device": "phone"}
+        minutes = next_in_minutes or 0
         row.next_look_at = moment + timedelta(minutes=minutes) if minutes > 0 else None
         await self._session.flush()
         return self._view(row)
@@ -343,87 +267,9 @@ class PhoneService:
         row = await self._row(create=True)
         if row.state != WATCHING:
             moment = now or utcnow()
+            row.opportunity = {"manual": True}
             row.next_look_at = (
                 moment + timedelta(minutes=minutes) if minutes > 0 else None
             )
             await self._session.flush()
         return self._view(row)
-
-    # ------------------------------------------------------------ 上游回退
-    #
-    # 「多久看一次手机」本来该看日程（在忙拉长、睡着不排），但日程是**上游**：
-    # 它可能还没生成（21:00 才到期）、生成失败、或者干脆读不到。这三种情况下
-    # 用本领域自己的 `DEFAULT_IDLE_MINUTES` 跑这一次，并说清楚"这是默认值"。
-    #
-    # **不缓存上游结果**：上游恢复后下一次调用直接读新的；也不把默认值写进
-    # 任何事实表——这里只算一个分钟数，`_apply_interval` 之外不碰数据库。
-
-    def interval_from_schedule(
-        self, dependency: DependencyValue[ScheduleNow]
-    ) -> PhoneInterval:
-        """按日程决定"下次多久看"；日程不可用就用自己的默认值。
-
-        纯函数：不读库、不写库、不记日志（日志由 `schedule_next_from_upstream`
-        在真正应用时记一次，避免同一个决定记两遍）。
-        """
-        minutes = None
-        reason = _default_reason(dependency.state)
-        if is_usable(dependency.state, allow_degraded=True) and dependency.value is not None:
-            minutes = ACTIVITY_INTERVAL_MINUTES.get(dependency.value.kind)
-            if dependency.value.kind == "sleep":
-                reason = "计划就寝，尚无正在睡眠的记录"
-            elif minutes is None:
-                reason = "当前安排未设查看间隔"
-        resolved: ResolvedInput[int] = resolve_input(
-            DependencyValue(
-                state=dependency.state, upstream=dependency.upstream,
-                value=minutes, reason=dependency.reason,
-            ),
-            default=DEFAULT_IDLE_MINUTES, default_reason=reason, allow_degraded=True,
-        )
-        return PhoneInterval(
-            minutes=resolved.value, resolved=resolved,
-            ends_at=dependency.value.ends_at if dependency.value and not resolved.used_default else None,
-        )
-
-    @staticmethod
-    def interval_from_attention(kind: str, *, resting: bool = False) -> PhoneInterval:
-        """此刻确有休息占用时等结束，其余前台活动沿用同类节奏。"""
-        minutes = 0 if resting else ACTIVITY_INTERVAL_MINUTES.get(kind, DEFAULT_IDLE_MINUTES)
-        resolved = resolve_input(
-            DependencyValue(state=DependencyState.ready, value=minutes, upstream="presence"),
-            default=DEFAULT_IDLE_MINUTES, default_reason="暂无生效中的活动",
-        )
-        return PhoneInterval(minutes=minutes, resolved=resolved)
-
-    async def schedule_next_from_upstream(
-        self,
-        dependency: DependencyValue[ScheduleNow],
-        *,
-        now: datetime | None = None,
-    ) -> tuple[PhoneView, PhoneInterval]:
-        """读上游算出的节奏 → 应用到"下次什么时候看"，并记录是否回退。
-
-        回退时记一条**人话**行为日志（`upstream_fallback`，INFO 级）：
-        上游为空是正常状态，不该打成告警。
-        """
-        interval = self.interval_from_schedule(dependency)
-        log_fallback(interval.resolved, consumer="phone.next_look")
-        moment = now or utcnow()
-        view = await self.schedule_next(minutes=interval.minutes_from(moment), now=moment)
-        return view, interval
-
-
-__all__ = [
-    "ACTIVITY_INTERVAL_MINUTES",
-    "DEFAULT_IDLE_MINUTES",
-    "IDLE",
-    "UPSTREAM_SCHEDULE",
-    "WATCHING",
-    "PhoneInterval",
-    "PhoneService",
-    "PhoneView",
-    "ScheduleNow",
-    "schedule_dependency",
-    "schedule_at",
-]

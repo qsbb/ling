@@ -116,7 +116,7 @@
         "status": "empty",
         "as_of": "2026-11-08T02:30:00Z",
         "data": {
-          "next_look_interval_minutes": 10,
+          "expected_devices": null,
           "fallback": {
             "upstream": "schedule",
             "used": true,

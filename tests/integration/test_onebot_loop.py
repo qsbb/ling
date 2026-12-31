@@ -2006,7 +2006,7 @@ async def test_group_at_without_text_waits_for_supplement(logged_in: TestEnv) ->
             0 < (cursor.mention_deadline - now).total_seconds()
             <= MENTION_HARD_DEADLINE_SECONDS + 2
         )
-        assert cursor.focused_until is not None, "被 @ 应进入聚焦"
+        assert cursor.mention_deadline and not cursor.focus_context, "等待补充不能证明已在看群"
 
 
 @pytest.mark.parametrize("case", ["same", "another", "repeated", "expired", "withdrawn", "target_other"])
