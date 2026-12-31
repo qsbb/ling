@@ -34,6 +34,11 @@ const CODE_TEXT: Record<string, { reason: string; hint: string; retriable?: bool
     hint: '供应商没有在限定时间内返回；可以直接重试，或在设置页调大超时时间。',
     retriable: true,
   },
+  invalid_model_output: {
+    reason: '模型输出未通过格式校验',
+    hint: '请在消息处理记录中核对具体原因。',
+    retriable: false,
+  },
   provider_error: {
     reason: '模型供应商返回错误',
     hint: '检查密钥、额度与模型 ID；也可以稍后重试。',

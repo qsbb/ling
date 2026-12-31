@@ -90,6 +90,30 @@ async function openLogs(state: {
 }
 
 describe('入站消息状态 /logs Chromium', () => {
+  it.each([[375, 'light'], [1280, 'dark'], [375, 'dark'], [1280, 'light']] as const)(
+    '消息排查能搜索错误码，仅展示本轮的重试记录（%i %s）', async (width, theme) => {
+      const reason = 'private_action_unoffered';
+      const failed = phase('generation_failed', reason, '动作或对象不在本轮私聊菜单内', { turn_id: 'new' });
+      const retry = phase('processing', 'private_action_retry', '私聊动作声明无效，正在重新生成', { turn_id: 'new' });
+      const page = await openLogs({ reads: 0, items: [
+        inbound('before', phase('provider_failed', 'provider_error', '模型调用未完成', { turn_id: 'old' }), { history: [retry] }),
+        inbound('after', failed, { history: [retry] }),
+      ] }, { selectView: false });
+      await page.setViewportSize({ width, height: 760 });
+      await page.evaluate((value) => localStorage.setItem('ling.theme', value), theme);
+      await page.goto(address + '/logs?view=messages');
+      await page.locator('.sys-row').first().waitFor();
+      expect(await page.getByText(/本轮已请求重新生成/).count()).toBe(0);
+      await page.getByRole('searchbox', { name: '搜索消息记录' }).fill(reason);
+      await page.getByText('最近 2 条中匹配 1 条').waitFor();
+      await page.locator('.sys-row').click();
+      await page.getByRole('heading', { name: failed.reason_label }).waitFor();
+      await page.getByText(reason, { exact: true }).waitFor();
+      expect(await page.getByText(/本轮已请求重新生成 1 次/).isVisible()).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }, 15000,
+  );
+
   it('空列表不推断回复情况，保留隐私提示', async () => {
     const page = await openLogs({ items: [], reads: 0 });
     await page.getByText('暂无近期处理记录。', { exact: true }).waitFor();
@@ -171,6 +195,7 @@ describe('入站消息状态 /logs Chromium', () => {
     expect(await other.locator('dd').allTextContents()).toEqual(['other', '是', '否', '否', '否']);
     await page.getByText('未回复 · 规则跳过').waitFor();
     await page.getByText('失败 · 发送').click();
+    await page.getByText('partial_delivery', { exact: true }).waitFor();
     await page.getByText('1 / 2 段获渠道确认').waitFor();
     await page.getByText('失败 · 模型提供商').waitFor();
     await page.getByText('失败 · 生成').waitFor();

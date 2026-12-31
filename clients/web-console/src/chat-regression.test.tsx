@@ -19,7 +19,7 @@
 import { act, cleanup, fireEvent, render, renderHook, waitFor } from '@testing-library/react';
 import { useTypingText } from './components/chat/useTypingText';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useChat } from './useChat';
+import { buildServerMessage, useChat } from './useChat';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { bubbleText, stripSpeechArtifacts } from './displayText';
 import { MessageList } from './components/MessageList';
@@ -313,6 +313,17 @@ describe('Web 实时回复的打字节奏', () => {
     expect(history.result.current.typing).toBeNull();
     expect(history.result.current.messages.at(-1)?.text).toBe(answer);
   });
+});
+
+it('私聊历史在原来信下方保留具体动作错误码', () => {
+  const reason = '私聊动作码与本次请求不匹配，未发送（private_action_code）';
+  const message = buildServerMessage({
+    ...USER_MESSAGE, role: 'user', state: 'completed', handled_as: 'failed', handled_reason: reason,
+  });
+  const list = render(<MessageList variant="private" messages={[message]} activeTurn={null} live={null}
+    loading={false} onRetry={vi.fn()} onResend={vi.fn()} onStop={vi.fn()} onOpenSettings={vi.fn()} />);
+  expect(list.getByText(reason).closest('[data-role]')?.getAttribute('data-role')).toBe('user');
+  expect(list.container.querySelector('[data-role="actor"]')).toBeNull();
 });
 
 describe('沉默轮次（实时 SSE）', () => {

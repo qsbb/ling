@@ -29,13 +29,14 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.logging_setup import log_buffer_stats
-from ling.ops.diagnostics import reason_text
+from ling.ops.diagnostics import PRIVATE_ACTION_FAILURES, reason_text
 
 logger = logging.getLogger(__name__)
 HISTORY_LIMIT = 8
 STATUSES = frozenset(get_args(InboundStatus))
 # Only static enumerations are persisted, never vendor errors or a model's explanation.
 GENERATION_FAILURES = {
+    **PRIVATE_ACTION_FAILURES,
     "model_first_response_timeout": "等待模型首次有效响应超时",
     "model_total_timeout": "模型请求超过整体时限",
     "global_quota_exhausted": "全局今日模型额度已用完",
@@ -86,6 +87,7 @@ REASONS = {
     "group_voice_unconfirmed": "语音未取得可验证的送达回执",
     "group_generation_timeout": "群回复生成超时",
     "inbound_processing": "已收到，正在处理",
+    "private_action_retry": "私聊动作声明无效，正在重新生成",
     "identity_not_bound": "未绑定可接入身份",
     "asr_no_speech": "语音没有可识别的内容",
     "asr_expired": "语音转写已超时过期",

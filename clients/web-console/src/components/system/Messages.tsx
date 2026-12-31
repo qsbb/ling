@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { UserInfo } from '../../types';
 import { formatLogTime } from '../../logs/model';
-import { statuses, TraceRow } from '../InboundMessageStatus';
+import { failureCode, statuses, TraceRow } from '../InboundMessageStatus';
 import { connectionReason, groupStage } from '../GroupIntakePanel';
 import { callsPath } from './ModelCalls';
 import { system, type Trace } from './client';
@@ -97,9 +97,13 @@ function MessageDetail({ entry, limit, siblings, path }: { entry: Trace; limit: 
   const { previous_id, next_id, current, history } = entry;
   const ms = elapsed(entry);
   const turn = current.turn_id;
+  const code = failureCode(current);
+  const retried = turn && history.some((phase) => phase.turn_id === turn && phase.reason === 'private_action_retry');
   const batch = turn ? siblings.filter((other) => other.id !== entry.id && other.current.turn_id === turn) : [];
   return <>
     <h2>{current.reason_label || statuses[current.status]}</h2>
+    {code && <p>错误码 <code>{code}</code></p>}
+    {retried && <p>首次私聊动作声明无效，本轮已请求重新生成 1 次。</p>}
     <p>{current.reason === 'group_observe_only' ? '本条群消息仅允许观察，不进入待回复队列。' : advice[current.status]}</p>
     {ms !== null && <p>已记录阶段跨度 <strong>{ms.toLocaleString()} ms</strong></p>}
     {current.parts_total != null && current.parts_sent != null && <p>渠道已确认 {current.parts_sent} / {current.parts_total} 段</p>}
@@ -162,7 +166,7 @@ export function Messages({ viewer, entry, messageId = '', onebot = '', symptom =
   const lookup = new Map(items.map((item) => [item.id, item]));
   const search = query.trim().toLowerCase();
   const visible = items.filter((item) => matched(item, mode, lookup) &&
-    [sourceName(item), item.channel, item.id, item.current.reason_label, formatLogTime(item.current.at)]
+    [sourceName(item), item.channel, item.id, item.current.reason_label, failureCode(item.current) ?? '', formatLogTime(item.current.at)]
       .some((field) => field.toLowerCase().includes(search)));
   const selected = visible.find((item) => item.id === picked) ?? visible[0];
   return <>
@@ -175,7 +179,7 @@ export function Messages({ viewer, entry, messageId = '', onebot = '', symptom =
     {onebot && source.value && <ConnectionEvidence owner={viewer.role === 'owner'} value={source.value} id={onebot}/>}
     {!focused && <div className="sys-controls">
       <Filters label="按现象" choices={modes} value={mode} set={(choice) => { setMode(choice); pick(''); }} />
-      <input type="search" aria-label="搜索消息记录" placeholder="渠道、时间、原因或编号"
+      <input type="search" aria-label="搜索消息记录" placeholder="渠道、时间、原因、错误码或编号"
         value={query} onChange={(e) => { setQuery(e.target.value); pick(''); }} />
     </div>}
     <Notice {...source} />

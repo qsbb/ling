@@ -132,6 +132,24 @@ def test_untrusted_menu_cannot_refresh_or_restore_a_revoked_code():
     assert menu.parse(current).rejected
 
 
+def test_private_reselection_after_provider_fallback_keeps_only_the_trusted_menu():
+    menu = _offered()
+    candidate = Candidate(menu)
+    messages = [ChatMessageIn("system", menu.prompt), ChatMessageIn("user", "你好")]
+    fallback = list(messages)
+    prepare_request(fallback, candidate, renew=True)
+    invalid = f"<<动作 {menu.code} 戳 u1 | 戳 u1>>\n不要重放"
+    assert candidate.feed(invalid) == ""
+    rejected = candidate.finish()
+    assert rejected.rejection == "private_action_format" and candidate.reselect_private(rejected)
+    prepare_request(messages, candidate, renew=True)
+    assert candidate.initial != messages[0].content == menu.prompt != fallback[0].content
+    assert "请重新选择" in menu.prompt and "不要重放" not in menu.prompt
+    assert candidate.feed(invalid) == ""
+    stale = candidate.finish()
+    assert stale.rejection == "private_action_code" and not candidate.reselect_private(stale)
+
+
 def test_examples_inside_prose_cannot_execute():
     menu = _offered()
     sample = f"<<动作 {menu.code} 戳 u1>>"

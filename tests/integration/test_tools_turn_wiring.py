@@ -1936,3 +1936,87 @@ async def test_private_onebot_grant_reaches_model_and_send_recall_receipts(logge
     assert rows[0]["tools"]["executed"] == [
         {"tool_id": "qq_send_msg", "outcome": "succeeded", "send": "succeeded", "recall": "succeeded"}]
     assert rows[1]["tools"]["executed"] == [{"tool_id": "web.search", "outcome": "succeeded", "source": "browser"}]
+
+
+@pytest.mark.parametrize("case", [
+    "fixed", "no_tools", "invalid", "tool_retry", "after_tool", "truncated", "ticket", "ticket_invalid",
+])
+async def test_private_action_reselection(logged_in, endpoint, clock_executions, case):
+    """OneBot 收到的始终是最终有效正文。动作重选不重跑轮次或工具。"""
+    import re
+
+    from ling.infra.models import ActorEvent, Message, Turn
+    from ling.kernel.attention_tickets_runtime import process_due_tickets
+
+    await _bind_model(logged_in, enabled=case != "no_tools", kind="local")
+    peer = FakeOneBot()
+    _install(logged_in, peer)
+    ticket = case.startswith("ticket")
+    if ticket:
+        logged_in.app.state.attention_tickets_active = True
+    else:
+        await _bind(logged_in)
+    draft = "不能发出的草稿"
+    first = [{"content": "<<动"}, {"content": "作 0000 引用 m1>>\n" + draft}]
+    endpoint.script = [(first, "length" if case == "truncated" else "stop")]
+    if case == "after_tool":
+        endpoint.script.insert(0, (_clock_proposals(CALL_ID), "tool_calls"))
+    elif case == "tool_retry":
+        endpoint.script.append((_clock_proposals(CALL_ID), "tool_calls"))
+    elif case == "invalid":
+        endpoint.script.append(({"content": "<<动作 {code} 引用 m999>>\n还是无效"}, "stop"))
+    elif case == "ticket_invalid":
+        endpoint.script.append(({"content": "<<动作 {code} 引用 m1 | 引用 m1>>\n重复动作"}, "stop"))
+    else:
+        endpoint.script.append(({"content": "这次收到了。"}, "stop"))
+    if ticket:
+        endpoint.script.insert(0, ({"content": '{"respond":true,"reason":"收到问候","length":"normal"}'}, "stop"))
+
+    result = (await _post(logged_in, _event_body())).json()
+    assert result["accepted"], result
+    if ticket:
+        assert result["decision"] == "deferred_attention" and not peer.sent
+        assert await process_due_tickets(logged_in.app, now=datetime.now(UTC) + timedelta(seconds=5)) == ["done"]
+    retried = case not in {"after_tool", "truncated"}
+    requests = endpoint.requests
+    if ticket:
+        decision, *requests = requests
+        assert "要不要回应" in decision["messages"][0]["content"]
+    assert len(requests) == (1 if case == "truncated" else 2)
+    if case != "no_tools":
+        assert requests[0].get("tools")
+    if retried:
+        retry = requests[1]
+        assert "tools" not in retry and "tool_choice" not in retry
+        prompts = [json.dumps(r["messages"], ensure_ascii=False) for r in requests]
+        assert draft not in prompts[1] and "请重新选择" in prompts[1] and "你好" in prompts[1]
+        codes = [re.search(r"<<动作 ([A-Z2-9]{4}) ", text)[1] for text in prompts]
+        assert codes[0] != codes[1]
+    assert clock_executions == ([CLOCK_NOW_TOOL_ID] if case == "after_tool" else [])
+    logs = await logged_in.client.get("/v1/logs/inbound")
+    (entry,) = logs.json()["items"]
+    assert draft not in logs.text
+    assert sum(p["reason"] == "private_action_retry" for p in entry["history"]) == int(retried)
+    async with session_scope() as db:
+        turn = (await db.scalars(select(Turn))).one()
+        assert turn.attempt == 1 and entry["current"]["turn_id"] == turn.id
+        user = (await db.scalars(select(Message).where(Message.role == "user"))).one()
+        replies = list(await db.scalars(select(Message.text).where(Message.role == "actor")))
+        sent = [call for call in peer.sent if call["action"] == "send_private_msg"]
+        if case in {"fixed", "no_tools", "ticket"}:
+            assert entry["current"]["status"] == "delivered" and user.handled_as == "replied"
+            assert len(sent) == 1 and "这次收到了。" in json.dumps(sent, ensure_ascii=False)
+            assert replies == ["这次收到了。"]
+        else:
+            expected = {
+                "invalid": "private_action_unoffered", "after_tool": "private_action_code",
+                "tool_retry": "private_action_tool_retry", "truncated": "private_action_truncated",
+                "ticket_invalid": "private_action_format",
+            }[case]
+            assert not sent and not replies and user.handled_as == "failed"
+            assert turn.error_code == "invalid_model_output"
+            failure = await db.scalar(select(ActorEvent.payload).where(ActorEvent.type == "turn.failed"))
+            assert failure["diagnostic_code"] == entry["current"]["reason"] == expected
+            assert entry["current"]["status"] == "generation_failed"
+            assert user.state == "completed"
+            assert expected in user.handled_reason and "provider_error" not in user.handled_reason

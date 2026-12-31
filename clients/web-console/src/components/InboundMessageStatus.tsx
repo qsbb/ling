@@ -66,6 +66,10 @@ function phaseReason(phase: InboundTracePhase): string {
   return typeof phase.reason_label === 'string' ? phase.reason_label : '';
 }
 
+export function failureCode(phase: InboundTracePhase) {
+  return phase.status?.endsWith('_failed') && phase.reason !== 'unknown' ? phase.reason : undefined;
+}
+
 function PhaseFacts({ phase, groupEvidence = false, historical = false }: { phase: InboundTracePhase; groupEvidence?: boolean; historical?: boolean }) {
   const showMentions = groupEvidence && (
     phase.platform_has_at != null || phase.platform_at_self != null ||
@@ -74,6 +78,7 @@ function PhaseFacts({ phase, groupEvidence = false, historical = false }: { phas
   return (
     <>
       {phase.turn_id ? <><dt>轮次</dt><dd>{phase.turn_id}</dd></> : null}
+      {historical && failureCode(phase) && <><dt>错误码</dt><dd><code>{phase.reason}</code></dd></>}
       {phase.status === 'waiting' && phase.next_check_at ? (
         <><dt>{historical ? '当时计划检查' : '下次检查'}</dt><dd><time dateTime={phase.next_check_at}>{showTime(phase.next_check_at)}</time></dd></>
       ) : null}
@@ -121,6 +126,7 @@ export function TraceRow({ entry, expanded }: { entry: InboundTraceEntry; expand
         </summary>
         <dl className="logs__trace-facts">
           <dt>关联消息</dt><dd><code>{id}</code></dd>
+          {!expanded && failureCode(current) && <><dt>错误码</dt><dd><code>{current.reason}</code></dd></>}
           <PhaseFacts phase={current} groupEvidence={groupEvidence} />
         </dl>
         {history.length > 0 ? (
