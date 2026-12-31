@@ -2501,14 +2501,17 @@ class ContextCompiler:
         light_help = []
         caps = self._channel_capabilities
         if caps is not None and caps.enabled:
-            if quote_ids_available and getattr(caps, "supports_emoji_like", False):
+            standalone = []
+            if quote_ids_available and caps.supports_emoji_like_in(is_group=is_group):
                 light_help.append("用 <<贴表情 m消息短号 👍>> 回应可见消息，m 后照抄 [msg_id:…] 的短号。也可用数字表情 ID。")
+                standalone.append("贴表情")
             if light_user_ref and self.supports_poke:
                 light_help.append(f"用 <<戳 {light_user_ref}>> 戳当前说话的人。")
+                standalone.append("戳一戳")
             if quote_ids_available and self.supports_poke:
                 light_help.append("用 <<引用 m消息短号>> 为正文加引用，m 后照抄 [msg_id:…] 的短号。")
-            if light_help:
-                light_help.append("只想戳一戳或贴表情时，可以只输出动作标记。")
+            if standalone:
+                light_help.append(f"只想{'或'.join(standalone)}时，可以只输出动作标记。")
         expression_help = "\n".join(filter(None, (expression_help, self._voice_help, sticker_help, *light_help)))
         if self._unified_actions:
             expression_help = self._voice_help

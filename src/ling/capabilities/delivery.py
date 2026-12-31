@@ -265,8 +265,13 @@ class DeliveryService:
             return await self._unsupported(
                 message, actor_id, subject_id, "该渠道不支持拍一拍"
             )
-        if any(isinstance(action, EmojiLikeAction) for action in message.actions) and not caps.supports_emoji_like:
-            return await self._unsupported(message, actor_id, subject_id, "该渠道不支持贴表情回应")
+        if any(isinstance(action, EmojiLikeAction) for action in message.actions) and not caps.supports_emoji_like_in(
+            is_group=message.is_group,
+        ):
+            return await self._unsupported(
+                message, actor_id, subject_id, "当前会话不支持贴表情回应",
+                channel=connector.connector_id, owner_only=manual_send,
+            )
         # 媒体能力必须单独挡。不挡的话会出现最糟的一种"成功"：
         # 文字发出去、图被静默丢弃、回执照样拿到——本地记成已送达，
         # 用户却什么都没看到。宁可在发送前就拒绝。

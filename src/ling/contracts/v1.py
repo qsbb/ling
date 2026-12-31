@@ -1197,6 +1197,12 @@ class CapabilityDescriptor(StrictModel):
     receipt_reliability: Literal["none", "best_effort", "confirmed"] = "best_effort"
     enabled: bool = False
 
+    def supports_emoji_like_in(self, *, is_group: bool) -> bool:
+        """OneBot 的消息表态只适用于群消息。普通 emoji 和表情包独立于此能力。"""
+        if self.capability_id == "onebot":
+            return self.supports_emoji_like and self.supports_group and is_group
+        return self.supports_emoji_like
+
 
 class ActionIntent(StrictModel):
     """模型提出的行动候选；确定性代码决定是否执行。"""

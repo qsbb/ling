@@ -2189,7 +2189,8 @@ class TurnCoordinator:
                         ),
                         sender=sender_ref[1:] if sender_ref else None, people=people,
                         member_marks=member_marks,
-                        can_react=bool(caps_ready and channel_capabilities and channel_capabilities.supports_emoji_like),
+                        can_react=bool(caps_ready and channel_capabilities
+                                       and channel_capabilities.supports_emoji_like_in(is_group=is_group_window)),
                         voice=voice_state is not None,
                         silence=choose_in_reply or bool(group_view and qq_browse) or bool(device_tools),
                         group=is_group_window, preselected=group_view is None,
@@ -4194,6 +4195,7 @@ class TurnCoordinator:
                     replyable_ids=replyable_ids or {},
                     user_ref=_light_user_ref(source_account),
                     capabilities=channel_capabilities,
+                    is_group=bool(expression_env and expression_env.is_group),
                 )
             delivered = finalize_reply_text(delivered) if not chosen else strip_context_bracket_tags(delivered)
 
@@ -6864,13 +6866,14 @@ def _resolve_light_interactions(
     replyable_ids: dict[str, str],
     user_ref: str | None,
     capabilities: CapabilityDescriptor,
+    is_group: bool,
 ) -> tuple[list[LightInteractionAction], ReplyTarget | None]:
     # 轻互动使用 m + 上下文中的消息短号，沿用同一轮的可见消息白名单。
     visible = {f"m{token}": platform_id for token, platform_id in replyable_ids.items()}
     actions: list[LightInteractionAction] = []
     for action in proposed_actions:
         if (
-            isinstance(action, EmojiLikeAction) and capabilities.supports_emoji_like
+            isinstance(action, EmojiLikeAction) and capabilities.supports_emoji_like_in(is_group=is_group)
             and (target := visible.get(action.message_ref))
         ):
             actions.append(action.model_copy(update={"message_ref": target}))
