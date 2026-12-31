@@ -262,7 +262,9 @@ async def test_reconnect_with_action_model_outage(group_peer, logged_in, endpoin
 
     def response(request):
         body = json.loads(request.content)
-        if "手机上有一些 QQ 群通知" in body["messages"][0]["content"]:
+        if body["model"] in {"main", "backup"} and "群通知" in body["messages"][0]["content"]:
+            notice = json.loads(body["messages"][-1]["content"])
+            assert notice["群通知"] and notice["可选设备"]
             calls.append(body["model"])
             if fail_backup or body["model"] == "main":
                 return httpx.Response(500, text="fixture unavailable")

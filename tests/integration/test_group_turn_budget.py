@@ -86,7 +86,7 @@ async def test_native_read_owns_only_its_admitted_intersection(logged_in):
     from datetime import timedelta
     from types import SimpleNamespace
 
-    from ling.infra.models import AttentionCursorRow
+    from ling.infra.models import AttentionCursorRow, PhoneStateRow
     from ling.kernel.qq_browse import QQBrowse
     from tests.integration.test_attention_polling import _seed_unseen
 
@@ -99,17 +99,20 @@ async def test_native_read_owns_only_its_admitted_intersection(logged_in):
         await session.execute(update(Message).where(Message.id == last).values(turn_id="live"))
     view = SimpleNamespace(
         window_id=window, actor_id=logged_in.settings.actor_id,
+        native_tools=True, _last_page_size=3,
         viewport=SimpleNamespace(seen_message_ids={first, third, last}),
         poll_sources=(first, second, last), poll_target=first, poll_claim=now, mention_ids=(),
     )
     async with session_scope() as session:
         assert not await QQBrowse.claim_group_read(view, session, "old")
         assert (await session.get(Message, first)).attention_state == "unseen"
+        assert await session.get(PhoneStateRow, view.actor_id) is None
         view.poll_claim = claim
         assert await QQBrowse.claim_group_read(view, session, "new")
         assert view._read_group_ids == [first]
     async with session_scope() as session:
         assert (await session.get(AttentionCursorRow, window)).lease_until is None
+        assert (await session.get_one(PhoneStateRow, view.actor_id)).last_result == "查看了 3 条 QQ 消息"
         assert (await session.get(Message, first)).attention_state == "seen"
         for other in [second, third, last]:
             assert (await session.get(Message, other)).attention_state == "unseen"
