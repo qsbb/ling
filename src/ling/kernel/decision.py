@@ -54,6 +54,16 @@ class TurnDecision(StrEnum):
     silence = "silence"
 
 
+class PrivateReplyStatus(StrEnum):
+    """上一条私聊来信的处理结果。只传事实，不带旧消息、草稿或错误原文。"""
+
+    generation_failed = "回复生成失败，没有发出这条回复。"
+    send_failed = "回复发送失败。"
+    uncertain = "回复的发送结果尚未确认。"
+    partial = "平台只确认发出了部分回复。"
+    confirmed = "平台已确认发出回复，不能据此判断对方是否已读。"
+
+
 @dataclass(frozen=True)
 class DecisionContext:
     """裁决所需的确定性事实。全部由服务端解析，模型/客户端不能伪造。"""

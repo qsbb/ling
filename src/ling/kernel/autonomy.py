@@ -45,6 +45,7 @@ from ling.kernel.decision import (
     DecisionContext,
     DecisionEngine,
     DecisionResult,
+    PrivateReplyStatus,
     TurnDecision,
 )
 from ling.kernel.inbound_aggregator import (  # 零 LLM 社交微守卫：此处再导出，供调用方统一从 autonomy 取
@@ -137,6 +138,7 @@ class Situation:
     setting_source: str | None = None
     relationship_sources: tuple[str, ...] = ()
     show_current_state: bool = True
+    previous_reply: PrivateReplyStatus | None = None
 
     @property
     def energy_label(self) -> str:
@@ -320,6 +322,7 @@ class AutonomyTurnService:
 
         # 低精力是判断材料。实际睡眠与用户指定的等待由收信入口处理。
         if (combine_private and not ctx.is_group and not assessment.note
+                and situation.previous_reply in {None, PrivateReplyStatus.confirmed}
                 and situation.availability == "available" and situation.load_band == "low"
                 and not situation.attention_text and not _looks_urgent(text)):
             return TurnChoice(
@@ -577,6 +580,8 @@ def _describe(
             parts.append("消息指向你。")
     else:
         parts.append(f"是否问句：{'是' if ctx.is_question else '否'}")
+        if situation and situation.show_current_state and situation.previous_reply:
+            parts.append(f"上次处理本私聊来信时，{situation.previous_reply.value}")
     if situation is not None:
         # 只陈述状态，不规定语气——怎么表达由人设和模型决定
         if energy := situation.energy_label:
