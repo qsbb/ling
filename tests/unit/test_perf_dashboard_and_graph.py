@@ -21,6 +21,7 @@ from ling.infra.models import (
     MemoryGraphThemeRow,
     MemoryRow,
 )
+from ling.kernel import sleep_context
 from ling.settings.user_preferences import TimezoneSource
 
 pytestmark = pytest.mark.asyncio
@@ -53,7 +54,7 @@ class _FakeConfig:
     async def effective(self) -> Any:
         from ling.ports.config import LifePolicy
 
-        return SimpleNamespace(profiles=self._profiles, life=LifePolicy())
+        return SimpleNamespace(profiles=self._profiles, life=LifePolicy(), persona_id="global-night")
 
 
 def _patch_dashboard_services(
@@ -145,7 +146,7 @@ def _patch_dashboard_services(
         return LifePolicy()
 
     monkeypatch.setattr(dashboard_module, "published_life_policy", fake_life_policy)
-    monkeypatch.setattr("ling.kernel.sleep_context.sleep_note", AsyncMock(return_value="昨晚睡到天亮。"))
+    monkeypatch.setattr(sleep_context, "sleep_note", AsyncMock(return_value="昨晚睡到天亮。"))
 
     class _StubPresenceService(PresenceService):
         async def snapshot(self):  # noqa: ANN202
@@ -291,6 +292,7 @@ async def test_dashboard_deduplicates_actor_timezone_and_actor_day(
     presence = body["sections"]["presence"]["data"]
     assert presence["social_load"] == 10 and "energy" not in presence
     assert presence["sleep_summary"] == "昨晚睡到天亮。"
+    assert sleep_context.sleep_note.await_args.kwargs["global_persona_id"] == "global-night"
     assert body["sections"]["presence"]["data"]["scene"]["state"] == "unknown"
     assert body["sections"]["proactive"]["status"] == "empty"
     assert session.rollbacks == 0
@@ -342,6 +344,8 @@ async def test_dashboard_degrades_connectivity_on_slow_probe_timeout(
     conn = body["sections"]["connectivity"]
     assert conn["status"] == "ok"
     assert conn["data"]["degraded"] is True
+    assert body["sections"]["presence"]["data"]["sleep_summary"] == "昨晚睡到天亮。"
+    assert sleep_context.sleep_note.await_args.kwargs["global_persona_id"] == "global-night"
     assert conn["data"]["bound_model_roles"] == ["chat"]
     assert [ch["channel"] for ch in conn["data"]["channels"]] == ["qqbot", "onebot"]
     for ch in conn["data"]["channels"]:
