@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from ling.domains.agenda.nights import windows
@@ -22,9 +23,11 @@ from ling.domains.work import service as work
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
+    BodyEpisode,
     DayPlanRow,
     IdempotencyKey,
     OutboxEvent,
+    PresenceState,
     ScheduleSegmentRow,
     utcnow,
 )
@@ -52,18 +55,49 @@ async def _sleep_limit(db, actor, segment, now):
     return min([end, *(a.start_at for a in protected if a.end_at > now)])
 
 
-async def offer_bedtime(db, actor, segment, now, *, attempt=0, after=0, busy=0):
+async def _natural_end(db, actor, identity, segment, now) -> BodyEpisode | None:
+    """Only the latest rest from this night can offer another choice, even across midnight."""
+    latest = select(PresenceState.body["episode"].astext).where(PresenceState.actor_id == actor)
+    event = await db.scalar(select(BodyEpisode).where(
+        BodyEpisode.id == latest.scalar_subquery(),
+        BodyEpisode.actor_id == actor,
+        BodyEpisode.segment_id.in_((identity, segment)),
+        BodyEpisode.activity_id.is_(None),
+        BodyEpisode.invalidated_at.is_(None),
+        BodyEpisode.until <= now,
+    ))
+    if not event or event.result.get("interrupted") or event.result.get("outcome") != "done":
+        return None
+    return event
+
+
+def _bedtime_origin(actor, identity, attempt, after, ended):
+    origin = [actor, identity, attempt]
+    if after:
+        origin.append(after)
+    if ended:
+        origin.extend(["ended", ended])
+    return origin
+
+
+async def offer_bedtime(db, actor, segment, now, *, attempt=0, after=0, busy=0, ended=None):
     if (await rest(db, actor, now)).occupied:
         return
     identity, end = await sleep_span(db, actor, segment)
     if now >= end and now >= await _sleep_limit(db, actor, segment, segment.start_at):
         return
-    # One initial opportunity across both calendar slices, including after a restart.
-    origin = [actor, identity, attempt]
+    # A tick can discover a natural wake-up after a restart. Keep deferred choices
+    # tied to the original episode rather than relabelling them at their due time.
+    if not (attempt or busy or after or ended):
+        event = await _natural_end(db, actor, identity, segment.segment_id, now)
+        if event:
+            ended = event.id
+    origin = _bedtime_origin(actor, identity, attempt, after, ended)
     payload = {"segment": segment.segment_id, "attempt": attempt}
     if after:
-        origin.append(after)
         payload["after"] = after
+    if ended:
+        payload["ended"] = ended
     if busy:
         origin.extend(["busy", busy])
         payload["busy"] = busy
@@ -175,7 +209,7 @@ async def perform(
 
     response = await _decision(
         settings, router, prompt, context, profile="life.action",
-        **({"recheck_authorization": recheck} if observation_fence else {}),
+        recheck_authorization=recheck if observation_fence else None,
     )
     try:
         result = Result.model_validate(response)
@@ -213,7 +247,7 @@ async def perform(
         )
 
 
-async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, clock=utcnow):
+async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, ended=None, clock=utcnow):
     from ling.kernel.independent_activity import _decision, _initiative_taken
     from ling.kernel.work import boundaries
 
@@ -229,15 +263,22 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, cloc
         if segment not in (sleep.segment_id, identity):
             return
         segment = sleep.segment_id
-        origin = [actor, identity, attempt]
-        if after:
-            origin.append(after)
+        origin = _bedtime_origin(actor, identity, attempt, after, ended)
         source = "bed:" + work.digest(origin)[:48]
         limit = await _sleep_limit(db, actor, sleep, now)
         if now >= limit or await _initiative_taken(db, actor, source):
             return
         cfg = await solitude.config(db, settings)
         focus = await boundaries.attention(db, actor, now)
+        previous = None
+        if ended:
+            event = await _natural_end(db, actor, identity, segment, now)
+            if not event or event.id != ended or event.persona_id != cfg.persona_id or event.until is None:
+                return
+            previous = {
+                "类型": "小休" if event.proposal["kind"] == "rest" else "睡眠",
+                "持续分钟": int((event.until - event.occurred_at).total_seconds() / 60),
+            }
         if not focus:
             # A conversation in flight postpones an opportunity. Do not claim it
             # as a choice to stay up. Retries never outlive this sleep anchor.
@@ -250,6 +291,7 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, cloc
                     attempt=attempt,
                     after=after,
                     busy=busy + 1,
+                    ended=ended,
                 )
             return
         baseline = await living(db, settings, cfg, now)
@@ -262,6 +304,7 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, cloc
         {
             "自己的模拟身体": baseline,
             "刚才的休息已中断": bool(after),
+            **({"上次自然结束的休息": previous} if previous else {}),
             "时段剩余分钟": int((limit - now).total_seconds() / 60),
         },
         profile="life.action",
@@ -291,6 +334,7 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, cloc
                     reconsider,
                     attempt=attempt + 1,
                     after=after,
+                    ended=ended,
                 )
         return
     await perform(

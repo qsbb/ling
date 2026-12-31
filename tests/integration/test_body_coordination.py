@@ -567,7 +567,11 @@ async def test_wait_interrupt_and_decide_again(logged_in, monkeypatch):
         ).ordinary.asleep
     awake = await change(env, "interrupt", generation=1)
     assert awake["mode"] == "awake"
+    await worker.handle_life_tick({})
     async with session_scope() as db:
+        # The next scan must not treat the interruption as a second, natural wake.
+        offers = list(await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == "life.bedtime")))
+        assert len(offers) == 2
         again = (
             await db.scalars(
                 select(OutboxEvent.payload).where(
@@ -666,11 +670,21 @@ async def test_conversation_only_postpones_bedtime(logged_in, monkeypatch):
     assert (await state(env))["mode"] == "sleep" and len(sim.inputs) == 2
 
 
+async def _night(env, day, *, morning=True):
+    from ling.domains.agenda import timeline
+
+    async with session_scope() as db:
+        await save_user_timezone(db, subject_id=env.subject_id, raw="Asia/Shanghai")
+        for d in ([day, day + timedelta(days=1)] if morning else [day]):
+            await timeline.ensure_day_plan(
+                db, actor_id=env.settings.actor_id, plan_day=d, now=_at(day, 20), timezone="Asia/Shanghai",
+            )
+
+
 @pytest.mark.parametrize("mode", ["joining", "missing", "wait", "interrupt"])
 async def test_one_sleep_choice_across_midnight(logged_in, monkeypatch, mode):
     from datetime import date
 
-    from ling.domains.agenda import timeline
     from ling.domains.presence.body import rest
     from ling.kernel.simulated_life import bedtime as choose
 
@@ -680,12 +694,7 @@ async def test_one_sleep_choice_across_midnight(logged_in, monkeypatch, mode):
     now, midnight = _at(day, 23, 5), _at(tomorrow, 0)
     monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
     monkeypatch.setattr(worker, "utcnow", lambda: now)
-    async with session_scope() as db:
-        await save_user_timezone(db, subject_id=env.subject_id, raw="Asia/Shanghai")
-        for d in ([day] if mode == "missing" else [day, tomorrow]):
-            await timeline.ensure_day_plan(
-                db, actor_id=actor, plan_day=d, now=_at(day, 20), timezone="Asia/Shanghai",
-            )
+    await _night(env, day, morning=mode != "missing")
 
     async def offer(attempt):
         async with session_scope() as db:
@@ -725,3 +734,91 @@ async def test_one_sleep_choice_across_midnight(logged_in, monkeypatch, mode):
         else:
             assert (await rest(db, actor, active.until - timedelta(seconds=1))).occupied
             assert (await rest(db, actor, active.until)).mode == "awake"
+
+
+async def test_natural_wake_offers_one_choice_per_episode_across_midnight(logged_in, monkeypatch):
+    from datetime import date
+
+    from ling.kernel.simulated_life import bedtime as choose
+
+    env, day = logged_in, date(2027, 1, 12)
+    tomorrow = day + timedelta(days=1)
+    now = _at(day, 23, 5)
+    monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
+    monkeypatch.setattr(worker, "utcnow", lambda: now)
+    await _night(env, day)
+    sim = Model(
+        dict(action="wait", minutes=30),
+        dict(action="body", kind="rest", movement="闭目养神", minutes=30), DONE,
+        dict(action="wait", minutes=10),
+        dict(action="body", kind="sleep", movement="盖好被子入睡", minutes=15), DONE,
+        dict(action="wait", minutes=480),
+    )
+
+    async def offers():
+        await worker.handle_life_tick({})
+        async with session_scope() as db:
+            return list(await db.scalars(select(OutboxEvent).where(
+                OutboxEvent.topic == "life.bedtime",
+            ).order_by(OutboxEvent.available_at)))
+
+    async def decide(event):
+        assert event.available_at == now
+        await choose(env.settings, sim, **event.payload, clock=lambda: now)
+
+    first, = await offers()
+    await decide(first)
+    now = _at(day, 23, 35)
+    _, retry = await offers()
+    await decide(retry)
+    now = _at(tomorrow, 0, 4)
+    assert len(await offers()) == 2
+    now = _at(tomorrow, 0, 5)
+    _, _, awake = await offers()
+    assert [e.id for e in await offers()] == [first.id, retry.id, awake.id]
+    await decide(awake)
+    await decide(awake)
+    assert len(sim.inputs) == 4
+    assert sim.inputs[-1]["上次自然结束的休息"] == {"类型": "小休", "持续分钟": 30}
+    assert not sim.inputs[-1]["刚才的休息已中断"]
+    now = _at(tomorrow, 0, 15)
+    _, _, _, again = await offers()
+    await decide(again)
+    assert sim.inputs[-2]["上次自然结束的休息"]["类型"] == "小休"
+    now = _at(tomorrow, 0, 30)
+    _, _, _, _, later = await offers()
+    await decide(later)
+    assert sim.inputs[-1]["上次自然结束的休息"] == {"类型": "睡眠", "持续分钟": 15}
+    now = _at(tomorrow, 7, 58)
+    assert len(await offers()) == 5
+    async with session_scope() as db:
+        assert (await body(db, env).view(now))["mode"] == "awake"
+
+
+@pytest.mark.parametrize("change_source", ["withdraw", "cancel", "expired"])
+async def test_natural_wake_rechecks_its_episode_and_night(logged_in, monkeypatch, change_source):
+    from ling.kernel.simulated_life import bedtime as choose
+
+    env = logged_in
+    await start(env, monkeypatch)
+    initial = await bedtime(env)
+    sim = Model(dict(action="body", kind="sleep", movement="躺下", minutes=15), DONE)
+    await choose(env.settings, sim, **initial)
+    view = await state(env)
+    now = datetime.fromisoformat(view["until"])
+    monkeypatch.setattr(worker, "utcnow", lambda: now)
+    await worker.handle_life_tick({})
+    async with session_scope() as db:
+        wake = (await db.scalars(select(OutboxEvent).where(
+            OutboxEvent.topic == "life.bedtime", OutboxEvent.available_at == now,
+        ))).one()
+        if change_source == "withdraw":
+            assert await body(db, env).correct(
+                now, view["generation"], view["events"][0]["id"], interpretation_only=False,
+            )
+        elif change_source == "cancel":
+            (await db.get_one(ScheduleSegmentRow, initial["segment"])).status = "cancelled"
+        else:
+            now = (await db.get_one(ScheduleSegmentRow, initial["segment"])).end_at
+    await choose(env.settings, sim, **wake.payload, clock=lambda: now)
+    assert len(sim.inputs) == 2
