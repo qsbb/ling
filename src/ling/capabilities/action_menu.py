@@ -27,6 +27,25 @@ _PREFIX = "<<动作 "
 _ACCOUNT = re.compile(r"[1-9][0-9]{0,19}")
 _EMOTIONS = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 _EMOJI = ("👍", "❤️", "😂")
+# 流式只检查开头。动作名尚未收完时也不能把半个标记放出去。
+_PRIVATE_HEAD = re.compile(r"\s*[<＜]{2}[ \t　]*(动作|引用|贴表情|戳|提及)(?=\s|[>＞]|\Z)")
+_PRIVATE_PREFIX = re.compile(r"\s*(?:[<＜]|[<＜]{2}[ \t　]*(?:动|引|贴|贴表|提)?)?")
+
+
+def _malformed_private_head(text: str) -> bool:
+    """独占首行的短写或残缺动作只能被拒绝。同行解释、代码和普通引文仍是正文。"""
+    head = _PRIVATE_HEAD.match(text)
+    if not head:
+        return False
+    end = text.find("\n", head.end())
+    args = text[head.end():end if end >= 0 else None].strip()
+    if head[1] != "动作" and not re.match(r"[mu](?:[0-9N]|\Z)", args):
+        return False
+    close = re.search(r"[>＞]{2}", args)
+    if not close:
+        return True
+    tail = args[close.end():].lstrip()
+    return not tail or _PRIVATE_HEAD.match(tail) is not None
 
 
 @dataclass(frozen=True)
@@ -242,6 +261,8 @@ class ActionMenu:
             rules.append("，".join(self.labels) + "。")
         verbs = {item.split(" ", 1)[0] for item in entries}
         light = verbs.intersection({"提及", "引用", "戳", "贴表情", "表情包"})
+        if "引用" in verbs:
+            rules.append(f"引用写成 {start}引用 mN>>，把 mN 换成上面列出的消息代号，保留动作和本轮码。")
         if len(light) > 1:
             rules.append(
                 "用「 | 」组合，每种一次。"
@@ -307,7 +328,10 @@ class ActionMenu:
             if output.literal:
                 return Selection(body=output.body, literal=True)
             return self._resolve(output.commands, output.body, output.intention)
+        check_head = bool(self.prompt) and not self.call
         if not text.startswith(_PREFIX):
+            if check_head and _malformed_private_head(text):
+                return Selection(rejected=True, rejection="private_action_format")
             return Selection(body=text)
         line, newline, body = text.partition("\n")
         if newline:
@@ -326,7 +350,7 @@ class ActionMenu:
         if phrase == "原文":
             return Selection(body=body, literal=True) if body else reject
         entries = phrase.split(" | ")
-        if not phrase or _PREFIX in body:
+        if not phrase or _PREFIX in body or (check_head and _malformed_private_head(body)):
             return reject
         return self._resolve(entries, body)
 
@@ -419,6 +443,9 @@ class Candidate:
             # Hold the complete response so a misplaced internal action cannot stream as text.
             return ""
         if _PREFIX.startswith(self.held) or self.held.startswith(_PREFIX):
+            return ""
+        if (self.menu.prompt and not self.menu.call
+                and (_PRIVATE_HEAD.match(self.held) or _PRIVATE_PREFIX.fullmatch(self.held))):
             return ""
         self.plain, ready, self.held = True, self.held, ""
         return ready
