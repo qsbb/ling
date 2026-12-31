@@ -128,7 +128,7 @@ def _writes(tree: ast.Module):
             if not isinstance(node, ast.Await) or not isinstance(node.value, ast.Call):
                 continue
             call = node.value
-            if (isinstance(call.func, ast.Attribute) and call.func.attr in {"execute", "scalars"}
+            if (isinstance(call.func, ast.Attribute) and call.func.attr in {"execute", "scalar", "scalars"}
                     and call.args):
                 yield from _insert_fields(call.args[0], bindings, helpers)
 
@@ -202,6 +202,19 @@ async def schedule(session):
 """
     assert set(_producers(source)) == {"direct", "forwarded", "submitted"}
     assert set(_producers(source.replace("topic=topic", "topic=ignored"))) == {"direct", "submitted"}
+
+
+def test_producer_guard_follows_submitted_insert_returning_only():
+    source = """
+async def schedule(session):
+    session.scalar(insert(OutboxEvent).values(topic="not-awaited").returning(OutboxEvent.id))
+    await session.scalar(select(OutboxEvent).where(OutboxEvent.topic == "read"))
+    await session.scalar(insert(OtherEvent).values(topic="other").returning(OtherEvent.id))
+    return await session.scalar(
+        insert(OutboxEvent).values(topic="returning").on_conflict_do_nothing().returning(OutboxEvent.id)
+    )
+"""
+    assert set(_producers(source)) == {"returning"}
 
 
 def test_legacy_topics_are_not_auto_scheduled() -> None:
