@@ -158,6 +158,7 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
         "test_connector_runtime_multi_acceptance.py",
         "test_dashboard_core_returns_while_diagnostics_are_still_waiting",
         "test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards",
+        "test_brief_action_leaves_group_available_until_meal_boundary",
         "test_bad_published_payload_falls_back_to_defaults",
         "test_delivery_completion_keeps_actual_result_and_uses_default_bot_route",
         "test_group_handoff_checks_bot_and_expiration_but_accepts_namespace",

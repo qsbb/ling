@@ -267,12 +267,13 @@ jobs:
           LING_TEST_MODE: "1"
       - name: 仪表盘首屏延迟验收
         if: matrix.shard == 1
-        # 这两条用真实请求且断言固定的 2 秒首屏上限。
-        # 在独立时段执行，不放宽阈值或改生产配置。
+        # 首屏时限和设备预期读取使用真实请求。日程查询超过 300 ms 会按设计降级，
+        # 串行检查正常返回和超时两条路径，保留原有时限。
         run: >-
           pytest --durations=10 -n 0
           tests/integration/test_dashboard_first_paint.py::test_dashboard_core_returns_while_diagnostics_are_still_waiting
           tests/integration/test_dashboard_first_paint.py::test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards
+          tests/integration/test_phone_attention.py::test_brief_action_leaves_group_available_until_meal_boundary
         env:
           LING_TEST_MODE: "1"
       - name: 对话记忆与主动投递时序验收
@@ -388,6 +389,7 @@ jobs:
           --ignore=tests/integration/test_connector_runtime_multi_acceptance.py
           --deselect=tests/integration/test_dashboard_first_paint.py::test_dashboard_core_returns_while_diagnostics_are_still_waiting
           --deselect=tests/integration/test_dashboard_first_paint.py::test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards
+          --deselect=tests/integration/test_phone_attention.py::test_brief_action_leaves_group_available_until_meal_boundary
           --ignore=tests/integration/test_onebot_fresh_fixture.py
           --deselect=tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
           --deselect=tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
