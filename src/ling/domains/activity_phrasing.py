@@ -101,7 +101,7 @@ def simulation_text(row: ActivityRow, *, ended: bool) -> str:
     if schedule_choice(row) == "body":
         result = _BODY_RESULTS.get(row.simulation_action or "")
         progress = result[1] if result and simulation_label(row) else "具体动作未核实"
-        return ("模拟活动已结束，" if ended else "模拟活动进行中，") + progress + "。"
+        return ("模拟活动已结束，" if ended else "这段时间的模拟记录显示，") + progress + "。"
     name = simulation_label(row) or "日常活动"
     if ended:
         return f"本次模拟{name}已结束。只确认参与，未核实实际成果。"

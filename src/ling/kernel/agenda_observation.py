@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, select
 
-from ling.domains.activity_phrasing import displayed_evidence, simulation_text
+from ling.domains.activity_phrasing import displayed_evidence, simulation_label, simulation_text
 from ling.domains.activity_sources import source_current
 from ling.domains.agenda.observation import (
     Observation,
@@ -192,15 +192,21 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             outcome = schedule_outcome(busy)
             if outcome not in {None, "simulating"} or not await source_current(db, busy, now=q.now):
                 continue
+            if outcome == "simulating" and schedule_choice(busy) == "body":
+                # A confirmed action is a past observation, even while the step is open.
+                # It neither requires a live scene nor displaces the actual foreground.
+                at = busy.simulation_observed_at
+                if at and at <= q.now and simulation_label(busy):
+                    items.append(OfferedFact(
+                        busy.id, q.actor_id, "已记录的模拟动作", source_timestamp(busy.updated_at),
+                        text=simulation_text(busy, ended=False), observed_at=at,
+                    ))
+                continue
             original = _clip(busy.simulation_action, 100) or f"正在进行{busy.kind}"
             if outcome == "simulating":
                 scene = await PresenceService(db, actor_id=q.actor_id).scene(now=q.now)
                 if (scene.expired or scene.activity_id != busy.id or not scene.committed_at or not scene.valid_until
                         or not scene.committed_at <= q.now < scene.valid_until):
-                    continue
-                if schedule_choice(busy) == "body" and (
-                    not busy.simulation_observed_at or busy.simulation_observed_at > q.now
-                ):
                     continue
                 description = simulation_text(busy, ended=False)
             else:
@@ -208,7 +214,7 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             items.append(OfferedFact(
                 busy.id, q.actor_id, f"实际进行状态（{busy.origin}）", source_timestamp(busy.updated_at),
                 text=description, required=True,
-                observed_at=busy.simulation_observed_at if schedule_choice(busy) == "body" else busy.started_at,
+                observed_at=busy.started_at,
                 explanation=plan_caption(busy) if outcome == "simulating" else "",
                 previous_text=original if outcome == "simulating" else None,
             ))

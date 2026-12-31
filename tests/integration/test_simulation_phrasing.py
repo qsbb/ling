@@ -161,6 +161,12 @@ async def test_meal_action_reports_only_confirmed_body_result(logged_in, kind, p
     )
     await _start(logged_in, "meal", "预计吃完午餐并补水", model)
     running, = await _actual(logged_in, DURING)
+    assert "进行中" not in running.text and "进行" not in running.kind
+    assert running.observed_at == (await execution.one_activity()).simulation_observed_at
+    assert not await _actual(logged_in, DURING, audience="recipient", subject_id=logged_in.subject_id)
+    async with session_scope() as db:
+        attention = await current_attention(db, ACTOR, DURING)
+        assert not attention.kind and not attention.resting
     await execution.tick(END)
     row = await execution.one_activity()
     ended, = await _actual(logged_in, END)
