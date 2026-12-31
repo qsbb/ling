@@ -21,6 +21,7 @@ from tests.integration.test_onebot_loop import (
     _event_body,
     _install,
     _post,
+    _simulate_send_intervals,
 )
 
 pytestmark = pytest.mark.w0_web
@@ -51,8 +52,9 @@ async def transmit(env, command, mid=750, **kw):
     return (await _post(env, body)).json()
 
 
-@pytest.mark.parametrize("method", ["fresh", "group", "merged"])
-async def test_verify_private_after_group_does_not_move_history_or_replay(logged_in, method, caplog):
+@pytest.mark.parametrize("method", ["fresh", "group", "merged", "private"])
+async def test_verify_private_after_group_does_not_move_history_or_replay(logged_in, method, caplog, monkeypatch):
+    _simulate_send_intervals(monkeypatch)
     env = logged_in
     peer = Peer()
     _install(env, peer)
@@ -60,8 +62,9 @@ async def test_verify_private_after_group_does_not_move_history_or_replay(logged
         await IdentityService(db).bind_account(
             subject_id=env.subject_id, connector_instance="onebot-old", external_account_id=QQ_USER, proof="proven",
         )
-    refused = await transmit(env, "私聊先到", 701)
-    assert not refused["accepted"] and "绑定" in refused["reason"]
+    if method == "private":
+        early = await transmit(env, "私聊先到", 701)
+        assert early["accepted"] and early["delivered"], early
     if method != "fresh":
         assert (await transmit(env, "一起去看灯", 702, message_type="group",
                                group_id=int(GROUP), sub_type="normal"))["accepted"]
@@ -85,23 +88,30 @@ async def test_verify_private_after_group_does_not_move_history_or_replay(logged
     async with session_scope() as db:
         assert await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER) is None
         assert not await db.scalar(select(Message.id).where(Message.text.contains(command)))
-        assert not await db.scalar(select(Window.id).where(Window.channel == "onebot", Window.visibility == "subject_private"))
+        assert not await db.scalar(select(Window.id).where(
+            Window.channel == "onebot", Window.visibility == "subject_private", Window.subject_id == env.subject_id,
+        ))
     confirmations = await asyncio.gather(*(env.client.post(path + "/confirm") for _ in range(2)))
     assert all(r.status_code == 200 for r in confirmations)
     assert confirmations[0].json() == confirmations[1].json()
     result = confirmations[0].json()
     assert result["status"] == "confirmed" and result["subject_id"] == env.subject_id
     assert command not in caplog.text
-    assert (await transmit(env, "私聊先到", 701)).get("duplicate")
-    assert not (await transmit(env, "另一个人", 703, user_id=30004))["accepted"]
+    if method == "private":
+        assert (await transmit(env, "私聊先到", 701)).get("duplicate")
+    assert (await transmit(env, "另一个人", 703, user_id=30004))["delivered"]
     accepted = await transmit(env, "今天继续", 704)
     assert accepted["accepted"] and accepted["delivered"], accepted
     async with session_scope() as db:
         assert await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER) == env.subject_id
         assert await IdentityService(db).resolve_account("onebot-old", QQ_USER) == env.subject_id
         win = (await db.scalars(select(Window).where(
-            Window.channel == "onebot", Window.visibility == "subject_private",
+            Window.channel == "onebot", Window.visibility == "subject_private", Window.subject_id == env.subject_id,
         ))).one()
+        if method == "private":
+            previous = (await db.scalars(select(Window).where(Window.subject_id == owner))).one()
+            assert previous.id != win.id and previous.historical_parent_id is None
+            assert await db.scalar(select(Message.window_id).where(Message.text == "私聊先到")) == previous.id
         assert win.subject_id == env.subject_id and win.platform_account_ref == CFG.self_id
         texts = list(await db.scalars(select(Message.text).where(Message.window_id == win.id, Message.role == "user")))
         assert texts == ["今天继续"]
@@ -128,7 +138,14 @@ async def test_verify_private_after_group_does_not_move_history_or_replay(logged
     async with session_scope() as db:
         assert (await db.get_one(ActorAccount, result["account_id"])).revoked_at is None
     assert (await env.client.delete(url, headers={"If-Match": f'"{impact["revision"]}"'})).status_code == 200
-    assert not (await transmit(env, "解绑之后", 705))["accepted"]
+    assert (await transmit(env, "解绑之后", 705))["delivered"]
+    async with session_scope() as db:
+        assert not await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER)
+        after = await db.scalar(select(Window).join(Message, Message.window_id == Window.id).where(
+            Message.role == "user", Message.text == "解绑之后",
+        ))
+        assert after and after.id != win.id and after.subject_id != env.subject_id
+        assert not await IdentityService(db).owns_private_window(after, after.subject_id)
 
 
 async def test_verification_command_is_private_and_does_not_enter_chat(logged_in, caplog):

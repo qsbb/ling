@@ -1217,9 +1217,11 @@ NapCat 日志：<bot> | 发送 -> 私聊 (10001) 第一条测试消息
 **注意**：NapCat 的 httpClient 只在有**消息事件**时上报，不推心跳。
 所以「配好之后 ling 一直没动静」不等于配错了——要有人给机器人发一条消息才算通。
 
-### 6.2 绑定账号（**前置条件**）
+### 6.2 关联管理员账号（可选）
 
-OneBot 事件要先解析成自然人。**未绑定会被直接拒绝**（不猜身份）：
+普通私聊默认按独立联系人接收，仍遵守出入许可。只有使用管理员身份时才需要[验证本人 QQ](QQ-ACCOUNT-SWITCH.md#验证本人-qq)。显式配置 `LING_AUTO_REGISTER_PRIVATE=0` 的实例仅接收已验证账号的私聊。
+
+以下接口用于手动关联已核实的本人账号。
 
 ```bash
 TOKEN=$(curl -s -X POST http://127.0.0.1:6520/v1/auth/login \
@@ -1243,8 +1245,8 @@ curl -b /tmp/c.txt -X POST http://127.0.0.1:6520/v1/accounts/<account_id>/prove
 # OneBot 连通性（调 get_login_info）
 curl http://127.0.0.1:6520/v1/onebot/health
 
-# 在 QQ 里给机器人发一条私聊，应收到回复；
-# 服务器侧可核对：
+# 在 QQ 里给机器人发一条私聊，在「消息排查」核对接收、回复决定和平台回执。
+# 需要核对登录身份时可查看绑定状态。
 curl -b /tmp/c.txt http://127.0.0.1:6520/v1/accounts   # 绑定状态
 ```
 
@@ -1347,7 +1349,7 @@ LING_QQBOT_ALLOW_UNSIGNED_VALIDATION=0  # 平台不给 op=13 签名时才开
 **没有 `LING_QQBOT_BOT_SECRET` 就收不到任何消息**：没有密钥无法确认来源，
 验签一律失败并返回 403（不会"宽松通过"）。
 
-账号绑定与 OneBot 相同，只是 `external_account_id` 填 **openid**，
+普通私聊默认无需绑定。关联管理员账号与 OneBot 相同，`external_account_id` 填 **openid**，
 `connector_instance` 填 `LING_QQBOT_INSTANCE_ID`：
 
 ```bash

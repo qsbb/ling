@@ -71,7 +71,7 @@ function Verification({ data, endpoint, close }: {
           <input className="input" inputMode="numeric" autoComplete="off" value={account} maxLength={32}
             onChange={e => setAccount(e.target.value)} disabled={busy} />
         </label>
-        <p className="card__hint">请填写你用来发私聊的账号。旧记忆要在权限与隐私中另行选择。</p>
+        <p className="card__hint">普通私聊默认无需验证。要关联当前登录身份，请填写你用来私聊机器人的 QQ。</p>
         <button className="button" disabled={!good || busy}>生成验证指令</button>
       </form>}
       {active && <p>本人 {claim.account} → 机器人 {claim.receiver}</p>}
@@ -106,7 +106,7 @@ function Verification({ data, endpoint, close }: {
         onClick={() => void run(() => identityApi.cancel(claim))}>取消本次验证</button>}
       {claim?.status === 'confirmed' && <>
         <strong role="status">已确认本人 QQ {claim.account}</strong>
-        <p>可以发送新的普通私聊了。首次私聊后，可以在权限与隐私里选择旧资料。之前未接收的消息不会重发。</p>
+        <p>新私聊将使用已验证的身份。首次私聊后，可以在权限与隐私里选择旧资料。之前的消息不会重发。</p>
         <div className="qq-identity__line">
           <button type="button" className="button" onClick={() => close(true)}>暂不接续</button>
           <button type="button" className="ghost-button" onClick={() => {
@@ -154,7 +154,7 @@ function RemoveAccount({ account, refresh }: { account: LoginAccount; refresh: (
       （其中 {impact.statements} 条明确陈述）、{impact.groups} 条群档，另有 {impact.segments} 段派生经历。</p>}
     <p>解除 {account.account} 在 {account.namespace} 的绑定会停止依赖这份证明的使用。只想停止收发时，可在渠道与设备里停用接入。</p>
     {error && <span role="alert">{error}</span>}
-    {direct === 'confirm' && <p>无法统计受影响的旧档。解绑后，这个账号的私聊接入、接续和依赖这份证明的旧导入会停止使用。原件保留。</p>}
+    {direct === 'confirm' && <p>无法统计受影响的旧档。解绑后，这个账号将失去登录身份和依赖该证明的记忆接续与旧导入权限。原件保留。普通私聊仍按出入许可处理。</p>}
     <div className="qq-identity__line">
       {direct === 'confirm' ? <button type="button" className="button" disabled={busy}
         onClick={() => void run(true)}>确认停止使用这份证明</button> : impact ? <button type="button" className="button" onClick={() => void run(true)} disabled={busy}>确认解绑</button>

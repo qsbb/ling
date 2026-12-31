@@ -451,6 +451,7 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
         path:process.env.LING_WEB_SCREENSHOTS + '/' + name + '-' + width + '-' + dark + '.png'});
     };
     await button('验证本人 QQ').click();
+    await page.getByText(/普通私聊默认无需验证/).waitFor();
     expect(await page.getByRole('dialog').getByRole('textbox').inputValue()).toBe(sender);
     await button('生成验证指令').press('Enter');
     await page.getByText(cmd).waitFor();
@@ -465,6 +466,7 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
     await button('已发送，检查收件').click();
     await button('确认关联').click();
     await page.getByText('已确认本人 QQ ' + sender).waitFor();
+    await page.getByText(/新私聊将使用已验证的身份/).waitFor();
     expect(submitted).toEqual([]);
     await button('管理接续').click();
     await page.getByLabel('接续到哪里').selectOption('new');
@@ -721,6 +723,7 @@ it.each([[375,true],[1280,false],[375,false],[1280,true]] as const)(
     await button('仍要解绑').waitFor({timeout:5000});
     await button('仍要解绑').press('Enter');
     await page.getByText(/无法统计受影响的旧档/).waitFor();
+    await page.getByText(/普通私聊仍按出入许可处理/).waitFor();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await button('保留绑定').press('Enter');
     expect(writes).toEqual([]);

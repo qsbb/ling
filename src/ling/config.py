@@ -246,7 +246,6 @@ class Settings:
             if item.strip()
         )
     )
-    # 出入许可：谁可以跟她说话。默认白名单——陌生人默认不该进对话链路。
     # 默认 `off`（谁都能说话）——这与改动前的行为一致，不悄悄改变部署表现。
     # 要收紧就显式设 `LING_ACCESS_MODE=whitelist`（dev_env.sh 里已给）。
     # 用 whitelist 当默认会让所有既有部署/测试突然拒收，那是更坏的意外。
@@ -294,16 +293,9 @@ class Settings:
     user_timezone: str | None = field(
         default_factory=lambda: os.environ.get("LING_USER_TIMEZONE") or None
     )
-    # 私聊里没绑定过的号是否自动注册成**独立自然人**。
-    #
-    # **只注册，不合并**：合并等于"认定这个号和主人是同一个人"，会共享主人的
-    # 全部记忆，那是管理员在后台看过是谁之后手动做的决定
-    # （`/relationships` 页的合并/拆开），不能由一条私聊自动达成。
-    #
-    # 默认关：白名单已经在管"谁能说话"，这一项只影响"说完之后挂在谁名下"；
-    # 关掉时未绑定账号会被明确拒绝，不会留下半个身份。
+    # 出入许可决定谁能私聊。普通联系人默认独立建档，只有验证才能使用登录身份。
     auto_register_private: bool = field(
-        default_factory=lambda: os.environ.get("LING_AUTO_REGISTER_PRIVATE", "")
+        default_factory=lambda: os.environ.get("LING_AUTO_REGISTER_PRIVATE", "1")
         .strip()
         .lower()
         in {"1", "true", "yes", "on"}

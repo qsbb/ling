@@ -2878,8 +2878,7 @@ async def unmerge_subject(
 async def bind_account(body: BindAccountBody, auth: OwnerWrite, session: DbSession) -> dict:
     """绑定渠道账号（QQ 号 / 微信 openid 等）。
 
-    **这一步是 OneBot/QQ 接入的前置条件**：入站事件要先解析成自然人，
-    未绑定的账号会被拒（不猜身份）。
+    普通私聊默认按独立联系人接收。此处用于关联登录身份。
 
     ``proof=pending`` 只能建关系、不能用于身份解析；
     确认账号确实属于本人后再改成 ``proven``（控制证明有人工确认、

@@ -48,6 +48,14 @@ def platform_window_identity(actor_id: str, channel: str, account: str, referenc
                                     separators=(",", ":")).encode()).hexdigest()
 
 
+def contact_window_identity(
+    actor: str, channel: str, reference: str, receiver: str, instance: str, subject: str,
+) -> str:
+    """普通私聊只复用同一路径和独立联系人，不接管已验证窗口或历史档案。"""
+    key = ["contact", actor, channel, reference, receiver, instance, subject]
+    return hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
+
+
 async def conflicting_onebot_receiver(
     db: AsyncSession, *, actor: str, instance: str, namespace: str, account: str,
 ) -> bool:
@@ -125,6 +133,7 @@ def _route_identity(identity: str, origin: tuple[str, str]) -> str:
 async def resolve_platform_window(
     db: AsyncSession, *, actor_id: str, persona_id: str, subject_id: str,
     channel: str, reference: str, account: str, instance_key: tuple[str, str] | None,
+    independent_contact: bool = False,
 ) -> tuple[Window, bool]:
     """Group confirmed account history; keep a durable route for every independently bound sender."""
     identity = platform_window_identity(actor_id, channel, account, reference)
@@ -133,6 +142,10 @@ async def resolve_platform_window(
         raise ValueError("平台会话缺少账号或对端")
     _, kind, target = parts
     visibility = "group_scope" if kind == "group" else "subject_private"
+    if independent_contact:
+        if kind != "private" or instance_key is None:
+            raise ValueError("普通私聊需要明确接收来源")
+        identity = contact_window_identity(actor_id, channel, reference, account, instance_key[1], subject_id)
     if channel == "onebot" and kind == "private" and instance_key is not None:
         await begin_private_scope(db, subject_id)
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
@@ -149,6 +162,21 @@ async def resolve_platform_window(
             title=reference[:128], channel=channel, visibility=visibility,
             connector_window_ref=reference, origin_status="unknown",
         )
+
+    if independent_contact:
+        if preferred is not None:
+            if (preferred.subject_id != subject_id or preferred.trusted_instance_key != instance_key
+                    or preferred.platform_reference != reference or preferred.platform_account_ref != account):
+                raise ValueError("普通私聊归属已变化")
+            return preferred, False
+        contact = new_window()
+        contact.platform_identity, contact.platform_account_ref = identity, account
+        assert instance_key is not None
+        contact.origin_scope, contact.origin_instance_id = instance_key
+        contact.origin_status = "known"
+        db.add(contact)
+        await db.flush()
+        return contact, True
 
     async def first_verified_window(key: str) -> tuple[Window, bool]:
         suffix = f":{kind}:{target}"
