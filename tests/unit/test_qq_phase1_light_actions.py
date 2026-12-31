@@ -25,7 +25,7 @@ from ling.contracts.v1 import (
 from ling.infra.models import Operation, Turn, Window
 from ling.kernel.bridge import InboundBridge
 from ling.kernel.marker_stream import extract_light_interactions, stream_safe_all
-from ling.ports.channel import ChannelError, ChannelErrorKind
+from ling.ports.channel import ChannelError, ChannelErrorKind, OutboundMessage
 
 CONFIG = OneBotConfig(api_base="http://onebot.test:5700", instance_id="onebot-qq-phase1")
 GROUP_ID = "100200400"
@@ -215,6 +215,51 @@ def test_news_link_alias_is_used_only_when_the_primary_link_is_missing(alias: st
     news["jumpUrl"] = "https://other.invalid"
     parsed = parse_message([card, body])
     assert parsed.text == parsed.display_text == "正文"
+
+
+@pytest.mark.asyncio
+async def test_onebot_reactions_require_a_group_even_for_direct_or_stale_requests() -> None:
+    from ling.capabilities.delivery import DeliveryService
+    from ling.kernel.turn import _resolve_light_interactions
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"不应调用 {request.url.path}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
+        connector = onebot.OneBotV11Connector(CONFIG, http=client)
+        caps = connector.capabilities()
+        assert caps.supports_emoji_like_in(is_group=True)
+        assert not caps.supports_emoji_like_in(is_group=False)
+        for disabled in (replace(CONFIG, supports_group=False), replace(CONFIG, emoji_like_enabled=False)):
+            other = onebot.OneBotV11Connector(disabled, http=client)
+            assert not other.capabilities().supports_emoji_like_in(is_group=True)
+            with pytest.raises(ChannelError):
+                await other.set_msg_emoji_like("701", "👍", group_id=GROUP_ID)
+        # 旧标记路径的私聊引用、戳一戳仍应保留。
+        actions, target = _resolve_light_interactions(
+            [EmojiLikeAction(message_ref="m1", emoji_id="👍"), PokeAction(target_user_ref="u" + USER_ID)],
+            ReplyTarget(message_ref="m1"), replyable_ids={"1": "701"}, user_ref="u" + USER_ID,
+            capabilities=caps, is_group=False,
+        )
+        assert actions == [PokeAction(target_user_ref=USER_ID)]
+        assert target == ReplyTarget(message_ref="701")
+        stale = OutboundMessage(
+            operation_id="op_stale", window_ref=f"{CONFIG.instance_id}:private:{USER_ID}",
+            text="", actions=[EmojiLikeAction(message_ref="701", emoji_id="👍")],
+        )
+        with pytest.raises(ChannelError) as blocked:
+            await connector.set_msg_emoji_like("701", "👍")
+        assert blocked.value.kind == ChannelErrorKind.unsupported
+        for request in (stale, replace(stale, is_group=True)):
+            with pytest.raises(ChannelError) as blocked:
+                await connector.send(request)
+            assert blocked.value.kind == ChannelErrorKind.unsupported
+        session = AsyncMock(spec=AsyncSession)
+        session.scalar.return_value = None
+        outcome = await DeliveryService(session).deliver(
+            connector=connector, message=stale, actor_id="actor_test", subject_id="subject_test",
+        )
+        assert not outcome.delivered and outcome.receipt and outcome.receipt.state == "unsupported"
 
 
 @pytest.mark.asyncio

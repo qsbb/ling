@@ -291,6 +291,11 @@ class OneBotV11Connector(ChannelConnector):
            ``uncertain``（进对账），绝不记 ``sent``——`sent` 在上层被算成
            "已送达"，于是"平台没给 id"被当成"发完了"。
         """
+        # Stale drafts and direct callers must agree with the actual destination.
+        if any(isinstance(item, EmojiLikeAction) for item in message.actions) and (
+            not message.is_group or message.window_ref.rpartition(":")[0] != f"{self.instance_id}:group"
+        ):
+            raise ChannelError(ChannelErrorKind.unsupported, "只能给当前群聊的消息贴表情")
         if message.is_group:
             action = "send_group_msg"
             params: dict = {"group_id": self._target_id(message.window_ref)}
@@ -444,6 +449,8 @@ class OneBotV11Connector(ChannelConnector):
         self, message_id: str, emoji_id: str | int, *, group_id: str | None = None,
     ) -> str:
         """执行贴表情并返回实际使用的平台表情 ID。"""
+        if not group_id or not self._config.supports_group:
+            raise ChannelError(ChannelErrorKind.unsupported, "只能给群消息贴表情")
         if not self._config.emoji_like_enabled:
             raise ChannelError(ChannelErrorKind.unsupported, "贴表情回应已关闭")
         token = str(emoji_id).strip().replace("\ufe0f", "")
@@ -2272,7 +2279,7 @@ class OneBotV11Connector(ChannelConnector):
             # 见下面 ``send`` 里对 ``poke_targets`` 的处理——**真的会发**，
             # 所以这里如实声明 True，提示词才会把 ``[poke:…]`` 列给她。
             supports_poke=True,
-            supports_emoji_like=self._config.emoji_like_enabled,
+            supports_emoji_like=self._config.emoji_like_enabled and self._config.supports_group,
             max_text_length=self._config.max_text_length,
             receipt_reliability="best_effort",
             enabled=(bool(self.ws_transport and self.ws_transport.ready) if self.single_ws else bool(self._config.api_base)),
