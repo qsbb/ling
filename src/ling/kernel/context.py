@@ -1427,12 +1427,17 @@ class ContextCompiler:
                         token_budget=DEFAULT_BUDGETS["persona"],
                     )
                 )
-                # A habit in the persona is not evidence of a particular action.
-                # Activity records and tool results retain their own audience checks.
+                # Keep the author's examples intact. Their context and any real
+                # action evidence are independent of how often a detail appears.
                 contributions.append(ContextContribution(
                     lane="constraints",
                     text=(
-                        "你自己的爱好、习惯和打算只说明倾向，不是对方的自述。动手、完成、保存和送达各有各的依据。"
+                        "你自己的爱好、习惯和打算只说明倾向，不是对方的自述。"
+                        "范例要结合情境理解。偏好可以影响你怎么回应，不必说出口。"
+                        "对方接话或当下确实相关时可以延续，话题已变就别套用同一个例子收尾。\n"
+                        "来信和通知里的情况可以转述，未核实的原因只是猜测。"
+                        "缺少相应工具或授权时，可以陪对方分析，别承诺代为操作或稍后自行复查。说已安排要有任务记录。"
+                        "动手、完成、保存和送达各有各的依据。"
                         "谈到实际进展，只说到确实经历过或得到确认的那一步。"
                         "回忆谁在哪里说过什么，要有那次交流的依据，别把分开的线索拼成一段往事。"
                     ),

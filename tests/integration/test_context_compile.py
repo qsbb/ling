@@ -578,6 +578,39 @@ async def test_persona_habit_is_separate_from_evidence_of_progress(logged_in: Te
     assert not any(habit in c.text for c in compiled.contributions if c.origin != Origin.user_statement)
 
 
+@pytest.mark.parametrize(("group", "incoming"), [
+    (True, "小宁问明天下雨，运动会还开吗？"),
+    (False, "设备通知显示青石节点离线。你能替我连上检查，半小时后再看一次吗？"),
+])
+async def test_dialogue_keeps_authored_examples_and_distinguishes_reports_from_actions(
+    logged_in: TestEnv, monkeypatch, group: bool, incoming: str,
+) -> None:
+    from ling.kernel.context import DEFAULT_BUDGETS
+
+    # The smallest supported scale must also preserve the existing progress and recall rules.
+    monkeypatch.setenv("LING_CONTEXT_BUDGET_SCALE", "0.1")
+    monkeypatch.setitem(DEFAULT_BUDGETS, "constraints", 120)
+    persona = "喜欢桂花茶。朋友问喝什么时会推荐桂花茶，也热心帮人排查设备问题。"
+    result = await logged_in.client.put("/v1/persona", json={"system_prompt": persona})
+    assert result.is_success
+    wid, sid = await _window(logged_in, visibility="group_scope" if group else "subject_private")
+    async with session_scope() as session:
+        compiled = await ContextCompiler(session).compile(
+            subject_id=sid, window_id=wid, user_text=incoming,
+            is_group=group, choosing_group=group, choose_in_reply=not group,
+        )
+    system = "\n".join(m.content for m in compiled.messages if m.role == "system")
+    assert system.count(persona) == 1 and system.count("桂花茶") == persona.count("桂花茶")
+    assert incoming not in system
+    assert any(m.role == "user" and incoming in m.content for m in compiled.messages)
+    [guidance] = [c for c in compiled.contributions if c.lane == "constraints" and "范例" in c.text]
+    assert guidance.origin == Origin.verified_source and system.count(guidance.text) == 1
+    assert "情境" in guidance.text and "接话" in guidance.text
+    assert "通知" in guidance.text and "猜测" in guidance.text and "分析" in guidance.text
+    assert "工具或授权" in guidance.text and "任务记录" in guidance.text
+    assert "谁在哪里说过什么" in guidance.text and "已截断" not in guidance.text
+
+
 async def test_private_turn_injects_private_scenario_only(logged_in: TestEnv) -> None:
     """私聊只带私聊那条；群聊那条不能顺带进来。
 
