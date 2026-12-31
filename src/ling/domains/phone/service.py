@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.device_attention import inherit_attention
 from ling.domains.fallback import (
     DependencyState,
     DependencyValue,
@@ -15,7 +16,6 @@ from ling.domains.fallback import (
     resolve_input,
     state_from_timeline,
 )
-from ling.domains.phone.devices import inherit_attention
 from ling.infra.models import utcnow
 
 IDLE = "idle"

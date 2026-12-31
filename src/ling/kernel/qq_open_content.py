@@ -12,8 +12,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.service import ConversationService, QuoteAttachment, ReplyReference
-from ling.domains.media.chat_video import video_file
 from ling.domains.media.routing import VISUAL_KINDS, use_dialogue_original
+from ling.domains.video_files import video_file
 from ling.infra.models import MessageAttachment, Window
 from ling.infra.platform_window import split_window_ref
 from ling.infra.security import SecretBox

@@ -1992,7 +1992,7 @@ class ConversationService:
         platform_kinds = {"image": "image", "emoji": "sticker", "audio": "voice",
                           "video": "video", "file": "file", "onlinefile": "file"}
         from ling.domains.conversation import attachment_previews
-        from ling.domains.media.chat_video import video_file
+        from ling.domains.video_files import video_file
 
         records = await self._session.execute(
             attachment_previews.attachments(self._actor_id, window_id)

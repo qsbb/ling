@@ -9,7 +9,7 @@ from datetime import datetime
 
 from sqlalchemy import and_, select
 
-from ling.domains.media.chat_video import video_file
+from ling.domains.video_files import video_file
 from ling.infra.memory_privacy import hidden_media_source
 from ling.infra.models import MediaEvidenceRow, MessageAttachment, utcnow
 

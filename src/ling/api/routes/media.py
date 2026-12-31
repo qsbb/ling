@@ -65,7 +65,7 @@ from ling.api.deps import CurrentAuth, DbSession, SettingsDep, authorize_message
 from ling.api.errors import LingError, not_found
 from ling.domains.media import exports as exports_mod
 from ling.domains.media.assets import AssetNotFound, AssetView, load_asset
-from ling.domains.media.chat_video import verified_mime, video_file
+from ling.domains.media.chat_video import verified_mime
 from ling.domains.media.image_format import sniff_image_mime as _sniff_image_mime
 from ling.domains.media.playback import (
     VoiceAsset,
@@ -75,6 +75,7 @@ from ling.domains.media.playback import (
     record_playback,
 )
 from ling.domains.media.storage import GeneratedMediaStorage, MediaStorageError
+from ling.domains.video_files import video_file
 from ling.infra.security import load_signing_root_key
 from ling.ports.channel import AttachmentReadError, ChannelError, ChannelErrorKind, MediaFetchError
 

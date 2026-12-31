@@ -15,9 +15,9 @@ from sqlalchemy import select
 
 from ling.capabilities.tools import ToolHandler, ToolRisk, ToolSpec
 from ling.domains.conversation.service import ConversationService
-from ling.domains.media.chat_video import video_file
 from ling.domains.media.routing import VISUAL_KINDS, use_dialogue_original
 from ling.domains.media.service import CHAT_MEDIA_KINDS
+from ling.domains.video_files import video_file
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Window
 from ling.kernel.decision import GroupAddress

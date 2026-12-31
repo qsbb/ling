@@ -7,13 +7,8 @@ import tempfile
 from pathlib import Path
 
 from ling.domains.media.video import MAX_CHAT_VIDEO_BYTES, _run_decoder
+from ling.domains.video_files import video_file, video_file_mime
 from ling.ports.channel import AttachmentReadError
-
-_SUFFIXES = {".mp4": "video/mp4", ".webm": "video/webm"}
-
-
-def video_file(kind: str, name: str | None) -> bool:
-    return kind == "file" and Path(name or "").suffix.casefold() in _SUFFIXES
 
 
 async def verified_mime(data: bytes, *, name: str | None = None) -> str:
@@ -26,7 +21,7 @@ async def verified_mime(data: bytes, *, name: str | None = None) -> str:
         container, mime = "matroska", "video/webm"
     else:
         raise AttachmentReadError("unsupported_type")
-    if name is not None and _SUFFIXES.get(Path(name).suffix.casefold()) != mime:
+    if name is not None and video_file_mime(name) != mime:
         raise AttachmentReadError("unsupported_type")
     probe = shutil.which("ffmpeg")
     if not probe:

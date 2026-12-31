@@ -31,9 +31,9 @@ from ling.domains.attention.service import (
     GroupAttentionScheduler,
 )
 from ling.domains.conversation.service import pending_group_input, visible_to_model
+from ling.domains.device_attention import device_options
 from ling.domains.fallback import DependencyValue
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
-from ling.domains.phone.devices import device_options
 from ling.domains.phone.opportunity import Opportunity, Reservation, reserve
 from ling.domains.phone.service import (
     PhoneService,

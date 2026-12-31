@@ -113,9 +113,9 @@ from ling.domains.agenda.intents import (
 from ling.domains.agenda.observation import FACT_INSTRUCTION, Observation
 from ling.domains.agenda.observation_sources import seed_observation_checkpoint
 from ling.domains.agenda.planning_projection import private_booking_ids
+from ling.domains.device_attention import ATTENTION_INSTRUCTION, inherit_attention, plan_attention
 from ling.domains.evidence import fact_eligible_experiences
 from ling.domains.memory_sources import active_source, effective_retention_days
-from ling.domains.phone.devices import ATTENTION_INSTRUCTION, inherit_attention, plan_attention
 from ling.domains.presence.service import PresenceService
 from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.local_time import resolve_local_minute as _local_minute_instant

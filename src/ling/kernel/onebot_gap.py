@@ -19,8 +19,8 @@ from ling.contracts.errors import not_found
 from ling.contracts.v1 import InteractionEnvelope, Origin
 from ling.domains.conversation.group_directory import directory
 from ling.domains.conversation.service import ConversationService
-from ling.domains.media.chat_video import video_file
 from ling.domains.memory.astrbot_import import TOKEN_TTL
+from ling.domains.video_files import video_file
 from ling.infra import group_identity, group_routing
 from ling.infra.models import (
     ActorAccount,

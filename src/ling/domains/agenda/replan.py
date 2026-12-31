@@ -95,7 +95,7 @@ from ling.domains.agenda.timeline import (
     resolve_plan_timezone,
     scope_movable,
 )
-from ling.domains.phone.devices import ATTENTION_INSTRUCTION, plan_attention
+from ling.domains.device_attention import ATTENTION_INSTRUCTION, plan_attention
 from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.models import (
     ActivityRow,

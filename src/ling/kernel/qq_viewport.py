@@ -25,8 +25,8 @@ from ling.domains.conversation.service import (
     split_window_ref,
     visible_to_model,
 )
-from ling.domains.media.chat_video import video_file
 from ling.domains.media.service import CHAT_MEDIA_KINDS
+from ling.domains.video_files import video_file
 from ling.infra.models import (
     IdempotencyKey,
     MediaEvidenceRow,

@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from ling.domains.phone.devices import device_options, inherit_attention, plan_attention
+from ling.domains.device_attention import device_options, inherit_attention, plan_attention
 from ling.kernel.phone_attention import parse_choice
 
 

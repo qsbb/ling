@@ -48,7 +48,7 @@ from ling.domains.agenda.timeline import (
     resolve_zone,
     scope_movable,
 )
-from ling.domains.phone.devices import ATTENTION_INSTRUCTION, plan_attention
+from ling.domains.device_attention import ATTENTION_INSTRUCTION, plan_attention
 from ling.domains.presence.service import idle_attention, rest
 from ling.infra.agenda_source_refs import (
     authored_inputs,

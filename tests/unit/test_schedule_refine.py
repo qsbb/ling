@@ -176,7 +176,7 @@ def test_valid_children_are_sorted_and_kept() -> None:
 
 
 def test_step_can_change_only_one_device_and_explicitly_clear_a_parent_expectation() -> None:
-    from ling.domains.phone.devices import inherit_attention
+    from ling.domains.device_attention import inherit_attention
 
     parent = {
         "importance": "交稿前最后一遍检查", "phone": {"notices": True},

@@ -86,6 +86,7 @@ from ling.domains.agenda.calendar import CALENDAR_SOURCE
 from ling.domains.agenda.intents import IntentService
 from ling.domains.agenda.service import AgendaService, local_day_bounds, local_today
 from ling.domains.agenda.timeline import COMMITMENT_ANCHOR, display_day_for, plan_day_for
+from ling.domains.device_attention import DEVICES
 from ling.domains.fallback import (
     UPSTREAM_READ_BUDGET_SECONDS,
     DependencyState,
@@ -96,7 +97,6 @@ from ling.domains.goals.service import GoalsService
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.memory.service import MemoryService
-from ling.domains.phone.devices import DEVICES
 from ling.domains.phone.service import PhoneService, schedule_dependency, schedule_reference
 from ling.domains.presence.service import PresenceService, SceneView
 from ling.domains.proactive.service import ProactivityService
