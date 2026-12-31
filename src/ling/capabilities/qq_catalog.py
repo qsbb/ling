@@ -11,7 +11,7 @@ from functools import lru_cache
 from importlib.resources import files
 from typing import Any
 
-from ling.capabilities import qq_contacts, qq_qzone, qq_snowluma
+from ling.capabilities import qq_contacts, qq_expressions, qq_qzone, qq_snowluma
 from ling.capabilities.qq_params import (
     ALIASES,
     GLOBAL,
@@ -24,6 +24,8 @@ from ling.capabilities.qq_params import (
     wire,
 )
 from ling.capabilities.tools import ToolRisk, ToolSpec
+
+_GROUP_REACTIONS = {"set_msg_emoji_like", "get_emoji_likes", *qq_expressions.REACTIONS}
 
 
 @lru_cache(maxsize=1)
@@ -98,13 +100,23 @@ def common_contract(action: str) -> bool:
     return set(versions) == set(VERSIONS) and len({tuple(x) for x in versions.values()}) == 1
 
 
+def group_only(action: str | None, version: str | None) -> bool:
+    # The presence of a message API does not establish private reaction support.
+    return action in _GROUP_REACTIONS or (
+        version == qq_snowluma.VERSION and action in qq_snowluma.GROUP_ONLY
+    )
+
+
+def reaction_write_enabled(connector: Any, window: Any) -> bool:
+    describe = getattr(connector, "capabilities", None)
+    return callable(describe) and describe().supports_emoji_like_in(
+        is_group=window.visibility == "group_scope"
+    )
+
+
 def version_allowed(row: dict[str, Any], version: str | None, window: Any) -> bool:
     action = row["action"]
-    if (
-        version == qq_snowluma.VERSION
-        and action in qq_snowluma.GROUP_ONLY
-        and window.visibility != "group_scope"
-    ):
+    if group_only(action, version) and window.visibility != "group_scope":
         return False
     return version in row["versions"] or (
         version == "4.18.41-unattested" and common_contract(action)
@@ -335,8 +347,8 @@ def onebot_rows() -> list[dict[str, Any]]:
         )
     for row in rows:
         row["audience"] = "account_private" if _private_only(row) else "bound_window_and_object"
-        if row["action"] in qq_snowluma.GROUP_ONLY and qq_snowluma.VERSION in row["versions"]:
-            row["group_only_versions"] = [qq_snowluma.VERSION]
+        if restricted := [v for v in row["versions"] if group_only(row["action"], v)]:
+            row["group_only_versions"] = restricted
         if row["tool_id"] == "qq_membership_dissolve":
             row["allowed_role"] = "owner"
     return rows
@@ -432,6 +444,8 @@ def capability_specs(
         if row["route"] == "client" and row["capability_id"] not in client_grants:
             continue
         if action and not version_allowed(row, actual_version, window):
+            continue
+        if action == "set_msg_emoji_like" and not reaction_write_enabled(connector, window):
             continue
         data = (
             field_types(action, actual_version if actual_version in row["versions"] else None)

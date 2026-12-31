@@ -438,7 +438,8 @@ async def test_all_noncompound_canonical_routes_emit_typed_native_payload(
             props = plan_schema(a, types, name)
             sc = (
                 group
-                if ("group_id" in fields or a == "group_poke") and not a.startswith("get_friend")
+                if version in row.get("group_only_versions", ())
+                or (("group_id" in fields or a == "group_poke") and not a.startswith("get_friend"))
                 else private
             )
             w.visibility = "group_scope" if sc.group else "subject_private"

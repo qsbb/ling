@@ -1,9 +1,11 @@
 """QQ expressions can be browsed, used and managed without exposing the native storage."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
+from ling.capabilities.qq_catalog import observe_version
 from tests.integration.test_qq_snowluma_execution import (
     IMAGE,
     SOURCE,
@@ -113,6 +115,60 @@ async def test_favorites_are_private_and_use_native_ids_only_from_current_accoun
     as_group(w)
     assert not await projected(c, w, "qq_fetch_custom_face_detail", "qq_delete_custom_face")
     assert (await run("qq_delete_custom_face", ref))["status"] == "denied"
+
+
+async def test_napcat_reactions_are_group_only_even_with_a_private_message_reference(setup):
+    run, c, calls, _, w, *_ = setup
+    await observe_version(c, stable_instance=w.origin_instance_id)
+    await witnessed(setup, "emoji")
+    args = {"message_ref": SOURCE, "emoji_ref": SOURCE}
+    names = {"qq_set_msg_emoji_like", "qq_get_emoji_likes", "qq_fetch_emoji_like"}
+    assert set(await projected(c, w, *names, "qq_messages_reply")) == {"qq_messages_reply"}
+    for name in names:
+        response = await run(name, args)
+        assert (response["status"], response["evidence_type"]) == ("unsupported", "group_only")
+    assert not {action for action, _ in calls} & {name[3:] for name in names}
+
+
+async def test_napcat_group_reactions_recheck_write_setting_and_inner_receipt(setup):
+    run, c, calls, res, w, *_ = setup
+    await observe_version(c, stable_instance=w.origin_instance_id)
+    as_group(w)
+    await witnessed(setup, "emoji")
+    args = {"message_ref": SOURCE, "emoji_ref": SOURCE}
+    reads = {"qq_get_emoji_likes", "qq_fetch_emoji_like"}
+    write = "qq_set_msg_emoji_like"
+    assert set(await projected(c, w, *reads, write)) == reads | {write}
+    for data, expected in (
+        ({"result": 0}, "submitted"),
+        ({"result": True}, "submitted"),
+        ({"result": False}, "failed"),
+        ({"result": 9}, "failed"),
+        ({"result": 0, "ok": False}, "failed"),
+        ({"result": 0, "errMsg": "private-transport-detail"}, "failed"),
+        (None, "unknown"),
+        ({}, "unknown"),
+        ({"result": "0"}, "unknown"),
+    ):
+        res["set_msg_emoji_like"] = data
+        before = len(calls)
+        response = await run(write, args)
+        assert response["status"] == expected, response
+        assert "private-transport-detail" not in str(response)
+        assert [p for a, p in calls[before:] if a == "set_msg_emoji_like"] == [
+            {"message_id": "-456", "emoji_id": "128077"}
+        ]
+    c._config = replace(c._config, emoji_like_enabled=False)
+    before = len(calls)
+    assert (await run(write, args))["status"] == "denied"
+    assert all(action != "set_msg_emoji_like" for action, _ in calls[before:])
+    assert set(await projected(c, w, *reads, write)) == reads
+    res["get_emoji_likes"] = {"emoji_like_list": []}
+    assert (await run("qq_get_emoji_likes", args))["status"] == "observed"
+    assert (
+        "get_emoji_likes",
+        {"message_id": "-456", "emoji_id": "128077", "group_id": "33333"},
+    ) in calls
 
 
 async def test_reactions_are_scoped_to_original_group_message_and_emoji(snow):
