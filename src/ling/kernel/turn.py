@@ -177,7 +177,7 @@ from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import track_calls
 from ling.models.router import ModelRouter, RequestWithdrawn, StreamOutcome
-from ling.ops.diagnostics import new_ref, reason_text, record, scope
+from ling.ops.diagnostics import PRIVATE_ACTION_FAILURES, new_ref, reason_text, record, scope
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig
@@ -2693,28 +2693,48 @@ class TurnCoordinator:
                         async with track_calls(purpose, turn_id, attempt=attempt) as model_calls, batches:
                             if qq_browse is not None and group_view is not None:
                                 qq_browse.model_calls = model_calls
-                            await self._stream_main_text(
-                                messages=messages,
-                                window_id=window_id,
-                                config=config,
-                                profile=profile,
-                                token=token,
-                                queue=queue,
-                                floor=floor,
-                                ledger=tool_ledger,
-                                rounds=tool_rounds,
-                                on_visible=_push_visible,
-                                state=stream_state,
-                                allow_fallback=not private_reference,
-                                request_guard=protect_recall, note_request=note_request,
-                                refresh_group=refresh_group if group_view is not None else None,
-                            )
-                            candidate = stream_state.candidate
-                            if candidate and not (
-                                stream_state.error or stream_state.stopped or token.stopped
-                                or stream_state.operation_unconfirmed
-                            ):
-                                selection = stream_state.selection = candidate.finish()
+
+                            while True:
+                                await self._stream_main_text(
+                                    messages=messages,
+                                    window_id=window_id,
+                                    config=config,
+                                    profile=profile,
+                                    token=token,
+                                    queue=queue,
+                                    floor=floor,
+                                    ledger=tool_ledger,
+                                    rounds=tool_rounds,
+                                    on_visible=_push_visible,
+                                    state=stream_state,
+                                    allow_fallback=not private_reference,
+                                    request_guard=protect_recall, note_request=note_request,
+                                    refresh_group=refresh_group if group_view is not None else None,
+                                )
+                                if (stream_state.error or stream_state.stopped or token.stopped
+                                        or stream_state.operation_unconfirmed):
+                                    candidate = None
+                                    break
+                                candidate = stream_state.candidate
+                                if not candidate:
+                                    break
+                                selection = candidate.finish()
+                                if (channel not in {"onebot", "qqbot"} or self._initiative
+                                        or tool_ledger.batches or tool_ledger.executed or tool_ledger.explicit_tool_id
+                                        or not candidate.reselect_private(selection)):
+                                    break
+                                # The entire invalid draft is still held. Renew only the trusted menu;
+                                # no draft, tool call, or previously delivered part is replayed.
+                                from ling.inbound_diagnostics import publish_inbound
+
+                                record("dialogue", "private_action", "retrying", stage="first",
+                                       code=selection.rejection, turn_id=turn_id, owner_only=True, is_group=False)
+                                await publish_inbound(
+                                    channel=channel, is_group=False, message_ids=settlement.source_ids,
+                                    status="processing", reason="private_action_retry", turn_id=turn_id,
+                                )
+                            if candidate:
+                                stream_state.selection = selection
                                 if candidate.menu.group:
                                     live_state = await session.scalar(select(Turn.state).where(
                                         Turn.id == turn_id, Turn.window_id == window_id, Turn.attempt == attempt,
@@ -2731,7 +2751,8 @@ class TurnCoordinator:
                                     source=source_account, subject=subject_id, origins=mention_origins,
                                 ):
                                     raise stream_state.action_error(
-                                        "group_target_changed", "本轮动作声明无效，已阻止发送", denied=True,
+                                        "group_target_changed" if candidate.menu.group else "private_action_target_changed",
+                                        "本轮动作对象已不可用，已阻止发送", denied=True,
                                     )
                                 group_target = selection.first("引用") or selection.first("贴表情")
                                 selected_id = compiled.action_sources.get(group_target.target) if group_target else None
@@ -4075,6 +4096,8 @@ class TurnCoordinator:
         if error is not None:
             state = TurnState.failed
             code: ErrorCode | None = (
+                ErrorCode.conflict if error.diagnostic_code == "private_action_target_changed" else
+                ErrorCode.invalid_model_output if error.diagnostic_code in PRIVATE_ACTION_FAILURES else
                 ErrorCode.rate_limited
                 if error.kind == ModelErrorKind.error and error.http_status == 429
                 else ErrorCode(error.kind.value)
@@ -4908,6 +4931,8 @@ class TurnCoordinator:
                 "message_id": actor_message.message_id if actor_message else None,
                 "model": target_label,
                 "error": code.value if code else None,
+                **({"diagnostic_code": error.diagnostic_code}
+                   if error and error.diagnostic_code in PRIVATE_ACTION_FAILURES else {}),
                 **({"ticket_retry": retry_step} if retry_step else {}),
                 **interaction_output,
                 "attempt": attempt,
@@ -5448,7 +5473,8 @@ class TurnCoordinator:
                 note_request(prepared)
             return prepared
 
-        if not ledger.enabled:
+        private_retry = bool(state.candidate and not state.candidate.menu.group and state.candidate.menu.reselect)
+        if not ledger.enabled and not private_retry:
             # 普通轮次：一次调用，逐帧外发。**不**经过工具装配器，
             # 也**不**发 ``tools`` 字段（默认关闭时连请求形状都不变）。
             streamed = ""
@@ -5609,7 +5635,7 @@ class TurnCoordinator:
             expected = "send_recall" if args.get("recall_after_send") else "send"
             return "approved" if answer["action"] == expected else None
 
-        retry_group_format = False
+        retry_selection = private_retry
         refreshed_group = False
         try:
             while True:
@@ -5655,7 +5681,7 @@ class TurnCoordinator:
                         )), *request_messages]
                 prepare_view = partial(
                     ledger.project, definitions, config, profile, step_messages, pinned_target,
-                    allowed=step_tools, stopped=stop_active or retry_group_format or refreshed_group,
+                    allowed=step_tools, stopped=stop_active or retry_selection or refreshed_group,
                     allow_search=rounds.batches + 1 < batch_limit and rounds.executed + 1 < MAX_TOOL_CALLS_PER_TURN,
                     next_scope=extended if rounds.batches + 1 == MAX_TOOL_BATCHES and extended else None,
                 )
@@ -5685,7 +5711,7 @@ class TurnCoordinator:
                     config,
                     profile=profile,
                     messages=await wire(
-                        step_messages, tool_stream_scope, renew=rounds.batches > 0 or retry_group_format or refreshed_group,
+                        step_messages, tool_stream_scope, renew=rounds.batches > 0 or retry_selection or refreshed_group,
                     ),
                     tools=request_tools,
                     # 批次用满后必须**不再提调用**：预算没了就该说实话，
@@ -5697,6 +5723,8 @@ class TurnCoordinator:
                     **tool_stream_scope,
                 ):
                     state.observe(outcome)
+                    if private_retry and (chunk.is_tool_event() or chunk.finish_reason == "tool_calls"):
+                        raise state.action_error("private_action_tool_retry", "重选私聊动作时不执行工具", denied=True)
                     if not recorded:
                         recorded = True
                         ledger.offered.update(t.name for t in advertised)
@@ -5729,10 +5757,11 @@ class TurnCoordinator:
                     state.delivered = delivered
                     state.target_label = target_label
                     return
+                unfinished = "group_unfinished_tool" if state.candidate and state.candidate.menu.group else "private_unfinished_tool"
                 if calls.calls and not tool_finish:
-                    raise state.action_error("group_unfinished_tool", "模型没有完成工具步骤，未执行")
+                    raise state.action_error(unfinished, "模型没有完成工具步骤，未执行")
                 proposals = calls.proposed()
-                if (retry_group_format or refreshed_group) and proposals:
+                if (retry_selection or refreshed_group) and proposals:
                     raise state.action_error("group_tool_retry", "重选群聊输出时不执行工具", denied=True)
                 if (proposals or ledger.explicit_tool_id) and (
                     stop_active or self._emergency_stops.is_stopped(window_id)
@@ -5751,7 +5780,7 @@ class TurnCoordinator:
                         await on_visible(state.delivered)
                         return
                     if tool_finish:
-                        raise state.action_error("group_unfinished_tool", "模型结束了工具步骤，但没有提供可解析的调用")
+                        raise state.action_error(unfinished, "模型结束了工具步骤，但没有提供可解析的调用")
                     # A missing decision is not permission to speak. Ask once on
                     # the same context, without replaying the draft or any tools.
                     candidate = state.candidate
@@ -5767,14 +5796,14 @@ class TurnCoordinator:
                             state.group_retry = True
                             state.group_recorded = False
                             continue
-                    if (not retry_group_format and not refreshed_group and not stop_active and not ledger.explicit_tool_id
+                    if (not retry_selection and not refreshed_group and not stop_active and not ledger.explicit_tool_id
                             and candidate and candidate.menu.group and not candidate.menu.preselected
                             and candidate.menu.prompt and not candidate.truncated and candidate_text
                             and not "".join(candidate_text).lstrip().startswith("<<<")):
                         state.group_decision("group_missing_label", "retrying")
                         state.group_retry = True
                         state.group_recorded = False
-                        retry_group_format = True
+                        retry_selection = True
                         # Renew the trusted menu in place. Keep the audience, request
                         # guard and any pinned tool results. Never replay the draft.
                         candidate.menu.reselect = True
@@ -6608,9 +6637,11 @@ class _StreamState:
     operation_unconfirmed: bool = False
 
     def action_error(self, code: str, message: str, *, denied: bool = False) -> ModelError:
-        group = self.candidate and self.candidate.menu.group
-        self.group_decision(code, "denied" if denied else "failed")
-        return ModelError(ModelErrorKind.error, message, retriable=False, diagnostic_code=code if group else "")
+        if code in PRIVATE_ACTION_FAILURES:
+            message = PRIVATE_ACTION_FAILURES[code]
+        else:
+            self.group_decision(code, "denied" if denied else "failed")
+        return ModelError(ModelErrorKind.error, message, retriable=False, diagnostic_code=code)
 
     def group_decision(self, code: str, outcome: str) -> None:
         if self.group_recorded or not self.candidate or not self.candidate.menu.group:

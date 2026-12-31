@@ -70,6 +70,7 @@ ACTIONS = {
     "graph_rebuild": "记忆星图重建",
     "media_describe": "媒体描述",
     "video_read": "视频读取",
+    "private_action": "私聊动作核对",
     "group_decision": "群聊参与选择",
     "activity_decision": "自主活动决策",
     "activity_tool": "自主活动工具",
@@ -129,7 +130,18 @@ CALL_ACTIONS = frozenset(
         "delivery",
     ]
 )
+PRIVATE_ACTION_FAILURES = {
+    "private_action_format": "私聊动作声明格式或组合无效",
+    "private_action_code": "私聊动作码与本次请求不匹配",
+    "private_action_unoffered": "动作或对象不在本轮私聊菜单内",
+    "private_action_truncated": "私聊动作声明被截断",
+    "private_action_target_changed": "私聊动作的目标已撤回或不可见",
+    "private_action_tool_retry": "重新选择私聊动作时返回了工具调用，未执行",
+    "private_unfinished_tool": "私聊工具调用没有完整结束",
+}
 _REASONS = {
+    **PRIVATE_ACTION_FAILURES,
+    "invalid_model_output": "模型输出未通过格式校验",
     "authentication": "服务拒绝认证，请核对凭据",
     "invalid_request": "服务未接受请求参数",
     "invalid_audio": "无法解码音频",
@@ -416,6 +428,8 @@ def reason_text(code: object, *, platform: bool = False) -> str:
 
 def turn_failure_text(code: object, diagnostic_code: object = None) -> str:
     """Only accept registered reasons for chat. A model 401 is unrelated to the user's login."""
+    if isinstance(diagnostic_code, str) and diagnostic_code in PRIVATE_ACTION_FAILURES:
+        return PRIVATE_ACTION_FAILURES[diagnostic_code]
     if diagnostic_code in (
         "tool_stream_invalid", "context_window_exceeded", "model_total_timeout", "model_first_response_timeout",
         "global_quota_exhausted", "quota_unavailable",

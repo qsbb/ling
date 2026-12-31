@@ -20,6 +20,9 @@ describe('API error formats', () => {
   it('模型鉴权不提示重新登录，非公开的原始异常不显示', () => {
     expect(explainTurnError({ code: 'unauthorized' }).reason).toContain('模型服务');
     expect(explainTurnError({ code: 'quota_exhausted' }).reason).toContain('额度');
+    expect(explainTurnError({ code: 'invalid_model_output' })).toMatchObject({
+      reason: '模型输出未通过格式校验', retriable: false,
+    });
     expect(explainTurnError({ code: 'provider_timeout', message: '等待图片理解超时' }).reason).toBe('等待图片理解超时');
     expect(explainError(new Error('private upstream')).reason).not.toContain('private upstream');
   });

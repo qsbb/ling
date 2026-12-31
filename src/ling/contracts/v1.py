@@ -209,6 +209,7 @@ class ErrorCode(StrEnum):
     provider_unavailable = "provider_unavailable"
     provider_timeout = "provider_timeout"
     provider_error = "provider_error"
+    invalid_model_output = "invalid_model_output"
     cancelled = "cancelled"
     unsupported_capability = "unsupported_capability"
     config_invalid = "config_invalid"

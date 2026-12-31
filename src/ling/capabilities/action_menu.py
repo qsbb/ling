@@ -215,6 +215,8 @@ class ActionMenu:
             return ""
         start = f"{_PREFIX}{self.code} "
         ordinary = "普通回复直接写正文，不加前缀。对话、邀约、拒绝和人物动作都用普通文字表达。"
+        if self.reselect:
+            ordinary = "上次的动作声明无效，草稿没有发送。请重新选择，只用本次列出的选项和新动作码。不要调用工具。" + ordinary
         if self.delay and len(entries) == 1:
             self.prompt = (
                 f"{ordinary}\n"
@@ -300,11 +302,11 @@ class ActionMenu:
         if newline:
             line = line.removesuffix("\r")
         start = _PREFIX + self.code + " "
-        reject = Selection(rejected=True)
+        reject = Selection(rejected=True, rejection="private_action_format")
+        if not self.prompt or not line.startswith(start):
+            return Selection(rejected=True, rejection="private_action_code")
         if (
-            not self.prompt
-            or not line.startswith(start)
-            or not line.endswith(">>")
+            not line.endswith(">>")
             or len(line)
             > len(start) + 2 + (MAX_TARGETS + 4) * (3 + max([12, *(len(k) for k in self.choices)]))
         ):
@@ -320,7 +322,7 @@ class ActionMenu:
     def _resolve(
         self, entries: Sequence[str], body: str, intention: dict[str, str] | None = None,
     ) -> Selection:
-        reject = Selection(rejected=True)
+        reject = Selection(rejected=True, rejection="group_format" if self.group else "private_action_format")
         if len(entries) != len(set(entries)):
             return reject
         if self.group and entries and entries[0] in {"旁听", "等待", "离开", "沉默"}:
@@ -382,7 +384,7 @@ class ActionMenu:
             elif item in self.choices:
                 controls.append(self.choices[item])
             else:
-                return Selection(rejected=True, rejection="group_unoffered") if self.group else reject
+                return Selection(rejected=True, rejection="group_unoffered" if self.group else "private_action_unoffered")
         return Selection(body, tuple(controls), intention=intention)
 
 
@@ -416,8 +418,20 @@ class Candidate:
                 return Selection(rejected=True, rejection="group_target_changed")
             self.finished = True
         if self.truncated and (self.menu.group or self.held):
-            return Selection(rejected=True, rejection="group_truncated" if self.menu.group else "")
+            return Selection(rejected=True, rejection="group_truncated" if self.menu.group else "private_action_truncated")
         return self.menu.parse(self.held)
+
+    def reselect_private(self, selection: Selection) -> bool:
+        """只丢弃未对外可见的无效声明，保留原始菜单定位，下一次请求换码。"""
+        if (self.menu.group or self.menu.call or self.menu.reselect or not self.menu.prompt
+                or self.plain or self.truncated or not self.held
+                or selection.rejection not in {
+                    "private_action_format", "private_action_code", "private_action_unoffered",
+                }):
+            return False
+        self.held = ""
+        self.menu.reselect = True
+        return True
 
 
 async def recent_people(

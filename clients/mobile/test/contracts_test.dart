@@ -9,6 +9,7 @@ void main() {
   test('聊天失败区分模型凭据和额度，历史保留没有生成正文的原因', () {
     expect(turnFailureText('unauthorized'), contains('模型服务'));
     expect(turnFailureText('quota_exhausted'), contains('额度'));
+    expect(turnFailureText('invalid_model_output'), contains('格式校验'));
     expect(turnFailureText('private upstream'), isNull);
     final message = ChatMessage(
         messageId: 'm',

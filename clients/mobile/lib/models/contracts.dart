@@ -110,6 +110,7 @@ String? turnFailureText(String? code) => switch (code) {
       'provider_timeout' => '模型响应超时',
       'provider_unavailable' => '模型服务不可用',
       'provider_error' => '模型调用失败',
+      'invalid_model_output' => '模型输出未通过格式校验',
       'unsupported_capability' => '当前模型不支持所需能力',
       'secret_missing' => '模型服务尚未配置凭据',
       'config_invalid' => '模型配置未通过校验',

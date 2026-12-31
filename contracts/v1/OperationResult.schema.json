@@ -11,6 +11,7 @@
         "provider_unavailable",
         "provider_timeout",
         "provider_error",
+        "invalid_model_output",
         "cancelled",
         "unsupported_capability",
         "config_invalid",
