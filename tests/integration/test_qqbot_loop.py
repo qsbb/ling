@@ -295,10 +295,12 @@ async def test_two_members_share_one_group_window(logged_in: TestEnv) -> None:
 # ---------------------------------------------------------------- 被动回复闭环
 
 
-async def test_private_message_gets_a_passive_reply(logged_in: TestEnv) -> None:
+@pytest.mark.parametrize("proof", [None, "pending", "proven"])
+async def test_private_message_gets_a_passive_reply(logged_in: TestEnv, proof: str | None) -> None:
     """核心验收：一条私聊消息最终真的发出了带 msg_id 的被动回复。"""
     _connector, fake = _install(logged_in)
-    await _bind(logged_in)
+    if proof:
+        await _bind(logged_in, proof=proof)
 
     response = await _post(logged_in, _c2c_event("在吗", msg_id="qq-msg-1"))
     assert response.status_code == 200, response.text
@@ -306,6 +308,9 @@ async def test_private_message_gets_a_passive_reply(logged_in: TestEnv) -> None:
     assert body["accepted"] is True, body
     assert body["decision"] == "reply", body
     assert body["delivered"] is True, body
+    async with session_scope() as db:
+        subject = (await db.scalars(select(Window.subject_id).where(Window.channel == "qqbot"))).one()
+        assert (subject == logged_in.subject_id) == (proof == "proven")
 
     assert fake.sends, "没有任何发送请求 —— 闭环没打通"
     call = fake.sends[0]

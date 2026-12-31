@@ -34,7 +34,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.audit import behavior_event, hash_account_ref
+from ling.audit import behavior_event
 from ling.contracts.v1 import (
     InteractionEnvelope,
     LightInteractionAction,
@@ -790,9 +790,8 @@ class InboundBridge:
         test_mode_default: bool = True,
         # 群里回复是否 @ 发言人。多人说话时靠它分清在回谁。
         group_mention_on_reply: bool = True,
-        # 私聊里没绑定过的号是否自动注册成独立自然人（不合并）。默认关：
-        # 白名单已经在管"谁能说话"，这一项管的是"说完之后挂在谁名下"。
-        auto_register_private: bool = False,
+        # 普通私聊可独立建档，登录身份另行验证。
+        auto_register_private: bool = True,
         # 这条消息只能看、不能主动回（准入判定的 `observe_only`）。
         # 与 `_defer_group_attention` 的区别：那个是**配置**说"群消息先放着"，
         # 这个是**这条消息**没有回复资格——哪怕配置允许立即回，也不该开口。
@@ -837,6 +836,7 @@ class InboundBridge:
         self._test_mode_default = test_mode_default
         self._group_mention_on_reply = group_mention_on_reply
         self._auto_register_private = auto_register_private
+        self._independent_contact = False
         self._observe_only = observe_only
         self._reply_when_addressed = reply_when_addressed
         self._trusted_instance_key = trusted_instance_key
@@ -867,10 +867,7 @@ class InboundBridge:
             self._merged_message_ids = tuple(
                 mid for mid in ticket.message_ids if mid != resume_message_id
             )
-        # 1) 身份：私聊只接受**已证明**的绑定（不猜）；群聊允许"只认识账号"。        #
-        # 原来群里没走过绑定流程的人整条被拒——她只能听见已绑定的人说话，
-        # 等于在有别人的群里是聋的。现在群里自动建 known 级 subject：
-        # 能听见，但记忆只限本群、跨窗召回不开放（见 IDENTITY-MULTIUSER-DESIGN）。
+        # 1) 通过出入许可的发信人可以独立对话。只有证明匹配才能使用登录身份。
         # 群聊判定走**唯一实现**（`kernel/visibility.py`）。原来是
         # `":group:" in window_ref` 的**子串**匹配，会把
         # `onebot:private:group:123` 这类私聊标识误判成群聊——而这个值下面
@@ -908,56 +905,27 @@ class InboundBridge:
                         processing_status="ignored", processing_reason="group_route_changed", decision="record_only",
                     )
         private_path = None
-        if not is_group and getattr(self._connector, "connector_id", "") == "onebot":
+        connector_id = getattr(self._connector, "connector_id", "")
+        if not is_group and connector_id in {"onebot", "qqbot"}:
             private_path = (
                 self._trusted_instance_key[1] if self._trusted_instance_key else "",
                 getattr(self._connector, "configured_account_id", "") or "",
             )
         subject_id = await identity.resolve_account(
             envelope.connector_instance, envelope.account_ref or "", private_path=private_path,
-            pin_route=not (resume_message_id or ticket),
+            pin_route=connector_id == "onebot" and not (resume_message_id or ticket),
         )
-        self._verified_private_path = private_path if subject_id else None
-        if subject_id is None and is_group:
+        self._private_path = private_path
+        self._independent_contact = not is_group and subject_id is None
+        if subject_id is None and (is_group or self._auto_register_private):
+            name = envelope.sender_nickname or getattr(envelope, "sender_name", None)
             subject_id = await identity.resolve_or_provision(
-                envelope.connector_instance,
-                envelope.account_ref or "",
-                # 建档写的是**昵称**（人级、跨群稳定），不是群名片。
-                # 用名片建号 = "首条消息就把这个群的称呼写成这个人的名字"，
-                # 之后 A/B 群互相覆盖，是跨群污染的源头。老连接器不发
-                # ``sender_nickname`` 时才退回 ``sender_name``。
-                display_name=envelope.sender_nickname or getattr(envelope, "sender_name", None),
+                envelope.connector_instance, envelope.account_ref or "",
+                display_name=name, independent_only=not is_group,
             )
-        # 私聊里没绑定过的号**注册成独立自然人**，不并到任何人身上。
-        #
-        # 为什么只注册不合并：给一个号分配身份，和"认定它和主人是同一个人"
-        # 是两件事。前者只是让消息有个主体可挂，后者会**共享主人的全部记忆**
-        # ——那是安全决定，必须由管理员在后台看过是谁之后手动做
-        # （`/relationships` 页的合并/拆开），不能由一条私聊自动达成。
-        if subject_id is None and not is_group and self._auto_register_private:
-            subject_id = await identity.resolve_or_provision(
-                envelope.connector_instance,
-                envelope.account_ref or "",
-                independent_only=True,
-                # 同上一处：人名取昵称，不取群名片（私聊本来就没有名片，
-                # 但连接器实现可能把备注/别名塞进 sender_name，逻辑统一）。
-                display_name=envelope.sender_nickname or getattr(envelope, "sender_name", None),
-            )
-            if subject_id is not None:
-                logger.info(
-                    "私聊账号未绑定，已注册为独立自然人（待管理员确认是否合并）：%s/%s",
-                    envelope.connector_instance,
-                    envelope.account_ref,
-                )
-                emit_event(
-                    logger,
-                    logging.INFO,
-                    event_name="identity_auto_registered",
-                    message="私聊账号自动注册为自然人",
-                    attributes={
-                        "connector": envelope.connector_instance,
-                        "account_ref_hash": hash_account_ref(envelope.account_ref or ""),
-                    },
+            if subject_id is None and private_path:
+                subject_id = await identity.separate_private_contact(
+                    envelope.connector_instance, envelope.account_ref or "", private_path, display_name=name,
                 )
         if subject_id is None:
             return BridgeResult(
@@ -1039,7 +1007,7 @@ class InboundBridge:
             if resume_message_id is None:
                 # 续跑不能替来源不明的历史消息补认当前实例。
                 self._legacy_message_origin = legacy_origin
-        if not is_group and window.platform_identity is not None:
+        if not is_group and not self._independent_contact and window.platform_identity is not None:
             # Equivalent OneBot transports may provision a different namespace
             # binding for the same verified native peer. The existing private
             # window retains its established subject and access scope.
@@ -3526,7 +3494,7 @@ class InboundBridge:
                 return await resolve_platform_window(
                     self._session, actor_id=self._actor_id, persona_id=str(self._persona_id or ""),
                     subject_id=subject_id, channel=channel, reference=reference, account=account,
-                    instance_key=instance_key,
+                    instance_key=instance_key, independent_contact=self._independent_contact and not is_group,
                 )
 
         lock_key = "ling-window-origin:" + ":".join(
@@ -4477,14 +4445,17 @@ class InboundBridge:
         async def projection_allowed() -> bool:
             if self._ticket and not await self._ticket.claim.current(self._session):
                 return False
-            route = getattr(self, "_verified_private_path", None)
+            identity = IdentityService(self._session)
+            if self._independent_contact and not await identity.independent_contact(subject_id):
+                return False
+            route = getattr(self, "_private_path", None)
             if not is_group and route and (
                 getattr(self._connector, "_ling_runtime_active", True) is False
                 or getattr(self._connector, "login_account_mismatch", False)
                 or (getattr(self._connector, "configured_account_id", "") or "") != route[1]
-                or await IdentityService(self._session).resolve_account(
+                or await identity.resolve_account(
                     envelope.connector_instance, envelope.account_ref or "", private_path=route,
-                ) != subject_id
+                ) != (None if self._independent_contact else subject_id)
             ):
                 return False
             # A permission can change while the delivery ledger claims the

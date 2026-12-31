@@ -920,6 +920,38 @@ class IdentityService:
                     claimed.append((routed[account_id], begin, end or now))
         return DetachedSubject(previous, tuple(labels), tuple(claimed))
 
+    async def independent_contact(self, subject_id: str) -> bool:
+        """独立联系人不能借登录、合并或其他已验证账号取得额外身份。"""
+        return await self._session.scalar(select(Subject.id).where(
+            Subject.id == subject_id, Subject.merged_into.is_(None), Subject.trust_level == self.TRUST_KNOWN,
+            ~exists(select(User.id).where(User.subject_id == subject_id)),
+            ~exists(select(ActorAccount.id).where(
+                ActorAccount.subject_id == subject_id, ActorAccount.proof.in_(self.PROVEN_LEVELS),
+                ActorAccount.revoked_at.is_(None),
+            )),
+        )) is not None
+
+    async def separate_private_contact(
+        self, namespace: str, account: str, path: tuple[str, str], *, display_name: str | None,
+    ) -> str | None:
+        """已有登录、撤销或异路证明占用账号时，保留原记录，普通私聊另用独立身份。"""
+        if not account or not all(path):
+            return None
+        await lock_account(self._session, namespace, account)
+        binding = await self._session.scalar(select(ActorAccount).where(
+            ActorAccount.connector_instance == namespace, ActorAccount.external_account_id == account,
+        ).execution_options(populate_existing=True))
+        if not binding:
+            return None
+        # 仅在同一绑定版本和接收路径内复用。撤权后不能找回验证前的窗口。
+        key = (binding.id, binding.updated_at.isoformat(), *path)
+        subject_id = "subj_" + hash_token(repr(key))[:24]
+        if await self._session.get(Subject, subject_id):
+            return subject_id if await self.independent_contact(subject_id) else None
+        self._session.add(Subject(id=subject_id, display_name=(display_name or "联系人")[:128]))
+        await self._session.flush()
+        return subject_id
+
     async def resolve_or_provision(
         self,
         connector_instance: str,
@@ -935,7 +967,7 @@ class IdentityService:
 
         自动建的不是"已证明的身份"，只是"我认识这个账号了"：
         `proof` 保持 `pending`，`trust_level` 为 `known`，
-        记忆只能写 `group_scope`，跨窗召回不开放。
+        群聊按群隔离，普通私聊使用独立窗口，不获得登录身份的记忆权限。
 
         传空账号返回 None——无法识别的人不建 subject，避免所有缺字段的事件
         挤进同一个 subject 里。
@@ -964,13 +996,10 @@ class IdentityService:
         if existing is not None:
             if existing.revoked_at:
                 return None
-            if independent_only:
-                # A pending claim or alias must never auto-register a private
-                # sender into an account belonging to a login, even after a race.
-                owner = await self._session.get(Subject, existing.subject_id, populate_existing=True)
-                if (existing.proof != "pending" or not owner or owner.merged_into or
-                        await self._session.scalar(select(User.id).where(User.subject_id == owner.id).limit(1))):
-                    return None
+            if independent_only and (
+                existing.proof != "pending" or not await self.independent_contact(existing.subject_id)
+            ):
+                return None
             if existing.proof in self.PROVEN_LEVELS:
                 return await self.canonical_subject(existing.subject_id)
             return existing.subject_id
@@ -982,7 +1011,7 @@ class IdentityService:
             Subject(
                 id=subject_id,
                 # 名字只是标签：同名不同人靠 subject_id 区分，绝不靠名字。
-                display_name=(display_name or "群友")[:128],
+                display_name=(display_name or ("联系人" if independent_only else "群友"))[:128],
                 proof_level="password",
                 trust_level=self.TRUST_KNOWN,
             )

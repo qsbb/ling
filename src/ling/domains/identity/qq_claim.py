@@ -25,6 +25,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.infra.platform_messages import has_recall_marker, recall_keys
+from ling.infra.platform_window import contact_window_identity
 from ling.infra.security import hash_token, new_id
 
 # Same review period as a private import confirmation. Never persist the instruction itself.
@@ -81,7 +82,9 @@ async def _candidate(db: AsyncSession, namespace: str, account: str, *, lock: bo
     return await db.scalar(query.with_for_update() if lock else query)
 
 
-async def _check_holder(db: AsyncSession, candidate: ActorAccount, subject: str) -> Subject | None:
+async def _check_holder(
+    db: AsyncSession, candidate: ActorAccount, subject: str, receiver: Receiver,
+) -> Subject | None:
     """Only an unambiguous channel alias may be acquired. Never take another login."""
     if candidate.subject_id == subject:
         return None
@@ -95,6 +98,12 @@ async def _check_holder(db: AsyncSession, candidate: ActorAccount, subject: str)
         ))
     ):
         raise conflict("此账号已有其他归属，请先在人物名册核对")
+    # 只有同一发信人、接收机器人和实例的普通私聊不构成归属冲突。
+    # 验证后使用独立的本人窗口，之前的对话不转移、不重放。
+    reference = f"{receiver.namespace}:private:{candidate.external_account_id}"
+    contact_id = contact_window_identity(
+        receiver.actor, "onebot", reference, receiver.account, receiver.instance, holder.id,
+    )
     if (
         await db.scalar(select(Subject.id).where(Subject.merged_into == holder.id).limit(1))
         or await db.scalar(select(ActorAccount.id).where(
@@ -102,6 +111,11 @@ async def _check_holder(db: AsyncSession, candidate: ActorAccount, subject: str)
         ).limit(1))
         or await db.scalar(select(Window.id).where(
             Window.subject_id == holder.id, Window.visibility == "subject_private",
+            Window.platform_identity.is_distinct_from(contact_id)
+            | Window.origin_instance_id.is_distinct_from(receiver.instance)
+            | Window.platform_account_ref.is_distinct_from(receiver.account)
+            | Window.connector_window_ref.is_distinct_from(reference)
+            | (Window.channel != "onebot") | (Window.actor_id != receiver.actor),
         ).limit(1))
     ):
         raise conflict("该档案还有独立账号、私聊或其他关联，请先在人物名册分清来源")
@@ -118,7 +132,7 @@ async def issue(db: AsyncSession, user: UserView, receiver: Receiver, account: s
         raise conflict()
     candidate = await _candidate(db, receiver.namespace, account, lock=False)
     if candidate:
-        await _check_holder(db, candidate, user.subject_id)
+        await _check_holder(db, candidate, user.subject_id, receiver)
     await db.execute(update(QQAccountClaim).where(
         QQAccountClaim.user_id == user.id, QQAccountClaim.instance_id == receiver.instance,
         QQAccountClaim.actor_id == receiver.actor, QQAccountClaim.status.in_(("waiting", "received")),
@@ -193,7 +207,7 @@ async def confirm(db: AsyncSession, row: QQAccountClaim, receiver: Receiver) -> 
     ):
         raise conflict()
     if target:
-        alias = await _check_holder(db, target, row.subject_id)
+        alias = await _check_holder(db, target, row.subject_id, receiver)
         if alias:
             alias.merged_into = row.subject_id
     if not await current(db, receiver, lock=True):

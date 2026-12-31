@@ -321,25 +321,25 @@ async def test_private_chat_focus_keeps_history_available_for_explicit_reference
     assert windows == [window_id]
 
 
-async def test_unbound_account_not_accepted(logged_in: TestEnv) -> None:
-    """未绑定账号不进主链（不猜身份）。"""
+@pytest.mark.parametrize("pending_login", [False, True])
+async def test_private_contact_cannot_take_login_identity(logged_in: TestEnv, pending_login: bool, monkeypatch) -> None:
+    _simulate_send_intervals(monkeypatch)
     fake = FakeOneBot()
     _install(logged_in, fake)
-    response = await _post(logged_in, _event_body())
-    body = response.json()
-    assert body["accepted"] is False
-    assert "绑定" in body["reason"]
-    assert fake.sent == [], "未绑定账号却发出了消息"
-
-
-async def test_unproven_binding_not_accepted(logged_in: TestEnv) -> None:
-    """proof=pending 的绑定不算已证明（此前实现的身份缺口）。"""
-    fake = FakeOneBot()
-    _install(logged_in, fake)
-    await _bind(logged_in, proof="pending")
-    body = (await _post(logged_in, _event_body())).json()
-    assert body["accepted"] is False
-    assert fake.sent == []
+    if pending_login:
+        await _bind(logged_in, proof="pending")
+    for mid in (771, 772):
+        before = len(fake.sent)
+        body = (await _post(logged_in, _event_body(message_id=mid))).json()
+        assert body["accepted"] and body["delivered"], body
+        sent = [r for r in fake.sent[before:] if r["action"] == "send_private_msg"]
+        assert len(sent) == body["parts_sent"] > 0
+        assert all(str(r["body"]["user_id"]) == QQ_USER for r in sent)
+    async with session_scope() as db:
+        assert await IdentityService(db).resolve_account(CFG.instance_id, QQ_USER) is None
+        room = (await db.scalars(select(Window).where(Window.channel == "onebot"))).one()
+        assert room.subject_id != logged_in.subject_id
+        assert not await IdentityService(db).owns_private_window(room, room.subject_id)
 
 
 # ------------------------------------------------------------------ 去重与验签
