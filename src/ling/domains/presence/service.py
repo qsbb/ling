@@ -561,20 +561,17 @@ class PresenceService:
         # clear_scene 会把有效期设为当前时刻，主动清空与旧场景自然过期需要区分。
         expired = row.state != "unknown" and valid_until is not None and valid_until <= now
         if not expired and row.origin == "simulated" and row.activity_id:
-            from ling.domains.evidence_kinds import schedule_outcome
-            from ling.domains.schedule_sources import (
-                body_rest_ended,
-                legacy_window_end,
-                schedule_current,
-            )
+            from ling.domains.evidence_kinds import schedule_choice, schedule_outcome
+            from ling.domains.schedule_sources import legacy_window_end, schedule_current
             from ling.infra.models import ActivityRow
 
             activity = await self._session.get(ActivityRow, row.activity_id, populate_existing=True)
             if any(isinstance(ref, str) and ref.startswith("schedule_segment:") for ref in row.source_event_ids or ()):
+                # 兼容旧版把一次身体动作登记为整段场景的记录。休息由身体时钟单独维护。
                 expired = (
                     not activity or activity.actor_id != self._actor_id or schedule_outcome(activity) != "simulating"
+                    or schedule_choice(activity) == "body"
                     or not await schedule_current(self._session, activity, now=now)
-                    or await body_rest_ended(self._session, activity, now=now)
                 )
             elif activity and activity.origin == "simulated" and activity.plan_id and not activity.schedule_segment_id:
                 # 旧场景未存来源标记，且通用 TTL 可能长于计划。暂停、撤回和改期立即生效。

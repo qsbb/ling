@@ -140,6 +140,9 @@ async def scene(
     row = await db.get(ActivityRow, activity_id, with_for_update=True, populate_existing=True)
     if not row or row.actor_id != actor or schedule_outcome(row) != "simulating":
         return None  # An actual foreground receipt can have interrupted this activity.
+    if schedule_choice(row) == "body":
+        # 一口水可以记进经历，但不能据此持续占用整个时段。休息和睡眠另按身体时钟处理。
+        return None
     policy = await published_life_policy(db)
     presence = PresenceService(db, actor_id=actor, policy=policy)
     current = await presence.scene(now=now)
