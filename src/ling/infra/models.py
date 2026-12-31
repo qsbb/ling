@@ -2696,6 +2696,7 @@ class PhoneStateRow(Base, TimestampMixin):
     last_result: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # 那段时间本来在做什么（"在写日记"），界面上用来解释为什么是这个间隔
     last_context: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    opportunity: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=sa.text("now()")
     )
@@ -3392,6 +3393,8 @@ class AttentionCursorRow(Base, TimestampMixin):
     next_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     # 已处理到的消息序（只用于调度，不替代逐条的 attention_state）
     last_sequence: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    wait_context: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    focus_context: Mapped[str | None] = mapped_column(String(64), nullable=True)
     lease_until: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -3434,7 +3437,7 @@ class AttentionTicketRow(Base, TimestampMixin):
             "uq_attention_tickets_pending_window",
             "window_id",
             unique=True,
-            postgresql_where=text("state = 'pending'"),
+            postgresql_where=text("state = 'pending' AND group_address IS NULL"),
         ),
         Index("ix_attention_tickets_state_due", "state", "due_at"),
         CheckConstraint(
@@ -3460,6 +3463,8 @@ class AttentionTicketRow(Base, TimestampMixin):
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     # 为什么在等：burst（等对方说完）/ busy（她在忙，等她瞄一眼或忙完）
     wait_reason: Mapped[str] = mapped_column(String(16), default="burst")
+    wait_context: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    group_address: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 可向普通对话说明的等待类型（ok:kind）；旧的无来源标签不再讲述。
     busy_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 她忙完的时刻（已知时）。瞄一眼之后仍在忙、选择先放着，就推到这里。
@@ -4033,6 +4038,7 @@ class ScheduleSegmentRow(Base, TimestampMixin):
     # Independent appointments can coincide. Keep their audiences and durations separate.
     anchor_source_key: Mapped[str] = mapped_column(String(160), default="", server_default="")
     detail: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    attention: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # block / hour / minute
     layer: Mapped[str] = mapped_column(String(8), default="block")
     # 活动类别（meal/work/leisure/...）。受服务层白名单约束。

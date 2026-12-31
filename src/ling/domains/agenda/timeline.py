@@ -115,6 +115,7 @@ from ling.domains.agenda.observation_sources import seed_observation_checkpoint
 from ling.domains.agenda.planning_projection import private_booking_ids
 from ling.domains.evidence import fact_eligible_experiences
 from ling.domains.memory_sources import active_source, effective_retention_days
+from ling.domains.phone.devices import ATTENTION_INSTRUCTION, inherit_attention, plan_attention
 from ling.domains.presence.service import PresenceService
 from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.local_time import resolve_local_minute as _local_minute_instant
@@ -1132,6 +1133,7 @@ class PlannedBlock:
     contact: Contact | None = None
     contact_window: bool = False
     item_number: int = field(default=0, compare=False)
+    attention: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -1158,6 +1160,7 @@ _ALLOWED_KEYS = {
     "contact",
     "title",
     "detail",
+    "attention",
     "start_at",
     "end_at",
     "place_id",
@@ -1264,7 +1267,7 @@ def _observation_proposal(
             raise OutlineValidationError(["操作需要两个时间边界"], issue="window")
         kind = item.get("op")
         if kind == "reserve_time":
-            allowed = {"op", "based_on", "title", "window", "parent", "kind", "for", "place_id", "detail"}
+            allowed = {"op", "based_on", "title", "window", "parent", "kind", "for", "place_id", "detail", "attention"}
             if parent is None:
                 allowed.add("prepare_for")
             if set(item) - allowed:
@@ -1278,6 +1281,7 @@ def _observation_proposal(
                 "start_at": window[0], "end_at": window[1], "place_id": item.get("place_id"),
             }
             row["detail"] = item.get("detail")
+            row["attention"] = item.get("attention")
             if parent is None:
                 row["intention_id"] = item.get("for")
                 if "prepare_for" in item:
@@ -1397,7 +1401,7 @@ def _repeats_sleep(raw: object, anchors: Sequence[Anchor]) -> bool:
         return False
     # reserve_time also produces nulls for unused optional fields. A change
     # of time, an attached source or any other instruction must be validated.
-    optional = {"place_id", "intention_id", "detail"}
+    optional = {"place_id", "intention_id", "detail", "attention"}
     if set(raw) - optional != {"kind", "title", "start_at", "end_at"} or any(raw.get(k) is not None for k in optional):
         return False
     try:
@@ -1498,6 +1502,7 @@ def validate_outline(
             disputed[len(blocks)] = problem
         try:
             detail = plan_detail(raw.get("detail"))
+            attention = plan_attention(raw.get("attention"))
         except ValueError as exc:
             problems.append(f"{label}.{exc}")
             continue
@@ -1595,6 +1600,7 @@ def validate_outline(
                 kind=kind,
                 title=clean_title,
                 detail=detail,
+                attention=attention,
                 start_at=start,
                 end_at=end,
                 place_id=place,
@@ -3090,7 +3096,7 @@ def build_outline_prompt(
             )
         calendar_help = day.enrich(snapshot) if day else ""
         return _OUTLINE_INSTRUCTIONS.format(
-            output_instructions="\n".join(filter(None, [output, *options, focus, calendar_help, night_help])),
+            output_instructions="\n".join(filter(None, [output, ATTENTION_INSTRUCTION, *options, focus, calendar_help, night_help])),
             contact_instructions=contact_help,
             plan_day=plan_day.isoformat(),
             timezone=timezone,
@@ -3282,6 +3288,7 @@ class SegmentDraft:
     # （设计 §6），不新增列/表。
     source_event_ids: list[str] = field(default_factory=list)
     item_number: int = field(default=0, compare=False)
+    attention: dict[str, object] | None = None
 
 
 # ---------------------------------------------------------------- 计划行
@@ -3492,6 +3499,7 @@ async def _commit_revision(
                 kind=draft.kind,
                 title=draft.title,
                 detail=draft.detail,
+                attention=draft.attention,
                 start_at=draft.start_at,
                 end_at=draft.end_at,
                 place_id=draft.place_id,
@@ -3887,6 +3895,7 @@ async def _replace_scope_in_txn(
                 kind=draft.kind,
                 title=draft.title,
                 detail=draft.detail,
+                attention=draft.attention,
                 start_at=_aware(draft.start_at),
                 end_at=_aware(draft.end_at),
                 place_id=draft.place_id,
@@ -4495,6 +4504,7 @@ async def ensure_day_plan(
                         # or chat. Owner calendar can still resolve the source intention.
                         title=CONTACT_TITLE if block.contact else "私人安排" if block.calendar_target else block.title,
                         detail=None if block.contact or block.calendar_target else block.detail,
+                        attention=None if block.contact or block.calendar_target else block.attention,
                         contact=block.contact,
                         start_at=block.start_at,
                         end_at=block.end_at,
@@ -5038,6 +5048,7 @@ class CoarseSegment:
     # Rendering metadata. The revision check compares the underlying plan,
     # including its actual title, details and visibility, not the model label.
     private_booking: bool = field(default=False, compare=False)
+    attention: dict[str, object] | None = None
 
     @property
     def planning_title(self) -> str:
@@ -5087,6 +5098,7 @@ class RefineChild:
     place_id: str | None = None
     contact: Contact | None = None
     detail: str | None = None
+    attention: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -5121,7 +5133,7 @@ class RefineValidationError(ValueError):
 
 
 _REFINE_OUTPUT_KEYS = {"parent_id", "children"}
-_REFINE_CHILD_KEYS = {"contact", "layer", "start_at", "end_at", "title", "kind", "place_id", "detail"}
+_REFINE_CHILD_KEYS = {"contact", "layer", "start_at", "end_at", "title", "kind", "place_id", "detail", "attention"}
 
 
 def refine_trigger_due(now: datetime, *, start_at: datetime) -> bool:
@@ -5213,6 +5225,10 @@ async def load_coarse_segments(
             place_id=item.place_id,
             visibility=item.visibility,
             detail=item.detail,
+            attention=inherit_attention(
+                by_id[item.parent_id].attention if item.parent_id and item.parent_id in by_id else None,
+                item.attention,
+            ),
             outline_detail=by_id[item.parent_id].detail if item.parent_id and item.parent_id in by_id else None,
             private_booking=item.id in private,
         )
@@ -5453,6 +5469,7 @@ def validate_refine_children(
             continue
         try:
             detail = plan_detail(raw.get("detail"))
+            attention = plan_attention(raw.get("attention"))
         except ValueError as exc:
             problems.append(f"{label}.{exc}")
             continue
@@ -5463,6 +5480,7 @@ def validate_refine_children(
                 kind=kind,
                 title=clean_title,
                 detail=detail,
+                attention=attention,
                 start_at=start,
                 end_at=end,
                 place_id=place,
@@ -5517,6 +5535,8 @@ def build_refine_prompt(
                 "layer": target.parent.layer,
                 "kind": target.parent.kind,
                 "title": target.parent.planning_title,
+                **({"attention": target.parent.attention}
+                   if target.parent.attention and not target.parent.private_booking else {}),
                 **({"detail": target.parent.detail} if target.parent.detail and not target.parent.private_booking else {}),
                 **({"outline_detail": target.parent.outline_detail}
                    if target.parent.outline_detail and not target.parent.private_booking else {}),
@@ -5573,7 +5593,7 @@ def build_refine_prompt(
                 }, ensure_ascii=False, separators=(",", ":")) + "。"
             )
         return _REFINE_INSTRUCTIONS.format(
-            output_instructions=output_help, contact_instructions=contact_help,
+            output_instructions=output_help + "\n" + ATTENTION_INSTRUCTION, contact_instructions=contact_help,
             place_help="子段可选 place_id，取 valid_places 中的 id。" if include_places else "",
             title_limit=REFINE_CHILD_TITLE_CHARS,
             max_children=REFINE_MAX_CHILDREN,
@@ -5690,9 +5710,10 @@ async def _commit_refinement(
                 kind=child.kind,
                 title=CONTACT_TITLE if child.contact else child.title,
                 detail=child.detail if not child.contact else None,
+                attention=child.attention if not child.contact else None,
                 # A step title can paraphrase the owner's non-public stopping point.
                 visibility=Visibility.actor_private.value if (
-                    planning.private_output or target.parent.detail or target.parent.outline_detail
+                    planning.private_output or target.parent.detail or target.parent.outline_detail or target.parent.attention
                 ) else target.parent.visibility,
                 start_at=child.start_at,
                 end_at=child.end_at,

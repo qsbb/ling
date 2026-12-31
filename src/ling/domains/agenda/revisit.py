@@ -68,7 +68,7 @@ def _timing(plan: DayPlanRow) -> str:
 
 
 def _meal(row: ScheduleSegmentRow) -> str:
-    return _stamp([row.kind, row.title, row.detail, row.place_id, (row.end_at - row.start_at).total_seconds()])
+    return _stamp([row.kind, row.title, row.detail, row.attention, row.place_id, (row.end_at - row.start_at).total_seconds()])
 
 
 def pending(plan: DayPlanRow) -> dict | None:

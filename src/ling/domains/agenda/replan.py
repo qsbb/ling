@@ -95,6 +95,7 @@ from ling.domains.agenda.timeline import (
     resolve_plan_timezone,
     scope_movable,
 )
+from ling.domains.phone.devices import ATTENTION_INSTRUCTION, plan_attention
 from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.models import (
     ActivityRow,
@@ -988,7 +989,7 @@ async def claim_replan_lane(session: AsyncSession, *, actor_id: str, plan_day: d
 # ---------------------------------------------------------------- 模型输出
 
 _ALLOWED_KEYS = {"decision", "reason_code", "proposed_segments"}
-_ALLOWED_SEGMENT_KEYS = {"kind", "title", "start_at", "end_at", "place_id"}
+_ALLOWED_SEGMENT_KEYS = {"kind", "title", "start_at", "end_at", "place_id", "attention"}
 _REASON_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
@@ -1130,10 +1131,16 @@ def validate_replan_segments(
         ):
             problems.append(f"{label}.place_id 是未知地点：{place!r}")
             continue
+        try:
+            attention = plan_attention(raw.get("attention"))
+        except ValueError as exc:
+            problems.append(f"{label}.{exc}")
+            continue
         drafts.append(
             ScopedDraft(
                 draft=SegmentDraft(
                     kind=kind,
+                    attention=attention,
                     title=clean_title,
                     start_at=start,
                     end_at=end,
@@ -1238,6 +1245,7 @@ def build_replan_prompt(
             "- 只在可改范围内改；越界的段会被代码**拒收**（不是商量，也不是裁剪）。",
             "- 时间左闭右开、带时区偏移、精确到分钟；不能跨本地午夜。",
             f"- kind 只能是：{', '.join(sorted(MODEL_KINDS))}。不要写 sleep。",
+            ATTENTION_INSTRUCTION,
             "- accept 至少给 1 段；decline/defer 时 proposed_segments 必须是空数组。",
             "- 你不能改作息、不能改承诺、不能把计划说成已经发生的事。",
             "- 不想去就直接 decline 并给原因；不为了迎合而答应。",

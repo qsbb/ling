@@ -48,6 +48,7 @@ from ling.domains.agenda.timeline import (
     resolve_zone,
     scope_movable,
 )
+from ling.domains.phone.devices import ATTENTION_INSTRUCTION, plan_attention
 from ling.domains.presence.service import idle_attention, rest
 from ling.infra.agenda_source_refs import (
     authored_inputs,
@@ -106,6 +107,7 @@ class _Edit:
     kind: str | None = None
     detail: str | None = None
     item_number: int = 0
+    attention: dict[str, object] | None = None
 
 
 class _Conflict(ValueError):
@@ -179,8 +181,8 @@ def _parse_items(payload, targets, aliases, start, end):
             {"op", "based_on", "ref", "window"} if op == "move" else
             {"op", "based_on", "title", "kind", "window"} if op == "reserve_time" else None
         )
-        if op == "reserve_time" and required is not None and "detail" in item:
-            required.add("detail")
+        if op == "reserve_time" and required is not None:
+            required.update({"detail", "attention"}.intersection(item))
         if required is None or set(item) != required:
             raise _Conflict("op")
         refs = item["based_on"]
@@ -211,7 +213,9 @@ def _parse_items(payload, targets, aliases, start, end):
         title = " ".join(item["title"].split()) if isinstance(item["title"], str) else ""
         if not isinstance(kind, str) or kind not in MODEL_KINDS or not 1 <= len(title) <= 120 or find_claim_marker(title):
             raise _Conflict("reserve")
-        edits.append(_Edit(op, None, lo, hi, title, kind, plan_detail(item.get("detail")), number))
+        edits.append(_Edit(
+            op, None, lo, hi, title, kind, plan_detail(item.get("detail")), number, plan_attention(item.get("attention")),
+        ))
     return payload["decision"], edits
 
 
@@ -360,7 +364,8 @@ def _render(observed, targets, now, end, timezone, persona, *, start, free, head
         "非 revise 的 items 必须为空。每项用 op 指定操作，based_on 只列 facts 中的代号，没有就填 []。"
         "release 另填 ref，move 另填 ref 和 window，reserve_time 另填 kind、title 和 window，"
         "可选 detail 写一句具体下一步。若新安排选现在起的首个整分钟，提交时只用该窗口内余下的完整分钟。"
-        "最多四项；不得猜代号，"
+        + ATTENTION_INSTRUCTION
+        + "最多四项；不得猜代号，"
         "window 是同一时区带偏移的 ISO 时间对，左闭右开。可用 kind："
         + ", ".join(sorted(MODEL_KINDS)) + "\n"
         + json.dumps(material, ensure_ascii=False, separators=(",", ":"))
@@ -513,6 +518,7 @@ async def _apply(session, *, actor_id, plan, revision, edits, now, authored_refs
             layer=prior.layer if prior else "block", kind=prior.kind if prior else e.kind,
             title=prior.title if prior and e.op == "move" else e.title,
             detail=prior.detail if prior and e.op == "move" else e.detail,
+            attention=prior.attention if prior and e.op == "move" else e.attention,
             place_id=prior.place_id if prior else None,
             start_at=e.start, end_at=e.end, commitment_level="tentative", status="current",
             is_leaf=not keep_steps, anchor_kind="", source="user" if owner else "model", revision_created=revision + 1,
@@ -605,7 +611,7 @@ async def _shift_steps(session, branch, prior, seg_id, offset, revision, now):
             session.add(ScheduleSegmentRow(
                 id=children[step.id], actor_id=step.actor_id, plan_id=step.plan_id,
                 parent_id=new_parent, parent_key=new_parent, layer=step.layer, kind=step.kind,
-                title=step.title, detail=step.detail, place_id=step.place_id,
+                title=step.title, detail=step.detail, attention=step.attention, place_id=step.place_id,
                 start_at=step.start_at + offset, end_at=step.end_at + offset, is_leaf=step.is_leaf,
                 source=step.source, revision_created=revision, source_event_ids=refs, visibility=step.visibility,
                 intention_id=step.intention_id, preparation_for_day=step.preparation_for_day,

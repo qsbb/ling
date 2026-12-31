@@ -33,6 +33,7 @@ from ling.domains.fallback import (
     resolve_input,
     state_from_timeline,
 )
+from ling.domains.phone.devices import inherit_attention
 from ling.infra.models import utcnow
 
 DEFAULT_IDLE_MINUTES = 10
@@ -66,16 +67,13 @@ UPSTREAM_SCHEDULE = "schedule"
 
 @dataclass(frozen=True)
 class ScheduleNow:
-    """从日程读到的"此刻在做什么"——**只是计划**，不是事实。
-
-    `kind` 是她计划里的活动类别（meal/work/...），`ends_at` 是这一段计划的
-    结束时刻。两者都只用来决定"多久看一次手机"这类**行为参数**；
-    任何要断言"她正在做 X"的地方都不该用这里的数据（那是 presence 的事）。
-    """
+    """最具体的有效步骤。标题、内部来源和主观安排不能带入对外回复。"""
 
     kind: str
     title: str
     ends_at: datetime | None
+    attention: dict[str, object] | None = None
+    step_id: str | None = None
 
 
 def schedule_dependency(
@@ -102,6 +100,7 @@ def schedule_at(
         return DependencyValue(state=state, upstream=upstream)
     current = None
     best = (-1, -1, -1)
+    active: dict[str, object] = {}
     for seg in segments:
         if getattr(seg, "status", "current") != "current":
             continue
@@ -110,6 +109,8 @@ def schedule_at(
         if start is None or end is None:
             continue
         if start <= now < end:
+            if key := getattr(seg, "id", None):
+                active[key] = seg
             rank = (
                 int(getattr(seg, "kind", "") == "sleep"),
                 int(getattr(seg, "is_leaf", False)),
@@ -120,6 +121,11 @@ def schedule_at(
     if current is None:
         # 计划是 ready 的，但此刻没有段覆盖——这是"没安排"，不是读不到。
         return DependencyValue(state=state, upstream=upstream)
+    lineage = [current]
+    while parent := active.get(getattr(lineage[-1], "parent_id", None) or ""):
+        if any(item is parent for item in lineage):
+            break
+        lineage.append(parent)
     return DependencyValue(
         state=state,
         upstream=upstream,
@@ -127,6 +133,8 @@ def schedule_at(
             kind=str(getattr(current, "kind", "") or ""),
             title=str(getattr(current, "title", "") or ""),
             ends_at=getattr(current, "end_at", None),
+            attention=inherit_attention(*(getattr(seg, "attention", None) for seg in reversed(lineage))),
+            step_id=getattr(current, "id", None),
         ),
     )
 

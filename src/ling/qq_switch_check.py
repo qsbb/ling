@@ -47,8 +47,8 @@ from ling.infra.models import (
 from ling.settings.service import published_memory_policy
 
 _ORIGINS = {"0186_merge_voice_video", "0187_topic_scope"}
-_HEAD = "0198_retire_energy"
-_GROUP_REVISIONS = {"0196_group_transfer", "0197_motive_proofs", _HEAD}
+_HEAD = "0199_device_attention"
+_GROUP_REVISIONS = {"0196_group_transfer", "0197_motive_proofs", "0198_retire_energy", _HEAD}
 # Do not compare generated data to itself. Strip only fields created by the
 # migrations, and never return a hash of one specific message to the operator.
 _TABLES = (
@@ -61,6 +61,9 @@ _TABLES = (
     "memory_purge_tombstones", "memory_gist_decisions", "memory_entities",
 )
 _PROJECTION = {
+    "phone_states": "to_jsonb(r) - 'opportunity'",
+    "attention_cursor": "to_jsonb(r) - 'wait_context' - 'focus_context'",
+    "attention_tickets": "to_jsonb(r) - 'wait_context' - 'group_address'",
     "users": "jsonb_build_array(r.id, r.subject_id, r.disabled, r.must_change_password, r.role)",
     "config_revisions": "jsonb_build_array(r.id, r.state, r.revision)",
     "actor_accounts": "to_jsonb(r) - 'private_route'",

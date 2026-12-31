@@ -175,6 +175,20 @@ def test_valid_children_are_sorted_and_kept() -> None:
     assert all(item.layer == "hour" for item in children)
 
 
+def test_step_can_change_only_one_device_and_explicitly_clear_a_parent_expectation() -> None:
+    from ling.domains.phone.devices import inherit_attention
+
+    parent = {
+        "importance": "交稿前最后一遍检查", "phone": {"notices": True},
+        "computer": {"in_use": True, "purpose": "投屏", "available": False},
+    }
+    step = {"computer": {"in_use": False, "available": True}, "phone": {"notices": None}}
+    child, = _validate([{**_child(_local(9), _local(10)), "attention": step}])
+    assert child.attention == step
+    assert inherit_attention(parent, child.attention) == {"importance": parent["importance"], **step}
+    assert parent["computer"]["purpose"] == "投屏"
+
+
 def test_partial_coverage_is_allowed() -> None:
     """不要求铺满父块：没想好的部分保持粗粒度。"""
     children = _validate([_child(_local(9), _local(9, 30))])

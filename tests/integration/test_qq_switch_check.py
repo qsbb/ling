@@ -44,7 +44,7 @@ async def test_read_only_inventory_and_scope_delta(logged_in, origin):
             await asyncio.to_thread(_run_alembic, "upgrade", url, "head")
             current = await check(url, old)
             assert current["status"] == "matched", current.get("changed")
-            assert current["head"] == "0198_retire_energy"
+            assert current["head"] == "0199_device_attention"
             assert current == await check(url, old)
             assert current["groups"][_ref(group)]["group"] == current["groups"][_ref(second)]["group"]
             assert current["groups"][_ref(group)]["state"] == "native"

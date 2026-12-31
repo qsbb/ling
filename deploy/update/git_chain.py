@@ -14,7 +14,8 @@ from .git_source import GitSource, Refused
 
 # Installed with the independently verified tool. A candidate cannot supply
 # its own authorization to import Python modules in the migration process.
-PROFILE = Path(__file__).with_name("upgrade-0198.json")
+PROFILE = Path(__file__).with_name("upgrade-0199.json")
+ENERGY_PROFILE = Path(__file__).with_name("upgrade-0198.json")
 # Retain independently checked targets, including installations before the topic migration.
 MOTIVE_PROFILE = Path(__file__).with_name("upgrade-0197.json")
 GROUP_PROFILE = Path(__file__).with_name("upgrade-0196.json")
@@ -23,7 +24,7 @@ MERGE_PROFILE = Path(__file__).with_name("upgrade-0186.json")
 
 
 def reviewed_profiles() -> list[dict[str, Any]]:
-    profiles = PROFILE, MOTIVE_PROFILE, GROUP_PROFILE, PREVIOUS_PROFILE, MERGE_PROFILE
+    profiles = PROFILE, ENERGY_PROFILE, MOTIVE_PROFILE, GROUP_PROFILE, PREVIOUS_PROFILE, MERGE_PROFILE
     return [json.loads(path.read_bytes()) for path in profiles]
 
 

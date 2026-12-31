@@ -265,7 +265,7 @@ async def reconcile_plan(
             ):
                 session.add(ScheduleSegmentRow(
                     id=new_id("seg"), plan_id=plan.id, actor_id=plan.actor_id,
-                    layer="block", kind=row.kind, title=row.title, start_at=row.start_at,
+                    layer="block", kind=row.kind, title=row.title, attention=row.attention, start_at=row.start_at,
                     end_at=now, source=row.source, anchor_kind=row.anchor_kind,
                     anchor_source_key=row.anchor_source_key, is_leaf=False,
                     commitment_level=row.commitment_level, visibility=row.visibility,

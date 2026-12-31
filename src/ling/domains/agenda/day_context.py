@@ -187,7 +187,7 @@ async def main_schedule_stamp(db: AsyncSession, plan: DayPlanRow) -> str:
     """Bind the sentence to the main plan, independently of steps, receipts and polling time."""
     seg = ScheduleSegmentRow
     rows = await db.execute(select(
-        seg.id, seg.kind, seg.start_at, seg.end_at, seg.title, seg.detail, seg.place_id,
+        seg.id, seg.kind, seg.start_at, seg.end_at, seg.title, seg.detail, seg.attention, seg.place_id,
         seg.anchor_kind, seg.commitment_level, seg.visibility, seg.intention_id,
     ).where(
         seg.actor_id == plan.actor_id, seg.plan_id == plan.id, seg.status == "current",

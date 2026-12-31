@@ -218,14 +218,16 @@ def test_accept_without_segments_is_rejected() -> None:
 
 
 def test_valid_segment_becomes_draft() -> None:
+    plan = {"importance": "要在影院保持安静", "phone": {"available": False, "notices": False}}
     drafts = validate_replan_segments(
-        (_segment(_local(19), _local(21)),),
+        ({**_segment(_local(19), _local(21)), "attention": plan},),
         scope_start=_local(18, 30),
         scope_end=_local(23),
         decision="accept",
     )
     assert len(drafts) == 1
     assert drafts[0].draft.kind == "leisure"
+    assert drafts[0].draft.attention == plan
     assert drafts[0].draft.start_at == _local(19)
     assert drafts[0].draft.end_at == _local(21)
     assert drafts[0].parent_index is None

@@ -589,6 +589,22 @@ def test_valid_outline_accepts_gaps_and_reorders() -> None:
     assert blocks[1].start_at < blocks[0].start_at
 
 
+def test_outline_keeps_independent_devices_and_rejects_a_frequency() -> None:
+    start, _ = plan_day_window(date(2026, 11, 7), SHANGHAI)
+    item = _segment((start + timedelta(hours=1)).isoformat(), (start + timedelta(hours=2)).isoformat())
+    plan = {
+        "importance": "演示中不能打断", "situation": "正在投屏", "stop": "等到答疑结束",
+        "phone": {"available": True, "in_use": False, "notices": False},
+        "computer": {"available": False, "in_use": True, "notices": True, "purpose": "投屏"},
+    }
+    assert _validate([{**item, "attention": plan}])[0].attention == plan
+    assert _validate([item])[0].attention is None
+    for invalid in ({"phone": {"notices": "false"}}, {"computer": {"available": 1}},
+                    {"importance": 5}, {"interval": 60}, {"phone": {"minutes": 30}}):
+        with pytest.raises(OutlineValidationError, match="attention"):
+            _validate([{**item, "attention": invalid}])
+
+
 def test_outline_rejects_sibling_overlap() -> None:
     start, _ = plan_day_window(date(2026, 11, 7), SHANGHAI)
     t = lambda hour, minute=0: (start + timedelta(hours=hour, minutes=minute)).isoformat()  # noqa: E731
