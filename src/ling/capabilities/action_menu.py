@@ -328,7 +328,9 @@ class ActionMenu:
             if output.literal:
                 return Selection(body=output.body, literal=True)
             return self._resolve(output.commands, output.body, output.intention)
-        check_head = bool(self.prompt) and not self.call
+        # A text-only follow-up no longer has a menu. It still must not echo a
+        # stray control line from the previous draft.
+        check_head = not self.call
         if not text.startswith(_PREFIX):
             if check_head and _malformed_private_head(text):
                 return Selection(rejected=True, rejection="private_action_format")
@@ -444,8 +446,7 @@ class Candidate:
             return ""
         if _PREFIX.startswith(self.held) or self.held.startswith(_PREFIX):
             return ""
-        if (self.menu.prompt and not self.menu.call
-                and (_PRIVATE_HEAD.match(self.held) or _PRIVATE_PREFIX.fullmatch(self.held))):
+        if not self.menu.call and (_PRIVATE_HEAD.match(self.held) or _PRIVATE_PREFIX.fullmatch(self.held)):
             return ""
         self.plain, ready, self.held = True, self.held, ""
         return ready
