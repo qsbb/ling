@@ -4,6 +4,10 @@ from __future__ import annotations
 import asyncio
 
 from ling.api.routes import dashboard
+from ling.infra.db import session_scope
+from ling.infra.models import ConfigRevision
+from ling.kernel import sleep_context
+from ling.settings.service import ConfigService
 from tests.integration.test_dashboard_first_paint import CORE, DETAILS
 from tests.integration.test_dashboard_readonly import _rows, measured
 from tests.integration.test_life_timeline import _create_member, _login, _member_client
@@ -14,15 +18,15 @@ OVERVIEW = {"activity", "affect", "presence", "media", "proactive", "timeline"}
 async def test_overview_spends_only_on_the_first_screen(logged_in, monkeypatch):
     client = logged_in.client
     before = await _rows()
-    policy_reader = dashboard.published_life_policy
+    policy_reader = ConfigService.life_snapshot
     policy_reads = 0
 
-    async def read_policy(session):
+    async def read_policy(config):
         nonlocal policy_reads
         policy_reads += 1
-        return await policy_reader(session)
+        return await policy_reader(config)
 
-    monkeypatch.setattr(dashboard, "published_life_policy", read_policy)
+    monkeypatch.setattr(ConfigService, "life_snapshot", read_policy)
     for _ in range(2):
         policy_reads = 0
         summary, first = await measured(client, scope="core", layout="overview")
@@ -58,6 +62,34 @@ async def test_overview_spends_only_on_the_first_screen(logged_in, monkeypatch):
             s.partition(" FROM ")[2].split()[0] for s in full if "FROM config_revisions " in s
         ])
     assert await _rows() == before
+
+
+async def test_sleep_uses_the_published_global_persona_only_for_the_owner(logged_in, monkeypatch):
+    reads = []
+
+    async def sessions(db, actor, persona, now, zone, *, detail):
+        reads.append(persona)
+        return []
+
+    monkeypatch.setattr(sleep_context, "sessions", sessions)
+    for revision, payload in enumerate(({}, {"persona_id": "global-night"}, {"persona_id": ""}), start=100):
+        async with session_scope() as db:
+            db.add(ConfigRevision(
+                id=f"life-{revision}", revision=revision, state="published", payload=payload,
+            ))
+        for params in ({"scope": "core", "layout": "overview"}, {"scope": "core"}, {}):
+            data, sql = await measured(logged_in.client, **params)
+            assert data["sections"]["presence"]["status"] == "ok"
+            assert sum(s.startswith("SELECT config_revisions.") for s in sql) == 1
+        assert reads == [payload.get("persona_id", logged_in.settings.persona_id)] * 3
+        reads.clear()
+
+    await _create_member()
+    async with _member_client(logged_in) as member:
+        await _login(member)
+        data, _ = await measured(member, scope="core", layout="overview")
+        assert data["sections"]["presence"]["data"]["sleep_summary"] is None
+        assert not reads
 
 
 async def test_owner_preferences_are_shared_only_for_the_same_subject(logged_in):

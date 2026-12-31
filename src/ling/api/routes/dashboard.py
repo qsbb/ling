@@ -230,7 +230,7 @@ async def get_dashboard(
     cached_actor_timezone: str | None = None
     cached_actor_day: DependencyValue[ActorDayView] | None = None
     snapshot_moment = datetime.now(UTC)
-    cached_life_policy: LifePolicy | None = None
+    cached_life: tuple[LifePolicy, str] | None = None
     cached_purge_open: bool | None = None
     cached_owner_subject_loaded = False
     cached_owner_subject: str | None = None
@@ -417,7 +417,12 @@ async def get_dashboard(
 
     async def presence() -> dict:
         """社交负担与当前可见的生活场景。"""
-        policy = cached_life_policy or await published_life_policy(session)
+        if cached_life is not None:
+            policy, persona_id = cached_life
+        elif allow_actor_private:
+            policy, persona_id = await config.life_snapshot()
+        else:
+            policy, persona_id = await published_life_policy(session), None
         service = PresenceService(session, actor_id=actor_id, policy=policy)
         view = await service.snapshot()
         # 场景（她此刻在做什么）是有有效期的：过期就是**不知道**，不是"还在做"。
@@ -442,6 +447,7 @@ async def get_dashboard(
 
         sleep_summary = await sleep_note(
             session, actor_id, snapshot_moment, timezone=await get_actor_timezone(), owner=True,
+            global_persona_id=persona_id,
         ) if allow_actor_private else None
         return _section(
             SECTION_OK,
@@ -660,9 +666,9 @@ async def get_dashboard(
 
         # 让分段 guard 报出读取失败，不能把它误报成「未配置模型」。
         # 先读本地模型绑定，避免外部/慢速渠道探测超时时顺带丢掉 bound_model_roles。
-        nonlocal cached_life_policy
+        nonlocal cached_life
         effective = await config.effective()
-        cached_life_policy = effective.life
+        cached_life = effective.life, effective.persona_id
         bound = [name for name, binding in effective.profiles.items() if binding.provider_id]
 
         try:

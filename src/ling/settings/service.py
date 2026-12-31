@@ -630,6 +630,19 @@ class ConfigService:
             log_denials_default=self._log_denials_default,
         )
 
+    async def life_snapshot(self) -> tuple[LifePolicy, str]:
+        """Read life settings and the global sleep persona from the same published revision."""
+        row = (await self._session.execute(
+            select(ConfigRevision.payload["life"], ConfigRevision.payload["persona_id"])
+            .where(ConfigRevision.state == "published")
+            .order_by(ConfigRevision.revision.desc())
+            .limit(1)
+        )).one_or_none()
+        if row is None:
+            return LifePolicy(), self._persona_id
+        life, persona = row
+        return _life_policy(life), self._persona_id if persona is None else persona
+
     async def list_revisions(self, limit: int = 20) -> list[ConfigRevision]:
         return list(
             (
