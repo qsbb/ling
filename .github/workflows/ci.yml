@@ -421,4 +421,11 @@ jobs:
       - run: pnpm build
         working-directory: ${{ runner.temp }}/ling-web
       - run: pnpm exec playwright install --with-deps chromium
+      - name: 准备浏览器测试所需的视频编码器
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version
       - run: pnpm test

@@ -1,4 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
@@ -9,8 +12,9 @@ it('plays and releases on-demand video, reviews offline messages and confirms on
   const clip = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=teal:s=160x90:d=4',
     '-c:v', 'libvpx', '-f', 'webm', 'pipe:1']);
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined });
+  const cacheDir = await mkdtemp(join(tmpdir(), 'ling-qq-video-vite-'));
   const server = await createServer({
-    root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, plugins: [react()],
+    root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, plugins: [react()], cacheDir,
     logLevel: 'silent', server: { host: '127.0.0.1', port: 0 },
   });
   try {
@@ -24,7 +28,6 @@ it('plays and releases on-demand video, reviews offline messages and confirms on
       const context = await browser.newContext({ viewport: { width, height: 840 }, colorScheme: theme });
       try {
         const page = await context.newPage();
-        page.setDefaultTimeout(6000);
         let downloads = 0;
         let archives = 0;
         const gap = { group: 'grp_test', number: '1234', instance: 'default', receiver: '52325',
@@ -69,7 +72,12 @@ it('plays and releases on-demand video, reviews offline messages and confirms on
           if (p.startsWith('/v1/')) return route.fulfill({ json: { unread_count: 0, voices: [], proposals: [] } });
           return route.continue();
         });
-        await page.goto(origin + '/s/win_qq');
+        const [messages] = await Promise.all([
+          page.waitForResponse(r => new URL(r.url()).pathname === '/v1/sessions/win_qq/messages'),
+          page.goto(origin + '/s/win_qq'),
+        ]);
+        expect(messages.status()).toBe(200);
+        page.setDefaultTimeout(6000);
         const start = page.getByRole('button', { name: '播放视频 窗外.webm' });
         await start.waitFor();
         await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
@@ -121,5 +129,6 @@ it('plays and releases on-demand video, reviews offline messages and confirms on
   } finally {
     await server.close();
     await browser.close();
+    await rm(cacheDir, { recursive: true, force: true });
   }
 }, 60_000);
