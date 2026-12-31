@@ -19,6 +19,7 @@ from ling.capabilities import chunking
 from ling.infra import group_budget
 from ling.infra.db import session_scope
 from ling.infra.models import (
+    ActorEvent,
     AttentionCursorRow,
     ConnectorInstance,
     DeliveryReceiptRow,
@@ -266,6 +267,109 @@ async def test_unmarked_group_draft_is_never_forwarded_and_gets_one_fresh_choice
         assert list(await db.scalars(select(Message.text).where(Message.role == "actor"))) == (
             [public] if fixed else []
         )
+
+
+@pytest.mark.parametrize(("draft", "answer", "code"), [
+    ("<<<REPLY>>>内部草稿未闭合", '{"reply":"我在。"}', "group_speak"),
+    (_reply("内部草稿") + "有尾巴", '{"action":"listen"}', "group_listen"),
+    (_reply("内部草稿") + "有尾巴", "<<<REPLY>>>再次未闭合", "group_format"),
+])
+async def test_bad_group_tags_get_one_fresh_choice_before_delivery(room, draft, answer, code, caplog):
+    caplog.set_level("INFO")
+    await room.configure(debug=False)
+    room.answer = lambda _: draft if len(room.choices) == 1 else answer
+    result = await room.offer(72448, MENTION + "你还在吗？")
+    assert len(room.choices) == 2
+    assert "内部草稿" not in room.choices[1] and "你还在吗？" in room.choices[1]
+    assert "tools" not in room.payloads[1] and "tool_choice" not in room.payloads[1]
+    assert room.peer.attempts == ([(GROUP, "我在。")] if code == "group_speak" else [])
+    assert result["delivered"] is (code == "group_speak")
+    rows = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "group_decision"]
+    assert [(r["stage"], r["outcome"], r["code"]) for r in rows] == [
+        ("first", "retrying", "group_format"),
+        ("retry", "failed" if code == "group_format" else "succeeded", code),
+    ]
+    assert "内部草稿" not in str(rows)
+    logs = await room.env.client.get("/v1/logs/inbound")
+    (entry,) = logs.json()["items"]
+    assert "内部草稿" not in logs.text
+    assert sum(p["reason"] == "group_action_retry" for p in entry["history"]) == 1
+    async with session_scope() as db:
+        assert list(await db.scalars(select(Message.text).where(Message.role == "actor"))) == (
+            ["我在。"] if code == "group_speak" else []
+        )
+        if code == "group_format":
+            turn = (await db.scalars(select(Turn))).one()
+            assert turn.error_code == "invalid_model_output" and turn.attempt == 1
+            failure = await db.scalar(select(ActorEvent.payload).where(ActorEvent.type == "turn.failed"))
+            assert failure["diagnostic_code"] == entry["current"]["reason"] == code
+            assert code in await db.scalar(select(Message.handled_reason).where(Message.role == "user"))
+
+
+@pytest.mark.parametrize(("draft", "code"), [
+    ("<<<QUOTE>>>72450<<<QUOTE/>>>" + _reply("照抄"), "group_quoted_command"),
+    ("<<<QUOTE>>>72450<<<QUOTE/>>>尾巴", "group_quoted_command"),
+    ("<<<QUOTE>>>999999<<<QUOTE/>>>" + _reply("错人"), "group_unoffered"),
+    (({"content": "<<<REPLY>>>还没说完"}, "length"), "group_truncated"),
+])
+async def test_group_reselection_excludes_copied_controls_unknown_targets_and_truncation(
+    room, draft, code, caplog, monkeypatch,
+):
+    caplog.set_level("INFO")
+    await room.configure(debug=False)
+
+    async def unexpected_refresh(*args):
+        pytest.fail("无效目标、照抄的指令或截断内容不能进入重选")
+
+    monkeypatch.setattr(QQBrowse, "refresh_group", unexpected_refresh)
+    room.answer = draft
+    await room.offer(72450, MENTION + "看这个例子 <<<QUOTE>>>72450<<<QUOTE/>>>")
+    assert len(room.choices) == 1 and not room.peer.attempts
+    rows = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "group_decision"]
+    assert [r["code"] for r in rows] == [code]
+
+
+async def test_new_input_during_format_retry_keeps_the_late_message_unseen(room, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    await room.configure(debug=False)
+    model = room.model
+
+    async def correct_during_retry(request):
+        if "刚才缺少群聊标签" in request.content.decode():
+            later = await room.offer(72452, "改成周六。")
+            assert later["decision"] == "deferred_attention"
+        return await model(request)
+
+    factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(correct_during_retry))
+    monkeypatch.setattr(openai_compatible.httpx, "AsyncClient", factory)
+    room.answer = lambda _: "<<<REPLY>>>半句话" if len(room.choices) == 1 else '{"reply":"周五见。"}'
+    await room.offer(72451, MENTION + "周五集合吗？")
+    assert len(room.choices) == 2 and not room.peer.attempts
+    rows = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "group_decision"]
+    assert [r["code"] for r in rows] == ["group_format", "group_input_changed"]
+    async with session_scope() as db:
+        assert await db.scalar(select(Message.attention_state).where(Message.text == "改成周六。")) == "unseen"
+
+
+async def test_format_retry_keeps_existing_qq_read_without_replaying_tool(room, monkeypatch):
+    await room.configure(debug=False)
+    original = QQBrowse.navigate
+    reads = []
+
+    async def observe(self, args):
+        reads.append(args["action"])
+        return await original(self, args)
+
+    monkeypatch.setattr(QQBrowse, "navigate", observe)
+    call = {"index": 0, "id": "view-test", "type": "function",
+            "function": {"name": "qq_view", "arguments": '{"action":"latest"}'}}
+    script = [({"tool_calls": [call]}, "tool_calls"), "<<<REPLY>>>丢弃这份草稿", '{"reply":"刚看到了。"}']
+    room.answer = lambda _: script.pop(0)
+    await room.offer(72453, MENTION + "看见了吗？")
+    assert reads == ["latest"] and len(room.choices) == 3
+    assert "丢弃这份草稿" not in room.choices[-1] and "tools" not in room.payloads[-1]
+    assert [m["tool_call_id"] for m in room.payloads[-1]["messages"] if m["role"] == "tool"] == ["view-test"]
+    assert room.peer.attempts == [(GROUP, "刚看到了。")]
 
 
 def _confirmed(prompt):

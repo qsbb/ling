@@ -137,7 +137,7 @@ def retry_prompt(*, allow_silence: bool) -> str:
     if allow_silence:
         choices += '旁听用 {"action":"listen"}，等待用 {"action":"wait"}，离开用 {"action":"leave"}。'
     return (
-        "刚才缺少群聊标签。这次只输出一个 JSON 对象，重新选择一次。"
+        "刚才缺少群聊标签或格式不正确，草稿没有发送。这次只输出一个 JSON 对象，重新选择一次。"
         + choices + "不要调用工具、解释、写内部打算或添加其他字段。"
     )
 
