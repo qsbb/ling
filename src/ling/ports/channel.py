@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from ling.contracts.v1 import (
     AttachmentKind,
@@ -49,6 +49,20 @@ def delivery_text_digest(text: str) -> str:
     """
     normalized = normalize_delivery_text(text).encode("utf-8")
     return "sha256:" + hashlib.sha256(normalized).hexdigest()[:32]
+
+
+def emoji_like_result(data: object) -> Literal["accepted", "rejected", "uncertain"]:
+    """OneBot 外层成功后再判读表态结果。接口受理不证明客户端已显示。"""
+    if not isinstance(data, dict):
+        return "uncertain"
+    result = data.get("result")
+    if data.get("errMsg") or data.get("err_msg") or data.get("ok") is False or result is False:
+        return "rejected"
+    if result is True:
+        return "accepted"
+    if type(result) is int:
+        return "accepted" if result == 0 else "rejected"
+    return "uncertain"
 
 
 class PreSendBlocked(Exception):

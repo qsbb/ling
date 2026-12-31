@@ -16,6 +16,9 @@ from ling.capabilities.qq_catalog import (
     row_for,
 )
 from ling.capabilities.qq_params import NON_BUSINESS, VERSIONS
+from ling.contracts.v1 import CapabilityDescriptor
+
+NAPCAT_REACTIONS = {"qq_set_msg_emoji_like", "qq_get_emoji_likes", "qq_fetch_emoji_like"}
 
 
 def window(group=False):
@@ -45,7 +48,11 @@ def test_installation_vs_wire(version, count):
     for row in raw:
         action = row["action"]
         assert row["live_verified"] is False
-        assert (row["tool_id"] in names) == (row["model_callable"] and version in row["versions"])
+        assert (row["tool_id"] in names) == (
+            row["model_callable"]
+            and version in row["versions"]
+            and row["tool_id"] not in NAPCAT_REACTIONS
+        )
         if row["category"] in NON_BUSINESS:
             assert not row["model_callable"] and row_for(row["tool_id"]) is None
         elif row["model_callable"]:
@@ -56,6 +63,28 @@ def test_installation_vs_wire(version, count):
             set(s.input_schema["properties"])
             & {"action", "method", "headers", "url", "path", "flag", "params", "rawData"}
         )
+
+
+@pytest.mark.parametrize("version", (*VERSIONS, "4.18.41-unattested", "snowluma-2.4.2", None))
+def test_reaction_tools_require_a_supported_group_and_an_exact_grant(version):
+    reactions = NAPCAT_REACTIONS | {"qq_get_msg_emoji_likes"}
+    expected = reactions if version == "snowluma-2.4.2" else NAPCAT_REACTIONS if version else set()
+    connector = NS(
+        _qq_observed_version=version,
+        capabilities=lambda: CapabilityDescriptor(
+            capability_id="onebot", version="11", supports_group=True, supports_emoji_like=True
+        ),
+    )
+    for group, grants in ((False, reactions), (True, reactions), (True, {"qq_get_emoji_likes"})):
+        specs = capability_specs(
+            channel="onebot",
+            grants=frozenset(grants),
+            window=window(group),
+            connector=connector,
+        )
+        assert {s.tool_id for s in specs} == (expected & grants if group else set())
+        for spec in specs:
+            Draft202012Validator.check_schema(spec.input_schema)
 
 
 def test_no_unbound_or_privileged_fallback():
@@ -244,7 +273,8 @@ def test_catalogue_describes_window_and_version_restrictions_independently():
         assert not window_scope_allowed(rows[name], window(group=True))
     assert rows["qq_membership_dissolve"]["allowed_role"] == "owner"
     assert rows["qq_send_like"]["audience"] == "bound_window_and_object"
-    assert rows["qq_set_msg_emoji_like"]["group_only_versions"] == ["snowluma-2.4.2"]
+    for name in NAPCAT_REACTIONS | {"qq_get_msg_emoji_likes"}:
+        assert rows[name]["group_only_versions"] == rows[name]["versions"]
     for row in rows.values():
         for version in row["versions"]:
             only_in_group = version in row.get("group_only_versions", ())

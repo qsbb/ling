@@ -23,8 +23,10 @@ from ling.capabilities import qq_snowluma_media as sl_media
 from ling.capabilities import qq_snowluma_streams as sl_streams
 from ling.capabilities.qq_catalog import (
     field_types,
+    group_only,
     lock,
     observe_version,
+    reaction_write_enabled,
     row_for,
     version_allowed,
     window_scope_allowed,
@@ -35,7 +37,7 @@ from ling.capabilities.qq_params import GROUP_ADMIN, OWNER, REQUESTS, VERSIONS, 
 from ling.capabilities.qq_state import BoundScope, ScopeError, keybox, remember
 from ling.domains.conversation.service import split_window_ref
 from ling.infra.db import session_scope
-from ling.ports.channel import ChannelError, ChannelErrorKind
+from ling.ports.channel import ChannelError, ChannelErrorKind, emoji_like_result
 
 
 def result(status: str, evidence: str, summary: str, **extra: Any) -> dict[str, Any]:
@@ -371,6 +373,8 @@ async def execute_onebot(
             connector, refresh=True, stable_instance=window.origin_instance_id
         )
         if not version_allowed(row, version, window):
+            if not s.group and group_only(action, version):
+                return result("unsupported", "group_only", "当前操作只适用于群聊。")
             return result("unsupported", "unverified_version", "当前绑定版本没有已核实的接口合同。")
         sl = version == qq_snowluma.VERSION
         zone = action in qq_qzone.ACTIONS
@@ -451,6 +455,8 @@ async def execute_onebot(
             )
         if not await _same_account(connector, receiver):
             raise ScopeError("binding_changed_before_dispatch")
+        if action == "set_msg_emoji_like" and not reaction_write_enabled(connector, window):
+            return result("denied", "emoji_like_disabled", "当前账号未开放群消息贴表情。")
     except ScopeError as ex:
         return result("denied", str(ex), "来源、账号、权限或对象未通过核验，未执行目标动作。")
     except ChannelError as ex:
@@ -463,6 +469,15 @@ async def execute_onebot(
         (type(data.get("result")) is int and data["result"] != 0) or data.get("ok") is False
     ):
         return result("failed", "negative_native_receipt", "平台明确返回失败。")
+    if action == "set_msg_emoji_like" and not sl:
+        reaction = emoji_like_result(data)
+        if reaction == "rejected":
+            return result("failed", "negative_native_receipt", "平台拒绝了消息表态。")
+        if reaction == "uncertain":
+            return result("unknown", "native_result_unknown", "消息表态结果未确认，不自动重发。")
+        return result(
+            "submitted", "native_action_accepted", "平台已受理消息表态，尚未核实是否生效。"
+        )
     if action == "get_qzone_share_ark":
         if not await _same_account(connector, receiver):
             return result("unknown", "write_account_rotated", "账号已变动，未提供分享卡片。")
