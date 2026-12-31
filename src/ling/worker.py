@@ -8308,6 +8308,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     "activity.notice.recognize",
     "work.notice.recognize",
     "life.bedtime",
+    "life.wake_reflection",
     "activity.intent.consider",
     "activity.intent.step",
     "computer.progress",
