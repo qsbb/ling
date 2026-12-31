@@ -2,8 +2,8 @@
   "head": "0199_device_attention",
   "shape_with_btree_gist": "89c54a281b596ddfd96bb01b4d4b84ac7e0f910375a29f8ec225439b20251f45",
   "shape": "84dbd91e80543a765c12677798d6ce88f644b803c6aec1fb511177c48e0ffcbd",
-  "versions": "3924c01c4c458f0ad747e3718a7265bbad8568a9",
-  "digest": "f228d4d1d046c68193a949232bfeca314538c23a071dab521273a0fee73f53be",
+  "versions": "317dff422a2ab140e81be991577cbe55277314a4",
+  "digest": "27c96f911fbfad63192e8a3d726f67a1fbc3ef464c573c05b91dd8c5821ef0cc",
   "paths": {
     "0171_relationship_settings": [
       "0172_daily_planning",
