@@ -362,7 +362,7 @@ def _render(observed, targets, now, end, timezone, persona, *, start, free, head
         + ("contact 独立于占时，不能把等待结果当成完成。" if review is None and not question else "")
         + "只返回 JSON，decision=revise|keep|leave_open|need_info、items 数组和一句内部 reason；"
         "非 revise 的 items 必须为空。每项用 op 指定操作，based_on 只列 facts 中的代号，没有就填 []。"
-        "release 另填 ref，move 另填 ref 和 window，reserve_time 另填 kind、title 和 window，"
+        "release 另填 ref，move 另填 ref 和 window，reserve_time 另填 kind、title、window 和 attention，"
         "可选 detail 写一句具体下一步。若新安排选现在起的首个整分钟，提交时只用该窗口内余下的完整分钟。"
         + ATTENTION_INSTRUCTION
         + "最多四项；不得猜代号，"

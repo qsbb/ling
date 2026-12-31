@@ -3077,7 +3077,7 @@ def build_outline_prompt(
                 _OBSERVED_DECISION_FORMAT
                 + "items 每项用 op 指定操作，window 填起止时间，based_on 填引用的 life.facts 代号，没有填 []。"
                 f"最多 {OUTLINE_MAX_BLOCKS} 项。"
-                '安排时间用 {"op":"reserve_time","title":"活动名称","kind":"活动类型","window":["开始","结束"],"based_on":[]}。'
+                '安排时间用 {"op":"reserve_time","title":"活动名称","kind":"活动类型","window":["开始","结束"],"based_on":[],"attention":{}}。'
             )
             focus += "keep 或 need_info 时省略。"
             if planning.revisit:
@@ -3091,7 +3091,7 @@ def build_outline_prompt(
                 optional.append("只调整 night")
             empty = ("或".join(optional) + "时 segments 可以为空，其他情况" if optional else "")
             output = (
-                '只返回 {"segments":[{"kind":"活动类型","title":"活动名称","start_at":"开始","end_at":"结束"}]}。'
+                '只返回 {"segments":[{"kind":"活动类型","title":"活动名称","start_at":"开始","end_at":"结束","attention":{}}]}。'
                 f"{empty}安排 {OUTLINE_MIN_BLOCKS} 到 {OUTLINE_MAX_BLOCKS} 段，空档不用填满。"
             )
         calendar_help = day.enrich(snapshot) if day else ""
@@ -5580,7 +5580,7 @@ def build_refine_prompt(
             output_help = (
                 _OBSERVED_DECISION_FORMAT
                 + '每项用 {"op":"reserve_time","parent":"父块ID","title":"活动名称","kind":"活动类型",'
-                '"window":["开始","结束"],"based_on":[]}。parent 取 target，based_on 填本轮事实代号数组。'
+                '"window":["开始","结束"],"based_on":[],"attention":{}}。parent 取 target，based_on 填本轮事实代号数组。'
                 "可选 detail 写下一步或停点。"
             )
             contact_help = FACT_INSTRUCTION + "\n"
@@ -5589,7 +5589,7 @@ def build_refine_prompt(
                 '只返回 ' + json.dumps({
                     "parent_id": target.parent.segment_id,
                     "children": [{"layer": target.child_layer, "start_at": "开始", "end_at": "结束",
-                                  "title": "活动名称", "kind": "活动类型"}],
+                                  "title": "活动名称", "kind": "活动类型", "attention": {}}],
                 }, ensure_ascii=False, separators=(",", ":")) + "。"
             )
         return _REFINE_INSTRUCTIONS.format(

@@ -1239,7 +1239,7 @@ def build_replan_prompt(
             "## 输出（严格 JSON，不要多余文字、不要代码块）",
             '{"decision": "accept|decline|defer", "reason_code": "短蛇形标识",',
             ' "proposed_segments": [{"kind": "leisure", "title": "看电影",',
-            '  "start_at": "…带时区偏移…", "end_at": "…带时区偏移…", "place_id": null}]}',
+            '  "start_at": "…带时区偏移…", "end_at": "…带时区偏移…", "place_id": null, "attention": {}}]}',
             "",
             "规则：",
             "- 只在可改范围内改；越界的段会被代码**拒收**（不是商量，也不是裁剪）。",

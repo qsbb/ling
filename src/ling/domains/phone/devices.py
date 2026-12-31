@@ -10,7 +10,8 @@ _FACTS = ("available", "in_use", "notices")
 _DESCRIPTIONS = ("importance", "situation", "stop")
 
 ATTENTION_INSTRUCTION = (
-    "每个新安排都同时写 attention 对象。importance 用一句话说这一步为何重要、打断有何影响，"
+    "每个新安排都填完整的 attention 对象，内含 importance、situation、stop、phone、computer。"
+    "importance 用一句话说打断这一步有何影响，"
     "situation 写眼下的具体情形，stop 写可以停下或必须回来的条件，均不超过120字。"
     "phone 和 computer 各写一个对象，available 表示方便打开聊天，in_use 表示正在用此设备，"
     "notices 表示能察觉新提醒，分别填 true、false 或未知 null，可选 purpose 简述用途。"
@@ -73,7 +74,8 @@ def device_options(
 ) -> tuple[str, ...]:
     """没察觉任何提醒就不会被动打开。察觉和实际打开可发生在不同设备上。"""
     devices = {name: (step or {}).get(name) or {} for name in DEVICES}
-    if not continuing and all(device.get("notices") is False for device in devices.values()):
+    known = [d for d in devices.values() if any(d.get(name) is not None for name in _FACTS)]
+    if not continuing and known and all(d.get("notices") is False for d in known):
         return ()
     # Unknown on both is compatible with old plans. When a device is explicitly
     # described, don't invent a second available device to get around a restriction.
