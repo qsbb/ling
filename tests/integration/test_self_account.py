@@ -1,5 +1,7 @@
 """A former statement and a witnessed outcome are different kinds of evidence."""
 
+from zoneinfo import ZoneInfo
+
 import pytest
 from sqlalchemy import select
 
@@ -56,6 +58,9 @@ async def _read(env, window=None):
 
 async def test_conditions_belong_to_the_speaker_and_the_time_of_the_original(logged_in, monkeypatch):
     env = logged_in
+    zone = ZoneInfo("Asia/Shanghai")
+    saved = await env.client.put("/v1/settings/preferences", json={"timezone": zone.key})
+    assert saved.status_code == 200
     wid, _, reply = await _say(env, monkeypatch, FIRST + "这里不涉及旁边那句话。" + PLAN + WORK)
     other = await _window(env)
     before = (env.settings.data_dir / SELF_CANON_FILENAME).read_bytes()
@@ -63,7 +68,8 @@ async def test_conditions_belong_to_the_speaker_and_the_time_of_the_original(log
     assert all(sentence in system for sentence in (FIRST, PLAN, WORK))
     assert "这里不涉及旁边" not in system
     assert "完成凭据" in system and "当时的打算" in system
-    assert str(reply.created_at.year) in system and f"message:{reply.id}" in refs
+    stamp = reply.created_at.astimezone(zone).strftime("%Y-%m-%d %H:%M %Z")
+    assert stamp in system and f"message:{reply.id}" in refs
     for window in (None, other, wid):
         result = await _read(env, window)
         assert {item["quote"] for item in result["entries"]} == {FIRST, PLAN, WORK}
