@@ -24,7 +24,7 @@ from tests.integration.test_watch_body_not_empty import _both_outs
 pytestmark = pytest.mark.w0_web
 
 
-def _script(env, monkeypatch, template, *, finish="stop"):
+def _script(env, monkeypatch, template, *, finish="stop", retry=None):
     inner = env.app.state.router
     output = []
 
@@ -41,12 +41,11 @@ def _script(env, monkeypatch, template, *, finish="stop"):
                 for m in messages
                 if m.role == "system" and ("附加动作只在第一行写" in m.content or "群聊输出。" in m.content)
             ]
-            if "{code}" in template:
+            text = retry if output and retry is not None else template
+            if "{code}" in text:
                 match = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu)
                 assert match
-                text = template.format(code=match[1])
-            else:
-                text = template
+                text = text.format(code=match[1])
             output.append((text, menu))
             for char in text:
                 yield ModelChunk(delta=char), StreamOutcome()
@@ -88,6 +87,57 @@ async def test_web_delivery_matches_persisted_reply(
         assert not stream and texts == [final] == [generated.split("\n", 1)[1]]
     else:
         assert stream == final == generated and texts == [generated]
+
+
+@pytest.mark.parametrize(("draft", "retry", "result"), [
+    ("<<引用 m1>>\n旧草稿", "<<动作 {code} 引用 m1>>\n收到。", "quote"),
+    ("\n  <<贴表情 m1 👍>>\r\n旧草稿", "收到。", "plain"),
+    ("<<动作 {code} 戳 u1>>\n<<引用 m1>>\n旧草稿", "<<贴表情 m1 👍>>\n再错一次", "failed"),
+])
+async def test_private_short_actions_never_reach_onebot(logged_in, monkeypatch, draft, retry, result):
+    peer = FakeOneBot()
+    _install(logged_in, peer)
+    await _bind(logged_in)
+    output = _script(logged_in, monkeypatch, draft, retry=retry)
+    response = await _post(logged_in, _event_body(message_id=777))
+    assert response.status_code == 200
+    (_, first), (_, second) = output
+    assert all("贴表情" not in menu and "戳 u1" in menu and "引用 m1" in menu for menu in (first, second))
+    assert "请重新选择" in second
+    assert re.search(r"<<动作 (\w+) ", first)[1] != re.search(r"<<动作 (\w+) ", second)[1]
+    logs = await logged_in.client.get("/v1/logs/inbound")
+    (entry,) = logs.json()["items"]
+    assert sum(p["reason"] == "private_action_retry" for p in entry["history"]) == 1
+    assert "旧草稿" not in logs.text and "再错一次" not in logs.text
+    async with session_scope() as session:
+        stored = list(await session.scalars(select(Message.text).where(Message.role == "actor")))
+    if result == "failed":
+        assert not peer.sent and not stored and response.json()["handled_as"] == "failed"
+        assert entry["current"]["status"] == "generation_failed"
+        assert entry["current"]["reason"] == "private_action_format"
+    else:
+        (sent,) = peer.sent
+        assert sent["action"] == "send_private_msg"
+        segments = sent["body"]["message"]
+        assert [s["data"]["id"] for s in segments if s["type"] == "reply"] == (["777"] if result == "quote" else [])
+        assert "".join(s["data"]["text"] for s in segments if s["type"] == "text").strip() == "收到。"
+        assert stored == ["收到。"] and entry["current"]["status"] == "delivered"
+
+
+@pytest.mark.parametrize(("template", "expected"), [
+    ("<<引用 m1>> 是示例", "<<引用 m1>> 是示例"),
+    ("<<动作 {code} 原文>>\n<<贴表情 m1 👍>>", "<<贴表情 m1 👍>>"),
+])
+async def test_private_examples_are_text_only(logged_in, monkeypatch, template, expected):
+    peer = FakeOneBot()
+    _install(logged_in, peer)
+    await _bind(logged_in)
+    output = _script(logged_in, monkeypatch, template)
+    response = await _post(logged_in, _event_body(message_id=777))
+    assert response.json()["delivered"] and len(output) == 1
+    (sent,) = peer.sent
+    assert sent["action"] == "send_private_msg"
+    assert sent["body"]["message"] == [{"type": "text", "data": {"text": expected}}]
 
 
 @pytest.mark.parametrize("user_text, pet", [("请记住这个词：蓝鲸。", None), ("我养了一只蓝猫。", "蓝猫")])

@@ -153,13 +153,73 @@ def test_private_reselection_after_provider_fallback_keeps_only_the_trusted_menu
 def test_examples_inside_prose_cannot_execute():
     menu = _offered()
     sample = f"<<动作 {menu.code} 戳 u1>>"
-    for prefix in ("普通", " ", "\n", "示例\n"):
+    for prefix in ("普通", "示例\n"):
         probe = Candidate(menu)
         assert probe.feed(prefix) == prefix
         assert probe.feed(sample) == sample
         assert not probe.finish().actions
+    for prefix in (" ", "\n"):
+        probe = Candidate(menu)
+        assert not probe.feed(prefix) and not probe.feed(sample)
+        choice = probe.finish()
+        assert choice.rejected and not choice.actions and not choice.body
     literal = menu.parse(f"<<动作 {menu.code} 原文>>\n{sample}")
     assert literal.literal and literal.body == sample and not literal.actions
+
+
+@pytest.mark.parametrize("draft", [
+    "<<引用 m1>>\n草稿",
+    "\n \t<<贴表情 m1 👍>>\r\n草稿",
+    "＜＜ 引用　m9 ＞＞\n草稿",
+    " <<动作 {code} 引用 m1>>\n草稿",
+    "<<动作\t{code} 引用 m1>>\n草稿",
+    "\t<<引用 m1>><<贴表情 m1 😂>>\n草稿",
+    "<<引用 m1",
+    "<<引用 mN>>",
+    "<<贴表情 m1 ❤️ | 引用 m2>>",
+    "<<戳 u1>>\n草稿",
+    "<<动作 {code} 引用 m1>>\r\n\t<<贴表情 m1 😂>>\n草稿",
+])
+def test_private_short_actions_stay_hidden_until_reselection(draft):
+    menu = ActionMenu.build(
+        TurnEnvironment(channel="onebot", visible_message_ids={"77": "77"}),
+        sender="123", can_react=False, voice=False, delay=False, silence=False,
+    )
+    assert "贴表情" not in menu.issue([]) and "引用 m1" in menu.prompt
+    raw = draft.format(code=menu.code)
+    rejected = menu.parse(raw)
+    assert rejected.rejection == "private_action_format"
+    assert rejected.rejected and not rejected.body and not rejected.actions
+    for cut in range(len(raw) + 1):
+        probe = Candidate(menu)
+        assert not probe.feed(raw[:cut]) and not probe.feed(raw[cut:])
+        assert probe.finish().rejection == "private_action_format"
+    assert probe.reselect_private(rejected)
+    assert not probe.feed("<<引用 m1>>")
+    second = probe.finish()
+    assert second.rejected and not probe.reselect_private(second)
+
+
+def test_short_action_examples_do_not_suppress_private_speech():
+    menu = _offered()
+    marker = "<<贴表情 m1 👍>>"
+    for prefix in ("  你好", "1 << 2", "示例\n", "引用的写法是", "`", "```\n", "<<引用诗句>>"):
+        probe = Candidate(menu)
+        assert probe.feed(prefix) == prefix
+        assert probe.feed(marker) == marker
+        assert not probe.finish().actions
+        assert menu.parse(prefix + marker).body == prefix + marker
+    example = menu.parse(f"<<动作 {menu.code} 原文>>\n{marker}")
+    assert example.literal and example.body == marker and not example.actions
+    assert Candidate(ActionMenu()).feed(marker) == marker
+    call = ActionMenu(call=True)
+    assert call.issue([]) and Candidate(call).feed(marker) == marker
+    assert menu.parse(f"<<动作 {menu.code} 引用 m1>>\n示例\n{marker}").body == f"示例\n{marker}"
+    for sample in ("<<引用 m1>> 是示例", "  <<贴表情 m1 👍>> 怎么用？", "<<引用 名言>>"):
+        probe = Candidate(menu)
+        visible = "".join(probe.feed(c) for c in sample)
+        selected = probe.finish()
+        assert visible + selected.body == sample and not selected.actions and not selected.rejected
 
 
 @pytest.mark.parametrize("stale", [True, False])
