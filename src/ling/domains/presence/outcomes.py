@@ -16,6 +16,7 @@ class BodyProfile(Strict):
     food: bool = True
     water: bool = True
     voice: bool = True
+    sleep_stages: bool = True
 
 
 class Proposal(Strict):
@@ -26,10 +27,13 @@ class Proposal(Strict):
     method: str = Field(default="", max_length=64)
     minutes: int = Field(default=15, ge=1, le=960)
     meal: Literal["breakfast", "lunch", "dinner", "snack", "meal"] = "meal"
+    sleep_kind: Literal["main", "nap", "doze", "catch_up"] | None = None
     resume: str = Field(default="", max_length=64)
 
     @model_validator(mode="after")
     def validate_action(self) -> Proposal:
+        if self.sleep_kind and self.kind != "sleep":
+            raise ValueError("仅在睡眠动作上说明睡眠用途")
         if self.kind == "practice" and not self.region:
             raise ValueError("局部练习需要说明作用部位")
         if self.resume and self.kind not in {"drink", "eat"}:
@@ -52,9 +56,12 @@ class Result(Strict):
 
 BEDTIME = (
     "到了计划就寝时段。按自己的状态决定稍后再想、尝试入睡或小休。只返回一个 JSON 对象，不预填结果。\n"
+    "可结合最近几次主睡、短睡和自己的感受考虑是否想补觉。没有记录的日子不能当成没睡。"
     "稍后再想时，action 填 wait，minutes 写再等多少分钟（1 到 480 的整数，省略为 15）。\n"
+    "如果已经醒来并决定起床，可选 action=get_up，把这次就寝余下的时间留给别的事。"
     "尝试休息时，action 填 body，必须同时给出 kind 和 movement。"
     "kind 填 sleep（入睡）或 rest（小休），movement 用 1 到 72 字写自己打算做的具体动作。"
+    "sleep 可注明 sleep_kind，主睡或接着睡填 main，小睡 nap，打盹 doze，补觉 catch_up。"
     "minutes 写想休息多少分钟（1 到 960 的整数，省略为 15），不会超过时段剩余时间。"
 )
 OPTIONS = (
@@ -62,6 +69,7 @@ OPTIONS = (
     "kind 选 prepare（仅准备）、eat、drink、rest（实际小休）、sleep（尝试入睡）、"
     "voice（实际用嗓）、practice（局部动作）或 notice（留意自己的感受）。"
     "movement 写具体动作，region 写部位和侧别（practice 必填），method 写尝试方法。"
+    "sleep 可填 sleep_kind 说明是小睡 nap、打盹 doze、补觉 catch_up 或主睡 main。"
     "休息可填 minutes，进食可填 meal（breakfast/lunch/dinner/snack/meal），"
     "继续吃喝同一份可填 resume 为列出的原编号。不要预填结果。"
 )

@@ -116,7 +116,6 @@ function configBody(dialogue: FakeDialogue) {
     },
     life: {
       scene_ttl_minutes: 120,
-      energy_decay_per_hour: 4,
       social_load_per_turn: 3,
       social_load_decay_per_hour: 6,
       max_live_plans: 4,

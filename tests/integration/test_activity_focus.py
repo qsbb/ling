@@ -79,8 +79,8 @@ async def test_own_private_clues_stay_on_personal_lane(logged_in):
 
 
 @pytest.mark.parametrize("visibility", ["actor_private", "public"])
-@pytest.mark.parametrize("low_energy", [False, True])
-async def test_web_decides_whether_to_reply_with_visible_focus(logged_in, endpoint, visibility, low_energy):
+@pytest.mark.parametrize("high_load", [False, True])
+async def test_web_decides_whether_to_reply_with_visible_focus(logged_in, endpoint, visibility, high_load):
     from ling.domains.presence.service import PresenceService
     from ling.kernel.autonomy import CHOICE_PROMPT
     from ling.kernel.private_interaction import PRIVATE_CHOICE_PROMPT
@@ -92,22 +92,22 @@ async def test_web_decides_whether_to_reply_with_visible_focus(logged_in, endpoi
     window = await _new_session(logged_in.client, "聊天")
     async with session_scope() as session:
         svc = ActivityService(session, actor_id=logged_in.settings.actor_id)
-        if low_energy:
+        if high_load:
             state = await PresenceService(session, actor_id=logged_in.settings.actor_id).settle()
-            state.energy = 45
+            state.social_load = 85
         item = await svc.propose(kind="editor", origin="tool_receipt", visibility=visibility)
         await svc.transition(item.activity_id, "running", now=NOW)
         await svc.observe(item.activity_id, receipt_ref="editor:cursor", at=NOW, foreground=True,
                           step="写到红砖窗台", resume_point="继续画第八块砖")
-    answer = json.dumps({"respond": False, "reason": "先忙", "length": "brief"}) if low_energy else "<<动作 {code} 沉默>>"
+    answer = json.dumps({"respond": False, "reason": "先忙", "length": "brief"}) if high_load else "<<动作 {code} 沉默>>"
     endpoint.script.append(({"content": answer}, "stop"))
     events = await _send(logged_in.client, window, "有空聊两句吗？")
-    assert events[0][1]["decision"] == ("silence" if low_energy else "pending")
+    assert events[0][1]["decision"] == ("silence" if high_load else "pending")
     assert events[-1][1]["decision"] == "silence"
     assert not any(name == "delta" for name, _ in events)
     request, = endpoint.requests
     body = " ".join(str(x.get("content", "")) for x in request["messages"])
-    assert (CHOICE_PROMPT in body) is low_energy
-    assert (PRIVATE_CHOICE_PROMPT in body) is not low_energy
+    assert (CHOICE_PROMPT in body) is high_load
+    assert (PRIVATE_CHOICE_PROMPT in body) is not high_load
     assert ("写到红砖窗台" in body) == (visibility == "public")
     assert ("继续画第八块砖" in body) == (visibility == "public")

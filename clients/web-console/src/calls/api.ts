@@ -88,6 +88,7 @@ export const callApi = {
 export function reason(code: string): string {
   const labels: Record<string,string> = {
     declined: '这次没有接听。',
+    missed: '无人接听。',
     decision_unavailable: '没能得到接听结果，请检查对话模型。',
     invalid_ticket: '拨号凭据已失效，请重新拨号。',
     revoked: '通话许可或配置有变，本次通话已结束。',

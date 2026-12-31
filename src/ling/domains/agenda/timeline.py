@@ -2965,7 +2965,7 @@ def build_outline_prompt(
     """把大纲输入快照拼成提示词。
 
     输入契约按设计 §3：``plan_day / timezone / now_utc / routine /
-    immutable_anchors / persona_summary / memory / current_energy_satiety /
+    immutable_anchors / persona_summary / memory / current_body /
     valid_places``，外加设计 §3A 的 ``future_intents``。**不塞聊天原文、不塞梦、
     不塞计划正文**。
 
@@ -3026,7 +3026,7 @@ def build_outline_prompt(
             "persona_summary": persona if profile is None else profile,
             "memory": memory_view.as_dict(),
             "future_intents": intent_view.as_dict(),
-            "current_energy_satiety": presence,
+            "current_body": presence,
             "valid_places": places,
         }
         if night_help:
@@ -3066,7 +3066,7 @@ def build_outline_prompt(
         if planning and planning.observation is not None:
             snapshot["mode"] = "outline"
             snapshot["scope"] = [not_before.astimezone(local).isoformat(), window_end.astimezone(local).isoformat()]
-            snapshot.pop("current_energy_satiety", None)
+            snapshot.pop("current_body", None)
             output = (
                 _OBSERVED_DECISION_FORMAT
                 + "items 每项用 op 指定操作，window 填起止时间，based_on 填引用的 life.facts 代号，没有填 []。"
@@ -6170,6 +6170,13 @@ async def boundary_view(
         ) for item in rows
     )
     sleep = next((item for item in covering if item.is_sleep), None)
+    if sleep:
+        from ling.domains.agenda.nights import released_sleep
+
+        released = await released_sleep(session, actor_id, moment)
+        if released == sleep.segment_id:
+            covering = tuple(item for item in covering if item.segment_id != released)
+            sleep = next((item for item in covering if item.is_sleep), None)
     commitment = next((item for item in covering if item.is_confirmed_anchor), None)
     path: tuple[BoundarySegment, ...] = ()
     if not sleep:

@@ -2,7 +2,7 @@
 
 这是阶段 1 的隐私闸门。三条必须成立的规则：
 1. `sealed` 时不注入任何跨窗口自我状态（否则"完全隔离"名不副实）
-2. 群聊里不注入私密的精力状态（那会显得在向所有人索取情绪价值）
+2. 群聊里不注入私密的交流状态（那会显得在向所有人索取情绪价值）
 3. 群聊里不复述私聊来源的场景（私聊内容不进群）
 
 不做这一步的后果不是"记得差一点"，而是隔离与隐私边界失效。
@@ -40,7 +40,7 @@ async def _build(
     return view.render(), view.sources(), [f"{n}:{w}" for n, w in view.dropped]
 
 
-async def _force_state(energy: int, load: int = 20) -> None:
+async def _force_state(load: int) -> None:
     from sqlalchemy import update
 
     from ling.infra.models import PresenceState
@@ -51,7 +51,7 @@ async def _force_state(energy: int, load: int = 20) -> None:
         await session.execute(
             update(PresenceState)
             .where(PresenceState.actor_id == ACTOR)
-            .values(energy=energy, social_load=load)
+            .values(social_load=load)
         )
 
 
@@ -59,8 +59,8 @@ async def _force_state(energy: int, load: int = 20) -> None:
 
 
 async def test_sealed_drops_all_self_state(logged_in: TestEnv) -> None:
-    """sealed 时精力与场景都不注入。"""
-    await _force_state(10)
+    """sealed 时社交负担与场景都不注入。"""
+    await _force_state(90)
     async with session_scope() as session:
         await PresenceService(session, actor_id=ACTOR).commit_scene(state="focus")
 
@@ -72,7 +72,7 @@ async def test_sealed_drops_all_self_state(logged_in: TestEnv) -> None:
 
 async def test_normal_mode_includes_state(logged_in: TestEnv) -> None:
     """非 sealed 时正常注入（对照，证明上一条不是"永远为空"）。"""
-    await _force_state(10)
+    await _force_state(90)
     async with session_scope() as session:
         await PresenceService(session, actor_id=ACTOR).commit_scene(state="focus")
 
@@ -85,8 +85,8 @@ async def test_normal_mode_includes_state(logged_in: TestEnv) -> None:
 
 
 async def test_group_marks_presence_actor_private(logged_in: TestEnv) -> None:
-    """群聊里精力状态的可见范围是 actor_private，不是给所有人看。"""
-    await _force_state(10)
+    """群聊里交流状态的可见范围是 actor_private，不是给所有人看。"""
+    await _force_state(90)
     async with session_scope() as session:
         view = await SelfViewBuilder(
             session,
@@ -96,8 +96,7 @@ async def test_group_marks_presence_actor_private(logged_in: TestEnv) -> None:
             is_group=True,
         ).build()
     presence = [f for f in view.fragments if f.source == "presence"]
-    if presence:
-        assert presence[0].visibility.value == "actor_private"
+    assert presence and presence[0].visibility.value == "actor_private"
 
 
 async def test_group_does_not_repeat_private_scene(logged_in: TestEnv) -> None:
@@ -141,7 +140,7 @@ async def test_expired_scene_not_injected(logged_in: TestEnv) -> None:
 
 async def test_budget_limits_rendered_length(logged_in: TestEnv) -> None:
     """预算约束生效：不能把状态塞满整个提示词。"""
-    await _force_state(10)
+    await _force_state(90)
     async with session_scope() as session:
         await PresenceService(session, actor_id=ACTOR).commit_scene(state="focus")
         view = await SelfViewBuilder(

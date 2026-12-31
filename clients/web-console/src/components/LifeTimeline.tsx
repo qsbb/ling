@@ -687,7 +687,7 @@ export function DreamCardView({ dream }: { dream: DreamCard | null | undefined }
             ) : null}
           </div>
           {dream.status === 'no_dream' ? (
-            <p className="tl-dream__none">当晚没有梦。</p>
+            <p className="tl-dream__none">当晚没有留下梦境片段。</p>
           ) : null}
           {dream.title ? <p className="tl-dream__heading">{dream.title}</p> : null}
           {dream.narrative ? (

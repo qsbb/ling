@@ -35,7 +35,7 @@
         "as_of": "2026-11-08T02:30:00Z",
         "data": {
           "availability": "available",
-          "energy": 80,
+          "sleep_summary": null,
           "social_load": 0,
           "scene": {
             "state": "focus",

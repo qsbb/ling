@@ -203,7 +203,6 @@ const CONFIG: SettingsConfig = {
   },
   life: {
     scene_ttl_minutes: 15,
-    energy_decay_per_hour: 1.5,
     social_load_per_turn: 3,
     social_load_decay_per_hour: 6,
     max_live_plans: 4,

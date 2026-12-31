@@ -1878,7 +1878,7 @@ class ContextCompiler:
         # - 其他模式：只注入全局语气趋势（粗粒度）+ 本窗口局部情绪（带原因但不跨窗口）
         affect_index = len(contributions)
 
-        # 自我投影：精力/场景等"我此刻是什么状态"。
+        # 自我投影：社交负担、场景等"我此刻是什么状态"。
         # 与情绪分开：情绪是**短时反应**，这里是**持续生活**。
         # 聚合走 kernel/self_view，避免每个调用点自己发明过滤规则。
         # Ordinary streaming/retained turns have no disclosure delivery guard.

@@ -229,7 +229,7 @@ async def test_pick_one_keeps_other_unseen_and_schedules_from_completion(logged_
     await worker.handle_attention_tick({})
     assert len(endpoint.requests) == 2
     info = json.loads(endpoint.requests[0]["messages"][1]["content"])
-    assert "精力" in info and "社交负担" in info and info["当前计划类别"] == "reading"
+    assert "精力" not in info and "社交负担" in info and info["当前计划类别"] == "reading"
     assert [item["序号"] for item in info["群通知"]] == [1, 2]
     assert all(key not in str(info) for key in ("仅供本群", "日程标题", first_wid, second_wid, first, second))
     assert "仅供本群查看的讨论1" in str(endpoint.requests[1]) and "仅供本群查看的讨论0" not in str(endpoint.requests[1])

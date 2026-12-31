@@ -492,7 +492,7 @@ export function SleepReviewSection({
         <div className="panel sleep__empty" data-testid="sleep-empty">
           <p>还没有可看的夜间回顾。</p>
           <p className="sleep__empty-hint">
-            她睡着后会整理一次记忆；整理过的那一晚才会出现在这里。
+            这里按日期记录夜间整理的进展和留下的记忆。
           </p>
         </div>
       </div>

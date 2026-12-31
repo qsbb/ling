@@ -88,7 +88,7 @@ function setup(time = woke) {
         if (state.beforeBody) await state.beforeBody;
       }
       const sleep = state.rest === 'sleeping';
-      return reply({profile:{}, generation:state.generation, mode:sleep ? 'sleep':'awake', energy:30,
+      return reply({profile:{}, generation:state.generation, mode:sleep ? 'sleep':'awake',
         since:sleep ? asleep : null, until:sleep ? plannedEnd : null, water:null, satiety:null,
         events:state.rest ? [{...episode, interrupted:!sleep, until:sleep ? plannedEnd : woke}]
           : state.hasVoice ? [voice] : []});

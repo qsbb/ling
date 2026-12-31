@@ -104,7 +104,7 @@ def test_negation_and_hypothetical_are_flagged() -> None:
 
 
 def test_indoor_kinds_are_not_outdoor() -> None:
-    """室内/非外出类别不吃体力门（`outdoor` 决定 gate 是否查精力/饱腹）。"""
+    """室内与非外出类别。"""
     assert ProposalSignal(kind="work", phrase="写点东西").outdoor is False
     assert ProposalSignal(kind="movie", phrase="看电影").outdoor is True
 
@@ -341,7 +341,7 @@ def test_prompt_is_bounded_and_has_no_chat_transcript() -> None:
         verdict=verdict,
         now=_local(18, 30),
         timezone="Asia/Shanghai",
-        presence=(70, 60),
+        facts=[{"label": "饱腹度", "value": 60}],
     )
     assert "看电影" in prompt
     assert _local(18, 30).isoformat() in prompt
@@ -381,7 +381,6 @@ def test_prompt_tells_the_model_what_it_may_not_touch() -> None:
         verdict=verdict,
         now=_local(18, 30),
         timezone="Asia/Shanghai",
-        presence=None,
     )
     assert "赶稿" in prompt, "可换的段要列出来（她得知道现在排了什么）"
     assert "吃饭" in prompt and "不能碰" in prompt

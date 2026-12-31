@@ -8,21 +8,19 @@ from datetime import datetime
 from ling.infra.models import PresenceState
 from ling.ports.config import LifePolicy
 
-REST_RECOVER_THRESHOLD = 25
 SATIETY_DECAY_PER_HOUR_AWAKE = 5.0
 SATIETY_DECAY_PER_HOUR_ASLEEP = 2.0
 
 
 @dataclass(frozen=True)
 class Projection:
-    energy: int
     social_load: int
     satiety: int
     body: dict
 
     @property
-    def meters(self) -> tuple[int, int, int]:
-        return self.energy, self.social_load, self.satiety
+    def meters(self) -> tuple[int, int]:
+        return self.social_load, self.satiety
 
 
 def interval(body: dict, now: datetime) -> str:
@@ -30,28 +28,6 @@ def interval(body: dict, now: datetime) -> str:
     if until and datetime.fromisoformat(body["since"]) <= now < datetime.fromisoformat(until):
         return body["mode"]
     return "awake"
-
-
-def _energy(level: float, rising: bool, hours: float, policy: LifePolicy) -> tuple[float, bool]:
-    """A low reserve recovers to full. Crossing a boundary is independent of polling."""
-    up = policy.energy_recover_per_hour
-    down = policy.energy_decay_per_hour
-    floor = REST_RECOVER_THRESHOLD
-    if rising:
-        if up <= 0 or hours * up < 100 - level:
-            return level + max(up, 0) * hours, True
-        hours -= (100 - level) / up
-        level = 100
-    if down <= 0:
-        return level, False
-    if up > 0:
-        hours %= (100 - floor) * (1 / up + 1 / down)
-    if level - hours * down > floor:
-        return level - hours * down, False
-    elapsed = hours - (level - floor) / down
-    if up <= 0 or elapsed * up < 100 - floor:
-        return floor + max(up, 0) * elapsed, True
-    return 100 - (elapsed - (100 - floor) / up) * down, False
 
 
 def _carry(value: float) -> float:
@@ -78,21 +54,11 @@ def project(
         raw = saved.get(name, current)
         return raw if round(raw) == current else current
 
-    rest = 0.0
-    if body.get("until"):
+    sleep = hours if asleep else 0.0
+    if not asleep and body.get("mode") == "sleep" and body.get("until"):
         start = max(last, datetime.fromisoformat(body["since"]))
         end = min(now, datetime.fromisoformat(body["until"]))
-        rest = max(0.0, (end - start).total_seconds() / 3600)
-    sleep = hours if asleep else rest if body.get("mode") == "sleep" else 0.0
-    rest = max(rest, sleep)
-    energy = value("energy")
-    rising = energy <= REST_RECOVER_THRESHOLD or (
-        body.get("recovering", False) and round(saved.get("energy", -1)) == row.energy
-    )
-    if rest:
-        energy = min(100, energy + rest * policy.energy_recover_per_hour)
-        rising = energy <= REST_RECOVER_THRESHOLD
-    energy, rising = _energy(energy, rising, hours - rest, policy)
+        sleep = max(0.0, (end - start).total_seconds() / 3600)
     load = value("social_load") - policy.social_load_decay_per_hour * hours
     needs = body.get("profile", {})
     food = value("satiety")
@@ -102,9 +68,9 @@ def project(
         )
     if needs.get("water", True):
         body["water"] = _carry(body.get("water", 70) - 4 * (hours - sleep) - 2 * sleep)
-    values = {"energy": energy, "social_load": load, "satiety": food}
+    values = {"social_load": load, "satiety": food}
     body["balance"] = {k: _carry(v) for k, v in values.items()}
-    body["recovering"] = rising
+    body.pop("recovering", None)  # Retire the old automatic recovery flag on settlement.
     return Projection(**{k: round(v) for k, v in body["balance"].items()}, body=body)
 
 

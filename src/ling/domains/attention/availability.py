@@ -1,22 +1,15 @@
-"""「她现在有没有空看手机」：把精力与场景折成一个可用于排票据的结论。
-
-## 为什么单独一层
-
-`PresenceService.view().availability` 只看精力/社交负担（available / low /
-resting），`scene` 只说此刻在做什么（chat / focus / rest / errand / unknown）。
-「有空才回」要的是第三样东西：**消息来了她多久会看到**。这里只做这一件事，
-纯函数、不读库、不读时钟，方便逐条单测。
+"""按当前场景安排通知。睡眠由身体区间单独确认，社交负担不表示正在忙。
 
 ## 规则（全部是试运行初值，不是行为学结论，需真实会话回放调整）
 
 | 处境 | 判定 | 多久瞄一眼通知 |
 | --- | --- | --- |
-| 精力 available / low，场景 chat / unknown / 过期 | 有空 | 立即（只做连发合并） |
+| 场景 chat / unknown / 过期 | 有空 | 立即（只做连发合并） |
 | 场景 errand（在外面办事） | 忙 | 3 分钟 |
 | 场景 focus（手头有事） | 忙 | 12 分钟 |
 | 场景 rest 且挂着活动（在歇着） | 忙 | 25 分钟 |
-| 单独的低精力 | 有空 | 作为判断材料 |
-| 场景 rest 且没有活动（睡眠锚点/作息外） | 睡着 | 不瞄；每 15 分钟复查一次是否醒了 |
+| 场景 rest 且没有活动 | 有空 | 旧场景不足以证明正在休息 |
+| 身体记录确认睡着 | 睡着 | 不瞄，每 15 分钟复查一次是否醒了 |
 
 - **同一个人连着发会更早去看**：每多一条，剩余等待减半，最少 1 分钟——像手机
   一直在震。睡着时不缩短（静音）。私聊只有一个发送人，不存在"话多的人垄断
@@ -46,7 +39,6 @@ GLANCE_DELAYS: dict[str, timedelta] = {
     "errand": timedelta(minutes=3),
     "focus": timedelta(minutes=12),
     "rest": timedelta(minutes=25),
-    "resting": timedelta(minutes=20),
 }
 
 #: 连发缩短等待的下限。
@@ -60,7 +52,6 @@ _LABELS = {
     "errand": "在外面办事",
     "focus": "手头有事在做",
     "rest": "在歇着",
-    "resting": "模拟精力较低",
     "asleep": "在睡觉",
 }
 
@@ -70,7 +61,7 @@ class Availability:
     """Internal scheduling state; ordinary dialogue may have a narrower view."""
 
     kind: str
-    # None means no restriction; otherwise use the scene-independent energy projection.
+    # Restrict the scene information exposed to an ordinary conversation.
     ordinary_kind: str | None = None
 
     @property
@@ -95,16 +86,11 @@ FREE = Availability("free")
 
 def read_availability(
     *,
-    presence_availability: str | None,
     scene_state: str | None,
     scene_activity_id: str | None = None,
     scene_expired: bool = False,
 ) -> Availability:
-    """把精力与场景折成一个结论。读不到的部分按"不知道"处理，**不猜她在忙**。
-
-    场景优先于精力：睡着/办事/专注是她此刻在做的事，精力只是状态。
-    场景过期等于未知（"我还在读书"说三天是本项目明令禁止的事实伪造）。
-    """
+    """只看当前可核实的占用。过期场景按未知处理。"""
     state = "" if scene_expired else str(scene_state or "")
     if state == "rest":
         # 睡眠只由身体的生效区间证明。计划、旧作息和醒来前留下的场景不足以断言睡着。

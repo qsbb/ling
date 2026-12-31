@@ -11,6 +11,7 @@ from ling.domains.attention.availability import FREE, Availability, read_availab
 from ling.domains.evidence_kinds import schedule_outcome
 from ling.domains.fallback import DependencyValue
 from ling.domains.phone.service import PhoneInterval, PhoneService, ScheduleNow
+from ling.domains.presence.availability import on_call
 from ling.domains.presence.body import rest
 from ling.domains.presence.service import PresenceService
 from ling.infra.models import ActivityForeground, ActivityRow
@@ -48,6 +49,11 @@ async def current_attention(session: AsyncSession, actor: str, now: datetime) ->
         return AttentionNow(
             Availability("asleep" if body.mode == "sleep" else "rest"), body.mode, resting=True,
             version=(body.generation, body.until),
+        )
+    if await on_call(session, actor, now):
+        return AttentionNow(
+            Availability("call", ordinary_kind="free"), "focus",
+            version=(body.generation, "call"),
         )
     scene = await PresenceService(session, actor_id=actor).scene(now=now)
     pointer = await session.get(ActivityForeground, actor, populate_existing=True)
@@ -88,7 +94,7 @@ async def current_attention(session: AsyncSession, actor: str, now: datetime) ->
         ):
             return idle
     busy = read_availability(
-        presence_availability=None, scene_state=scene.state, scene_activity_id=scene.activity_id,
+        scene_state=scene.state, scene_activity_id=scene.activity_id,
     )
     if busy.busy and await CalendarLineage(session, actor).scene(scene):
         busy = Availability(busy.kind, ordinary_kind="free")

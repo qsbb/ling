@@ -25,25 +25,23 @@ NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(
-    ("presence", "scene", "activity", "expired", "kind"),
+    ("scene", "activity", "expired", "kind"),
     [
-        ("available", "chat", None, False, "free"),
-        ("low", "unknown", None, False, "free"),
-        ("available", "focus", "act_1", False, "focus"),
-        ("available", "errand", "act_1", False, "errand"),
-        ("available", "rest", "act_1", False, "rest"),
+        ("chat", None, False, "free"),
+        ("unknown", None, False, "free"),
+        ("focus", "act_1", False, "focus"),
+        ("errand", "act_1", False, "errand"),
+        ("rest", "act_1", False, "rest"),
         # 预计作息和上一次休息留下的场景都不能证明现在睡着。
-        ("available", "rest", None, False, "free"),
-        ("resting", "chat", None, False, "free"),
+        ("rest", None, False, "free"),
+        ("rest", "act_1", True, "free"),
         # 场景过期 = 未知，不能拿旧场景当"她还在忙"
-        ("available", "focus", "act_1", True, "free"),
-        # 读不到精力也不猜她在忙
-        (None, None, None, False, "free"),
+        ("focus", "act_1", True, "free"),
+        (None, None, False, "free"),
     ],
 )
-def test_read_availability(presence, scene, activity, expired, kind) -> None:  # noqa: ANN001
+def test_read_availability(scene, activity, expired, kind) -> None:  # noqa: ANN001
     got = read_availability(
-        presence_availability=presence,
         scene_state=scene,
         scene_activity_id=activity,
         scene_expired=expired,

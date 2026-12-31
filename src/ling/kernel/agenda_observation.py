@@ -95,7 +95,6 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
                 label="尚无已记录的身体观察", status="missing", volatile=True,
             )]
         descriptions = {
-            "energy": ("精力", "模拟精力余量"),
             "satiety": ("饱腹度", "启用进食模拟时的饱腹程度"),
             "water": ("水分余量", "启用饮水模拟时的模拟水分"),
             "load": ("社交负担", "角色当前的模拟社交负荷"),

@@ -29,7 +29,7 @@ def _svc(session):  # noqa: ANN001, ANN202
     return PresenceService(session, actor_id=ACTOR)
 
 
-# ------------------------------------------------------------------ 精力与负担
+# ------------------------------------------------------------------ 饱腹与社交负担
 
 
 async def test_defaults_are_available(logged_in: TestEnv) -> None:
@@ -48,31 +48,31 @@ async def test_first_settlement_starts_at_the_observation_and_never_rolls_back(
     async with session_scope() as session:
         svc = _svc(session)
         row = await svc.settle(now=now)
-        assert (row.settled_at, row.energy, row.social_load, row.satiety) == (now, 70, 20, 70)
-        assert row.revision == 0
+        assert (row.settled_at, row.social_load, row.satiety) == (now, 20, 70)
+        assert row.revision == 0 and row.energy is None
         newer = now + timedelta(hours=2)
         await svc.settle(now=newer)
-        before = (row.energy, row.social_load, row.satiety, row.revision)
-        assert row.energy < 70 and row.satiety < 70
+        before = (row.social_load, row.satiety, row.revision)
+        assert row.social_load == 8 and row.satiety == 60
         await svc.settle(now=now)
-        assert row.settled_at == newer and (row.energy, row.social_load, row.satiety, row.revision) == before
+        assert row.settled_at == newer and (row.social_load, row.satiety, row.revision) == before
 
 
-async def test_energy_decays_with_elapsed_time(logged_in: TestEnv) -> None:
+async def test_satiety_decays_with_elapsed_time(logged_in: TestEnv) -> None:
     now = datetime.now(UTC)
     async with session_scope() as session:
         svc = _svc(session)
         await svc.settle(now=now)
-        before = (await svc.view(now=now)).energy
-        after = (await svc.view(now=now + timedelta(hours=20))).energy
-    assert after < before, "20 小时后精力没有下降"
+        before = (await svc.view(now=now)).satiety
+        after = (await svc.view(now=now + timedelta(hours=20))).satiety
+    assert before == 70 and after == 0
 
 
 async def test_settle_is_idempotent(logged_in: TestEnv) -> None:
     """同一时刻重复结算不能重复扣减。
 
     这是最容易写错的地方：如果每次读都扣一次，
-    读三次提示词就会把精力扣光。
+    读三次提示词也会反复扣除饱腹。
     """
     now = datetime.now(UTC)
     async with session_scope() as session:
@@ -80,11 +80,11 @@ async def test_settle_is_idempotent(logged_in: TestEnv) -> None:
         await svc.settle(now=now)
     async with session_scope() as session:
         svc = _svc(session)
-        first = (await svc.view(now=now + timedelta(hours=5))).energy
+        first = await svc.view(now=now + timedelta(hours=5))
     async with session_scope() as session:
         svc = _svc(session)
-        second = (await svc.view(now=now + timedelta(hours=5))).energy
-    assert first == second, f"重复读取改变了精力: {first} → {second}"
+        second = await svc.view(now=now + timedelta(hours=5))
+    assert first == second, f"重复读取改变了状态: {first} → {second}"
 
 
 async def test_replay_does_not_double_charge(logged_in: TestEnv) -> None:
@@ -94,12 +94,12 @@ async def test_replay_does_not_double_charge(logged_in: TestEnv) -> None:
     values = []
     for _ in range(3):
         async with session_scope() as session:
-            values.append((await _svc(session).view(now=target)).energy)
-    assert len(set(values)) == 1, f"重放导致精力漂移: {values}"
+            values.append(await _svc(session).view(now=target))
+    assert len(set(values)) == 1, f"重放导致状态漂移: {values}"
 
 
-async def test_low_energy_describes_state_without_scripting_a_reply(logged_in: TestEnv) -> None:
-    """精力变化有对应提示，不替角色决定如何说话。"""
+async def test_social_load_describes_state_without_scripting_a_reply(logged_in: TestEnv) -> None:
+    """社交负担有对应提示，不替角色决定如何说话。"""
     from sqlalchemy import update
 
     from ling.infra.models import PresenceState
@@ -108,13 +108,13 @@ async def test_low_energy_describes_state_without_scripting_a_reply(logged_in: T
         await _svc(session).settle()
     async with session_scope() as session:
         await session.execute(
-            update(PresenceState).where(PresenceState.actor_id == ACTOR).values(energy=10)
+            update(PresenceState).where(PresenceState.actor_id == ACTOR).values(social_load=90)
         )
     async with session_scope() as session:
         view = await _svc(session).view()
-    assert view.availability == "resting"
+    assert view.availability == "low"
     text = view.describe()
-    assert "精力较低" in text and "更短" not in text and "主动开口" not in text
+    assert "交流负担较重" in text and "更短" not in text and "主动开口" not in text
     assert "不能" not in text and "拒绝" not in text
 
 
@@ -242,47 +242,50 @@ async def test_unknown_scene_state_rejected(logged_in: TestEnv) -> None:
             await _svc(session).commit_scene(state="做梦")
 
 
-async def _force_energy(energy: int) -> None:
-    from sqlalchemy import update
-
+@pytest.mark.parametrize("legacy", [0, 10, 100])
+async def test_legacy_balance_cannot_trigger_rest_or_recovery(logged_in: TestEnv, legacy: int) -> None:
     from ling.infra.models import PresenceState
 
+    start = datetime.now(UTC)
     async with session_scope() as session:
-        await _svc(session).settle()
-    async with session_scope() as session:
-        await session.execute(
-            update(PresenceState).where(PresenceState.actor_id == ACTOR).values(energy=energy)
+        row = PresenceState(
+            actor_id=ACTOR, settled_at=start, energy=legacy,
+            body={"recovering": True, "balance": {"energy": legacy}},
         )
-
-
-async def test_resting_energy_recovers(logged_in: TestEnv) -> None:
-    """累到该歇了的时候，精力必须**回升**。
-
-    只减不增的话，跑够小时数就永远 resting，于是永久不接话——外面看到的是
-    "她突然不理我了"，日志里只有一条正常的 `skip_code=resting`。
-    """
-    await _force_energy(10)
-    now = datetime.now(UTC)
-    async with session_scope() as session:
+        session.add(row)
+        await session.flush()
         svc = _svc(session)
-        low = await svc.view(now=now)
-        later = await svc.view(now=now + timedelta(hours=5))
-    assert low.availability == "resting"
-    assert later.energy > low.energy, f"歇了 5 小时精力没回升：{low.energy} → {later.energy}"
+        for hours in range(0, 73, 6):
+            now = start + timedelta(hours=hours)
+            before = await svc.snapshot(now=now)
+            assert before == await svc.view(now=now)
+            assert not hasattr(before, "energy") and before.availability == "available"
+            assert before.describe() == "" and (await svc.scene(now=now)).state == "unknown"
+        await session.refresh(row)
+        assert row.energy == legacy and "recovering" not in row.body
+        assert set(row.body["balance"]) == {"social_load", "satiety"}
 
 
-async def test_energy_never_sticks_at_the_floor(logged_in: TestEnv) -> None:
-    """跑很久之后仍然能聊——不允许永久卡在 resting。
+@pytest.mark.parametrize(("mode", "food", "water"), [("sleep", 60, 60), ("rest", 45, 50)])
+async def test_sleep_changes_only_applicable_meters(
+    logged_in: TestEnv, mode: str, food: int, water: int,
+) -> None:
+    from ling.infra.models import PresenceState
 
-    这条是上面那个 bug 的回归位：把恢复速率改成 0，它会红。
-    """
-    await _force_energy(10)
-    now = datetime.now(UTC)
+    start = datetime.now(UTC)
+    end = start + timedelta(hours=5)
     async with session_scope() as session:
+        row = PresenceState(
+            actor_id=ACTOR, settled_at=start, energy=10,
+            body={"mode": mode, "since": start.isoformat(), "until": end.isoformat()},
+        )
+        session.add(row)
+        await session.flush()
         svc = _svc(session)
-        # 每 6 小时看一次，模拟"她过日子"式的时间推进，共 3 天
-        views = [await svc.view(now=now + timedelta(hours=6 * i)) for i in range(1, 13)]
-    assert any(v.availability != "resting" for v in views), "三天里一次都没恢复到可以说话"
+        assert await svc.planning(end) == {"satiety": food, "water": water}
+        view = await svc.view(now=end)
+        assert view.satiety == food and view.social_load == 0
+        assert row.energy == 10 and row.body["water"] == water
 
 
 async def test_never_committed_scene_is_not_logged_as_upstream_fallback(
@@ -350,7 +353,7 @@ async def test_frequency_independent_settlement(logged_in: TestEnv, hours: int, 
             results.append(await PresenceService(session, actor_id=actor).snapshot(now=end))
     assert results[0] == results[1] == results[2]
     if hours == 8:
-        assert (results[0].energy, results[0].satiety) == (58, 30)
+        assert (results[0].social_load, results[0].satiety) == (0, 30)
 
 @pytest.mark.parametrize("minutes", [6, 18, 30, 42, 54])
 async def test_half_unit_does_not_depend_on_polling(logged_in, minutes):
@@ -361,11 +364,11 @@ async def test_half_unit_does_not_depend_on_polling(logged_in, minutes):
     for step in (minutes, 1):
         async with session_scope() as db:
             actor = f"at-{step}-minutes"
-            db.add(PresenceState(actor_id=actor, energy=70, satiety=70, settled_at=start))
+            db.add(PresenceState(actor_id=actor, satiety=70, settled_at=start))
             await db.flush()
             presence = PresenceService(db, actor_id=actor)
             for t in range(step, minutes + 1, step):
                 row = await presence.settle(now=start + timedelta(minutes=t))
-            measurements.append((row.energy,row.satiety,row.body["balance"],row.body["water"]))
+            measurements.append((row.social_load, row.satiety, row.body["balance"], row.body["water"]))
     assert measurements[0][1] == round(70-5*minutes/60)
     assert measurements[0] == measurements[1]

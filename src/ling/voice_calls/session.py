@@ -24,11 +24,14 @@ from ling.contracts.voice_calls import (
     Ready,
 )
 from ling.domains.conversation.service import ConversationService
+from ling.domains.presence.availability import rest
 from ling.domains.relationship.continuity import respect_boundaries
 from ling.infra.db import session_scope
+from ling.infra.models import utcnow
 from ling.infra.voice_calls import VoiceCall
 from ling.kernel.call_delivery import SpokenContext
 from ling.kernel.mcp_execution import digest
+from ling.kernel.sleep_interrupt import gentle_wake
 from ling.kernel.turn_settlement import TurnSourceChanged
 from ling.ports.speech import AsrEvent
 from ling.voice_calls import evidence
@@ -47,7 +50,7 @@ from ling.voice_calls.media import Media, ProtocolError
 from ling.voice_calls.playback import Output
 from ling.voice_calls.recovery import check_sources
 from ling.voice_calls.reply import CallReply, phrasing
-from ling.voice_calls.tickets import renew
+from ling.voice_calls.tickets import renew, revalidate
 from ling.voice_calls.timing import Timing
 
 # Recover a local false start when the recognizer never detected speech.
@@ -121,10 +124,41 @@ class LiveCall(Media):
             facts=facts,
         )
 
+    async def _ring(self, epoch: int) -> bool:
+        """The bound call has a ready listener. No microphone or private history before waking."""
+        async with session_scope() as db:
+            body = await rest(db, self.call.actor_id, utcnow())
+        if body.mode != "sleep":
+            return True
+
+        async def active(db):
+            row = await db.get(VoiceCall, self.call.id, with_for_update=True)
+            if not row or row.status != "bound" or self._stale(epoch):
+                raise ProtocolError("disconnected")
+            await revalidate(db, self.ws, row)
+            if self._stale(epoch):
+                raise ProtocolError("disconnected")
+
+        reaction = await gentle_wake(
+            self.state.settings, self.state.router, actor=self.call.actor_id, generation=body.generation,
+            reason="call", stimulus="手机正在响，有人打来语音电话。", stimulus_id=self.call.id, recheck=active,
+        )
+        if reaction == "awake":
+            return True
+        if reaction == "stale":
+            # Another stimulus or a natural end may have woken her during the observation.
+            async with session_scope() as db:
+                if (await rest(db, self.call.actor_id, utcnow())).mode != "sleep":
+                    return True
+        self.terminate("missed" if reaction in ("asleep", "stirred") else "decision_unavailable")
+        return False
+
     async def begin(self, ready: Ready) -> None:
         await self.cues.prepare(ready.resources)
         await self.state.chat_runtime(self.state.settings, self.state.router).refresh()
         epoch = self._epoch
+        if not await self._ring(epoch) or self._stale(epoch):
+            return
         answer = await self._decide("open", epoch, {"麦克风": self.call.mic})
         if self._stale(epoch):
             return

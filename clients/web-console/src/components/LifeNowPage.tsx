@@ -345,6 +345,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(null);
   const [readStarted, setReadStarted] = useState<number>();
   const fullSchedule = useRef<HTMLDetailsElement>(null);
+  const inspectSleep = useRef<(id: string) => void>(null);
   const [dayNotes, setDayNotes] = useState<CalendarDay>();
   const [calendarTarget, setCalendarTarget] = useState<{day: string}>();
   const inspectCalendar = practiceOwner && timeline ? () => setCalendarTarget({day: timeline.display_date}) : undefined;
@@ -570,6 +571,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
             setInspected({segmentId});
           }}
           rest={olderBody ? null : body.view}
+          onInspectSleep={id => inspectSleep.current?.(id)}
           fallbackCurrent={activity?.current ?? null}
           fallbackValidUntil={timeline?.facts.find(f => f.activity_id === activity?.current?.activity_id)?.scene_valid_until}
         />
@@ -604,7 +606,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
             </div>
           </details>
         ) : null}
-        {practiceOwner && <BodyPanel {...body} view={olderBody ? null : body.view} />}
+        {practiceOwner && <BodyPanel {...body} sleepRef={inspectSleep} view={olderBody ? null : body.view} />}
         {practiceOwner && <LifeCalendarDisclosure today={timeline} target={calendarTarget} onNotes={setDayNotes}
           bodyVersion={bodyVersion}
           onRefreshToday={readLife}

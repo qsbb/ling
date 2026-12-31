@@ -96,6 +96,8 @@ describe('夜间回顾分区', () => {
       onReload: () => {},
     }));
     expect(html).toContain('还没有可看的夜间回顾');
+    expect(html).toContain('夜间整理的进展和留下的记忆');
+    expect(html).not.toContain('睡着后');
     expect(html).not.toContain('夜间回顾没读出来');
     expect(html).not.toContain('sleep-retry');
   });

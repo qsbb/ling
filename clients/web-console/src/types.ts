@@ -1041,7 +1041,6 @@ export interface CoreMemoryInput {
 
 export interface LifePolicy {
   scene_ttl_minutes: number;
-  energy_decay_per_hour: number;
   social_load_per_turn: number;
   social_load_decay_per_hour: number;
   max_live_plans: number;
@@ -2593,7 +2592,8 @@ export interface DashboardData {
   activity: { activity_id: string; kind: string; state: string; origin: string; place_id: string | null; started_at: string | null };
   affect: { emotion: string; intensity: number; cause: string | null; tone_hint: string; updated_at: string | null };
   presence: {
-    availability: 'available' | 'low' | 'resting'; energy: number; social_load: number;
+    availability: 'available' | 'low' | 'resting'; social_load: number;
+    sleep_summary?: string | null;
     scene: { state: string; origin: string; expired: boolean; note: string;
       simulation_name?: string | null; valid_until?: string | null };
     fallback: FallbackNotice; describe: string; describe_note: string;

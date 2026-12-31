@@ -23,15 +23,11 @@ const rhythm = numericPolicy([
     ],
   },
   {
-    title: '精力与社交',
+    title: '社交负担',
     fields: [
       {
-        key: 'energy_decay_per_hour', label: '精力每小时消耗', min: 0, max: 100, step: 'any',
-        hint: '数值越大，精力消耗越快。',
-      },
-      {
         key: 'social_load_per_turn', label: '每轮对话的社交负担', min: 0, max: 100, step: 'any',
-        hint: '每轮对话增加的负担，数值越大越容易感到疲惫。',
+        hint: '数值越大，连续聊天时社交负担增加得越快。',
       },
       {
         key: 'social_load_decay_per_hour', label: '社交负担每小时恢复', min: 0, max: 100, step: 'any',

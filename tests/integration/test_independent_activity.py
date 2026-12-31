@@ -843,7 +843,7 @@ async def test_share_reconsideration_reads_current_state_only_for_its_audience(
         await affect.nudge("curious", 0.9, scope="window", window_id=window_id, cause="不复制私聊原因")
         await affect.nudge("uneasy", 1, scope="window", window_id="other-window", cause="别处的私事")
         presence = await PresenceService(session, actor_id=actor).settle()
-        presence.energy = 10
+        presence.social_load = 90
     model = _SharingModel("later")
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
@@ -858,12 +858,12 @@ async def test_share_reconsideration_reads_current_state_only_for_its_audience(
         affect = AffectService(session, actor_id=actor)
         await affect.nudge("content", 1, scope="window", window_id=window_id, cause="新的私人起因")
         presence = await PresenceService(session, actor_id=actor).settle()
-        presence.energy, presence.social_load = 90, 10
+        presence.social_load = 10
     model.action = "keep"
     await worker.handle_proactive_draft({})
     await worker.handle_proactive_dispatch({})
     earlier, later = [json.loads(prompt) for prompt in model.prompts]
-    assert earlier["当前精力"] == "当前模拟精力较低" and later["当前精力"] == "当前交流状态正常"
+    assert earlier["交流状态"] == "最近的交流负担较重" and later["交流状态"] == "当前交流状态正常"
     assert "好奇" in earlier["当前心情"] and "心情不错" in later["当前心情"]
     assert "好奇" not in later["当前心情"]
     for prompt in model.prompts:
@@ -873,7 +873,7 @@ async def test_share_reconsideration_reads_current_state_only_for_its_audience(
     assert final.state == "rejected" and not final.draft_text and len(transport.sent) == before
 
 
-async def test_unknown_energy_still_allows_a_share_decision(logged_in, monkeypatch):
+async def test_unknown_social_load_still_allows_a_share_decision(logged_in, monkeypatch):
     from ling.domains.presence.service import PresenceService
 
     await _base(logged_in, monkeypatch)
@@ -887,7 +887,7 @@ async def test_unknown_energy_still_allows_a_share_decision(logged_in, monkeypat
     model = _SharingModel("share")
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
-    assert json.loads(model.prompts[0])["当前精力"] == "状态未知"
+    assert json.loads(model.prompts[0])["交流状态"] == "状态未知"
     row, = await _candidates()
     assert row.draft_text
 

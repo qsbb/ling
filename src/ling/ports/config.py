@@ -175,13 +175,7 @@ class MemoryPolicy:
 
 @dataclass(frozen=True)
 class LifePolicy:
-    """角色的生活节奏：场景能挂多久、精力掉多快、社交负担恢复多快。
-
-    这些原来是 ``presence/service.py`` 与 ``agenda/service.py`` 里的模块级常量。
-    抽出来是因为它们直接决定「像不像人」——精力掉太快显得虚弱，
-    社交负担恢复太慢会一直不想说话。用户应该能调，而不是改代码。
-
-    默认值 = 原常量，不配置时行为完全不变。
+    """角色的生活节奏，包括场景有效期、社交负担和同时进行的计划上限。
 
     **不包含作息（几点醒/几点睡）**：那已经按 actor 存在
     ``actor_routines`` 表里，再在配置里放一份就是第二份权威，
@@ -190,15 +184,6 @@ class LifePolicy:
 
     # 一次场景状态的有效期（分钟）。过了就回到 unknown。
     scene_ttl_minutes: int = 15
-    # 每小时消耗的精力（0-100 量表）。
-    energy_decay_per_hour: float = 1.5
-    # 每小时**恢复**的精力：只在精力低到"该歇了"的时候生效。
-    #
-    # 没有这一项的话，精力只减不增，跑到一定小时数就永远是 resting，
-    # 于是她**永久不接话**——表现是"她突然不理我了"，日志里却只有
-    # 一条正常的 `skip_code=resting`。（实测开发库跑到第三天精力 18，
-    # 私聊被静默。）有了恢复项，状态变成一个循环：累了→歇→回血→能聊。
-    energy_recover_per_hour: float = 8.0
     # 每轮对话增加的社交负担。
     social_load_per_turn: float = 3.0
     # 每小时恢复的社交负担。

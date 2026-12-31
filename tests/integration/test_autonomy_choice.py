@@ -311,49 +311,45 @@ def _situation(availability: str = "available", load_text: str = "", band: str =
 
 
 @pytest.mark.parametrize("respond", [False, True])
-async def test_low_energy_leaves_both_choices_open(respond: bool) -> None:
+async def test_high_social_load_leaves_both_choices_open(respond: bool) -> None:
     router = _Router(reply='{"respond": ' + str(respond).lower() + ', "reason": "听到了"}')
     choice = await AutonomyTurnService(
-        router=router, config_reader=_Config(), situation_reader=_situation("resting")
+        router=router, config_reader=_Config(), situation_reader=_situation("low")
     ).choose(_private(), text="在吗")
     assert choice.respond is respond and choice.model_status is ModelStatus.ok
-    assert "精力较低" in str(router.calls[0]["messages"])
-    assert choice.availability == "resting"
+    assert "最近的交流负担较重" in str(router.calls[0]["messages"])
+    assert choice.availability == "low"
 
 
-async def test_resting_skip_can_be_turned_off() -> None:
-    """关掉开关就交回模型判断——有人希望她休息也回。"""
+async def test_high_social_load_leaves_the_choice_to_the_model_with_rest_skip_off() -> None:
+    """社交负担较重时，关闭休息跳过选项仍由模型决定。"""
     router = _Router(reply='{"respond": true, "reason": "想聊", "length": "normal"}')
     choice = await AutonomyTurnService(
         router=router,
         config_reader=_Config(rest_may_skip=False),
-        situation_reader=_situation("resting"),
+        situation_reader=_situation("low"),
     ).choose(_private(), text="在吗")
     assert router.calls, "开关关着却仍然没问模型"
     assert choice.respond is True
 
 
-async def test_urgent_is_never_eaten_by_rest() -> None:
-    """紧急求助不能被"在休息"吃掉。
-
-    这不是语气问题，是**功能失败**：把一条求救默默吞掉，和"语气不好"
-    不是一个量级。所以宁可误判为紧急，也不要漏掉。
-    """
+async def test_urgent_is_never_eaten_by_social_load() -> None:
+    """社交负担较重也不能吞掉紧急求助。"""
     for text in ("救命", "出事了帮我", "快回我一下", "urgent"):
         router = _Router()
         choice = await AutonomyTurnService(
             router=router,
             config_reader=_Config(),
-            situation_reader=_situation("resting"),
+            situation_reader=_situation("low"),
         ).choose(_private(), text=text)
-        assert router.calls, f"紧急内容「{text}」被休息门吞掉了"
+        assert router.calls, f"紧急内容「{text}」因交流负担被吞掉了"
         assert choice.model_status is ModelStatus.ok
 
 
 async def test_situation_reaches_the_prompt() -> None:
     """处境要进 prompt——只陈述状态，**不规定语气**。
 
-    用户要求行为风格由人设决定，所以这里只给"我此刻：当前可用于交流的精力有限"这类事实，
+    用户要求行为风格由人设决定，所以这里只给"我此刻：最近的交流负担较重"这类事实，
     怎么写由模型和人设决定。
     """
     router = _Router(reply='{"respond": true, "reason": "ok"}')
@@ -364,7 +360,7 @@ async def test_situation_reaches_the_prompt() -> None:
     ).choose(_private(), text="聊聊天")
     assert router.calls
     prompt = router.calls[0]["messages"][1].content
-    assert "当前可用于交流的精力有限" in prompt
+    assert "最近的交流负担较重" in prompt
     assert "有一定交流负担" in prompt and "有点累" not in prompt
     for forbidden in ("冷淡", "生气", "你应该"):
         assert forbidden not in prompt, f"prompt 里出现了语气指令：{forbidden}"

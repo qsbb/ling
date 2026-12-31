@@ -47,8 +47,8 @@ from ling.infra.models import (
 from ling.settings.service import published_memory_policy
 
 _ORIGINS = {"0186_merge_voice_video", "0187_topic_scope"}
-_GROUP_HEAD = "0196_group_transfer"
-_HEAD = "0197_motive_proofs"
+_HEAD = "0198_retire_energy"
+_GROUP_REVISIONS = {"0196_group_transfer", "0197_motive_proofs", _HEAD}
 # Do not compare generated data to itself. Strip only fields created by the
 # migrations, and never return a hash of one specific message to the operator.
 _TABLES = (
@@ -353,11 +353,11 @@ async def inspect(session: AsyncSession, before: dict | None = None) -> dict:
     await session.execute(text("SET LOCAL TIME ZONE 'UTC'"))
     await session.execute(text("SET LOCAL jit = off"))
     heads = list(await session.scalars(text("SELECT version_num FROM alembic_version")))
-    if len(heads) != 1 or heads[0] not in _ORIGINS | {_GROUP_HEAD, _HEAD}:
+    if len(heads) != 1 or heads[0] not in _ORIGINS | _GROUP_REVISIONS:
         raise ValueError("unsupported database revision")
     head = heads[0]
-    # Keep the previous target readable, but do not report success for an incomplete upgrade.
-    upgraded = head in {_GROUP_HEAD, _HEAD}
+    # Keep previous targets readable, but do not report success for an incomplete upgrade.
+    upgraded = head in _GROUP_REVISIONS
     if before is not None and (head != _HEAD or before.get("head") not in _ORIGINS or before.get("format") != 1):
         raise ValueError("incompatible baseline")
     inventory = await _inventory(session)

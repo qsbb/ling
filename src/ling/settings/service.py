@@ -1805,7 +1805,6 @@ _ASSET_ID_HEX_LEN = 64
 # 生活节奏的取值范围。与记忆策略分开一张表，避免两类的键名撞车。
 _LIFE_BOUNDS: dict[str, tuple[float, float]] = {
     "scene_ttl_minutes": (1, 1440),
-    "energy_decay_per_hour": (0.0, 100.0),
     "social_load_per_turn": (0.0, 100.0),
     "social_load_decay_per_hour": (0.0, 100.0),
     "max_live_plans": (1, 20),
@@ -2002,9 +2001,6 @@ def _life_policy(raw: object) -> LifePolicy:
         scene_ttl_minutes=int(
             _clamp_in(_LIFE_BOUNDS, "scene_ttl_minutes", data.get("scene_ttl_minutes"), d.scene_ttl_minutes)
         ),
-        energy_decay_per_hour=_clamp_in(
-            _LIFE_BOUNDS, "energy_decay_per_hour", data.get("energy_decay_per_hour"), d.energy_decay_per_hour
-        ),
         social_load_per_turn=_clamp_in(
             _LIFE_BOUNDS, "social_load_per_turn", data.get("social_load_per_turn"), d.social_load_per_turn
         ),
@@ -2023,7 +2019,6 @@ def _life_policy(raw: object) -> LifePolicy:
 def _life_to_dict(policy: LifePolicy) -> dict[str, float | int]:
     return {
         "scene_ttl_minutes": policy.scene_ttl_minutes,
-        "energy_decay_per_hour": policy.energy_decay_per_hour,
         "social_load_per_turn": policy.social_load_per_turn,
         "social_load_decay_per_hour": policy.social_load_decay_per_hour,
         "max_live_plans": policy.max_live_plans,

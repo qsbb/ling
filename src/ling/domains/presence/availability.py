@@ -17,6 +17,7 @@ from ling.infra.models import (
     Turn,
     Window,
 )
+from ling.infra.voice_calls import VoiceCall
 
 
 @dataclass(frozen=True)
@@ -40,9 +41,17 @@ async def rest(db: AsyncSession, actor: str, now: datetime) -> Rest:
     )
 
 
+async def on_call(db: AsyncSession, actor: str, now: datetime) -> bool:
+    """A live ring or call occupies the actor across windows, even when both sides are quiet."""
+    return await db.scalar(select(VoiceCall.id).where(
+        VoiceCall.actor_id == actor, VoiceCall.purpose == "call", VoiceCall.ended_at.is_(None),
+        VoiceCall.status.in_(("bound", "connected")), VoiceCall.expires_at > now,
+    ).limit(1)) is not None
+
+
 async def attention(db: AsyncSession, actor: str, now: datetime) -> str | None:
     state = await rest(db, actor, now)
-    if state.occupied:
+    if state.occupied or await on_call(db, actor, now):
         return None
     turns = select(Turn.id).join(Window, Window.id == Turn.window_id).where(Window.actor_id == actor)
     if await db.scalar(turns.where(

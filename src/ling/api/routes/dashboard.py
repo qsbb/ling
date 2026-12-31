@@ -415,10 +415,7 @@ async def get_dashboard(
         )
 
     async def presence() -> dict:
-        """可用性：精力、社交负担，以及**唯一的**结论 availability。
-
-        不暴露原始数值的判断方式给前端各自解读——那会出现每处一套阈值。
-        """
+        """社交负担与当前可见的生活场景。"""
         policy = cached_life_policy or await published_life_policy(session)
         service = PresenceService(session, actor_id=actor_id, policy=policy)
         view = await service.snapshot()
@@ -440,12 +437,17 @@ async def get_dashboard(
                 raw = SceneView("unknown", None, None, "unknown", None, expired=False)
         scene, scene_input = service.resolve_scene(raw)
         notice = FallbackNotice.model_validate(scene_input.notice())
+        from ling.kernel.sleep_context import sleep_note
+
+        sleep_summary = await sleep_note(
+            session, actor_id, snapshot_moment, timezone=await get_actor_timezone(), owner=True,
+        ) if allow_actor_private else None
         return _section(
             SECTION_OK,
             {
                 "availability": view.availability,
-                "energy": view.energy,
                 "social_load": view.social_load,
+                "sleep_summary": sleep_summary or None,
                 "scene": {
                     "state": scene.state,
                     "expired": scene.expired,

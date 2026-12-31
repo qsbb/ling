@@ -29,7 +29,6 @@ from ling.domains.presence.action_evidence import verified_actions as verified_a
 from ling.domains.presence.availability import idle_attention as idle_attention
 from ling.domains.presence.availability import rest as rest
 from ling.domains.presence.clock import (
-    REST_RECOVER_THRESHOLD,
     SATIETY_DECAY_PER_HOUR_ASLEEP,
     SATIETY_DECAY_PER_HOUR_AWAKE,
     adjust,
@@ -70,15 +69,11 @@ _SCENE_FALLBACK_WORTH_LOGGING: frozenset[DependencyState] = frozenset(
 # 太长会让旧场景残留。15 分钟是一个普通"手头这件事"的量级。
 DEFAULT_SCENE_TTL = timedelta(minutes=15)
 
-# 精力衰减：每小时掉多少。取小值——它是背景缓慢变化，不是每轮剧变。
-ENERGY_DECAY_PER_HOUR = 1.5
 # 社交负担：每次对话上涨，每小时回落。负担涨得快、落得慢，
 # 这样"聊了很久"能被感知到，而不会一轮就"社交疲劳"。
 SOCIAL_LOAD_PER_TURN = 3
 SOCIAL_LOAD_DECAY_PER_HOUR = 6.0
 
-MIN_ENERGY = 0
-MAX_ENERGY = 100
 MIN_LOAD = 0
 MAX_LOAD = 100
 
@@ -121,27 +116,23 @@ def _clamp(value: float, low: int, high: int) -> int:
 
 
 def describe_availability(availability: str) -> str:
-    """Low availability can also be caused by social load. It is not a sleep record."""
+    """The social load describes conversation only. It never establishes rest or sleep."""
     return {
-        "resting": "当前模拟精力较低",
-        "low": "当前可用于交流的精力有限",
+        "low": "最近的交流负担较重",
         "available": "当前交流状态正常",
     }.get(availability, "状态未知")
 
 
 @dataclass(frozen=True)
 class PresenceView:
-    energy: int
     social_load: int
-    # 由精力与负担推出的可打扰程度。这是给表达层用的**唯一**结论，
-    # 不让调用方各自解读 energy 数值（那样每个地方都会有一套阈值）。
-    availability: str  # available / low / resting
+    availability: str  # available / low
     # 模拟饱腹（0–100）。低饱腹只影响选择，不阻断直接答复。
     satiety: int = 70
 
     def describe(self) -> str:
         """给提示词的一句话。刻意简短且不断言生理。"""
-        return describe_availability(self.availability) if self.availability in {"resting", "low"} else ""
+        return describe_availability(self.availability) if self.availability == "low" else ""
 
 
 @dataclass(frozen=True)
@@ -260,7 +251,7 @@ class PresenceService:
         # 生活节奏来自已发布配置的 life 段。不传时用原常量，行为不变。
         self._policy = policy or LifePolicy()
 
-    # ---------------------------------------------------------- 精力与负担
+    # ---------------------------------------------------------- 社交负担与饱腹
 
     async def _row(self, *, now: datetime | None = None) -> PresenceState:
         row = await self._session.get(PresenceState, self._actor_id)
@@ -269,7 +260,6 @@ class PresenceService:
 
         values = {
             "actor_id": self._actor_id,
-            "energy": 70,
             "social_load": 20,
             "settled_at": now or utcnow(),
             "revision": 0,
@@ -290,24 +280,6 @@ class PresenceService:
             select(PresenceState).where(PresenceState.actor_id == self._actor_id)
         )).scalar_one()
 
-    async def settle_rest_boundary(self, *, now: datetime) -> None:
-        """没有下一段活动时，也要保留开始休息和恢复完毕的时间点。"""
-        def crossed(row: PresenceState) -> bool:
-            values = project(row, now, self._policy).meters
-            if values is None:
-                return False
-            if row.energy <= REST_RECOVER_THRESHOLD:
-                return values[0] == MAX_ENERGY
-            return values[0] <= REST_RECOVER_THRESHOLD
-
-        row = await self._session.get(PresenceState, self._actor_id)
-        if row is None or not crossed(row):
-            return
-        # Do not lock on ordinary ticks or reset the clock for fractional changes.
-        await self._session.refresh(row, with_for_update=True)
-        if crossed(row):
-            await self.settle(now=now)
-
     async def settle(
         self, *, now: datetime | None = None, asleep: bool = False
     ) -> PresenceState:
@@ -318,7 +290,7 @@ class PresenceService:
         await self._session.refresh(row, with_for_update=True)
         if now > row.settled_at:
             current = project(row, now, self._policy, asleep=asleep)
-            row.energy, row.social_load, row.satiety = current.meters
+            row.social_load, row.satiety = current.meters
             row.body = current.body
             row.settled_at = now
             row.revision += 1
@@ -335,17 +307,17 @@ class PresenceService:
 
     async def view(self, *, now: datetime | None = None) -> PresenceView:
         row = await self.settle(now=now)
-        return self._view(row.energy, row.social_load, row.satiety)
+        return self._view(row.social_load, row.satiety)
 
     async def snapshot(self, *, now: datetime | None = None) -> PresenceView:
         """按当前时间读取，不初始化、不结算写库。收消息时不能再等生成方的状态锁。"""
-        # 同一个会话可能已缓存旧状态。重新读已提交的值，避免误用上一次决定时的精力。
+        # 同一个会话可能已缓存旧状态。重新读已提交的值，避免误用上一次决定时的状态。
         row = await self._session.scalar(
             select(PresenceState).where(PresenceState.actor_id == self._actor_id)
             .execution_options(populate_existing=True)
         )
         if row is None:
-            return self._view(70, 20, 70)
+            return self._view(20, 70)
         return self._projected_view(row, now=now or utcnow())
 
     async def planning(self, now: datetime) -> dict[str, int]:
@@ -354,7 +326,7 @@ class PresenceService:
         current = project(row, now, self._policy) if row else None
         data = current.body if current else {}
         profile = data.get("profile", {})
-        result = {"energy": current.energy if current else 70}
+        result: dict[str, int] = {}
         if profile.get("food", True):
             result["satiety"] = current.satiety if current else 70
         if profile.get("water", True):
@@ -370,17 +342,10 @@ class PresenceService:
         return self._view(*project(row, now, self._policy).meters)
 
     @staticmethod
-    def _view(energy: int, load: int, satiety: int) -> PresenceView:
-        if energy <= REST_RECOVER_THRESHOLD:
-            availability = "resting"
-        elif energy <= 50 or load >= 75:
-            availability = "low"
-        else:
-            availability = "available"
+    def _view(load: int, satiety: int) -> PresenceView:
         return PresenceView(
-            energy=energy,
             social_load=load,
-            availability=availability,
+            availability="low" if load >= 75 else "available",
             satiety=satiety,
         )
 

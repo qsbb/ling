@@ -41,9 +41,10 @@ function renderPhone(data: Record<string, unknown>): string {
   return renderToStaticMarkup(h(PhoneBody, { data, asOf: AS_OF, timezone: 'Asia/Shanghai' }));
 }
 
-function renderDashboard(sections: Record<string, unknown>): string {
+function renderDashboard(sections: Record<string, unknown>, owner = false): string {
   return renderToStaticMarkup(
     h(DashboardBody, {
+      owner,
       data: { schema_version: 'v1', generated_at: AS_OF, timezone: 'Asia/Shanghai', sections } as never,
       onOpenNow: NOOP,
       onOpenChat: NOOP,
@@ -64,7 +65,6 @@ function sectionsWith(overrides: Record<string, Record<string, unknown>>): Recor
     activity: section({ state: 'running', kind: 'reading', origin: 'simulated' }),
     presence: section({
       availability: 'available',
-      energy: 70,
       social_load: 20,
       describe: '状态正常，可以随时说话',
       fallback: { ...PHONE_NO_FALLBACK, upstream: 'scene' },
@@ -147,12 +147,28 @@ describe('手机只显示有记录的行为和明确的下次考虑时间', () =
   });
 });
 
-describe('场景和可用性独立呈现', () => {
+describe('场景、睡眠和交流负担独立呈现', () => {
+  it.each([
+    ['available', 0, '正常', '已经睡着了。'],
+    ['low', 80, '较重', '昨晚半夜醒过一回，躺了一阵才又睡着。'],
+  ] as const)('主人可读睡眠经过，%s 只表示交流负担', (availability, social_load, label, summary) => {
+    const data = sectionsWith({
+      presence: section({ availability, social_load, sleep_summary: summary }),
+      connectivity: section({ channels: [], bound_model_roles: ['dialogue.fast'] }),
+    });
+    const html = renderDashboard(data, true);
+    expect(html).toContain(summary);
+    expect(html).toContain('交流负担' + label);
+    expect(html).toContain('data-testid="dash-交流负担"');
+    expect(html).not.toMatch(/精力|有点乏|可用性|可以聊|在休息/);
+    expect(renderDashboard(data)).not.toContain(summary);
+  });
+
   function withScene(scene: Record<string, unknown>, activity = { status: 'empty', data: {}, as_of: AS_OF }) {
     return renderDashboard(sectionsWith({
       activity,
       presence: section({
-        availability: 'resting', energy: 20, social_load: 30,
+        availability: 'resting', social_load: 30,
         describe_note: '状态正常，可以随时说话', describe: '你现在很累',
         scene: { note: '你此刻的状态：这是你的模拟生活', ...scene },
         fallback: scene.state === 'unknown' ? PRESENCE_FALLBACK : undefined,
@@ -160,11 +176,11 @@ describe('场景和可用性独立呈现', () => {
     }));
   }
 
-  it.each([true, false])('空场景（expired=%s）仅呈现一处空态，保留可用性数据', (expired) => {
+  it.each([true, false])('空场景（expired=%s）仅呈现一处空态，旧版 resting 只保留交流负担数值', (expired) => {
     const html = withScene({ state: 'unknown', expired, note: '上一次的场景已经过期' });
     expect(html.match(/暂无当前活动记录/g)).toHaveLength(1);
-    expect(html).toContain('在休息');
-    expect(html).toContain('精力 20 · 社交负担 30');
+    expect(html).not.toMatch(/在休息|可以聊|交流负担正常|交流负担较重/);
+    expect(html).toMatch(/data-testid="dash-交流负担"[\s\S]*<strong>30<\/strong>/);
     expect(html).not.toMatch(/已过期|随时说话|你现在很累|默认值|真实状态|场景不明/);
   });
 

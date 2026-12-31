@@ -126,7 +126,7 @@ function dashboardFixture(today: DashboardSection, intent: DashboardSection): Da
     sections: {
       activity: { status: 'ok', as_of: FILLER.as_of, data: { state: 'running', kind: 'reading', origin: 'simulated' } },
       affect: { status: 'ok', as_of: FILLER.as_of, data: { emotion: 'calm', intensity: 0.4 } },
-      presence: { status: 'ok', as_of: FILLER.as_of, data: { availability: 'available', energy: 80, social_load: 10 } },
+      presence: { status: 'ok', as_of: FILLER.as_of, data: { availability: 'available', social_load: 10 } },
       proactive: { status: 'ok', as_of: FILLER.as_of, data: { pending_count: 0, delivery_enabled: true } },
       agenda: { status: 'empty', as_of: FILLER.as_of, data: { plans: [], commitments: [], goals: [] } },
       memories: { status: 'ok', as_of: FILLER.as_of, data: { items: [] } },

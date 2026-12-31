@@ -1,6 +1,7 @@
 import { Fragment } from 'react';
 import { activeBodyRest, eventTime, isResting, planTitle, restByItem, restSummary } from '../life/restModel';
 import { RestLines } from './RestLines';
+import { primarySleep } from './SleepRecord';
 import type { CalendarDay } from '../life/calendarModel';
 import {
   activityProgress, activitySegments, dayActivities, factOriginLabel, factStateLabel, formatFullDayTimeInZone,
@@ -93,6 +94,7 @@ interface LifeDayProps {
   /** 判断"此刻"的参照时刻（测试可钉住）。 */
   now?: Date;
   rest?: import('./BodyPanel').BodyView | null;
+  onInspectSleep?: (id: string) => void;
 }
 
 /**
@@ -104,15 +106,18 @@ interface LifeDayProps {
  */
 export function LifeDay({
   timeline, timelineFailed = false, fallbackCurrent, fallbackValidUntil, rest, now, onScheduleChange, onInspect,
-  owner = false, calendar, onCalendar,
+  owner = false, calendar, onCalendar, onInspectSleep,
 }: LifeDayProps) {
   const focus = owner ? timeline?.day_focus?.trim() : '';
   const revisit = owner ? timeline?.revisit_note?.trim() : '';
   const preparations = calendar?.preparations ?? [];
   const at = useTimelineClock(now, timeline, rest?.since, rest?.until, fallbackCurrent?.ended_at, fallbackValidUntil,
     ...preparations.map(item => item.start));
-  const zone = timeline?.display_timezone ?? browserTimeZone();
+  const zone = timeline?.display_timezone ?? rest?.timezone ?? browserTimeZone();
   const day = timeline?.display_date ?? formatFullDayTimeInZone(at.toISOString(), zone).slice(0, 10);
+  const sleepDay = rest?.timezone ? formatFullDayTimeInZone(at.toISOString(), rest.timezone).slice(0, 10) : day;
+  const sleep = owner && rest?.sleep_sessions && primarySleep(rest.sleep_sessions.filter(item =>
+    item.ended_at && (item.day === sleepDay || item.recap_day === sleepDay)));
   const planned = dayActivities(timeline?.segments ?? []);
   const periods = restByItem(planned.flatMap(activitySegments), at, owner);
   const restsToday = Array.from(periods.values()).flat();
@@ -202,6 +207,11 @@ export function LifeDay({
                 : timeline ? '暂无当前活动记录' : '正在读取当前活动…'}
             </h2>
           )}
+          {sleep && <>
+            <p>{sleep.summary}{sleep.feeling && <> 醒来的感受是「{sleep.feeling}」</>}</p>
+            {onInspectSleep && <button type="button" className="life-plan-link"
+              onClick={() => onInspectSleep(sleep.id)}>查看睡眠经过 ›</button>}
+          </>}
         </div>
         <LifeIllustration active={Boolean(headlineKind && !actualRest)} />
       </section>

@@ -398,3 +398,37 @@ async def reconcile_calendar_night(
         ))
     await db.flush()
     return True
+
+
+async def released_sleep(db: AsyncSession, actor: str, now: datetime) -> str | None:
+    """A wake alone never releases a plan. Only a committed get-up choice can do so."""
+    from ling.infra.models import BodyEpisode
+
+    event = BodyEpisode
+    records = await db.scalars(select(event.result).where(
+        event.actor_id == actor, event.invalidated_at.is_(None),
+        event.until <= now, event.until > now - DAY, event.result["got_up"].isnot(None),
+    ).order_by(event.until.desc()))
+    for facts in records:
+        choice = facts.get("got_up")
+        if not choice or not datetime.fromisoformat(choice["at"]) <= now < datetime.fromisoformat(choice["end"]):
+            continue
+        segment = await db.get(ScheduleSegmentRow, choice["segment"])
+        if not segment or segment.actor_id != actor or segment.status != "current" or segment.anchor_kind != "sleep":
+            continue
+        if segment.start_at <= now < segment.end_at:
+            return segment.id
+        # An evening slice can continue at local midnight on tomorrow's plan.
+        # Never release a separate nap, a new evening or a replacement plan.
+        plan = await db.get(DayPlanRow, segment.plan_id)
+        if not plan or segment.end_at != plan.window_end_at:
+            continue
+        return await db.scalar(select(ScheduleSegmentRow.id).join(
+            DayPlanRow, DayPlanRow.id == ScheduleSegmentRow.plan_id,
+        ).where(
+            ScheduleSegmentRow.actor_id == actor, ScheduleSegmentRow.status == "current",
+            ScheduleSegmentRow.anchor_kind == "sleep", ScheduleSegmentRow.start_at == segment.end_at,
+            ScheduleSegmentRow.end_at > now, DayPlanRow.window_start_at == segment.end_at,
+            DayPlanRow.actor_id == actor,
+        ).order_by(ScheduleSegmentRow.end_at, ScheduleSegmentRow.id).limit(1))
+    return None

@@ -108,6 +108,9 @@ def attention_note_for(
     waited = max(timedelta(0), now - first_at)
     late = waited >= LATE_NOTE_AFTER
     many = f"这 {count} 条消息" if count > 1 else "这条消息"
+    if availability.asleep:
+        # 到期复查不能证明她已经醒来或看过手机。即时处理会在真正开放输入前另行唤醒。
+        return ""
     if availability.busy:
         when = f"（最早一条是 {_ago(waited)}发来的）" if late else ""
         return f"你此刻{availability.label}，抽空瞄了一眼手机，看到{many}{when}。"
@@ -175,6 +178,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     """处理一张已认领的票据，返回结局（done / merged / postponed / retry / cancelled / lost）。"""
     from ling.contracts.v1 import InteractionEnvelope
     from ling.domains.conversation.service import visible_to_model
+    from ling.kernel.autonomy import _looks_urgent
     from ling.kernel.bridge import TicketResume
     from ling.kernel.inbound_intake import process_inbound_payload
 
@@ -189,6 +193,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
             Message.window_id == row.window_id,
             Message.role == "user",
             Message.retracted_at.is_(None),
+            Message.recalled_at.is_(None),
             visible_to_model(),
         )
         # 同批可能同时有已读与未读的原件。只取处置状态，正文仍由桥接层按权限读取。
@@ -232,6 +237,14 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         wait_reason = str(row.wait_reason or "")
         waited_kind = saved_ordinary_kind(row.busy_kind)
         availability = await _current_availability(session, actor_id, now=moment)
+        calling = availability.kind == "call"
+        if wait_reason == "urgent" and (availability.asleep or calling):
+            # 旧票据合并保留优先级，真正越过睡眠等待前只认当前可用的来源。
+            originals = await session.scalars(select(Message.text).where(
+                *base_filter, Message.sender_subject_id == row.subject_id, Message.id.in_(visible),
+            ))
+            if not any(_looks_urgent(text) for text in originals):
+                wait_reason = "busy"
 
     reply_when_available, rest_may_skip, delay_source, rest_source = await _dialogue_flags(app, window_id)
     if (
@@ -239,18 +252,21 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         and wait_reason != "urgent"
         and reply_when_available
         and availability.busy
-        and moment - first_at < MAX_WAIT
-        and (availability.asleep or (availability.kind == "rest" and rest_may_skip))
+        and (availability.asleep or calling or (
+            availability.kind == "rest" and rest_may_skip and moment - first_at < MAX_WAIT
+        ))
     ):
-        recheck = SLEEP_RECHECK if availability.asleep else REST_RECHECK
+        recheck = SLEEP_RECHECK if availability.asleep or calling else REST_RECHECK
         async with session_scope() as session:
-            active = await postpone_ticket(session, claim.ticket_id, claim.generation,
-                                           due_at=moment + recheck, now=moment)
+            active = await postpone_ticket(
+                session, claim.ticket_id, claim.generation, due_at=moment + recheck, now=moment,
+                asleep=availability.asleep,
+            )
         if active is not None:
             from ling.inbound_diagnostics import publish_inbound
 
             flags = [{"key": "dialogue.reply_when_available", "source": delay_source, "value": True}]
-            if not availability.asleep:
+            if availability.kind == "rest":
                 flags.append({"key": "dialogue.rest_may_skip", "source": rest_source, "value": True})
             reason = {"asleep": "ticket_sleeping", "rest": "ticket_resting"}.get(
                 availability.ordinary.kind, "ticket_busy")
@@ -315,6 +331,14 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     )
     if outcome.get("claim_lost"):
         return "lost"
+    if resume.sleep_deferred:
+        async with session_scope() as session:
+            active = await postpone_ticket(
+                session, claim.ticket_id, claim.generation, due_at=moment + SLEEP_RECHECK, now=moment, asleep=True,
+            )
+        if not active:
+            return "lost"
+        return "postponed" if active.id == claim.ticket_id else "merged"
     if resume.followup_id and not outcome.get("parts_sent") and outcome.get("accepted"):
         return "merged"
     async with session_scope() as session:

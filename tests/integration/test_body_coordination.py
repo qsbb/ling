@@ -611,7 +611,7 @@ async def test_work_only_gets_applicable_meters(logged_in, monkeypatch):
     model = Model(dict(action="write", text="一个开头"))
     assert await advance(env.settings, model)
     shared = model.inputs[0]["生活"]
-    assert "energy" in shared and "satiety" not in shared and "water" not in shared
+    assert "social_load" in shared and "energy" not in shared and "satiety" not in shared and "water" not in shared
     assert "靠光充能" not in str(model.inputs)
     async with session_scope() as db:
         other = Body(db, env.settings.actor_id, "other", LifePolicy())

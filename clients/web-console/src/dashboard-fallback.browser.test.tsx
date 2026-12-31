@@ -104,7 +104,6 @@ function dashboard(
         as_of: NOW,
         data: {
           availability: 'low',
-          energy: 41,
           social_load: 78,
           describe: '你精神一般，回复可以短一点',
           fallback: { ...FALLBACK_NOT_USED, upstream: 'scene' },
@@ -183,6 +182,26 @@ async function checkLayout(page: Page) {
   expect(overflows.cards).toEqual([]);
 }
 
+it('已睡着时仍可进入聊天，交流负担不承诺回复，旧版 resting 不代表在休息', async ctx => {
+  if (skip(ctx)) return;
+  let presence: Record<string, unknown> = { availability: 'available', social_load: 0, sleep_summary: '已经睡着了。' };
+  const page = await openDashboard({ width: 320, height: 800 }, null, async () => dashboard({}, presence));
+  const now = page.locator('.day-now');
+  await now.getByText('已经睡着了。').waitFor();
+  expect(await now.innerText()).toContain('交流负担正常');
+  expect(await now.innerText()).not.toContain('可以聊');
+  expect(await now.getByRole('button', { name: '去聊天' }).isEnabled()).toBe(true);
+  await checkLayout(page);
+  if (process.env.SHOTS_DIR) await now.screenshot({path: `${process.env.SHOTS_DIR}/dashboard-asleep-320.png`});
+  presence = { availability: 'resting', social_load: 32 };
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await now.getByText('已经睡着了。').waitFor({ state: 'hidden' });
+  await page.getByText('状态详情', { exact: true }).click();
+  expect(await page.getByTestId('dash-交流负担').locator('strong').innerText()).toBe('32');
+  expect(await page.locator('.dash-board').innerText()).not.toMatch(/可以聊|在休息|交流负担正常|交流负担较重/);
+  await checkLayout(page);
+}, TIMEOUT);
+
 for (const width of [1440, 375]) {
   const viewport = { width, height: width === 375 ? 667 : 900 };
 
@@ -225,7 +244,7 @@ for (const width of [1440, 375]) {
       next_look_interval_minutes: 10,
       fallback: { ...FALLBACK_USED, state: 'ready', reason: 'schedule 状态是 ready，先按默认每 10 分钟看一次手机' },
     }, {
-      availability: 'available', energy: 75, social_load: 0,
+      availability: 'available', social_load: 0, sleep_summary: '昨晚半夜醒过一回，躺了一阵才又睡着。',
       describe_note: '状态正常，可以随时说话',
       scene: { state: 'unknown', expired: true, note: '上一次的场景已经过期' },
       fallback: { upstream: 'scene', used: true, reason: '场景不明，按未知处理' },
@@ -234,8 +253,10 @@ for (const width of [1440, 375]) {
     const status = main.locator('details').filter({ hasText: '状态详情' });
     expect(await status.getByText('暂无查看记录').isVisible()).toBe(false);
     expect(await main.getByText('暂无当前活动记录').isVisible()).toBe(true);
-    expect(await main.locator('.day-now').getByText('可以聊').isVisible()).toBe(true);
-    expect(await status.getByText('精力 75 · 社交负担 0').isVisible()).toBe(false);
+    expect(await main.locator('.day-now').getByText('交流负担正常').isVisible()).toBe(true);
+    expect(await main.locator('.day-now').getByText(/昨晚半夜醒过一回/).isVisible()).toBe(true);
+    const load = status.getByTestId('dash-交流负担');
+    expect(await load.isVisible()).toBe(false);
     expect(await main.getByText(/日程已生成，接下来暂无安排/).isVisible()).toBe(true);
     expect(await main.innerText()).not.toMatch(/过期|默认|ready|schedule|真实状态|没有登记的日程|未生成大纲|随时说话|更新于/);
     await checkLayout(page);
@@ -246,7 +267,10 @@ for (const width of [1440, 375]) {
     expect(schedule!.y + schedule!.height).toBeLessThanOrEqual(viewport.height);
     await status.locator('summary').click();
     expect(await status.getByText('暂无查看记录').isVisible()).toBe(true);
-    expect(await status.getByText('精力 75 · 社交负担 0').isVisible()).toBe(true);
+    expect(await load.isVisible()).toBe(true);
+    expect(await load.locator('strong').innerText()).toBe('0');
+    expect(await load.getByText('正常', { exact: true }).isVisible()).toBe(true);
+    expect(await status.innerText()).not.toMatch(/精力/);
     await checkLayout(page);
     await status.locator('summary').click();
     if (process.env.SHOTS_DIR) {
@@ -260,7 +284,7 @@ for (const width of [1440, 375]) {
     if (skip(ctx)) return;
     const base = dashboard({
       state: 'idle', last_looked_at: '2026-11-08T02:10:00Z', next_look_at: '2026-11-08T02:50:00Z',
-    }, { availability: 'available', energy: 82, social_load: 12 });
+    }, { availability: 'available', social_load: 12 });
     const section = (data: Record<string, unknown>) => ({ status: 'ok', as_of: NOW, data });
     const page = await openDashboard(viewport, {
       ...base,
