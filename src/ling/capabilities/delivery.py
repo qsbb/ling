@@ -115,6 +115,18 @@ def _same_reply(operation: Operation, requested: dict, actor_id: str, subject_id
     return True
 
 
+def _record_actions(operation: Operation, receipt: DeliveryReceipt) -> None:
+    """文字对账不能清掉先前的动作回执，也不能替附带的动作确认成功。"""
+    if not operation.payload.get("actions"):
+        return
+    payload = dict(operation.payload)
+    if receipt.actions or "delivered_actions" not in payload:
+        payload["delivered_actions"] = [action.model_dump(mode="json") for action in receipt.actions]
+    if receipt.emoji_likes:
+        payload["emoji_likes"] = [like.model_dump(exclude_none=True) for like in receipt.emoji_likes]
+    operation.payload = payload
+
+
 class DeliveryService:
     """唯一写入 operations / delivery_receipts 的地方。"""
 
@@ -543,11 +555,7 @@ class DeliveryService:
             operation.error_code = ChannelErrorKind.uncertain.value
         elif operation.state == OperationState.failed.value:
             operation.error_code = receipt.state.value
-        if message.actions:
-            operation.payload = {
-                **operation.payload,
-                "delivered_actions": [action.model_dump(mode="json") for action in receipt.actions],
-            }
+        _record_actions(operation, receipt)
         row = DeliveryReceiptRow(
             id=new_id("rcpt"),
             operation_id=operation.id,
@@ -643,9 +651,8 @@ class DeliveryService:
             state = OperationState(operation.state)
         except ValueError:  # pragma: no cover - 库里出现了未知状态
             state = OperationState.uncertain
-        if state is OperationState.failed and retry:
-            # 明确失败 = 那一段确实没发出去（连接器只在"确定没发出"时给 failed）。
-            # 允许再发；抢占行会改成指向新的 operation。
+        if state is OperationState.failed and retry and not operation.payload.get("delivered_actions"):
+            # 纯动作组合可以部分执行。只有整段都没发出去，才能重用这个段号。
             return None
         last = await self._latest_receipt(operation.id)
         if state in (OperationState.cancelled, OperationState.failed):
@@ -878,6 +885,7 @@ class DeliveryService:
         else:
             operation.state = OperationState.failed.value
         _record_reconcile_attempt(operation, now=now)
+        _record_actions(operation, receipt)
         if operation.state != OperationState.uncertain.value:
             operation.error_code = None if operation.state == OperationState.succeeded.value else receipt.state.value
             operation.detail = receipt.detail

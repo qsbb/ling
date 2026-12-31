@@ -13,6 +13,7 @@ from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.inbound import MAX_PARTS, InboundStatus
+from ling.contracts.v1 import EmojiLikeReceipt
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import independent_session_scope
 from ling.infra.group_limits import valid_limit
@@ -494,6 +495,31 @@ async def _part_receipts(
     return result
 
 
+async def _emoji_receipts(session: AsyncSession, turns: set[str]) -> dict[str, list[dict]]:
+    """只有首段会携带轻互动。按投递计划批量核对，旧版的动作列表没有独立结果。"""
+    keys = {f"plan_{turn}:1": turn for turn in turns}
+    result = {}
+    for key, raw, legacy in await session.execute(
+        select(IdempotencyKey.key, Operation.payload["emoji_likes"], Operation.payload["delivered_actions"])
+        .join(Operation, Operation.id == IdempotencyKey.result_ref)
+        .where(
+            IdempotencyKey.scope == "delivery_part", IdempotencyKey.key.in_(keys),
+            Operation.kind == "delivery", Operation.payload["channel"].as_string() == "onebot",
+        )
+    ):
+        likes = []
+        for value in raw if isinstance(raw, list) else ():
+            try:
+                likes.append(EmojiLikeReceipt.model_validate(value).model_dump(exclude_none=True))
+            except ValueError:
+                continue
+        if not likes and isinstance(legacy, list) and any(isinstance(a, dict) and "emoji_id" in a for a in legacy):
+            likes.append({"status": "uncertain"})
+        if likes:
+            result[keys[key]] = likes
+    return result
+
+
 _PUBLIC_TOOLS = ("web.search", "qq_send_msg", "qq_delete_msg", "qq_messages_current_objects",
                  "qqbot_c2c_reply", "qqbot_recall_own", "qqbot_objects",
                  "knowledge.search", "clock.now", "message.recall", "media.watch_video")
@@ -803,12 +829,16 @@ async def recent_inbound(
         )
     turns = {i["current"]["turn_id"] for i in items if i["current"].get("turn_id")}
     if turns:
+        qq_turns = {i["current"]["turn_id"] for i in items if i["channel"] == "onebot" and i["current"].get("turn_id")}
+        likes = await _emoji_receipts(session, qq_turns) if qq_turns else {}
         reports = {turn: _tool_summary(evidence) for turn, evidence in await session.execute(
             select(PromptSnapshot.turn_id, PromptSnapshot.payload["tool_evidence"]).where(
                 PromptSnapshot.turn_id.in_(turns), PromptSnapshot.expires_at > utcnow(),
                 PromptSnapshot.size_bytes > 0, PromptSnapshot.payload["scrubbed"].as_boolean().is_not(True),
             )) if isinstance(evidence, dict)}
         for item in items:
+            if item["channel"] == "onebot" and (actions := likes.get(item["current"].get("turn_id"))):
+                item["emoji_likes"] = actions
             if report := reports.get(item["current"].get("turn_id")):
                 item["tools"] = report
     return dict(items=items, capacity=log_buffer_stats().capacity, history_limit=HISTORY_LIMIT)

@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
-from ling.contracts.v1 import IdStr, StrictModel
+from ling.contracts.v1 import EmojiLikeReceipt, IdStr, StrictModel
 
 InboundStatus = Literal[
     "waiting", "processing", "model_silence", "rule_skip", "processing_failed",
@@ -75,6 +75,7 @@ class InboundEntry(StrictModel):
     current: InboundPhase
     history: list[InboundPhase]
     tools: InboundTools | None = None
+    emoji_likes: list[EmojiLikeReceipt] | None = None
 
 
 class InboundIntake(StrictModel):

@@ -36,6 +36,39 @@
       "title": "EmojiLikeAction",
       "type": "object"
     },
+    "EmojiLikeReceipt": {
+      "additionalProperties": false,
+      "description": "只传递动作状态和数值错误码，不跨进程传递平台错误原文。",
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Code"
+        },
+        "status": {
+          "enum": [
+            "accepted",
+            "rejected",
+            "uncertain",
+            "failed"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "EmojiLikeReceipt",
+      "type": "object"
+    },
     "PokeAction": {
       "additionalProperties": false,
       "properties": {
@@ -97,6 +130,13 @@
       ],
       "default": null,
       "title": "Detail"
+    },
+    "emoji_likes": {
+      "items": {
+        "$ref": "#/$defs/EmojiLikeReceipt"
+      },
+      "title": "Emoji Likes",
+      "type": "array"
     },
     "observed_at": {
       "format": "date-time",

@@ -2775,6 +2775,7 @@ export interface InboundTracePhase {
 }
 
 export interface InboundTraceEntry {
+  emoji_likes?: { status: 'accepted' | 'rejected' | 'uncertain' | 'failed'; code?: number }[];
   tools?: {
     gate?: string | null;
     offered: string[];
