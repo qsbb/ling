@@ -383,11 +383,26 @@ def test_reselection_cannot_silence_a_required_reply_or_grant_a_target():
     assert menu.parse('<<<REPLY>>>原形式也能安全解析。<<<REPLY/>>>').body == "原形式也能安全解析。"
 
 
+@pytest.mark.parametrize("tag", [
+    "<<<POKE>>>U83<<<POKE/>>>",
+    "<<<QUOTE>>>83<<<QUOTE/>>><<<REPLY>>>正文<<<REPLY/>>>",
+    "<<<TOPIC_NOTE>>>有空聊<<<TOPIC_NOTE/>>><<<LISTEN/>>>",
+])
+def test_short_reselection_cannot_reuse_effects_from_the_original_menu(tag):
+    menu = offered()
+    assert not menu.parse(tag).rejected
+    menu.reselect = True
+    menu.issue([])
+    assert menu.parse(tag).rejection == "group_unoffered"
+
+
 def test_group_reason_reaches_no_text_explanation_without_unknown_detail():
     from ling.kernel.bridge import TurnResult, describe_no_text
 
     failure = {"code": "provider_error", "diagnostic_code": "group_truncated"}
     assert "截断" in describe_no_text(TurnResult(error=failure))
+    formatting = {"code": "invalid_model_output", "diagnostic_code": "group_format"}
+    assert describe_no_text(TurnResult(error=formatting)) == "群聊动作格式无效，未发送（group_format）"
     failure["diagnostic_code"] = "untrusted"
     message = describe_no_text(TurnResult(error=failure))
     assert "provider_error" in message and "untrusted" not in message

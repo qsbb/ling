@@ -92,7 +92,7 @@ from ling.kernel.visibility import (
 )
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import collect_calls, record_delivery
-from ling.ops.diagnostics import PRIVATE_ACTION_FAILURES, reason_text
+from ling.ops.diagnostics import ACTION_FAILURES, reason_text
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import GroupHistoryAccess
 from ling.ports.config import EffectiveConfig
@@ -469,8 +469,8 @@ def describe_no_text(result: TurnResult) -> str:
             f"她生成了 {result.raw_chars} 字但没有对外交付："
             f"{result.suppressed_reason}"
         )
-    if code in PRIVATE_ACTION_FAILURES:
-        return f"{PRIVATE_ACTION_FAILURES[code]}，未发送（{code}）"
+    if code in ACTION_FAILURES:
+        return f"{ACTION_FAILURES[code]}，未发送（{code}）"
     if code in GENERATION_FAILURES:
         return f"{GENERATION_FAILURES[code]}，未进入发送"
     if code:

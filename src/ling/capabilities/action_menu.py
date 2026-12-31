@@ -193,8 +193,12 @@ class ActionMenu:
         if self.group:
             self.generation += 1
             self.quoted = quoted_actions(row.content for row in messages if row.role != "system")
-            if self.reselect and not self.preselected:
-                self.prompt = retry_prompt(allow_silence="旁听" in self.choices)
+            if self.reselect:
+                self.prompt = (
+                    "你已选择发言。刚才的群聊格式不正确，草稿没有发送。"
+                    "只输出你要发到群里的正文，不写标签、动作或内部打算，不调用工具。"
+                    if self.preselected else retry_prompt(allow_silence="旁听" in self.choices)
+                )
                 return self.prompt
             if self.delay:
                 entries.append("延后 N")
@@ -277,18 +281,25 @@ class ActionMenu:
 
     def parse(self, text: str) -> Selection:
         if self.group:
-            if self.reselect and not self.preselected and self.prompt:
+            if self.reselect and self.prompt:
                 text = retry_envelope(text)
             output = parse_group_output(
-                text, actions=bool(self.prompt), can_note=self.can_note,
+                text, actions=bool(self.prompt) and not (self.preselected and self.reselect), can_note=self.can_note,
                 preselected=self.preselected,
             )
             if output is None:
+                if self.quoted and self.quoted.intersection(quoted_actions((text,))):
+                    return Selection(rejected=True, rejection="group_quoted_command")
                 return Selection(rejected=True, rejection="group_format")
             if self.quoted.intersection(output.commands) or (
                 "语音" in output.commands and "voice:" + output.body.strip() in self.quoted
             ):
                 return Selection(rejected=True, rejection="group_quoted_command")
+            if self.reselect and (output.intention or any(
+                item not in {"旁听", "等待", "离开", "沉默"} for item in output.commands
+            )):
+                # The shorter retry menu never offers chat effects or note changes.
+                return Selection(rejected=True, rejection="group_unoffered")
             if output.intention:
                 effect = "note:" + output.intention["note"] if "note" in output.intention else "CLEAR_NOTE"
                 if effect in self.quoted:
@@ -432,6 +443,16 @@ class Candidate:
         self.held = ""
         self.menu.reselect = True
         return True
+
+    def reselect_group(self, selection: Selection) -> str | None:
+        """Only a held, malformed draft can renew the same group's trusted menu."""
+        if (not self.menu.group or self.menu.reselect or not self.menu.prompt or not self.held
+                or selection.rejection != "group_format"):
+            return None
+        self.menu.reselect = True
+        if not self.menu.preselected and not self.held.lstrip().startswith("<<<"):
+            return "group_missing_label"
+        return "group_format"
 
 
 async def recent_people(

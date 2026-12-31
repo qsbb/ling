@@ -78,6 +78,32 @@ async def test_direct_mention_and_quote_keep_choice_with_or_without_debug(
     assert calls.count("dialogue.group") == 2 + int(debug)
 
 
+@pytest.mark.parametrize("answer", ["我来啦。", "<<<LISTEN/>>>", "<<<QUOTE>>>701<<<QUOTE/>>><<<REPLY>>>在<<<REPLY/>>>"])
+async def test_preselected_group_retries_only_the_public_body(logged_in, monkeypatch, answer):
+    fake = await _setup(logged_in, debug=False)
+    calls = []
+
+    async def stream(config, *, profile, messages, **kwargs):
+        calls.append(profile)
+        if profile == "dialogue.group":
+            text = '{"respond":true,"reason":"想参与","length":"normal"}'
+        elif len(calls) == 2:
+            text = "<<<REPLY>>>未闭合的内部草稿"
+        else:
+            assert not kwargs.get("tools")
+            assert all("内部草稿" not in m.content for m in messages)
+            assert any("你已选择发言" in m.content for m in messages if m.role == "system")
+            text = answer
+        yield ModelChunk(delta=text), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
+
+    monkeypatch.setattr(logged_in.app.state.router, "stream", stream)
+    result = await _post(logged_in, _group("[CQ:at,qq=10001]今天在吗"))
+    assert calls == ["dialogue.group", "dialogue.fast", "dialogue.fast"]
+    assert fake.texts() == ([answer] if answer == "我来啦。" else [])
+    assert result["delivered"] is bool(fake.sent)
+
+
 async def test_failed_choice_keeps_one_unread_direct_source_for_retry(logged_in, monkeypatch):
     fake = await _setup(logged_in)
     invalid = True

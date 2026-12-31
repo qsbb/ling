@@ -130,7 +130,7 @@ CALL_ACTIONS = frozenset(
         "delivery",
     ]
 )
-PRIVATE_ACTION_FAILURES = {
+ACTION_FAILURES = {
     "private_action_format": "私聊动作声明格式或组合无效",
     "private_action_code": "私聊动作码与本次请求不匹配",
     "private_action_unoffered": "动作或对象不在本轮私聊菜单内",
@@ -138,9 +138,10 @@ PRIVATE_ACTION_FAILURES = {
     "private_action_target_changed": "私聊动作的目标已撤回或不可见",
     "private_action_tool_retry": "重新选择私聊动作时返回了工具调用，未执行",
     "private_unfinished_tool": "私聊工具调用没有完整结束",
+    "group_format": "群聊动作格式无效",
 }
 _REASONS = {
-    **PRIVATE_ACTION_FAILURES,
+    **ACTION_FAILURES,
     "invalid_model_output": "模型输出未通过格式校验",
     "authentication": "服务拒绝认证，请核对凭据",
     "invalid_request": "服务未接受请求参数",
@@ -174,7 +175,6 @@ _REASONS = {
     "authorization_revoked": "原授权已失效",
     "frame_too_large": "平台返回的数据过大",
     "group_missing_label": "未给出参与标签，已请求重新选择",
-    "group_format": "参与选择格式无效",
     "group_quoted_command": "参与选择重复了引用内容中的动作",
     "group_unoffered": "所选动作或对象不在本轮菜单内",
     "group_input_changed": "本群有新消息，需按最新内容判断",
@@ -428,8 +428,8 @@ def reason_text(code: object, *, platform: bool = False) -> str:
 
 def turn_failure_text(code: object, diagnostic_code: object = None) -> str:
     """Only accept registered reasons for chat. A model 401 is unrelated to the user's login."""
-    if isinstance(diagnostic_code, str) and diagnostic_code in PRIVATE_ACTION_FAILURES:
-        return PRIVATE_ACTION_FAILURES[diagnostic_code]
+    if isinstance(diagnostic_code, str) and diagnostic_code in ACTION_FAILURES:
+        return ACTION_FAILURES[diagnostic_code]
     if diagnostic_code in (
         "tool_stream_invalid", "context_window_exceeded", "model_total_timeout", "model_first_response_timeout",
         "global_quota_exhausted", "quota_unavailable",
