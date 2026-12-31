@@ -134,9 +134,9 @@ def test_source_build_cannot_overwrite_a_newer_web_release(site, tmp_path, monke
 
 @pytest.mark.parametrize(
     "start,n",
-    [("0173_intention_window", 25), ("0175_voice_calls", 23), ("0185_video_review", 14),
-     ("0186_merge_voice_video", 12), ("0187_topic_scope", 11), ("0195_onebot_connections", 3),
-     ("0196_group_transfer", 2), ("0197_motive_proofs", 1)],
+    [("0173_intention_window", 26), ("0175_voice_calls", 24), ("0185_video_review", 15),
+     ("0186_merge_voice_video", 13), ("0187_topic_scope", 12), ("0195_onebot_connections", 4),
+     ("0196_group_transfer", 3), ("0197_motive_proofs", 2), ("0198_retire_energy", 1)],
 )
 def test_image_migrations_use_installed_graph_and_branch_steps(tmp_path, start, n):
     data = json.loads(git_chain.PROFILE.read_bytes())
@@ -144,13 +144,16 @@ def test_image_migrations_use_installed_graph_and_branch_steps(tmp_path, start, 
     versions = portable.ROOT / "migrations/versions"
     chain, profile = program.migration_plan(start, target, tmp_path, versions)
     assert len(chain) == n and chain[0]["previous"] == start
+    assert [step["revision"] for step in chain] == target["steps"]
+    assert chain[-1]["revision"] == "0199_device_attention"
     assert profile["shape"] == data["shape"]
     with pytest.raises(BackupError):
         program.migration_plan(start, {**target, "steps": target["steps"][1:]}, tmp_path, versions)
 
 
 @pytest.mark.parametrize(
-    "head", ["0186_merge_voice_video", "0187_topic_scope", "0196_group_transfer", "0197_motive_proofs"]
+    "head", ["0186_merge_voice_video", "0187_topic_scope", "0196_group_transfer",
+             "0197_motive_proofs", "0198_retire_energy"]
 )
 def test_previous_release_keeps_its_reviewed_source_and_image_upgrades(tmp_path, head):
     from shutil import copyfile
