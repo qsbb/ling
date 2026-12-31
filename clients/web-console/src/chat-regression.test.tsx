@@ -315,12 +315,14 @@ describe('Web 实时回复的打字节奏', () => {
   });
 });
 
-it('私聊历史在原来信下方保留具体动作错误码', () => {
-  const reason = '私聊动作码与本次请求不匹配，未发送（private_action_code）';
+it.each([
+  ['private', '私聊动作码与本次请求不匹配，未发送（private_action_code）'],
+  ['group', '群聊动作格式无效，未发送（group_format）'],
+] as const)('%s 历史在原来信下方保留具体动作错误码', (variant, reason) => {
   const message = buildServerMessage({
     ...USER_MESSAGE, role: 'user', state: 'completed', handled_as: 'failed', handled_reason: reason,
   });
-  const list = render(<MessageList variant="private" messages={[message]} activeTurn={null} live={null}
+  const list = render(<MessageList variant={variant} messages={[message]} activeTurn={null} live={null}
     loading={false} onRetry={vi.fn()} onResend={vi.fn()} onStop={vi.fn()} onOpenSettings={vi.fn()} />);
   expect(list.getByText(reason).closest('[data-role]')?.getAttribute('data-role')).toBe('user');
   expect(list.container.querySelector('[data-role="actor"]')).toBeNull();
