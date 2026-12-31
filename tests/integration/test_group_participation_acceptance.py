@@ -115,7 +115,7 @@ class _Replay:
             answer = self.answer(prompt) if callable(self.answer) else self.answer
         else:
             self.outside.append(prompt)
-            answer = '{"action":"look","index":1}' if "群通知" in prompt else "null"
+            answer = '{"action":"look","index":1}' if "群通知" in prompt or "直接提醒" in prompt else "null"
         if isinstance(answer, tuple):
             return _model_response(*answer)
         return _model_response(with_action_code({"content": answer}, body), "stop")
@@ -638,6 +638,8 @@ async def test_one_public_turn_counts_its_confirmed_parts_only(room, reject, con
 
 @pytest.mark.parametrize("listening", [True, False])
 async def test_listen_or_leave_can_change_the_next_opportunity_without_sending(room, listening):
+    from ling.kernel.phone_attention import situation
+
     await room.configure(debug=False)
     first, _ = await room.choose(70501, MENTION + "你可以先听听。", PASS if listening else "<<<LEAVE/>>>")
     assert first["decision"] == "silence" and not first["delivered"]
@@ -648,9 +650,11 @@ async def test_listen_or_leave_can_change_the_next_opportunity_without_sending(r
         now = utcnow()
         focused = bool(cursor and cursor.focus_context and not cursor.wait_context)
         assert focused is listening
-        # 下一次常规拿手机尚未到点。只有仍在看的窗口才可继续本次浏览。
+        # 同一次查看中，只有仍在旁听的窗口才能继续。
         phone = await db.get(PhoneStateRow, room.env.settings.actor_id)
         assert phone is not None
+        turn = (await situation(db, room.env.settings.actor_id, now)).turn
+        assert (cursor.focus_context if listening else cursor.wait_context) == turn.key
         phone.next_look_at = now + timedelta(hours=1)
         if cursor:
             cursor.next_due_at = now
@@ -664,6 +668,36 @@ async def test_listen_or_leave_can_change_the_next_opportunity_without_sending(r
         row = (await db.scalars(select(Message).where(Message.text == text))).one()
         assert row.attention_state == ("seen" if listening else "unseen")
     assert not room.peer.attempts
+
+
+async def test_mention_reopens_browsing_but_respects_new_group_leave(room):
+    from ling.domains.phone.opportunity import reserve
+    from ling.kernel.attention_tickets_runtime import process_due_tickets
+    from ling.kernel.phone_attention import situation
+
+    await room.configure(debug=False)
+    actor = room.env.settings.actor_id
+    room.env.app.state.attention_tickets_active = True
+    async with session_scope() as db:
+        now = utcnow()
+        initial = (await situation(db, actor, now)).turn
+        claim = await reserve(db, actor, initial, now=now, hold=timedelta(minutes=1), direct=False)
+        assert claim and await claim.release(db, now, status="leave")
+
+    room.answer = "<<<LEAVE/>>>"
+    notice = await room.offer(70511, MENTION + "还在吗？")
+    assert notice["decision"] == "deferred_attention"
+    assert await process_due_tickets(room.env.app) == ["done"]
+    assert len(room.choices) == 1 and "还在吗" in room.choices[0]
+    async with session_scope() as db:
+        turn = (await situation(db, actor, utcnow())).turn
+        assert not turn.closed and turn.key != initial.key
+        message = await db.get_one(Message, notice["message_id"])
+        cursor = await db.get_one(AttentionCursorRow, message.window_id)
+        assert cursor.wait_context == turn.key and cursor.focus_context is None
+    await room.offer(70512, "接着聊水温。")
+    await worker.handle_attention_tick({})
+    assert len(room.choices) == 1 and not room.peer.attempts
 
 
 @pytest.mark.parametrize("poll", [False, True])

@@ -205,7 +205,12 @@ class PhoneService:
         if next_in_minutes is not None:
             row.next_look_at = at + timedelta(minutes=next_in_minutes) if next_in_minutes > 0 else None
             row.opportunity = {"manual": True}
-        elif "opening" not in (row.opportunity or {}):
+        elif "opening" in (visit := row.opportunity or {}):
+            # A direct reminder reopened a closed visit. Use the same key as
+            # Reservation.release while committing this page's listen/leave choice.
+            if visit.get("closed") and visit.get("claim"):
+                row.opportunity = {**visit, "key": visit["claim"]}
+        else:
             # A separately confirmed view supersedes a pending choice or a prior
             # decision to stop. Do not attribute an unspecified device to it.
             row.next_look_at = None

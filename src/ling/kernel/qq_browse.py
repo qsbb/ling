@@ -648,6 +648,12 @@ class QQBrowse:
             # Browsing old pages or refreshing for a new correction must not
             # consume that correction's independent chance or rewind attention.
             cursor.last_sequence = max(cursor.last_sequence, opening)
+        # Bind the group decision to the confirmed view in the same transaction.
+        # Recording this page again in finish() would reopen a group just left.
+        if self.native_tools and self._last_page_size:
+            from ling.kernel.phone_attention import record_qq_view
+
+            await record_qq_view(session, actor_id=self.actor_id, message_count=self._last_page_size)
         self._read_group_ids = ids
         return True
 
@@ -655,7 +661,7 @@ class QQBrowse:
         from ling.kernel.qq_forward_continuity import remember_read
 
         # 多次翻页合为一次查看，失败或中断的对话不会进入 finish。
-        if self.native_tools and self._last_page_size:
+        if self.native_tools and self._last_page_size and self._read_group_ids is None:
             from ling.kernel.phone_attention import record_qq_view
 
             async with session_scope() as session:
