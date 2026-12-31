@@ -405,3 +405,30 @@ async def test_disabled_action_keeps_device_check_and_configured_dialogue(logged
     assert await process_due_tickets(env.app, now=now) == ["done"]
     assert len(endpoint.requests) == 1 and text in str(endpoint.requests[0])
     assert await _status(mid) == ["seen"]
+
+
+@pytest.mark.parametrize("event", ["view", "revisit"])
+async def test_unavailable_at_a_view_or_revisit_can_resume_when_the_step_changes(
+    logged_in, monkeypatch, endpoint, event,
+):
+    from ling.domains.phone.service import PhoneService
+
+    env = logged_in
+    await _prepare(env, monkeypatch)
+    env.app.state.attention_tickets_active = True
+    await _seed_ready_segment(kind="work", title="演示流程")
+    await _plan()
+    async with session_scope() as db:
+        phone = PhoneService(db, actor_id=env.settings.actor_id)
+        if event == "view":
+            await phone.observe_qq_view(message_count=1)
+        else:
+            await phone.schedule_next(minutes=1, now=utcnow() - timedelta(minutes=2))
+    mid = await _mention(env)
+    assert await process_due_tickets(env.app) == ["postponed"]
+    assert await process_due_tickets(env.app) == []
+    assert not endpoint.requests and await _status(mid) == ["unseen"]
+    await _plan(presenting=False)
+    endpoint.script.extend([LOOK, PASS])
+    assert await process_due_tickets(env.app) == ["done"]
+    assert await _status(mid) == ["seen"] and len(endpoint.requests) == 2

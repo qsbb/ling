@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -16,6 +17,12 @@ from ling.infra.security import new_id
 def _time(data: dict[str, Any], name: str) -> datetime | None:
     value = data.get(name)
     return datetime.fromisoformat(value) if value else None
+
+
+def _event_key(scene: str, event: str) -> str:
+    # A view or reminder can arrive while every device is unavailable. Until an
+    # actual reservation consumes it, parking it applies only to that scene.
+    return hashlib.sha256(f"{scene}:{event}".encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -36,17 +43,15 @@ class Opportunity:
         expiry = _time(data, "expires")
         busy = bool((row and row.state == "watching") or (expiry and expiry > now))
         # Legacy next_look_at values belonged to a cadence, not a deliberate request.
-        if row and data.get("manual") and row.next_look_at and row.next_look_at > now:
-            return cls(scene, scene, busy, closed=True)
-        if row and data.get("manual") and row.next_look_at:
-            return cls(scene, "at:" + row.next_look_at.isoformat(), busy)
+        if row and row.next_look_at and (data.get("manual") or scene == data.get("scene")):
+            if row.next_look_at <= now:
+                return cls(scene, _event_key(scene, row.next_look_at.isoformat()), busy)
+            if data.get("manual"):
+                return cls(scene, scene, busy, closed=True)
         if data.get("external"):
-            return cls(scene, data["external"], busy, last_read=_time(data, "last_read"))
+            return cls(scene, _event_key(scene, data["external"]), busy, last_read=_time(data, "last_read"))
         if not row or scene != data.get("scene"):
             return cls(scene, scene, busy)
-        if row.next_look_at and row.next_look_at <= now:
-            # Deterministic across processes until the first reservation consumes this event.
-            return cls(scene, "at:" + row.next_look_at.isoformat(), busy)
         return cls(
             scene, data["key"], busy, bool(data.get("closed")), data.get("device"),
             _time(data, "last_read"), _time(data, "retry_at"),
