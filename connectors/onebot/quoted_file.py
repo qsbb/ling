@@ -79,7 +79,7 @@ async def bounded_body(response: httpx.Response, limit: int) -> bytes:
     return bytes(body)
 
 
-async def _download(url: httpx.URL, limit: int) -> bytes:
+async def _download(url: httpx.URL, limit: int, *, video: bool = False) -> bytes:
     async with httpx.AsyncHTTPTransport(trust_env=False, retries=0) as transport:
         # No cookies, OneBot bearer header, redirects or environmental proxies.
         # The projection into a public IP retains the original Host and TLS identity.
@@ -91,7 +91,9 @@ async def _download(url: httpx.URL, limit: int) -> bytes:
             if mime in {"text/html", "application/xhtml+xml", "application/json"}:
                 # CDN login/error/JSON envelope with HTTP 200 is not the requested file.
                 raise AttachmentReadError("failed")
-            if mime.startswith(("image/", "audio/", "video/")):
+            if video and mime not in {"", "application/octet-stream", "video/mp4", "video/webm"}:
+                raise AttachmentReadError("unsupported_type")
+            if not video and mime.startswith(("image/", "audio/", "video/")):
                 raise AttachmentReadError("not_text")
             return await bounded_body(response, limit)
         finally:
@@ -100,20 +102,22 @@ async def _download(url: httpx.URL, limit: int) -> bytes:
 
 async def fetch(
     call: Callable[[str, dict], Awaitable[object]], *, file_id: str | None,
-    group_id: str, max_bytes: int,
+    group_id: str, max_bytes: int, video: bool = False,
 ) -> bytes:
     if max_bytes < 1:
         raise AttachmentReadError("too_large")
     if not re.fullmatch(r"[0-9]{1,20}", group_id) or not file_id or not _OPAQUE.fullmatch(file_id):
         raise AttachmentReadError("channel_unavailable")
     try:
-        async with asyncio.timeout(TOTAL_SECONDS):
+        async with asyncio.timeout(24 if video else TOTAL_SECONDS):
             # Only the configured connector can provide the CDN location for this
             # exact group file. Message segments and model output never provide URLs.
             data = await call("get_group_file_url", {"group_id": group_id, "file_id": file_id})
             target = _location(data.get("url")) if isinstance(data, dict) else None
             if target is None:
                 raise AttachmentReadError("channel_unavailable")
+            if video:
+                return await _download(target, max_bytes, video=True)
             return await _download(target, min(max_bytes, FILE_BYTES))
     except ChannelError as exc:
         if exc.message == EXPIRED:

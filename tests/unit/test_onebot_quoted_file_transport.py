@@ -94,6 +94,50 @@ async def test_default_packet_file_pins_public_ip_and_strips_api_credentials(mon
 
 
 @pytest.mark.asyncio
+async def test_history_cursor_advances_through_own_private_messages_without_creating_a_contact(monkeypatch):
+    c = OneBotV11Connector(OneBotConfig(self_id="1234"))
+    calls = []
+
+    async def action(name, args):
+        assert name == "get_friend_msg_history" and args["user_id"] == 5555
+        calls.append(args.get("message_seq"))
+        common = {"message_type": "private", "sub_type": "friend", "post_type": "message",
+                  "self_id": 1234, "message": "历史", "raw_message": "历史"}
+        if len(calls) == 1:
+            return {"messages": [dict(common, time=120, message_id=6, user_id=1234, target_id=5555, message_seq=9)]}
+        return {"messages": [dict(common, time=90, message_id=5, user_id=5555, message_seq=8)]}
+
+    monkeypatch.setattr(c, "_call", action)
+    rows, coverage = await c.conversation_archive("5555", 100, private=True)
+    assert coverage == "reached_start" and calls == [None, 9]
+    c.normalize_recovery(rows[1])
+    assert "5555" not in c._known_friend_ids
+
+
+@pytest.mark.asyncio
+async def test_group_video_stream_keeps_hard_budget_and_separate_text_policy(monkeypatch):
+    from ling.ports.channel import AttachmentReadError
+
+    c = client(monkeypatch)
+    payload = b"v" * (70 * 1024)
+    requests, stream = intercept(monkeypatch, parts=(payload,), headers={"Content-Type": "video/webm"})
+    assert await c.fetch_group_video(file_id=FILE_ID, group_id="222", max_bytes=len(payload)) == payload
+    assert stream.closed and len(requests) == 1 and "authorization" not in requests[0].headers
+    for mime, parts, state, n in [
+        ("video/mp4", (b"v" * 16, b"v" * 17, b"never"), "too_large", 2),
+        ("application/zip", (payload,), "unsupported_type", 0),
+    ]:
+        _, stream = intercept(monkeypatch, parts=parts, headers={"Content-Type": mime})
+        with pytest.raises(AttachmentReadError) as caught:
+            await c.fetch_group_video(file_id=FILE_ID, group_id="222", max_bytes=32)
+        assert caught.value.state == state and stream.n == n and stream.closed
+    _, stream = intercept(monkeypatch, parts=(payload,), headers={"Content-Type": "video/mp4"})
+    with pytest.raises(AttachmentReadError) as caught:
+        await read(c, limit=len(payload))
+    assert caught.value.state == "not_text" and not stream.n
+
+
+@pytest.mark.asyncio
 async def test_slash_uuid_stays_an_opaque_group_action_argument(monkeypatch):
     c = client(monkeypatch)
     calls = []

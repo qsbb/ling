@@ -989,20 +989,25 @@ class OneBotV11Connector(ChannelConnector):
 
     async def group_archive(self, group: str, since: int) -> tuple[list[dict], str]:
         """Fetch native history only on the explicit operator path. Never infer messages from a log."""
+        return await self.conversation_archive(group, since, private=False)
+
+    async def conversation_archive(self, peer: str, since: int, *, private: bool) -> tuple[list[dict], str]:
         from .ws_session import MAX_FRAME
 
-        if not group.isascii() or not group.isdecimal() or not int(group):
+        if not peer.isascii() or not peer.isdecimal() or not int(peer):
             return [], "unsupported"
+        action = "get_friend_msg_history" if private else "get_group_msg_history"
+        target = "user_id" if private else "group_id"
         rows: list[dict] = []
         cursor: int | None = None
         remaining = MAX_FRAME
         try:
             async with asyncio.timeout(self._config.timeout_seconds):
                 while True:
-                    args = {"group_id": int(group), "count": HISTORY_LOOKBACK}
+                    args = {target: int(peer), "count": HISTORY_LOOKBACK}
                     if cursor is not None:
                         args["message_seq"] = cursor
-                    data = await self._call("get_group_msg_history", args)
+                    data = await self._call(action, args)
                     page = data.get("messages") if isinstance(data, dict) else data
                     if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
                         return rows, "partial" if rows else "unsupported"
@@ -1014,7 +1019,18 @@ class OneBotV11Connector(ChannelConnector):
                     if remaining < 0:
                         return rows, "partial"
                     rows.extend(page)
-                    relevant = [r for r in page if str(r.get("group_id", "")) == group]
+                    if private:
+                        # A page can contain only our own sent messages. They can advance
+                        # the cursor when the peer is explicit, but are never imported.
+                        relevant = [r for r in page if r.get("message_type") == "private"
+                                    and not r.get("group_id") and (
+                                        str(r.get("user_id")) == peer or (
+                                            self.configured_account_id and str(r.get("user_id")) == self.configured_account_id
+                                            and str(r.get("target_id")) == peer
+                                        )
+                                    )]
+                    else:
+                        relevant = [r for r in page if str(r.get(target, "")) == peer]
                     if any(type(r.get("time")) is int and 0 < r["time"] <= since for r in relevant):
                         return rows, "reached_start"
                     oldest = min((r["message_seq"] for r in relevant
@@ -1815,7 +1831,7 @@ class OneBotV11Connector(ChannelConnector):
             raise ChannelError(ChannelErrorKind.rejected, "事件缺少 user_id")
         if is_group and not group_id:
             raise ChannelError(ChannelErrorKind.rejected, "群消息缺少 group_id")
-        if message_type == "private" and payload.get("sub_type") == "friend":
+        if remember_platform_id and message_type == "private" and payload.get("sub_type") == "friend":
             self._known_friend_ids.add(user_id)
 
         message_id = str(payload.get("message_id") or "")
@@ -2168,6 +2184,19 @@ class OneBotV11Connector(ChannelConnector):
         from .quoted_file import fetch
 
         return await fetch(self._call, file_id=file_id, group_id=group_id, max_bytes=max_bytes)
+
+    async def original_message(self, mid: str) -> object:
+        return await self._call("get_msg", {"message_id": mid})
+
+    async def fetch_group_video(
+        self, *, file_id: str, group_id: str, max_bytes: int,
+    ) -> bytes:
+        from .quoted_file import fetch
+
+        return await fetch(
+            self._call, file_id=file_id, group_id=group_id,
+            max_bytes=min(self._config.media_max_bytes, max_bytes), video=True,
+        )
 
     async def fetch_media(self, media_ref: str) -> tuple[bytes, str]:
         """下载媒体。OneBot 的图片/语音给的是 http(s) url 或本地 file 路径。
