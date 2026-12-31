@@ -3,6 +3,7 @@ import { explainError } from '../../errors';
 import { groupSessions, type Group, type GroupForgetPreview, type GroupSource } from '../../groupSessions';
 import { navigate, routePath } from '../../route';
 import { BinaryChoice, SwitchRow } from '../EditorControls';
+import { QQHistory } from './QQHistory';
 
 export function openOriginal(windowId: string, message?: string) {
   navigate(routePath({ name: 'chat', sessionId: windowId }) + (message ? '?message=' + encodeURIComponent(message) : ''));
@@ -146,6 +147,10 @@ export function GroupSources({ group, owner, onRefresh, close, onForget }: {
             {edit === s.id ? '收起' : s.excluded ? '恢复关联' : '纠正范围'}
           </button>}
         </div>
+        {owner && group.namespace === 'qq' && !group.ended_at && s.evidence === 'native' &&
+          s.instance && s.enabled && !s.contact && !s.excluded && !s.start && s.end === null &&
+          <QQHistory key={group.revision} id={s.window_id}
+            onRefresh={() => void change(async () => {}, '已刷新群记录。')} />}
         {edit === s.id && <EditRange source={s} busy={busy}
           submit={(start, end) => void change(() => groupSessions.amend(group, s, start, end), '来源已更新。原件和回执仍在原窗口。')} />}
       </section>)}

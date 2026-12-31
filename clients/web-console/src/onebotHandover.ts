@@ -34,8 +34,13 @@ export type SwitchResult = GroupRef & {
     pending: string[]; unread: number; read_through: number | null; received: string | null}[];
 };
 export type Period = { start: string; end: string; candidates: number | null };
+export const historyCoverage: Record<string, string> = {
+  unavailable: '原账号暂时无法读取历史', unsupported: '平台不支持历史读取', empty: '平台没有返回原件',
+  partial: '只取到部分历史，剩余情况不明', reached_start: '已查到起点附近，仍以逐条核实为准',
+};
 export type Gap = GroupRef & {
   instance: string; receiver: string; token?: string; expires?: string;
+  disconnects?: [string, string][];
   period: [string, string, number | null]; cutoff: string | null; coverage: string;
   local: { stored: number; late: number; archived: number };
   native: number; counts: Record<string, number>; eligible: number;
@@ -62,7 +67,7 @@ export const handover = {
     return request<SwitchResult>(path(check.source.instance, check.group),
       jsonInit('PUT', { action, token: check.token, target: check.target.instance }));
   },
-  history(record: Ledger, period: Period, action: 'preview' | 'record' | 'archive', token?: string) {
+  history(record: Pick<Ledger, 'instance' | 'group'>, period: Period, action: 'preview' | 'record' | 'archive', token?: string) {
     return request<Gap>(path(record.instance, record.group) + '/history/' + action,
       jsonInit('POST', { ...period, token }));
   },

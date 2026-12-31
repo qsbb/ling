@@ -24,6 +24,7 @@ from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerGuard
 from ling.api.routes.group_sessions import router as groups_router
+from ling.api.routes.qq_history import router as qq_history_router
 from ling.capabilities.channels import connector_for_instance, connector_for_namespace
 from ling.contracts.v1 import (
     AttachmentKind,
@@ -58,6 +59,7 @@ from ling.ports.channel import ChannelConnector, OutboundMessage
 
 router = APIRouter(tags=["sessions"])
 router.include_router(groups_router)
+router.include_router(qq_history_router)
 
 
 def _web_window_creator(request: Request, session: DbSession) -> ConversationService:

@@ -1,0 +1,18 @@
+.qq-history, .qq-history .field, .qq-history .input { min-width: 0; max-width: 100%; }
+.group-source .qq-history summary { padding-block: 7px; cursor: pointer; color: var(--accent); font-size: 13px; }
+.group-source .qq-history__panel { padding: 5px 0; }
+.qq-history__panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 0 14px 14px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.qq-history__panel p { margin: 0; color: var(--ink-soft); }
+.qq-history__panel [role="alert"] { color: var(--danger); }
+.qq-history__messages { margin: 0; padding: 0; list-style: none; max-height: 38vh; overflow: auto; }
+.qq-history__messages li { padding: 8px 0; border-top: 1px solid var(--line); }
+.qq-history__messages small { color: var(--ink-soft); }
+.qq-history__messages li div { white-space: pre-wrap; }

@@ -1,12 +1,8 @@
 import { useState } from 'react';
 import { formatAsOf } from '../connectors/model';
 import { explainError } from '../errors';
-import { handover, type Gap, type Ledger, type Period } from '../onebotHandover';
+import { handover, historyCoverage, type Gap, type Ledger, type Period } from '../onebotHandover';
 
-const coverage: Record<string, string> = {
-  unavailable: '原账号暂时无法读取历史', unsupported: '平台不支持历史读取', empty: '平台没有返回原件',
-  partial: '只取到部分历史，剩余情况不明', reached_start: '已查到起点附近，仍以逐条核实为准',
-};
 const labels: Record<string, string> = {
   unverified: '证据不足或冲突', unsupported: '无法还原', self: '机器人消息', restricted: '不在准入范围',
   forgotten: '已遗忘', withdrawn: '已撤回或隐藏', handled: '已处理', live_range: '接管后或边界待核',
@@ -26,10 +22,12 @@ function GapSummary({ data }: {data: Gap}) {
     <p>{formatAsOf(data.period[0])} 至 {formatAsOf(data.period[1])}</p>
     <p>日志候选 {data.period[2] ?? '未知'} · 可核实原件 {data.native} · 本地已存 {data.local.stored}
       （迟到 {data.local.late}，补档 {data.local.archived}）</p>
-    <p>{coverage[data.coverage] ?? '历史覆盖范围不明'}</p>
+    <p>{historyCoverage[data.coverage] ?? '历史覆盖范围不明'}</p>
     {data.state === 'archived' ? <strong>已补入 {data.added} 条，跳过 {data.skipped ?? 0} 条</strong> :
       data.state === 'recorded' ? <strong>已记录缺口，未补入消息</strong> : <>
-        <p>{data.cutoff ? '只考虑 ' + formatAsOf(data.cutoff) + ' 之前的原件' : '没有可信收件边界，仅供核对'}</p>
+        {data.cutoff && <p>收件边界前的原件可核对补档，边界为 {formatAsOf(data.cutoff)}</p>}
+        {data.disconnects?.length ? <p>另有 {data.disconnects.length} 段同账号断线记录可核对补档</p> :
+          !data.cutoff && <p>没有可信收件边界，仅供核对</p>}
         <p>{Object.entries(data.counts).map(([key, n]) => (labels[key] ?? '其他') + ' ' + n).join(' · ')}</p>
         {data.expires && <p className="card__hint">核对结果有效至 {formatAsOf(data.expires)}</p>}
       </>}

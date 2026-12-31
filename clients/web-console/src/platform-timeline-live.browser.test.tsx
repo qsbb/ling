@@ -486,6 +486,11 @@ it.each([[375, true], [375, false], [1280, true], [1280, false]] as const)(
           id: 'owner', username: 'fixture', role: 'owner', subject_id: 'self',
         }, config_revision: 1, csrf_token: 'fixture', test_mode: false });
         if (key === '/v1/sessions') return respond({ sessions: [{ ...record(group.primary), group_source_count: 2 }] });
+        if (key === '/v1/sessions/other/qq-history') return respond({
+          group: 'orchard', number: group.external_id, instance: 'garden', receiver: '100002',
+          coverage: 'partial', period: [DATE, DATE, null], eligible: 0,
+          messages: [{ at: DATE, sender: '5555', text: '仅在第二个原窗口查询', archivable: false }],
+        });
         if (key === paths) return respond(group);
         if (key === paths + '/messages') {
           const term = url.searchParams.get('search');
@@ -567,6 +572,14 @@ it.each([[375, true], [375, false], [1280, true], [1280, false]] as const)(
       expect(await go.isDisabled()).toBe(true);
       await page.getByRole('button', { name: '群来源与参与' }).click();
       const modal = page.getByRole('dialog', {name: '群来源与参与'});
+      const second = modal.locator('.group-source').filter({ hasText: '100002 · garden' });
+      await second.getByText('补查离线消息').click();
+      await second.getByText('查最近一次断线').click();
+      await second.getByText('仅在第二个原窗口查询').waitFor();
+      expect(await second.getByText(/接收号 100002/).count()).toBe(1);
+      expect(await second.getByText(/确认补档/).count()).toBe(0);
+      expect(await second.evaluate(e => e.scrollWidth <= e.clientWidth + 1)).toBe(true);
+      await second.getByText('补查离线消息').click();
       await modal.getByLabel('普通消息入口').selectOption('other');
       await modal.getByText('保存入口').click();
       await modal.getByText(/普通入口已保存/).waitFor();

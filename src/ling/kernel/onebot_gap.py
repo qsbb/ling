@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, NamedTuple
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +19,7 @@ from ling.contracts.errors import not_found
 from ling.contracts.v1 import InteractionEnvelope, Origin
 from ling.domains.conversation.group_directory import directory
 from ling.domains.conversation.service import ConversationService
+from ling.domains.media.chat_video import video_file
 from ling.domains.memory.astrbot_import import TOKEN_TTL
 from ling.infra import group_identity, group_routing
 from ling.infra.models import (
@@ -29,6 +31,8 @@ from ling.infra.models import (
     IdempotencyKey,
     MemoryPurgeTombstone,
     Message,
+    MessageAttachment,
+    OneBotConnection,
     Window,
     utcnow,
 )
@@ -58,12 +62,21 @@ class Period:
         return [self.start.isoformat(), self.end.isoformat(), self.candidates]
 
 
+class VideoCard(NamedTuple):
+    ordinal: int
+    kind: str
+    name: str | None
+    size: int | None
+    file_id: str | None
+
+
 @dataclass(frozen=True)
 class Original:
     native: str
     sender: str
     occurred: datetime
     text: str
+    videos: tuple[VideoCard, ...] = ()
 
 
 def _hash(*content: object) -> str:
@@ -83,6 +96,7 @@ def _number(value: object, *, signed: bool = False) -> str | None:
 
 def originals(
     connector: Any, rows: list[dict], group: str, route: dict, period: Period,
+    *, private: bool = False,
 ) -> tuple[dict[str, Original], Counter]:
     excluded: Counter = Counter()
     found: dict[str, Original] = {}
@@ -100,7 +114,11 @@ def originals(
             continue
         if not period.start <= occurred < period.end:
             continue
-        if (str(raw.get("group_id")) != group or raw.get("message_type") != "group"
+        matched = (raw.get("message_type") == "private" and not raw.get("group_id") and sender == group
+                   and raw.get("sub_type") in (None, "friend", "normal")) if private else (
+            str(raw.get("group_id")) == group and raw.get("message_type") == "group"
+        )
+        if (not matched
                 or raw.get("post_type", "message") != "message" or raw.get("anonymous")
                 or raw.get("sub_type") in ("anonymous", "notice")
                 or str(raw.get("self_id", route["receiver"])) != route["receiver"]
@@ -117,9 +135,10 @@ def originals(
         except (ChannelError, TypeError, ValueError, OverflowError):
             conflicts.add(native)
             continue
+        kind = "private" if private else "group"
         if (not isinstance(envelope, InteractionEnvelope)
                 or envelope.external_event_id != f"{route['receiver']}:{native}"
-                or envelope.window_ref != f"{route['namespace']}:group:{group}" or envelope.account_ref != sender):
+                or envelope.window_ref != f"{route['namespace']}:{kind}:{group}" or envelope.account_ref != sender):
             conflicts.add(native)
             continue
         body = envelope.display_text or "".join(
@@ -128,7 +147,14 @@ def originals(
         if not body.strip():
             excluded["unsupported"] += 1
             continue
-        item = Original(native, sender, occurred, body)
+        # Keep only an on-demand handle. Never include signed URLs in a preview or archive.
+        videos = tuple(
+            VideoCard(i, a.kind, a.display_name, a.size_bytes, a.file_id if a.kind == "file" else None)
+            for i, a in enumerate(envelope.attachments)
+            if not private and a.segment_type == a.kind
+            and (a.kind == "video" or (video_file(a.kind, a.display_name) and a.file_id and not a.is_dir))
+        )
+        item = Original(native, sender, occurred, body, videos)
         if native in found and found[native] != item:
             conflicts.add(native)
         found[native] = item
@@ -161,8 +187,8 @@ async def _cutoff(db: AsyncSession, route: dict, group: GroupIdentity) -> dateti
     if boundary:
         # A second-resolution platform time straddling handoff is ambiguous.
         return datetime.fromisoformat(boundary).replace(microsecond=0)
-    # On upgrades there may have been no transfer record. Only consider history
-    # strictly before the first confirmed arrival, never an empty interval later on.
+    # For an upgraded installation without handoff, use the first confirmed arrival.
+    # A later gap requires separate connection evidence.
     first = await db.scalar(select(func.min(GroupArrival.received_at)).where(
         GroupArrival.window_id == route["window"], GroupArrival.reason != "history",
         GroupArrival.native_id.is_not(None),
@@ -181,15 +207,46 @@ async def _cutoff(db: AsyncSession, route: dict, group: GroupIdentity) -> dateti
     return min(times).replace(microsecond=0) if times else None
 
 
-async def _classify(
-    db: AsyncSession, settings: Any, group: GroupIdentity, route: dict, owner: str, period: Period,
+async def disconnects(
+    db: AsyncSession, actor: str, route: dict, since: datetime, until: datetime,
+) -> list[tuple[datetime, datetime]]:
+    """Only gaps between two verified sessions of the same login qualify for archival."""
+    links = await db.scalars(select(OneBotConnection).where(
+        OneBotConnection.actor_id == actor, OneBotConnection.instance_id == route["instance"],
+        OneBotConnection.opened_at <= utcnow(),
+    ).order_by(OneBotConnection.opened_at))
+    result: list[tuple[datetime, datetime]] = []
+    prior = None
+    busy_until = datetime.min.replace(tzinfo=UTC)
+    for right in links:
+        left, prior = prior, right
+        if not left:
+            continue
+        busy_until = max(busy_until, left.closed_at or utcnow())
+        if (not left.closed_at or not left.verified_at or not right.verified_at
+                or left.receiver != right.receiver or left.receiver != route["receiver"]
+                or left.generation != right.generation or right.generation != route["generation"]
+                or left.verified_at > left.closed_at or left.closed_at < busy_until
+                or left.closed_at >= right.opened_at or right.opened_at <= since or left.closed_at >= until):
+            continue
+        # Exclude seconds that may contain an actual delivery on either connection.
+        start = left.closed_at.replace(microsecond=0) + timedelta(seconds=1)
+        end = right.opened_at.replace(microsecond=0)
+        if start < end:
+            result.append((start, end))
+    return result
+
+
+async def classify(
+    db: AsyncSession, settings: Any, group: GroupIdentity | None, route: dict, owner: str, period: Period,
     items: dict[str, Original], counts: Counter, cutoff: datetime | None,
+    gaps: Sequence[tuple[datetime, datetime]] = (),
 ) -> tuple[list[Original], dict[str, str]]:
     """One set of ACL/receipt queries for an entire native history page."""
     native_ids = set(items)
     namespace, account = route["namespace"], route["receiver"]
     event_scope = "connector:onebot:" + route["instance"]
-    reference = f"{namespace}:group:{group.external_id}"
+    reference = f"{namespace}:group:{group.external_id}" if group else f"{namespace}:private:{route['peer']}"
     event_keys = {f"{account}:{key}": key for key in native_ids}
     markers = {stamp: key for key in native_ids for stamp in recall_keys(
         f"{namespace}:recall:{key}", account, reference,
@@ -229,19 +286,19 @@ async def _classify(
         .where(ActorAccount.external_account_id.in_(people), or_(
             ActorAccount.connector_instance == namespace, ActorAccount.connector_instance.in_(
                 select(func.split_part(Window.connector_window_ref, ":", 1)).where(
-                    Window.actor_id == group.actor_id, Window.channel == "onebot",
+                    Window.actor_id == settings.actor_id, Window.channel == "onebot",
                     Window.connector_window_ref.is_not(None),
                 )
             ),
         )).group_by(ActorAccount.external_account_id)
     )}
     policy = await current_access_snapshot(db, settings=settings)
-    before = group_identity.forget_before(group, owner)
+    before = group_identity.forget_before(group, owner) if group else None
     eligible: list[Original] = []
     states: dict[str, str] = {}
     for key, it in sorted(items.items(), key=lambda pair: (pair[1].occurred, pair[0])):
         if not check_access(it.sender, mode=policy.mode, allow_list=policy.allow_list,
-                            group_id=group.external_id, allow_groups=policy.allow_groups).observable:
+                            group_id=group.external_id if group else None, allow_groups=policy.allow_groups).observable:
             state = "restricted"
         elif key in recalled:
             state = "withdrawn"
@@ -252,7 +309,7 @@ async def _classify(
             state = existing[key]
         elif f"{account}:{key}" in claimed:
             state = "handled"
-        elif not cutoff or it.occurred >= cutoff:
+        elif (not cutoff or it.occurred >= cutoff) and not any(start <= it.occurred < end for start, end in gaps):
             state = "live_range"
         else:
             eligible.append(it)
@@ -295,6 +352,13 @@ async def _save(db: AsyncSession, group: GroupIdentity, route: dict, selected: l
         row = await db.get_one(Message, message.message_id)
         row.recovery_record_only = True
         row.platform_event_at, row.platform_received_at = it.occurred, obtained
+        for clip in it.videos:
+            db.add(MessageAttachment(
+                id=new_id("att"), message_id=row.id, actor_id=group.actor_id, window_id=owner.id,
+                ordinal=clip.ordinal, kind=clip.kind, display_name=clip.name, size_bytes=clip.size,
+                platform_ref={"instance": route["namespace"], "receiver": route["receiver"],
+                              "segment_type": clip.kind, "file_id": clip.file_id, "history_lookup": True},
+            ))
         # Use the same per-recipient native key as a late arrival. There is no
         # participant claim, and no cross-account inference or mark-as-read.
         key = group_routing.event_id(owner.id, f"{route['receiver']}:{it.native}")
@@ -310,7 +374,7 @@ async def _save(db: AsyncSession, group: GroupIdentity, route: dict, selected: l
 
 
 def _proof(box: SecretBox, it: Original) -> str:
-    return box.onebot_source_label(json.dumps([it.native, it.sender, it.occurred.isoformat(), it.text]).encode())
+    return box.onebot_source_label(json.dumps([it.native, it.sender, it.occurred.isoformat(), it.text, it.videos]).encode())
 
 
 def _open(box: SecretBox, token: str, binding: str) -> dict:
@@ -326,7 +390,7 @@ def _open(box: SecretBox, token: str, binding: str) -> dict:
 
 async def reconcile(
     db: AsyncSession, app: Any, user: Any, gid: str, instance: str, period: Period,
-    *, action: str = "preview", token: str = "", refresh: Any = None,
+    *, action: str = "preview", token: str = "", refresh: Any = None, preview_window: str | None = None,
 ) -> dict:
     settings = app.state.settings
     if period.end > utcnow() or period.end <= period.start:
@@ -337,6 +401,8 @@ async def reconcile(
         return previous.outcome
     box = SecretBox(settings)
     group, route, version = await _scope(db, app, user, gid, instance)
+    if preview_window and route["window"] != preview_window:
+        raise conflict("群来源已变化，请在当前接收账号的原窗口核对")
     binding = _hash("history", version, period.binding())
     proof = _open(box, token, binding) if action != "preview" else None
     number = group.external_id
@@ -370,11 +436,15 @@ async def reconcile(
     # Keep the native-ID / legacy-recall IN lists below the PG bind limit
     # even when the provider's cursor spans many small messages.
     candidates = []
+    display: list[Original] = []
     cutoff = await _cutoff(db, route, group)
+    gaps = await disconnects(db, group.actor_id, route, period.start, period.end)
     ordered = list(info)
     for start_at in range(0, len(ordered), 2000):
         chunk = {mid: info[mid] for mid in ordered[start_at:start_at + 2000]}
-        batch, _ = await _classify(db, settings, group, route, user.subject_id, period, chunk, counts, cutoff)
+        batch, states = await classify(db, settings, group, route, user.subject_id, period, chunk, counts, cutoff, gaps)
+        if preview_window:
+            display.extend(chunk[key] for key, state in states.items() if state in {"missing", "live_range"})
         candidates.extend(batch)
     candidates.sort(key=lambda it: (it.occurred, it.native))
     totals = (await db.execute(select(
@@ -388,11 +458,14 @@ async def reconcile(
     result: dict[str, Any] = {
         "group": gid, "number": number, "instance": instance, "receiver": route["receiver"],
         "period": period.binding(), "cutoff": cutoff.isoformat() if cutoff else None,
+        "disconnects": [[start.isoformat(), end.isoformat()] for start, end in gaps],
         "coverage": coverage, "native": len(info), "counts": dict(counts),
         "local": {"stored": totals[0], "late": totals[1] - totals[2], "archived": totals[2]},
         "eligible": len(candidates), "added": 0,
     }
     if action == "preview":
+        if preview_window:
+            result["messages"] = history_messages(display, {it.native for it in candidates})
         until = (utcnow() + TOKEN_TTL).isoformat()
         manifest = {
             "purpose": "onebot-group-history", "scope": binding, "until": until,
@@ -420,3 +493,8 @@ async def reconcile(
     ))
     await db.flush()
     return result
+
+
+def history_messages(items: list[Original], eligible: set[str]) -> list[dict]:
+    return [{"at": it.occurred.isoformat(), "sender": it.sender, "text": it.text, "archivable": it.native in eligible}
+            for it in sorted(items, key=lambda it: (it.occurred, it.native))]

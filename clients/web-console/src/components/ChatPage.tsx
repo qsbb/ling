@@ -12,6 +12,7 @@ import { useChat, type UiMessage } from '../useChat';
 import { groupPath } from '../groupSessions';
 import { GroupTimeline } from './chat/GroupTimeline';
 import { SavedResults, useInvitations } from './SavedResults';
+import { QQHistory } from './chat/QQHistory';
 import { Composer, type ComposerHandle } from './Composer';
 import { AlertIcon, EyeIcon, MoreIcon, PhoneIcon, SearchIcon, SettingsIcon } from './Icons';
 import { avatarInitial, avatarTone, buildQuoteExcerpt, MessageList, speakerLabel } from './MessageList';
@@ -1094,6 +1095,9 @@ export function ChatPage({
               : undefined}
             overviewActions={session && (
               <>
+                {user.role === 'owner' && session.channel === 'onebot' && !session.archived &&
+                  !session.current_session_id && <QQHistory key={session.session_id} id={session.session_id}
+                    onRefresh={() => { chat.reloadMessages(); chat.reloadSessions(); }} />}
                 {readerSession && <SavedResults key={readerSession} session={readerSession} onReply={replyToInvitation}
                   onJumpToMessage={jumpToMessage} />}
                 {session.current_session_id ? (

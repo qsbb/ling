@@ -17,6 +17,7 @@ _JSON_WRITES = {
     ("POST", "/v1/settings/connectors/{scope}/instances/{instance_id}/dialogue-policy/preview"),
     ("PUT", "/v1/settings/connectors/{scope}/instances/{instance_id}/dialogue-policy"),
     ("POST", "/v1/sessions/{session_id}/origin-binding/preview"),
+    ("POST", "/v1/sessions/{session_id}/qq-history"),
     ("PUT", "/v1/sessions/{session_id}/origin-binding"),
     ("POST", "/v1/sessions/{session_id}/dialogue-policy/preview"),
     ("PUT", "/v1/sessions/{session_id}/dialogue-policy"),
